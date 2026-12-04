@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import terminal_input as terminal
 
@@ -32,21 +32,45 @@ class StopTurnTests(unittest.TestCase):
             [terminal.paths.TMUX, 'send-keys', '-t', '%stop', 'Escape'],
             check=True, capture_output=True, timeout=5)
 
-    def test_restores_after_redraw_then_clears(self):
+    def write_prompt(self, text):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.entry['thread'] = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
+        self.entry['transcript'] = folder / 'transcript.jsonl'
+        self.entry['transcript'].write_text(json.dumps({
+            'type': 'user', 'sessionId': self.entry['thread'], 'message': {'content': text},
+        }) + '\n')
+
+    def test_restores_after_redraw_then_clears(self):
         text = 'whole message\n\nsecond line'
+        self.write_prompt(text)
         drafts = [[''], ['partial'], ['whole message', '', 'second line']]
-        with tempfile.TemporaryDirectory() as directory:
-            history = Path(directory) / 'history.jsonl'
-            history.write_text(json.dumps({'sessionId': self.entry['thread'], 'display': text}) + '\n')
-            with patch.object(terminal.paths, 'CLAUDE', Path(directory)), \
-                    patch.object(terminal, 'prompt_draft', side_effect=drafts):
-                self.assertEqual(self.stop(), {'restored': text})
+        with patch.object(terminal, 'prompt_draft', side_effect=drafts):
+            self.assertEqual(self.stop(), {'restored': text})
         self.assert_escape()
         self.clear.assert_called_once_with(self.entry, self.run)
         self.assertEqual(self.sleep.call_count, 2)
 
+    def test_stop_restores_prompt_written_after_the_first_read(self):
+        text = 'whole message\nsecond line'
+        self.write_prompt(text)
+        transcript = self.entry['transcript']
+        record = transcript.read_text()
+        transcript.write_text('')
+
+        def write_on_retry(_):
+            if self.sleep.call_count == 3:
+                transcript.write_text(record)
+
+        self.sleep.side_effect = write_on_retry
+        rows = ['whole message', 'second line']
+        with patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+            self.assertEqual(self.stop(), {'restored': text})
+        self.assert_escape()
+        self.clear.assert_called_once_with(self.entry, self.run)
+        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 3)
+
     def test_unproven_restored_draft_stays_in_claude(self):
+        self.write_prompt('a different message')
         self.entry['agent_version'] = '2.1.336'
         drafts = [[''], ['wrapped', 'or multiline'], ['wrapped', 'or multiline']]
         with patch.object(terminal, 'prompt_draft', side_effect=drafts):
@@ -55,23 +79,23 @@ class StopTurnTests(unittest.TestCase):
                 'kept': 'Draft kept in Claude. Stopped; Tether could not tell where the draft’s lines break, '
                         'so it stays in Claude’s input box. '
                         'Open the tab in Terminals to edit or send it. Tether checks this against '
-                        'Claude’s prompt history; Claude 2.1.336 may have changed it.',
+                        'Claude’s transcript; Claude 2.1.336 may have changed it.',
             })
         self.assert_escape()
         self.clear.assert_not_called()
+        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 7)
 
-    def test_stop_restores_queued_text_without_a_matching_prompt(self):
+    def test_stop_keeps_queued_text_without_a_matching_prompt(self):
         self.entry['thread'] = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
         self.entry['transcript'] = (Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
                                     / 'transcript_queue.jsonl')
         rows = ['Queued A: a note that is long enough to wrap on', 'this screen.', 'Queued B: short.']
-        with tempfile.TemporaryDirectory() as directory, patch.object(terminal.paths, 'CLAUDE', Path(directory)), \
-                patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
-            self.assertEqual(self.stop(), {
-                'restored': 'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.',
-            })
+        with patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+            result = self.stop()
+        self.assertEqual(result['restored'], '')
+        self.assertTrue(result['kept'].startswith('Draft kept in Claude.'))
         self.assert_escape()
-        self.clear.assert_called_once_with(self.entry, self.run)
+        self.clear.assert_not_called()
 
     def test_empty_idle_box_stops_after_one_second(self):
         self.capture.return_value = '● The footer says esc to interrupt.\n' + BOX

@@ -49,7 +49,7 @@ async function draftIs(page, box, expected) {
 const file = name => ({ name, mimeType: 'text/plain', buffer: Buffer.from('fixture file') })
 let caseNumber = 0
 
-async function withChat(context, width, { initial, initialThread = pane.thread, prefs }, test) {
+async function withChat(context, width, { initial, initialThread = pane.thread, prefs, ownQueue = [] }, test) {
   const page = await context.newPage()
   const origin = `http://drafts-${process.pid}-${++caseNumber}.test`
   const held = new Map()
@@ -98,12 +98,13 @@ async function withChat(context, width, { initial, initialThread = pane.thread, 
       assert(asset.startsWith(dist + path.sep))
       return route.fulfill({ path: asset })
     })
-    await page.addInitScript(paneId => {
+    await page.addInitScript(({ paneId, ownQueue }) => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
       if (!sessionStorage.getItem('draft-fixture')) {
         sessionStorage.setItem('draft-fixture', '1')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: paneId, voiceOff: true, voiceSound: false }))
+        if (ownQueue.length) localStorage.setItem('tether.pending', JSON.stringify({ [paneId]: ownQueue }))
       }
       window.revokedDraftFixtureUrls = []
       const revoke = URL.revokeObjectURL
@@ -111,7 +112,7 @@ async function withChat(context, width, { initial, initialThread = pane.thread, 
         window.revokedDraftFixtureUrls.push(url)
         revoke.call(URL, url)
       }
-    }, pane.id)
+    }, { paneId: pane.id, ownQueue })
     await page.goto(`${origin}/chat/?session=${encodeURIComponent(pane.id)}`, { waitUntil: 'domcontentloaded' })
     const box = page.locator('.composer textarea')
     await page.locator('.composer textarea:enabled').waitFor()
@@ -153,7 +154,9 @@ async function beginRecovery({ page, hold }, action) {
   const trigger = page.getByRole('button', { name: label, exact: true })
   const [request] = await Promise.all([requestFor(page, endpoint), action === 'Stop' ? trigger.click() : trigger.press('Enter')])
   const scope = { session: pane.id, thread: pane.thread }
-  assert.deepEqual(request.postDataJSON(), action === 'Stop' ? { ...scope, key: 'Escape', stop: true } : scope)
+  assert.deepEqual(request.postDataJSON(), action === 'Stop'
+    ? { ...scope, key: 'Escape', stop: true }
+    : { ...scope, queued: queued.queued.map(entry => entry.text) })
   return text => release(action === 'Stop' ? { restored: text } : { text })
 }
 
@@ -325,6 +328,22 @@ async function main() {
           assert.equal(await box.inputValue(), 'Recovered after reset')
         })
       }
+
+      const ownQueue = [
+        { text: 'First from this page\nwith a real line break' },
+        { text: 'Failed to send', failed: 'Send failed' },
+        { text: 'Delivery unknown', deliveryUnknown: null },
+        { text: 'Second from this page' },
+      ].map((item, id) => ({ ...item, id, key: item.text, seen: 0, at: Date.now(), thread: pane.thread }))
+      const otherQueue = [{ text: 'First from the terminal', time }, { text: 'Second from the terminal', time }]
+      await run('Unqueue sends queued texts in bubble order', width,
+        { ownQueue, initial: { ...working, queued: otherQueue } }, async ({ page }) => {
+          await page.getByRole('button', { name: '4 queued · 1 not sent · 1 delivery unknown', exact: true }).press('Enter')
+          const cancel = page.getByRole('button', { name: 'Cancel all queued messages', exact: true }).last()
+          const [request] = await Promise.all([requestFor(page, 'unqueue'), cancel.press('Enter')])
+          assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread,
+            queued: [ownQueue[0].text, ownQueue[3].text, ...otherQueue.map(entry => entry.text)] })
+        })
 
       await run('reset closes the old preview and leaves uploads independent', width, {}, async ({ page, advance, hold, uploads }) => {
         const picker = page.locator('.composer input[type=file]').first()

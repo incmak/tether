@@ -50,6 +50,34 @@ class MessageHandler:
         return int(status.split()[1]), message_from_bytes(headers), json.loads(response)
 
 
+class UnqueueRouteTests(MessageHandler, unittest.TestCase):
+    def setUp(self):
+        self.entry = {'id': '%12', 'agent': 'claude', 'thread': 'test-thread', 'writable': True}
+        self.enterContext(patch.object(server.auth, 'signed_in', return_value=True))
+        self.enterContext(patch.object(server, 'choose', return_value=self.entry))
+        self.enterContext(patch.object(server, 'forget_sessions'))
+        self.enterContext(patch.object(server.undo_api, 'note_start'))
+        self.enterContext(patch.object(server.undo_api, 'headers', return_value={}))
+        self.unqueue = self.enterContext(patch.object(server, 'unqueue', return_value='restored'))
+
+    def test_unqueue_route_passes_valid_page_texts_in_order(self):
+        for queued in (['first\nline', 'second'], ['a' * 19_951, *['b'] * 49]):
+            with self.subTest(items=len(queued)):
+                self.unqueue.reset_mock()
+                status, _, response = self.post('unqueue', queued=queued)
+                self.assertEqual((status, response), (200, {'text': 'restored'}))
+                self.unqueue.assert_called_once_with(self.entry, queued=queued)
+
+    def test_unqueue_route_ignores_invalid_page_texts(self):
+        for label, queued in (('not a list', 'first'), ('non-string', ['first', 42]),
+                              ('too many items', ['item'] * 51), ('too long', ['a' * 19_952, *['b'] * 49])):
+            with self.subTest(label=label):
+                self.unqueue.reset_mock()
+                status, _, response = self.post('unqueue', queued=queued)
+                self.assertEqual((status, response), (200, {'text': 'restored'}))
+                self.unqueue.assert_called_once_with(self.entry, queued=None)
+
+
 class HeaderTests(MessageHandler, unittest.TestCase):
     def setUp(self):
         self.clock = Clock()

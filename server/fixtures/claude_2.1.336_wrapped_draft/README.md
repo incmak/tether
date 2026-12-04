@@ -16,3 +16,7 @@ Captured live on 2026-12-04 from Claude Code 2.1.336 in a 50 x 30 tmux pane, wit
   only when it runs.
 - `transcript_queue.jsonl`: this probe session's `queue-operation` records from its transcript. Queued text appears
   here at queue time (`enqueue`).
+- `transcript_up_and_stop.jsonl`: a second probe session, reduced to user, queue, attachment and api-request records
+  (hook text removed). Two messages were queued (`enqueue` G, H) and left 5 s with no key: Claude wrote no `popAll`.
+  The two `popAll` records appeared only after Up, so they are bound to that pull. Then Stop on a new prompt before any
+  reply: Claude wrote the prompt's `user` record only after Escape, and no assistant or interrupt record followed it.

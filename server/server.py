@@ -2430,6 +2430,10 @@ GZIP_SITES = (None, 'same-origin', 'none')
 GZIP_TYPES = {'application/json', 'application/manifest+json', 'image/svg+xml',
               'text/html', 'text/javascript', 'text/css', 'text/plain', 'text/markdown'}
 GZIP_MIN = 1024
+# The page's queued texts for Cancel queued (terminal_input.claude_draft_text). 20 000 characters stay under the
+# 262 144-byte body limit even at 12 JSON bytes per character; the page omits longer lists.
+UNQUEUE_MAX_ITEMS = 50
+UNQUEUE_MAX_CHARS = 20_000
 
 
 def accepts_gzip(header, coding='gzip'):
@@ -3486,7 +3490,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= (16384 if approval.handles(self.path) else 262144 if self.path in ('/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/delegate', '/mobile/api/agent-tab', coordinator.PATH, quick_tab.START_PATH) else 65536):
+            if not 0 < size <= (16384 if approval.handles(self.path) else 262144 if self.path in ('/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/unqueue', coordinator.PATH, quick_tab.START_PATH) else 65536):
                 self.respond(413, {'error': 'Message is too large.'})
                 return
             body = json.loads(self.rfile.read(size))
@@ -4247,9 +4251,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/unqueue':
+                queued = body.get('queued')
+                if (not isinstance(queued, list) or len(queued) > UNQUEUE_MAX_ITEMS
+                        or not all(isinstance(text, str) for text in queued)
+                        or sum(map(len, queued)) > UNQUEUE_MAX_CHARS):
+                    queued = None
                 try:
                     with SEND_LOCK:
-                        text = unqueue(config)
+                        text = unqueue(config, queued=queued)
                 except DraftKept as exc:
                     self.respond(200, {'text': '', 'kept': str(exc)})
                 else:

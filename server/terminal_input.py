@@ -1923,17 +1923,18 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     return draft
 
 
-# A candidate outside these tails cannot prove a match, so the draft stays in Claude.
-CLAUDE_DRAFT_HISTORY_TAIL = 1024 * 1024
+# A Stop prompt outside this tail cannot prove a match, so the draft stays in Claude.
 CLAUDE_DRAFT_TRANSCRIPT_TAIL = 8 * 1024 * 1024
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
 
 
-def _claude_draft_records(path, limit, *, marker=None):
+def _claude_draft_records(path, thread, markers, *, offset=None):
     try:
         with open(path, 'rb') as stream:
             end = stream.seek(0, os.SEEK_END)
-            start = max(0, end - limit)
+            start = max(0, end - CLAUDE_DRAFT_TRANSCRIPT_TAIL) if offset is None else offset
+            if start >= end:
+                return
             stream.seek(max(0, start - 1))
             at_line_start = not start or stream.read(1) == b'\n'
             tail = BytesIO(stream.read(end - start))
@@ -1942,65 +1943,61 @@ def _claude_draft_records(path, limit, *, marker=None):
     if not at_line_start:
         tail.readline()
     for line in tail:
-        if marker is not None and marker not in line:
+        if not any(marker in line for marker in markers):
             continue
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(record, dict):
+        if isinstance(record, dict) and record.get('sessionId', thread) == thread:
             yield record
 
 
 def _claude_draft_prompt(path, thread):
     prompt = None
-    for record in _claude_draft_records(path, CLAUDE_DRAFT_HISTORY_TAIL):
-        if record.get('sessionId') == thread and isinstance(display := record.get('display'), str):
-            prompt = display
+    for record in _claude_draft_records(path, thread, (b'"user"', b'"assistant"', b'"turn_duration"')):
+        kind = record.get('type')
+        if ((kind == 'assistant' and not record.get('isSidechain'))
+                or (kind == 'system' and record.get('subtype') == 'turn_duration')):
+            prompt = None
+        if kind != 'user' or record.get('isSidechain') or record.get('isMeta'):
+            continue
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        if isinstance(content, list):
+            part = content[0] if len(content) == 1 else None
+            content = part.get('text') if isinstance(part, dict) and part.get('type') == 'text' else None
+        # Any other user record (a tool result, a command, an image prompt, an interrupt) ends the candidate:
+        # an older prompt must never stand in for one Tether cannot read.
+        typed = (isinstance(content, str) and not record.get('isCompactSummary') and 'toolUseResult' not in record
+                 and record.get('turnOrigin') != 'scheduled'
+                 and not content.startswith(('[Request interrupted', '<command-name>', '<local-command-',
+                                             '<task-notification>', '<bash-input>', '<bash-stdout>', '<bash-stderr>')))
+        prompt = content if typed else None
     return prompt
 
 
-def _claude_draft_queue(path, thread):
-    pending, popped = [], []
-    previous_operation = None
-    for record in _claude_draft_records(path, CLAUDE_DRAFT_TRANSCRIPT_TAIL, marker=b'"queue-operation"'):
-        if (record.get('type') != 'queue-operation' or record.get('isSidechain')
-                or record.get('sessionId', thread) != thread):
-            continue
-        operation, content = record.get('operation'), record.get('content')
-        if operation == 'enqueue':
-            popped.clear()
-            if isinstance(content, str):
-                pending.append(content)
-        elif operation == 'dequeue' and pending:
-            # Match agents.claude_queue: take the oldest notification only if no prompt is pending.
-            first = next((i for i, text in enumerate(pending)
-                          if not text.lstrip().startswith('<task-notification>')), 0)
-            pending.pop(first)
-        elif operation == 'remove':
-            try:
-                pending.remove(content)
-            except ValueError:
-                pass
-        elif operation == 'popAll':
-            if previous_operation != 'popAll':
-                popped.clear()
-            if isinstance(content, str):
-                popped.append(content)
-            pending.clear()
-        previous_operation = operation
-    return '\n'.join(pending or popped)
+def _claude_draft_queue(path, thread, popped_after):
+    return '\n'.join(
+        record['content']
+        for record in _claude_draft_records(path, thread, (b'"popAll"',), offset=popped_after)
+        if record.get('type') == 'queue-operation' and record.get('operation') == 'popAll'
+        and not record.get('isSidechain') and isinstance(record.get('content'), str)
+    )
 
 
 def _claude_draft_matches(text, rows):
     pos = blank_rows = 0
-    for index, row in enumerate(rows):
+    for row in rows:
         if not row:
             blank_rows += 1
             continue
         end = CLAUDE_DRAFT_WHITESPACE.match(text, pos).end()
-        if index:
-            newlines = text.count('\n', pos, end)
+        newlines = text.count('\n', pos, end)
+        if pos == 0:
+            if newlines != blank_rows:
+                return False
+        else:
             min_newlines = blank_rows + 1 if blank_rows else 0
             if not min_newlines <= newlines <= blank_rows + 1:
                 return False
@@ -2008,28 +2005,48 @@ def _claude_draft_matches(text, rows):
             return False
         pos = end + len(row)
         blank_rows = 0
-    return CLAUDE_DRAFT_WHITESPACE.fullmatch(text, pos) is not None
+    return (CLAUDE_DRAFT_WHITESPACE.fullmatch(text, pos) is not None
+            and text.count('\n', pos) == blank_rows)
 
 
-def claude_draft_text(entry, rows, *, sources=('prompt', 'queued'), history=None):
-    """Recover a wrapped draft only if current session records prove one text (claude_2.1.336_wrapped_draft)."""
-    while rows and not rows[0]:
-        rows = rows[1:]
-    while rows and not rows[-1]:
-        rows = rows[:-1]
-    if len(rows) < 2:
-        return rows[0] if rows else ''
-    thread = entry.get('thread')
-    if not isinstance(thread, str) or not UUID.fullmatch(thread):
+def claude_draft_text(entry, rows, *, popped_after=None, queued=None):
+    """Match a wrapped draft against its action's records (claude_2.1.336_wrapped_draft).
+
+    Stop uses the conversation's own user message. Claude restores a stopped prompt only when its turn
+    has no reply, so no reply or turn end may follow it. Cancel queued uses the popAll records after Up
+    and the page's queued texts. An empty queued list identifies a cancel with no page texts.
+    """
+    if not rows:
+        return ''
+    if not any(rows):
         return None
+    if len(rows) == 1:
+        return rows[0]
+    thread = entry.get('thread')
+    path = entry.get('transcript')
+    candidates = []
+    if path and isinstance(thread, str) and UUID.fullmatch(thread):
+        if popped_after is not None:
+            candidates.append(_claude_draft_queue(path, thread, popped_after))
+        elif queued is None:
+            candidates.append(_claude_draft_prompt(path, thread))
+    # The page text resolves line breaks. The row walk checks every visible character against the screen.
+    if isinstance(queued, list) and queued:
+        candidates.append('\n'.join(queued))
+    matches = {text for text in candidates if text and _claude_draft_matches(text, rows)}
+    return matches.pop() if len(matches) == 1 else None
 
-    candidates = set()
-    if 'prompt' in sources:
-        candidates.add(_claude_draft_prompt(history or paths.CLAUDE / 'history.jsonl', thread))
-    if 'queued' in sources and (path := entry.get('transcript')):
-        candidates.add(_claude_draft_queue(path, thread))
-    matches = [text for text in candidates if text and _claude_draft_matches(text, rows)]
-    return matches[0] if len(matches) == 1 else None
+
+def _wait_for_claude_draft_text(entry, rows, sleep, *, popped_after=None, queued=None):
+    text = claude_draft_text(entry, rows, popped_after=popped_after, queued=queued)
+    if popped_after is None and queued is not None:
+        return text
+    for _ in range(5):
+        if text is not None:
+            break
+        sleep(.2)
+        text = claude_draft_text(entry, rows, popped_after=popped_after, queued=queued)
+    return text
 
 
 ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
@@ -2179,7 +2196,7 @@ KEPT_UNQUEUE = ('Draft kept in Claude. The queued text is back in Claude’s inp
 
 def _draft_kept_message(entry, message):
     if version := _agent_version(entry):
-        message += f' Tether checks this against Claude’s prompt history; Claude {version} may have changed it.'
+        message += f' Tether checks this against Claude’s transcript; Claude {version} may have changed it.'
     return message
 
 
@@ -2207,7 +2224,7 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
         except RuntimeError:
             continue  # Claude may temporarily hide its input while it redraws.
         if any(draft):
-            text = claude_draft_text(entry, draft)
+            text = _wait_for_claude_draft_text(entry, draft, sleep)
             if text is None:
                 return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
             clear_draft(entry, run)
@@ -2310,7 +2327,7 @@ class DraftKept(RuntimeError):
     pass
 
 
-def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
+def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, queued=None, _size_retry=True):
     """Take back what waits in Claude's queue: Up pulls every queued message into its input (Claude's own "edit queued"),
     then the input is cleared if the text can be restored to the page's message box."""
     if entry.get('agent') != 'claude':
@@ -2326,11 +2343,15 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
         if reason:
             window_size.apply(run)
             sleep(.1)
-            return unqueue(entry, run, sleep, _size_retry=False)
+            return unqueue(entry, run, sleep, queued=queued, _size_retry=False)
     if not prompts or QUEUE_HINT not in prompts[-1]:
         raise RuntimeError('Nothing is queued. Claude may already have taken the message.')
     if ANSI_SGR.search(styled) and placeholder_text(styled, '❯') != prompts[-1][1:].strip():
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    try:
+        popped_after = os.path.getsize(path) if (path := entry.get('transcript')) else None
+    except OSError:
+        popped_after = None
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Up'], check=True, capture_output=True, timeout=5)
     for _ in range(10):
         sleep(.15)
@@ -2339,7 +2360,7 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
             break
     else:
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
-    text = claude_draft_text(entry, draft, sources=('queued',))
+    text = _wait_for_claude_draft_text(entry, draft, sleep, popped_after=popped_after, queued=queued or [])
     if text is None:
         raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
     clear_draft(entry, run)
