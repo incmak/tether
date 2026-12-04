@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from functools import partial
 from io import BytesIO, StringIO
+from itertools import count
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +15,7 @@ from zoneinfo import ZoneInfo
 import attention
 import call_commands
 import call_commands_eval
+from own_time import own_time
 import server
 import teams_replies
 import terminal_input as terminal
@@ -468,9 +470,50 @@ class AskPasteCases:
                       mock.patch.object(terminal, 'verify'),
                       mock.patch.object(terminal, 'empty_prompt'),
                       mock.patch.object(terminal, 'capture', return_value=''),
-                      mock.patch.object(terminal, 'prompt_draft', return_value=[]),
-                      mock.patch.object(terminal.time, 'sleep')):
+                      mock.patch.object(terminal, 'prompt_draft', side_effect=self.read_draft),
+                      own_time(terminal, sleep=mock.Mock(), monotonic=count(step=.05).__next__)):
             self.enterContext(patch)
+
+    def read_draft(self, *_):
+        loaded = ''
+        for call in reversed(self.run.call_args_list):
+            command = call.args[0][1]
+            if command == 'send-keys':
+                return []
+            if command == 'load-buffer':
+                loaded = call.kwargs['input'].decode()
+                break
+        return loaded.splitlines()
+
+    def test_unconfirmed_delivery_fails_and_keeps_the_ask(self):
+        def read(*args):
+            if any(call.args[0][1] == 'send-keys' for call in self.run.call_args_list):
+                raise RuntimeError('The input box is unreadable.')
+            return self.read_draft(*args)
+
+        with mock.patch.object(terminal, 'prompt_draft', side_effect=read), \
+                mock.patch.object(self.store, 'clear', wraps=self.store.clear) as clear:
+            result = self.submit()
+        self.assertEqual(result['result'], 'failed')
+        self.assertIn('unconfirmed', result['reason'])
+        clear.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
+        self.assertEqual([call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'],
+                         ['Enter'])
+
+    def test_unverified_paste_fails_and_keeps_the_ask(self):
+        def read(*args):
+            return ['A different draft.']
+
+        with mock.patch.object(terminal, 'prompt_draft', side_effect=read), \
+                mock.patch.object(self.store, 'clear', wraps=self.store.clear) as clear:
+            result = self.submit()
+        self.assertEqual(result['result'], 'failed')
+        self.assertIn('could not verify the full draft', result['reason'])
+        clear.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
+        self.assertIn('paste-buffer', [call.args[0][1] for call in self.run.call_args_list])
+        self.assertNotIn('send-keys', [call.args[0][1] for call in self.run.call_args_list])
 
     def replace_ask(self):
         self.assertFalse(self.store.lock.locked())

@@ -13,6 +13,7 @@ from unittest import mock
 
 import paths
 import teams_replies
+from terminal_input import DeliveryUncertain, DraftUnverified
 import urgent_ping
 
 
@@ -121,6 +122,27 @@ class TeamsRepliesTest(unittest.TestCase):
         self.assertEqual(self.statuses(), [['--sequence', '3', '--state', 'failed', '--tab=B126 work', '--reason=The tab shows a prompt.']])
         self.assertEqual(len(self.confirms()), 1)
         self.assertIn('Not sent to B126 work: The tab shows a prompt. Answer in Tether.', self.confirms()[0])
+
+    def test_unverified_and_uncertain_answers_are_reported_once(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', ask_id='ask-a', clock=lambda: self.now)
+        errors = (DraftUnverified(), DeliveryUncertain())
+        self.pages[0] = {'replies': [{'sequence': sequence, 'key': key, 'text': f'Answer {sequence}'}
+                                     for sequence in (1, 2)], 'last': 2}
+        failures = iter(errors)
+
+        def process(text, item):
+            self.delivered.append((text, item))
+            return {'pane': item['pane'], 'result': 'failed', 'reason': str(next(failures))}
+
+        self.deliver = process
+        self.poll()
+        self.poll()
+        self.assertEqual([item['ask_id'] for _, item in self.delivered], ['ask-a', 'ask-a'])
+        self.assertEqual(self.statuses(), [
+            ['--sequence', str(sequence), '--state', 'failed', '--tab=%7', '--reason=' + str(error)]
+            for sequence, error in enumerate(errors, 1)
+        ])
 
     def test_command_is_done_and_question_posts_new_card_with_same_target(self):
         self.with_status_tool()

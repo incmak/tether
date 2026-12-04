@@ -143,6 +143,23 @@ class ReviewDraftTests(unittest.TestCase):
                 self.assertIs(caught.exception, failure)
                 self.assertEqual(events, ['clear', 'C-s'])
 
+    def test_review_send_keeps_the_input_and_stash_on_unconfirmed_delivery(self):
+        for failure_type in ('DeliveryUncertain', 'DraftUnverified'):
+            with self.subTest(failure_type=failure_type):
+                failure = getattr(terminal, failure_type)()
+                with patch.object(server, 'stash_quiet_draft', return_value='my draft'), \
+                        patch.object(server, 'send_text', side_effect=failure), \
+                        patch.object(server, 'clear_unsent') as clear_unsent, \
+                        patch.object(server, 'terminal_clear_draft') as clear, \
+                        patch.object(server, 'restore_check') as restore, \
+                        patch.object(server, 'prompt_draft', return_value=[]) as read, \
+                        patch.object(server.subprocess, 'run') as run:
+                    with self.assertRaises(type(failure)) as caught:
+                        server.review_send(self.entry, self.message, 'Working')
+                self.assertIs(caught.exception, failure)
+                for action in (clear_unsent, clear, restore, read, run):
+                    action.assert_not_called()
+
     def test_review_send_failure_preserves_other_text_and_original_error(self):
         failure = terminal.DraftError('send failed')
         with patch.object(server, 'stash_quiet_draft', return_value='my draft'), \
@@ -572,7 +589,7 @@ class FakeClaudePane:
         if cmd == 'capture-pane':
             if '-e' in argv:
                 body = '\x1b[2m' + self.text.replace(' ', '\x1b[0m \x1b[2m') + '\x1b[0m' if self.ghost else self.text
-                return SimpleNamespace(stdout='─' * 10 + '\n\x1b[39m❯\xa0' + body + '\n', returncode=0)
+                return SimpleNamespace(stdout='─' * 10 + '\n\x1b[39m❯\xa0' + body + '\n' + '─' * 10 + '\n', returncode=0)
             return SimpleNamespace(stdout='done\n' + '\u2500' * 10 + '\n\u276f ' + self.text + '\n' + '\u2500' * 10 + '\n', returncode=0)
         if cmd == 'load-buffer':
             self.pending = kwargs['input'].decode()
@@ -662,25 +679,15 @@ class DraftHandlingTests(unittest.TestCase):
         self.assertEqual(pane.enters, 3)
         self.assertEqual(pane.text, '')
 
-    def test_image_placeholder_swallowed_enter_is_retried(self):
-        pane = FakeClaudePane(swallow_enters=1, placeholder='[Image #14]')
-        terminal.submit(self.entry, '/tmp/image.png', run=pane)
-        self.assertEqual(pane.enters, 2)
-        self.assertEqual(pane.text, '')
-
-    def test_image_placeholder_never_submitted_raises_draft_error(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='[Image #14]')
-        with self.assertRaises(terminal.DraftError):
-            terminal.submit(self.entry, '/tmp/image.png', run=pane)
-        self.assertEqual(pane.enters, 4)
-        self.assertEqual(pane.text, '[Image #14]')
-
-    def test_pasted_text_placeholder_never_submitted_raises_draft_error(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='[Pasted text #1 +20 lines]')
-        with self.assertRaises(terminal.DraftError):
-            terminal.submit(self.entry, 'long pasted text ' * 100, run=pane)
-        self.assertEqual(pane.enters, 4)
-        self.assertEqual(pane.text, '[Pasted text #1 +20 lines]')
+    def test_claude_placeholders_are_kept_without_enter(self):
+        for text, placeholder in (('/tmp/image.png', '[Image #14]'),
+                                  ('\n'.join(f'Pasted line {i}' for i in range(21)), '[Pasted text #1 +20 lines]')):
+            with self.subTest(placeholder=placeholder):
+                pane = FakeClaudePane(placeholder=placeholder)
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, text, run=pane)
+                self.assertEqual(pane.enters, 0)
+                self.assertEqual(pane.text, placeholder)
 
     def test_non_placeholder_mismatch_returns_after_one_enter(self):
         pane = FakeClaudePane(swallow_enters=99)
@@ -2081,15 +2088,24 @@ class PickerEnterTests(unittest.TestCase):
             return __import__('types').SimpleNamespace(stdout=out, returncode=0)
         return run, state
 
-    def test_picker_rows_are_not_mistaken_for_an_unsent_draft(self):
-        picker = 'Select model\n❯\xa01. Default (recommended)\n  2. Opus\n  3. Haiku\nEnter to confirm · Esc to exit'
+    def test_an_unframed_picker_row_leaves_delivery_unconfirmed(self):
+        run, state = self.run_pane('❯\xa01. Default (recommended)')
+        with self.assertRaises(terminal.DeliveryUncertain):
+            terminal.submit(self.entry, '/model', run=run)
+        self.assertEqual(state['enters'], 1)
+
+    def test_model_picker_without_chat_history_completes_the_command(self):
+        fixture = Path(__file__).parent / 'fixtures/claude_2.1.332_model_picker/tall_120x40.txt'
+        screen = fixture.read_text()
+        picker = screen[screen.index('  Select model'):]
         run, state = self.run_pane(picker)
         terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(state['enters'], 1)
 
-    def test_a_picker_with_no_marker_at_all_also_ends_the_wait(self):
+    def test_unverified_picker_like_text_leaves_delivery_unconfirmed(self):
         run, state = self.run_pane('Select model\n  1. Default\n  2. Opus')
-        terminal.submit(self.entry, '/model', run=run)
+        with self.assertRaisesRegex(RuntimeError, 'delivery is unconfirmed'):
+            terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(state['enters'], 1)
 
 

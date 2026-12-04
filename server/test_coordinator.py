@@ -937,13 +937,46 @@ class Feed(unittest.TestCase):
 
     def test_a_failed_send_keeps_the_update_and_tries_again_later(self):
         self.world.run_turn('%2')
+        queue = self.world.feed.queues['%1']
+        events = queue['events'].copy()
         self.world.fail = RuntimeError('The input box holds a draft.')
         self.wait_for_send()
+        self.assertEqual(queue['events'], events)
+        self.assertIsNotNone(queue['retry_at'])
         self.world.fail = None
         self.world.tick()
         self.assertEqual(self.world.sent, [])   # not before the retry time
         self.world.tick(coordinator.RETRY)
         self.assertEqual(len(self.world.sent), 1)
+
+    def test_guarded_send_failure_keeps_the_updates_without_retry(self):
+        for failure in (terminal.DraftUnverified(), terminal.DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                world = World()
+                world.act('%1', action='claim')
+                world.tick()
+                world.run_turn('%2')
+                queue = world.feed.queues['%1']
+                events = queue['events'].copy()
+                with patch.object(world, 'deliver', wraps=world.deliver) as deliver, \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    world.fail = failure
+                    world.tick(coordinator.JOIN)
+                    world.fail = None
+                    world.run_turn('%2')
+                    world.tick(coordinator.RETRY)
+                    world.tick(coordinator.RETRY)
+                deliver.assert_called_once()
+                self.assertEqual(world.sent, [])
+                self.assertEqual(queue['events'], events)
+                self.assertEqual(queue['delivery_error'], str(failure))
+                self.assertIsNone(queue['retry_at'])
+                self.assertIn(str(failure), log.getvalue())
+                self.assertFalse(world.lock.locked())
+                with patch.object(coordinator, 'FEED', world.feed):
+                    self.assertEqual(world.act('%1', action='tabs')['delivery_error'], str(failure))
+                    world.entries[0]['transcript'] = 'new-chat.jsonl'
+                    self.assertNotIn('delivery_error', world.act('%1', action='tabs'))
 
     def test_a_tab_that_works_again_or_answered_prompt_is_not_reported(self):
         self.world.run_turn('%2')

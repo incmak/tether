@@ -36,7 +36,7 @@ import undo
 from own_time import own_time
 from test_commit_msg_hook import HOLD_COMMIT_HOOK, held_commit
 from test_notification_priority import ASSISTANT, BACKGROUND, COMPACT_BOUNDARY, COMPACT_SUMMARY, claude, codex
-from terminal_input import DraftError
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified
 
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -1402,6 +1402,49 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(entries=[self.worker, self.reviewer, worker, reviewer])
         self.assertTrue(self.links()[0]['awaiting'])
 
+    def test_review_request_delivery_failure_waits_for_the_person(self):
+        for failure in (DraftUnverified(), DraftUnverified(too_long=True), DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                self.add()
+                self.send.reset_mock()
+                self.alert.reset_mock()
+                self.send.side_effect = [failure, None]
+                self.request_review()
+                self.observe()
+                self.request_review()
+                self.send.assert_called_once()
+                link, = self.links()
+                self.assertTrue(link['seen_working'])
+                self.assertFalse(link.get('awaiting'))
+                self.assertEqual(link['delivery_error'], {'pane': '%12', 'message': str(failure)})
+                self.alert.assert_called_once()
+                title, body, pane = self.alert.call_args.args
+                self.assertEqual((title, pane), ('Review needs you', '%12'))
+                self.assertIn(str(failure), body)
+
+    def test_review_request_retries_an_ordinary_runtime_error(self):
+        self.send.side_effect = [RuntimeError('Terminal unavailable.'), None]
+        self.request_review()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertTrue(self.links()[0]['awaiting'])
+        self.alert.assert_not_called()
+
+    def test_overlapping_ticks_do_not_retry_an_unconfirmed_review_request(self):
+        failure = DeliveryUncertain()
+
+        def overlap(entry, text, state):
+            self.send.side_effect = None
+            self.observe()
+            raise failure
+
+        self.send.side_effect = overlap
+        self.request_review()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.links()[0]['delivery_error']['message'], str(failure))
+
     def finish_review(self, reply='Needs a regression test.'):
         self.reply.return_value = reply
         self.anchored_reply = reply
@@ -1959,6 +2002,24 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe()
         self.assertEqual(self.send.call_count, 8)
         self.alert.assert_not_called()
+
+    def test_unconfirmed_parent_notice_stays_pending_without_retry(self):
+        parent = self.add_parent()
+        self.states['%11'] = 'Working'
+        self.fail_to_limit()
+        self.send.reset_mock()
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe(**{'%11': 'Idle'})
+        for _ in range(review_links.LOSS_TICKS + 1):
+            self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], parent)
+        stage = self.links()[0]['parent_stage']
+        self.assertFalse(stage['sent'])
+        self.assertEqual(stage['delivery_error'], str(failure))
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
 
     def test_parent_notice_refused_by_the_terminal_goes_to_mak(self):
         for error in (RuntimeError('Pane too small.'), DraftError('Keep the draft.')):
@@ -3223,6 +3284,7 @@ class ReviewLinksTests(unittest.TestCase):
             ),
             'parent_missing': (1, 2), 'escalate': ('first escalation', 'second escalation'),
             'cap_reset': ('first reset', 'second reset'),
+            'grant_delivery_error': ('first grant error', 'second grant error'),
             'restart': (dict(paused=True, agent=True), dict(paused=False)),
             'review_prompts': ([['review-summary', now - 10]], [['review-notice', now - 5]]),
             'review_turn_at': (now - 8, now - 3), 'agent_prompt': (now - 11, now - 6),
@@ -5909,6 +5971,36 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['rounds'], 1)
         self.assertNotIn('retries', self.links()[0])
 
+    def test_unverified_feedback_keeps_the_review_reply_pending_without_retry(self):
+        self.request_review()
+        self.send.reset_mock()
+        failure = DraftUnverified()
+        self.send.side_effect = [failure, None]
+        self.finish_review()
+        self.observe()
+        self.send.assert_called_once()
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertEqual(link.get('rounds', 0), 0)
+        self.assertEqual(link['delivery_error'], {'pane': '%13', 'message': str(failure)})
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
+
+    def test_unconfirmed_review_grant_stays_pending_without_retry(self):
+        self.capped_worker(limit=5, grant_rounds=3, paused=True)
+        token = review_links.grantable()['%13']['token']
+        review_links.grant('%13', WORKER_THREAD, token)
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        link, = self.links()
+        self.assertTrue(link['grant_pending'])
+        self.assertEqual(link['grant_delivery_error'], str(failure))
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
+
     def test_feedback_retries_1000_failures_then_delivers(self):
         for failure in (DraftError('draft'), RuntimeError('unavailable')):
             with self.subTest(failure=failure):
@@ -8156,6 +8248,26 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 3)
         self.assertNotIn('stale_correction', self.links()[0])
         self.assertEqual(self.links()[0]['stale_rounds'], 1)
+
+    def test_unconfirmed_correction_stays_pending_without_retry(self):
+        self.bind()
+        self.request_review()
+        self.commit = Mock(side_effect=[self.HASH, None])
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.scope = lambda entry: None
+        correction = self.links()[0]['stale_correction']
+        self.send.reset_mock()
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertTrue(self.send.call_args.args[1].startswith('[Tether review] Correction:'))
+        link, = self.links()
+        self.assertEqual(link['stale_correction'], correction)
+        self.assertEqual(link['delivery_error'], {'pane': '%13', 'message': str(failure)})
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
 
     def test_sanitizer_drops_malformed_stale_corrections(self):
         valid = dict(commit=self.HASH, now=self.NEXT, request='1234abcd', requested=False)

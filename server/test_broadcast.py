@@ -44,6 +44,14 @@ class Fake:
 
 
 class BrokerTests(unittest.TestCase):
+    def test_unverified_and_uncertain_sends_fail_with_their_original_reason(self):
+        for error in (terminal_input.DraftUnverified(), terminal_input.DeliveryUncertain()):
+            with self.subTest(error=error):
+                fake = Fake({'%1': 'Working'}, fail={'%1': error})
+                result = fake.run('Send the reply.', ['%1'], [pane('%1')])['results'][0]
+                self.assertEqual((result['result'], result['reason']), ('failed', str(error)))
+                self.assertEqual(fake.log, [('status', '%1'), ('send', '%1', 'Send the reply.')])
+
     def test_reports_each_pane_and_never_types_into_one_that_waits(self):
         entries = [pane('%1'), pane('%2', 'codex'), pane('%3'), pane('%4'), pane('%5', 'shell'), pane('%6', 'antigravity')]
         fake = Fake({'%1': 'Idle', '%2': 'Working', '%3': 'Approval', '%4': 'Input needed', '%6': 'Idle'},

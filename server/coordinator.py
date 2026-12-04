@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import unicodedata
 
@@ -34,6 +35,7 @@ import needs
 import parser_store
 import paths
 import push
+from terminal_input import DeliveryUncertain, DraftUnverified
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -318,9 +320,13 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
     if mine is None:
         raise ValueError(CLAIM_FIRST)
     if action == 'tabs':
-        return 200, {'events': mine[1],
-                     'tabs': [row(entry, status, last_reply, timeline(entry['id']).get('finished'))
-                              for entry in _peers(caller, entries)]}
+        reply = {'events': mine[1],
+                 'tabs': [row(entry, status, last_reply, timeline(entry['id']).get('finished'))
+                          for entry in _peers(caller, entries)]}
+        queue = FEED.queues.get(pane)
+        if queue and _same_chat(caller, queue['session'], queue['chat']) and (error := queue.get('delivery_error')):
+            reply['delivery_error'] = error
+        return 200, reply
     if action == 'reply':
         target = _target(body, caller, entries)
         reply = last_reply(target)
@@ -746,14 +752,15 @@ class Feed:
                         stale_kinds += ('needs',)
                     if stale_kinds:
                         for queue in self.queues.values():
-                            queue['events'] = [old for old in queue['events']
-                                               if old['pane'] != pane or old['kind'] not in stale_kinds]
+                            if not queue.get('delivery_error'):
+                                queue['events'] = [old for old in queue['events']
+                                                   if old['pane'] != pane or old['kind'] not in stale_kinds]
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:
                 continue
             queue = self.queues[target]
-            if not wanted(event, queue['mode']):
+            if queue.get('delivery_error') or not wanted(event, queue['mode']):
                 continue
             queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
             queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
@@ -765,6 +772,8 @@ class Feed:
 
     def _flush(self, pane, coordinator, queue, status, deliver, now):
         """Wait for the send window before checking the live panes."""
+        if queue.get('delivery_error'):
+            return
         events = queue['events']
         if not events or now - events[-1]['at'] < JOIN and now - events[0]['at'] < 4 * JOIN:
             return
@@ -776,6 +785,10 @@ class Feed:
             if status(coordinator).get('state') != 'Idle':
                 return
             result = deliver(pane, queue, events)
+        except (DraftUnverified, DeliveryUncertain) as exc:
+            queue.update(delivery_error=str(exc), retry_at=None)
+            print(f'Coordinator feed paused for {pane}. {exc}', file=sys.stderr, flush=True)
+            return
         except Exception:  # a draft in the input, a prompt on screen, a closed pane: try again later
             queue['retry_at'] = now + RETRY
             return

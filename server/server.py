@@ -57,7 +57,7 @@ import history
 import chat_hidden
 import live as live_state
 from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
-from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
+from terminal_input import DeliveryUncertain, DraftUnverified, stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
 import notification_priority
@@ -2203,6 +2203,8 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
         stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
         try:
             result = send_text(config, delivery, state, held=receipt or held)
+        except (DraftUnverified, DeliveryUncertain):
+            raise
         except Exception as exc:
             try:
                 if 'reached the agent input' in str(exc):
