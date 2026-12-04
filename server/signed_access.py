@@ -446,13 +446,15 @@ class Access:
         # Only the tab this agent process had, untouched since its grant ended: Mak's panel has not
         # shown it since shortly before the end, nobody typed in it, and it still shows the same page.
         # The live view sends keys straight to the display, so its 2 s poll (watched) is the only sign.
+        # The whole-window view can show any tab from Chromium's tab strip, so its stamp covers all tabs.
         last = self.last_tab.get(slot['row']['pane'])
         if not last or last['key'] is None or last['key'] != process_key(slot['row']['pane'], slot['identity']):
             return None
         tab = self.browser.tabs.get(last['tab'])
         if (not tab or tab.mode != 'saved' or tab.grant is not None or tab.agent_client is not None
                 or tab.viewers > 0 or tab.last_input > last['at'] or tab.url != last['url']
-                or tab.watched > last['at'] - WATCH_GRACE_SECONDS):
+                or tab.watched > last['at'] - WATCH_GRACE_SECONDS
+                or getattr(self.browser, 'window_watched', 0.0) > last['at'] - WATCH_GRACE_SECONDS):
             return None
         return tab
 
