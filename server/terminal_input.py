@@ -3,6 +3,7 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
 import detection_rules
+import fallback_recorder
 import groups
 import login_flow
 import paths
@@ -1426,6 +1428,10 @@ def live_status(entry, run=subprocess.run, *, on_screen=None):
         import claude_hooks
         # Scheduled jobs (CronCreate), so the tab list can mark a tab that wakes itself up.
         status['crons'] = [{key: job[key] for key in ('id', 'label', 'every', 'next') if key in job} for job in claude_hooks.crons(entry)]
+    try:
+        fallback_recorder.observe(entry, status, styled_screen)
+    except Exception:
+        logging.getLogger(__name__).exception('Could not observe terminal fallback.')
     return status
 
 
