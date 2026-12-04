@@ -1470,20 +1470,25 @@ def codex_consume(state, index, entry, *, offset=None):
             state['busy'] = True
             state['busy_since'] = transcript_time(entry.get('timestamp'))
             state['turn_id'] = turn_id
+            state['turn_since'] = state['busy_since']
             state['turn_start'] = index
         elif kind in ('task_complete', 'turn_aborted'):
             # Each rollout holds one thread's turns, one at a time: a guardian review or a sub-agent has its own file.
             # So the end record closes the open turn of this file when the IDs match. root_turn_id does not tell a
             # user turn from a sub-turn: a sub-agent's user turns carry the root agent's turn there.
-            started_id = state.pop('turn_id', None)
-            if kind == 'task_complete' and (not started_id or not turn_id or started_id == turn_id):
-                duration = payload.get('duration_ms')
-                if (type(duration) is not int or duration < 0) and turn_id and turn_id == started_id:
-                    started, ended = state['busy_since'], transcript_time(entry.get('timestamp'))
-                    if started is not None and ended is not None and ended >= started:
-                        duration = round((ended - started) * 1000)
-                activity.mark_worked(messages, duration, state.get('turn_start', 0))
-            state['turn_start'] = index + 1
+            # An end record for another turn leaves the open turn and its start as they are.
+            started_id = state.get('turn_id')
+            if not (started_id and turn_id and started_id != turn_id):
+                if kind == 'task_complete':
+                    duration = payload.get('duration_ms')
+                    if (type(duration) is not int or duration < 0) and turn_id and turn_id == started_id:
+                        started, ended = state.get('turn_since'), transcript_time(entry.get('timestamp'))
+                        if started is not None and ended is not None and ended >= started:
+                            duration = round((ended - started) * 1000)
+                    activity.mark_worked(messages, duration, state.get('turn_start', 0))
+                state.pop('turn_id', None)
+                state.pop('turn_since', None)
+                state['turn_start'] = index + 1
             state['busy'] = False
             state['busy_since'] = None
     if entry.get('type') == 'compacted' or (entry.get('type') == 'response_item' and kind == 'compaction'):

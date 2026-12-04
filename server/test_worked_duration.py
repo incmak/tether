@@ -144,6 +144,8 @@ class WorkedDurationTests(unittest.TestCase):
                     codex_text('assistant', 'Final result'),
                     codex_event('task_complete', 'other', stamp=END, duration_ms=4169))
         self.assert_worked(entry, {})
+        self.append(entry, codex_event('task_complete', stamp=END))  # no duration_ms: the span from task_started
+        self.assert_worked(entry, {'Final result': 1555})
 
     def test_claude_stop_hook_and_sidechain_do_not_complete_the_main_turn(self):
         entry = self.entry('claude')

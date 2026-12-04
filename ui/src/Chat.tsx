@@ -123,7 +123,9 @@ function turnEndsOf(messages: ChatMessage[], working: boolean) {
     if (item.role === 'user' && !item.kind) { open = false; continue }
     // An advisor call is not the agent's reply: a reply before it still ends the turn.
     if (item.kind === 'notice' || item.kind === 'terminal' || item.kind === 'advisor') continue
-    if (!open && item.role === 'assistant' && !item.kind) ends.add(item.id)
+    // The transcript's turn-end record marks a reply with worked_ms: that reply ends a turn, even when the next turn
+    // started without a prompt row (a task notification, a scheduled run).
+    if ((!open || item.worked_ms !== undefined) && item.role === 'assistant' && !item.kind) ends.add(item.id)
     open = true
   }
   return ends
