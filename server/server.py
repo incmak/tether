@@ -46,6 +46,7 @@ import broadcast
 import catalog
 import claude_probe
 import claude_canary
+import codex_canary
 import claude_hooks
 import ask_bridge
 import footer
@@ -776,6 +777,10 @@ def monitor_notices():
             claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
         except Exception as exc:
             print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
+        try:
+            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+        except Exception as exc:
+            print(f'Codex canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
