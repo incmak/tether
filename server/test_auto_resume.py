@@ -138,6 +138,11 @@ class AutoResumeTests(unittest.TestCase):
     def saved(self):
         return json.loads((self.cache / 'open-tabs.json').read_text())
 
+    def test_canary_is_not_saved_for_restore(self):
+        self.entries.append(dict(self.entry, canary=True, id='%2', thread='0f8fad5b-d9cb-469f-a165-70867728950f'))
+        self.tick()
+        self.assertEqual(set(self.saved()['tabs']), {THREAD})
+
     def test_tick_saves_live_tab_when_another_panes_pid_disappears_in_discovery(self):
         self.tmux.panes.clear()
         gone = dict(self.entry, id='%2', position='1.0')

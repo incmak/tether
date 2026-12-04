@@ -92,6 +92,7 @@ function EntryIcon({ entry }: { entry: FileEntry }) {
 
 interface Props {
   api: Api
+  inert?: boolean
   /** Open this folder ("Open in Files"), then call onTarget. */
   target: string | null
   onTarget: () => void
@@ -102,7 +103,7 @@ interface Props {
   onPin?: { label: string; run: (path: string) => void }
 }
 
-export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, onPin }: Props) {
+export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, onPin, inert }: Props) {
   useTetherZone()
   const [stored, setStored] = useState(loadStored)
   const { path: cwd, hidden } = stored
@@ -253,7 +254,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
     </>}
   </header>
 
-  return <section className="xp" aria-label="Files">
+  return <section className="xp" aria-label="Files" inert={inert}>
     {header}
     {!preview && <>
       {searchOpen && <label className="xp-search">

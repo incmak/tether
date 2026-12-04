@@ -15,6 +15,7 @@ const PAD = 8, GAP = 8
 interface WorkspaceProps {
   /** No view: one pane, no workspace chrome. Same element types and keys as the full tree, so the chat stays mounted across the breakpoint (B505). */
   bare?: boolean
+  inert?: boolean
   layout: DesktopLayout
   slots: Pane[]
   focus: number
@@ -23,7 +24,8 @@ interface WorkspaceProps {
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
   tabs?: ReactNode
-  recent?: { strip: ReactNode; choices: ReactNode; onHide: () => void }
+  tabsOnTop?: boolean
+  recent?: ReactNode
   panels?: ReactNode
   /** Drops from the sidebar (a pane or a whole session) and from another slot's header. A side means "next to this slot". */
   onDropPane: (id: string, index: number, side: Side | null) => void
@@ -37,8 +39,17 @@ type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 // How close to an edge (as a share of the slot) a drop must be to land beside the slot instead of in it.
 const EDGE = 0.28
 
+export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choices: ReactNode; onHide: () => void }) {
+  return <div className="recent-tabs-row" id="tabs-and-layout-strip">
+    {strip}
+    {choices}
+    <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
+      aria-controls="tabs-and-layout-strip" onClick={onHide}><ChevronUp size={16} aria-hidden="true" /></button>
+  </div>
+}
+
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+export function Workspace({ bare, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = zoomed ? slots.slice(focus, focus + 1) : slots
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
@@ -145,14 +156,9 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare ? 'pane-host' : 'workspace'}>
-    {!bare && recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
-      {recent.strip}
-      {recent.choices}
-      <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
-        aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
-    </div>}
-    {!bare && tabs}
+  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
+    {recent}
+    {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
@@ -160,7 +166,7 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
           const index = zoomed ? focus : at
           const focusSlot = bare ? undefined : () => { if (index !== focus) onFocus(index) }
           return <section key={pane.id} className={bare ? 'pane-host-slot' : index === focus ? 'slot focused' : 'slot'}
-            id={tabs ? `workspace-slot-${index}` : undefined}
+            id={tabs || tabsOnTop ? `workspace-slot-${index}` : undefined}
             data-slot={bare ? undefined : index} aria-label={bare ? undefined : `Slot ${index + 1}`}
             onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(bare ? undefined : dropProps(index))}>
             {renderSlot(pane, index, count)}

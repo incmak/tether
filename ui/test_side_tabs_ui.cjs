@@ -179,7 +179,10 @@ async function checkControl(page, cdp, { selector, opened, resting }, side, labe
     if (cdp) {
       await page.getByRole('button', { name: /^More/ }).click()
       await page.getByRole('menuitem', { name: 'Friday', exact: true }).click()
-    } else await page.getByRole('button', { name: 'Friday Live mode' }).click()
+    } else {
+      await page.locator('.app-rail').getByRole('button', { name: 'More', exact: true }).click()
+      await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Friday Live mode', exact: true }).click()
+    }
     await rest(page, opened)
     await shrink.click()
     await page.mouse.move(1, 1)

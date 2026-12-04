@@ -2,15 +2,19 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from itertools import permutations, product
 import json
 import os
 from pathlib import Path
 from stat import S_IMODE
+import sys
 from tempfile import TemporaryDirectory
+import unicodedata
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
+import friday_agent as friday
 import friday_notes as notes
 import paths
 import server
@@ -62,6 +66,337 @@ class FridayNotesTests(unittest.TestCase):
         self.assertEqual([note['text'] for note in saved['notes']], [f'Keep Q{i}.' for i in range(1, 5)])
         for title, expected in (('Specifier', 'T2'), ('Straße changes', 'T3'), ('STRASSE changes', 'T3')):
             self.assertEqual(self.hold(title)['id'], expected)
+
+    def test_hold_and_find_keep_distinct_title_characters(self):
+        cases = (
+            ('!!!', '???', 'T2', (('???', 'T2'),)),
+            ('❤️', '⭐️', 'T2', (('❤', 'T1'), ('⭐', 'T2'))),
+            ('🚀', '🚀', 'T1', (('🚀', 'T1'),)),
+            ('हिन्दी नोट्स', 'हिन्दी योजना', 'T2', (('नोट्स', 'T1'), ('हिन्दी  नोट्स!', 'T1'))),
+            ('नोट', 'नाट', 'T2', (('नोट', 'T1'), ('नाट', 'T2'))),
+            ('ملاحظات', '发布计划', 'T2', (('ملاحظات', 'T1'), ('发布计划', 'T2'))),
+            ('Ｒｅｌｅａｓｅ 🚀', 'Road\u200dmap', 'T2', (('release', 'T1'), ('roadmap', 'T2'))),
+        )
+        for number, (first, second, second_id, queries) in enumerate(cases):
+            with self.subTest(first=first, second=second), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                self.assertEqual(self.hold(first, ['a'])['id'], 'T1')
+                saved = self.hold(second, ['b'])
+                self.assertEqual(saved['id'], second_id)
+                topics = notes.listing(NOW)['topics']
+                self.assertEqual(len(topics), 1 if second_id == 'T1' else 2)
+                self.assertEqual([note['text'] for note in saved['notes']],
+                                 ['a', 'b'] if second_id == 'T1' else ['b'])
+                for query, expected in queries:
+                    with self.subTest(query=query):
+                        self.assertEqual((notes.find(topics, query) or {}).get('id'), expected)
+                if first == 'हिन्दी नोट्स':
+                    updated = self.hold('हिन्दी  नोट्स!', ['c'])
+                    self.assertEqual(updated['id'], 'T1')
+                    self.assertEqual([note['text'] for note in updated['notes']], ['a', 'c'])
+
+    def test_blank_queries_and_ignorable_only_titles_do_not_match_symbols(self):
+        symbol = self.hold('!!!')
+        for name in ('', '   ', '\u200d'):
+            with self.subTest(name=name):
+                self.assertIsNone(notes.find([symbol], name))
+        self.assertIsNone(notes.find([dict(symbol, title='  ')], ''))
+        ignorable = self.hold('\u200d')
+        self.assertEqual(ignorable['id'], 'T2')
+        self.assertEqual(notes.find([symbol, ignorable], '\u200d'), ignorable)
+
+    def test_name_match_distinguishes_symbols_in_titles_with_words(self):
+        launch = self.hold('Release 🚀')
+        stop = self.hold('Release 🛑')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'release 🚀'), launch)
+        self.assertEqual(notes.find(topics, 'Release 🛑'), stop)
+
+    def test_name_match_does_not_partially_match_punctuation_only_titles(self):
+        saved = self.hold('!!! ???')
+        topics = [dict(saved, draft=draft(), chat='Work Chat')]
+        resolve = Mock(return_value={'pane': '%42', 'thread': 'target-thread', 'name': 'Work Chat'})
+        args = {'topic': '???'}
+        with self.subTest(action='find'):
+            self.assertIsNone(notes.find(topics, '???'))
+        for proposal, proposal_args in ((friday.drop_readback_proposal, ()),
+                                        (friday.prompt_readback_proposal, (resolve,))):
+            with self.subTest(action=proposal.__name__):
+                with self.assertRaises(notes.NotesError) as error:
+                    proposal(args, 1, topics, *proposal_args)
+                self.assertEqual(error.exception.status, 404)
+                self.assertEqual(str(error.exception), 'No topic matches ???. Open topics: !!! ???.')
+        with self.subTest(action='hold'):
+            self.assertNotEqual(self.hold('???')['id'], saved['id'])
+            self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_does_not_partially_match_a_title_without_words(self):
+        self.assertIsNone(notes.find([self.hold('???')], 'release ???'))
+
+    def test_name_match_keeps_each_named_symbol_with_a_plain_title_present(self):
+        self.hold('Release')
+        self.hold('Release 🚀')
+        self.hold('Release 🛑')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 3)
+        for name, expected in (('Release 🛑', 'T3'), ('release', 'T1'), ('Release 🚀', 'T2')):
+            with self.subTest(name=name):
+                self.assertEqual(notes.find(topics, name)['id'], expected)
+
+    def test_name_match_refuses_ambiguous_spoken_names(self):
+        launch = self.hold('Release 🚀')
+        other = self.hold('Other')
+        # Seed the titles so a broken hold matcher cannot collapse the test fixture.
+        data = json.loads(self.path.read_text())
+        data['topics'][1]['title'] = 'Release 🛑'
+        self.path.write_text(json.dumps(data))
+        topics = [launch, dict(other, title='Release 🛑')]
+        message = r'^Several topics match: Release 🚀, Release 🛑\. Which one\?$'
+        for action, call in (
+            ('find', lambda: notes.find(topics, 'release')),
+            ('hold', lambda: self.hold('release', ['More.'])),
+            ('drop', lambda: notes.drop('release', now=NOW)),
+            ('readback', lambda: friday.drop_readback_proposal({'topic': 'release'}, 1, topics)),
+        ):
+            with self.subTest(action=action), self.assertRaisesRegex(notes.NotesError, message):
+                call()
+
+    def test_name_match_prefers_a_full_exact_match_over_a_spoken_match(self):
+        decorated = {'title': 'Release 🚀', 'state': 'open'}
+        plain = {'title': 'Release', 'state': 'open'}
+        self.assertIs(notes.find([decorated, plain], 'release'), plain)
+
+    def assert_full_match_beats_words_match(self, full_title, words_title, name):
+        # Through hold, the full form title comes first: a later hold of the shorter title joins the longer one.
+        # A later note lists its topic first, so check both list orders.
+        for number, touched in enumerate((full_title, words_title)):
+            with self.subTest(listed_first=touched, name=name), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                full_id, words_id = self.hold(full_title)['id'], self.hold(words_title)['id']
+                self.assertEqual((full_id, words_id), ('T1', 'T2'))
+                touched_id = full_id if touched == full_title else words_id
+                self.assertEqual(self.hold(touched, ['Touch.'], now=NOW + 1)['id'], touched_id)
+                topics = notes.listing(NOW + 1)['topics']
+                self.assertEqual(topics[0]['id'], touched_id)
+                for match_sent in (False, True):
+                    with self.subTest(match_sent=match_sent):
+                        self.assertEqual(notes.find(topics, name, match_sent=match_sent)['id'], full_id)
+                with self.subTest(action='hold'):
+                    updated = self.hold(name, ['Keep this.'], now=NOW + 2)
+                    counts = {topic['id']: len(topic['notes']) for topic in notes.listing(NOW + 2)['topics']}
+                    expected = {full_id: 2 + (touched_id == full_id), words_id: 1 + (touched_id == words_id)}
+                    self.assertEqual((updated['id'], counts), (full_id, expected))
+
+    def test_name_match_prefers_trademark_full_form_over_words_in_either_list_order(self):
+        self.assert_full_match_beats_words_match('Release ™', 'Release TM 🚀', 'Release TM')
+
+    def test_name_match_prefers_circled_letter_full_form_over_words_in_either_list_order(self):
+        self.assert_full_match_beats_words_match('Plan Ⓐ', 'Plan A 🚀', 'Plan A')
+
+    def test_name_match_always_prefers_the_title_with_the_matching_full_form(self):
+        titles = ('Release', 'Release ™', 'Release ℠', 'Release Ⓐ', 'Release 1️⃣', 'Release A\u20dd',
+                  'Release 🚀', 'Release TM 🚀', 'Release A 🚀', 'Release notes')
+        names = titles + ('Release TM', 'Release SM', 'Release A', 'release tm')
+        full_forms = {name: notes._forms(name).full for name in names}
+        for first, second in permutations(titles, 2):
+            if full_forms[first] == full_forms[second]:
+                continue
+            expected = {'title': first, 'state': 'open'}
+            topics = [expected, {'title': second, 'state': 'open'}]
+            for name, match_sent in product(names, (False, True)):
+                if full_forms[name] == full_forms[first]:
+                    with self.subTest(first=first, second=second, name=name, match_sent=match_sent):
+                        self.assertIs(notes.find(topics, name, match_sent=match_sent), expected)
+
+    def test_name_match_partially_matches_spoken_names_against_full_symbol_forms(self):
+        for number, (title, name) in enumerate((('Release ™ plan', 'Release TM'), ('Plan Ⓐ notes', 'Plan A'))):
+            with self.subTest(title=title, name=name), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                saved = self.hold(title)
+                self.assertEqual(notes.find(notes.listing(NOW)['topics'], name), saved)
+
+    def test_name_match_accepts_names_that_start_with_a_mark(self):
+        topics = [{'title': 'Sounds Good', 'state': 'open'}]
+        for codepoint in range(sys.maxunicode + 1):
+            char = chr(codepoint)
+            if not unicodedata.category(char).startswith('M'):
+                continue
+            for name in (char, char + 's'):
+                with self.subTest(action='forms', name=name):
+                    self.assertTrue(notes._forms(name).full)
+            with self.subTest(action='find', name=char + 's'):
+                notes.find(topics, char + 's', open_only=False, match_sent=True)
+        with self.subTest(action='find', name='yes that´s it'):
+            notes.find(topics, 'yes that´s it', open_only=False, match_sent=True)
+        with self.subTest(action='hold', name='\u0301 plan'):
+            try:
+                saved = self.hold('\u0301 plan', ['Keep this.'])
+            except notes.NotesError:
+                pass
+            else:
+                self.assertEqual(notes.listing(NOW)['topics'], [saved])
+
+    def test_name_match_keeps_flag_tags(self):
+        wales = '🏴\U000e0067\U000e0062\U000e0077\U000e006c\U000e0073\U000e007f'
+        scotland = '🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f'
+        self.hold(wales)
+        self.hold(scotland)
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual([topic['title'] for topic in topics], [wales, scotland])
+        self.assertEqual(notes.find(topics, wales + '\u200d')['title'], wales)
+        self.assertEqual(notes.find(topics, scotland + '\u200c')['title'], scotland)
+        self.assertIsNone(notes.find(topics, wales.removesuffix('\U000e007f')))
+
+    def test_name_match_keeps_joiners_inside_symbol_runs(self):
+        self.hold('👨\u200d💻')
+        self.hold('👨💻')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_composes_marks_after_skipping_word_joiners(self):
+        saved = self.hold('e\u200d\u0301')
+        self.assertEqual(self.hold('é')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_skips_non_joiners_inside_words(self):
+        saved = self.hold('می\u200cخواهم')
+        self.assertEqual(self.hold('میخواهم')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_ignores_punctuation_when_a_name_has_tokens(self):
+        saved = self.hold('Release!')
+        self.assertEqual(self.hold('Release?')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_ignores_symbols_in_titles_for_spoken_names(self):
+        saved = self.hold('Release 🚀 plan')
+        self.assertEqual(notes.find([saved], 'release plan'), saved)
+
+    def test_name_match_keeps_punctuation_keycaps_after_words(self):
+        first = self.hold('Release #️⃣')
+        self.hold('Release *️⃣')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'Release #️⃣'), first)
+
+    def test_name_match_keeps_digit_keycaps_separate_from_a_plain_title(self):
+        titles = ('Release', 'Release 1️⃣', 'Release 2️⃣')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        for name in ('Release 1️⃣', 'Release'):
+            with self.subTest(name=name):
+                found = notes.find(topics, name)
+                self.assertEqual(found['title'] if found else None, name)
+
+    def test_name_match_keeps_enclosed_letters_separate_from_a_plain_title(self):
+        titles = ('Plan', 'Plan A⃝', 'Plan B⃝')
+        for title in titles:
+            self.hold(title)
+        self.assertCountEqual([topic['title'] for topic in notes.listing(NOW)['topics']], titles)
+
+    def test_name_match_refuses_an_ambiguous_spoken_stem_before_keycaps(self):
+        titles = ('Step1️⃣', 'Step2️⃣')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        with self.subTest(name='step'), self.assertRaisesRegex(notes.NotesError, 'Several topics match'):
+            notes.find(topics, 'step')
+
+    def test_name_match_keeps_symbols_whose_normalized_spellings_use_letters(self):
+        titles = ('Release', 'Release ™', 'Release ℠', 'Release Ⓐ')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        with self.subTest(name='Release ™'):
+            found = notes.find(topics, 'Release ™')
+            self.assertEqual(found['title'] if found else None, 'Release ™')
+
+    def test_name_match_keeps_marks_after_spaces(self):
+        acute = self.hold('Release ´')
+        diaeresis = self.hold('Release ¨')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'Release ´'), acute)
+        self.assertEqual(notes.find(topics, 'Release ¨'), diaeresis)
+
+    def test_name_match_keeps_new_emoji_and_private_use_characters(self):
+        self.hold('Release')
+        emoji = self.hold('Release 🫩')
+        self.hold('Release \ue000')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 3)
+        self.assertEqual(notes.find(topics, 'Release 🫩'), emoji)
+
+    def test_name_match_distinguishes_symbol_only_keycaps(self):
+        self.hold('#️⃣')
+        self.hold('*️⃣')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_distinguishes_a_digit_keycap_from_a_digit(self):
+        self.hold('Release 1️⃣')
+        self.hold('Release 1')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_requires_the_named_symbol_in_a_partial_title(self):
+        self.hold('Release')
+        self.hold('Release 🚀 plan')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_accepts_a_shorter_title_with_the_named_symbol(self):
+        saved = self.hold('Release 🚀')
+        self.assertEqual(self.hold('Release 🚀 plan')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_accepts_a_longer_title_with_the_named_symbol(self):
+        saved = self.hold('Release 🚀 plan')
+        self.assertEqual(notes.find([saved], 'Release 🚀'), saved)
+
+    def test_name_match_accepts_a_partial_words_only_title(self):
+        saved = self.hold('Release')
+        self.assertEqual(self.hold('Release plan')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_requires_symbols_in_a_shorter_title(self):
+        for spoken in ('Release 1', 'Release notes'):
+            folder = self.folder / spoken
+            with self.subTest(spoken=spoken), patch.dict(os.environ, {'TETHER_FRIDAY_NOTES': str(folder)}):
+                self.hold('Release 🚀')
+                self.hold(spoken)
+                topics = notes.listing(NOW)['topics']
+                self.assertCountEqual([topic['title'] for topic in topics], ['Release 🚀', spoken])
+
+    def test_name_match_normalizes_an_enclosed_number_to_the_plain_number(self):
+        plain = self.hold('Release 1')
+        self.assertEqual(self.hold('Release ①')['id'], plain['id'])
+        self.assertEqual([topic['title'] for topic in notes.listing(NOW)['topics']], ['Release 1'])
+
+    def test_name_match_preserves_unicode_symbols_and_detaches_enclosed_word_bases(self):
+        plain = {'title': 'Plan', 'state': 'open'}
+        for point in range(sys.maxunicode + 1):
+            char = chr(point)
+            category = unicodedata.category(char)
+            if category.startswith('S'):
+                with self.subTest(codepoint=f'U+{point:04X}', rule='symbol form'):
+                    form = notes._forms('plan ' + char)
+                    self.assertEqual((form.words, bool(form.symbols)), ('plan', True), form)
+                with self.subTest(codepoint=f'U+{point:04X}', rule='symbol lookup'):
+                    self.assertIsNone(notes.find([plain], 'Plan ' + char))
+            elif category == 'Me':
+                for base in ('a', '1'):
+                    with self.subTest(codepoint=f'U+{point:04X}', base=base):
+                        self.assertEqual(notes._forms('plan ' + base + char).words, 'plan')
+
+    def test_name_match_accepts_an_unambiguous_spoken_name_for_a_decorated_title(self):
+        saved = self.hold('Release 🚀')
+        self.assertEqual(self.hold('release', ['More.'])['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
 
     def test_ambiguous_containment_refuses_writes_and_exact_match_wins(self):
         first = self.hold('API Server')

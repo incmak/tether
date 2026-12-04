@@ -1,0 +1,40 @@
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.335[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 with high effort · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/work[39m
+
+[38;5;220m⚠[39m [38;5;220mYour login expires in 2 days[38;5;246m · run /login to renew[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mWait for my next message.[39m
+
+[38;5;231m[49m●[39m Waiting for your next message. No work has started.
+
+  What I need from you:
+  1. Send the task you want me to do.
+
+  Next: what should I work on? Reply with the task.
+
+  Needs you: yes
+
+[38;5;246m✻[39m [38;5;246mBaked for 5s · done 1:43 PM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mNow call AskUserQuestion once with exactly the questions array in b-preview/ask13.json. Do nothing else.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;16m[48;5;153m ☐ B528 budget [39m[49m
+
+[2m│[0m [1mB528 (Friday intent misses) wants to run live Friday eval tests, which cost API money. Its plan costs about $6 on the
+[0;2m│[0m [1mFriday service account: a before/after check, a full baseline, prompt tuning and a final pass. Which budget cap do you
+[0;2m│[0m [1mapprove?[0m
+
+  [38;5;246m1.[39m $10 cap (Recommended)
+     [38;5;246mCovers the plan with room for one rerun.[39m
+  [38;5;246m2.[39m $3 cap
+     [38;5;246mBefore/after check and one baseline only.[39m
+  [38;5;246m3.[39m No live runs
+     [38;5;246mUse recorded fixtures only.[39m
+[38;5;153m❯[39m [38;5;246m4. [39mwhich api will it use? is it gemini or something
+[38;5;246m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  5. Chat about this
+
+[38;5;246mEnter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel[39m

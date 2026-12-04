@@ -191,9 +191,13 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%253&prefs=${encodeURIComponent(JSON.stringify({ voiceOff: true }))}`, { waitUntil: 'load' })
       await page.locator('.chat-panel').first().waitFor()
       const wide = width >= 900
-      if (wide) await page.locator('.app-rail').getByRole('button', { name: screen, exact: true }).click()
-      else if (screen === 'Files') await page.locator('.phone-tabbar').getByRole('button', { name: 'Files', exact: true }).click()
-      else { await page.locator('.phone-tabbar').getByRole('button', { name: 'More', exact: true }).click(); await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click() }
+      const nav = page.locator(wide ? '.app-rail' : '.phone-tabbar')
+      if (screen === 'Files') await nav.getByRole('button', { name: 'Files', exact: true }).click()
+      else {
+        await nav.getByRole('button', { name: 'More', exact: true }).click()
+        if (wide) await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
+        else await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click()
+      }
       await page.locator(screen === 'Share' ? '.share' : wide ? '.explorer' : '.xp').waitFor()
       await page.waitForTimeout(300)
       return wide

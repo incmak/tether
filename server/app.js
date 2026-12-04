@@ -842,6 +842,8 @@ document.querySelector('#screen-copy').addEventListener('click', async event => 
 });
 const modelDialog = document.querySelector('#model-dialog');
 const modelFrame = document.querySelector('#model-frame');
+if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
+window.TetherTerminalIme?.attachTerminalIme(modelFrame);
 let modelSession = null, modelThread = null;
 // The live view and the key buttons act on the same pane: "z%N" shows that pane (zoomed), never the session's active tab.
 function openModelPicker(session, conversation) {
@@ -933,7 +935,8 @@ msApply.addEventListener('click', async () => {
     const data = await modelRequest('/mobile/api/model', {session, thread: conversation, model: modelChoice,
       label: modelBase.labels.get(modelChoice), active: modelChoice === modelBase.model,
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
-    modelSheet.close(); showNotice(data.message || 'Model changed.', true); refresh();
+    const feedback = [data.message || 'Model changed.', data.note].filter(Boolean).join(' · ');
+    modelSheet.close(); showNotice(feedback, true); refresh();
   } catch (error) { msNote.textContent = error.message; paintModelSheet(); }
 });
 document.querySelector('#ms-close').addEventListener('click', () => modelSheet.close());

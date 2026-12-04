@@ -5,13 +5,14 @@ import { errorText } from './api'
 import type { Api, Pane } from './api'
 import { anchorOf, useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
-import { PANELS } from './panels'
+import { keyLabel } from './keys'
+import { PANELS, TOOLBAR_PANELS, togglePanelKind } from './panels'
 import type { PanelItem, SetPanels } from './panels'
 import type { DesktopLayout } from './prefs'
 import { paneTitle } from './Sidebar'
 import { endShell, listShells, shellsChanged, withoutShells } from './sideShells'
 import type { SideShell } from './sideShells'
-import { addPanel, canMovePanel, clampRow, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
+import { addPanel, canMovePanel, clampRow, hasPanel, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
 import type { PanelMove } from './workspace'
 
 const GAP = 8
@@ -24,6 +25,29 @@ export function PopMenu({ at, label, onClose, children, className = '' }: { at: 
   const [opener] = useState(() => document.activeElement as HTMLElement | null)
   useEffect(() => () => { if (opener?.isConnected && (!document.activeElement || document.activeElement === document.body)) opener.focus() }, [opener])
   return <dialog {...modal} {...popover} className={`sheet popover panel-menu ${className}`.trim()} aria-label={label}>{children}</dialog>
+}
+
+export interface PanelToolActions {
+  desk: DesktopLayout
+  setPanels: SetPanels
+}
+
+/** The slot toolbar and its narrow menu open the same shared panel column. */
+export function PanelTools({ desk, setPanels, onSelect }: PanelToolActions & { onSelect?: () => void }) {
+  const cols = panelCols(desk)
+  const buttons = TOOLBAR_PANELS.map(({ kind, key }) => {
+    const { title, icon: Icon } = PANELS[kind]
+    const name = kind === 'terminal' ? 'Terminal panel' : title
+    const shortcut = key ? keyLabel(key) : undefined
+    const label = shortcut ? `${name} (${shortcut})` : name
+    return <button key={kind} type="button" className={onSelect ? 'keys-fold-panel' : 'icon-button'}
+      aria-label={label} title={label} aria-pressed={hasPanel(cols, kind)}
+      onClick={() => { onSelect?.(); togglePanelKind(setPanels, kind) }}>
+      <Icon size={16} aria-hidden="true" />
+      {onSelect && <>{name}{shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}</>}
+    </button>
+  })
+  return onSelect ? <>{buttons}</> : <div className="slot-panel-tools" role="group" aria-label="Panel shortcuts">{buttons}</div>
 }
 
 /** A drag handle between two areas. Arrow keys move it, Enter or a double-click resets it. */

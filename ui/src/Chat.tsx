@@ -62,6 +62,7 @@ import { INTERRUPTED } from './injectedPrompt'
 import type { WatchRun } from './Messages'
 import { foldWatchCycles } from './watchCycles'
 import { Composer } from './Composer'
+import { PanelTools, type PanelToolActions } from './PanelColumn'
 import { ReplyFeedbackProvider, useReplyFeedback } from './ReplyFeedback'
 import { dropRefusal, useFileDrop } from './chatDrop'
 import { Bone, Skeleton, Spinner } from './Skeleton'
@@ -91,7 +92,7 @@ import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
 
-interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; workspaceTools?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; sidePanel?: string; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; workspaceTools?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; slotPanels?: PanelToolActions; sidePanel?: string; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -298,7 +299,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, workspaceTools = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, sidePanel, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, workspaceTools = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, slotPanels, sidePanel, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
@@ -383,7 +384,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     setSendError('')
     setDraftBlocked(false)
   }
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<string | { fullText: string }>('')
   // The /permissions tab to open once the dialog shows, such as Recently blocked from a blocked notice.
   const [permissionsTab, setPermissionsTab] = useState<string | null>(null)
   useEffect(() => {
@@ -520,11 +521,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     pull.current = null; setPulled(0)
   }
   const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  // Where the chat goes next: the pane on that side, the sidebar (right swipe on the first pane), or nothing.
+  // A right swipe on the first pane opens the phone drawer. The tablet has a sessions control on its rail.
   const swipeTarget = (dx: number) => {
     const index = panes.findIndex(item => item.id === pane.id)
     const next = panes[index + (dx < 0 ? 1 : -1)]
-    return next ? next : dx > 0 && index <= 0 ? 'menu' as const : null
+    return next ? next : dx > 0 && index <= 0 && !tablet ? 'menu' as const : null
   }
   const tabs = useRef<HTMLDivElement>(null)
   // `ms` animates the move; 0 follows the finger. The tab pill slides the same share of the way.
@@ -937,7 +938,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // the top layer (popover), under the … button and inside the window, and it moves when the window or slot resizes (B378).
   useLayoutEffect(() => {
     const keys = keysRef.current, menu = keys?.querySelector<HTMLElement>('.keys-menu'), panel = panelRef.current
-    if (!keysOpen || !inWorkspace || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
+    if (!keysOpen || !(inWorkspace || (tablet && workspaceTools)) || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
     menu.popover = 'manual'
     menu.showPopover()
     const place = () => {
@@ -964,7 +965,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       menu.removeAttribute('popover')
       menu.removeAttribute('style')
     }
-  }, [inWorkspace, keysOpen])
+  }, [inWorkspace, keysOpen, tablet, workspaceTools])
   // When a header or menu action hides the focused control (a menu item closes the menu, Back to chat folds the terminal
   // button, a pin folds), focus moves to the … button, not to the page (WCAG 2.4.3). Only while focus was in this header.
   // A resize can hide it too: a menu item or header button folds or unfolds at a container breakpoint.
@@ -1495,6 +1496,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       <button type="button" className={`icon-button terminal-toggle${term ? ' active' : ''}${foldTools ? ' foldable' : ''}`}
         aria-label={term ? 'Back to chat' : 'Open terminal'} aria-pressed={term} title={term ? 'Back to chat' : 'Open terminal'}
         onClick={() => setTerm(!term)}>{term ? <MessageSquare size={20} /> : <SquareTerminal size={20} />}</button>
+      {slotPanels && <PanelTools {...slotPanels} />}
       <div className="keys-container" ref={keysRef}
         onKeyDown={event => { if (event.key === 'Escape') { setKeysOpen(false); focusKeys() } }}
         onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setKeysOpen(false) }}>
@@ -1506,6 +1508,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           <button className="keys-fold" onClick={() => { setKeysOpen(false); if (term) { focusKeys(); setTerm(false) } else openTerminal() }}>
             {term ? <MessageSquare size={16} /> : <SquareTerminal size={16} />}{term ? 'Back to chat' : 'Open terminal'}
           </button>
+          {slotPanels && <PanelTools {...slotPanels} onSelect={() => { setKeysOpen(false); focusKeys() }} />}
           {slot?.onPick && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onPick?.() }}><ArrowLeftRight size={16} />Show another pane here</button>}
           {slot && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onZoom() }}>
             {slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{slot.zoomed ? 'Show all slots' : 'Zoom this slot'}<kbd>Alt+Z</kbd>
@@ -1629,7 +1632,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
       ...(data && !writable ? [{ id: 'read-only', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />, title: 'This pane is read-only.' }] : []),
-      ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: toast, live: true }] : []),
+      ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
+        live: true, wrap: typeof toast !== 'string' }] : []),
       ...visibleNotices.map((note): NoticeItem => {
         const base = { id: `notice:${note}`, dismissLabel: `Hide notice: ${note}`, onDismiss: () => hideNotice(note) }
         // Auto mode's safety check stopped a tool call. Say what Claude tried in words; the command waits behind the toggle.
@@ -1666,7 +1670,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {continueSheet && <ContinueWith api={api} pane={activePane} thread={data?.thread ?? null} idle={state === 'Idle' || state === 'Stopped'} onClose={() => setContinueSheet(false)} onCreated={id => { setContinueSheet(false); onContinued(id) }} />}
     {modelSheet && <ModelPicker key={`${activePane.id} ${data?.thread ?? ''}`} api={api} pane={activePane} thread={data?.thread ?? null} at={modelSheet === true ? undefined : modelSheet}
       currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
-      onApplied={(message, shown) => { if (!shown) setToast(message); readFooter.current() }}
+      onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}

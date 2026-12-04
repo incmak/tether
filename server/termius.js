@@ -9,6 +9,8 @@ let active = null;
 let loading = false;
 let tabSignature = '';
 
+if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
+
 const requested = new URLSearchParams(location.search).get('session');
 if (requested && /^\$\d+$/.test(requested)) active = requested;
 else { try { active = localStorage.getItem('mobile-tmux-session'); } catch {} }
@@ -28,6 +30,7 @@ function select(session) {
   frame.title = 'tmux session ' + session.name;
   frame.allow = 'clipboard-read; clipboard-write';
   frame.src = '/terminal/live/?arg=' + encodeURIComponent(session.id);
+  window.TetherTerminalIme?.attachTerminalIme(frame);
   screen.replaceChildren(frame);
   status.textContent = 'Connected to ' + session.name + '. Tap the terminal to type.';
   renderSessions();

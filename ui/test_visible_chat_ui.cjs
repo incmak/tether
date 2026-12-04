@@ -22,13 +22,16 @@ const place = (page, screen, id) => page.waitForFunction(({ screen, id }) =>
 const current = (page, name) => page.waitForFunction(label =>
   [...document.querySelectorAll('nav[aria-label="Tether"] [aria-current="page"]')]
     .some(button => (button.getAttribute('aria-label') || button.textContent.trim()) === label), name)
+const coverNav = cover => cover === 'Share' ? 'More' : cover
 
-async function openCover(page, width, cover) {
-  if (cover === 'Share' && width < 768) {
-    await nav(page, 'More').click()
-    await page.getByRole('menuitem', { name: 'Share', exact: true }).click()
-  } else await nav(page, cover).click()
-  await current(page, cover === 'Share' && width < 768 ? 'More' : cover)
+async function openCover(page, cover) {
+  await nav(page, coverNav(cover)).click()
+  if (cover === 'Share') {
+    const desktopShare = page.getByRole('dialog', { name: 'More', exact: true })
+      .getByRole('button', { name: 'Share', exact: true })
+    await desktopShare.or(page.getByRole('menuitem', { name: 'Share', exact: true })).click()
+  }
+  await current(page, coverNav(cover))
   await page.getByRole('region', { name: cover, exact: true }).waitFor()
 }
 
@@ -228,7 +231,7 @@ async function main() {
     for (const width of [320, 1280]) {
       for (const cover of ['Files', 'Share']) {
         await run(`search-from-${cover.toLowerCase()}`, width, async page => {
-          await openCover(page, width, cover)
+          await openCover(page, cover)
           await place(page, cover.toLowerCase(), 1)
           await search(page, 'Review candidate', /^Release project · Review candidate/)
           await chatPage(page, 2).getByText('Fixture reply for Review candidate.').waitFor()
@@ -237,13 +240,13 @@ async function main() {
           await place(page, 'chats', 2)
           await page.evaluate(() => history.back())
           await place(page, cover.toLowerCase(), 1)
-          await current(page, cover === 'Share' && width === 320 ? 'More' : cover)
+          await current(page, coverNav(cover))
           await page.evaluate(() => history.forward())
           await place(page, 'chats', 2)
           await chatPage(page, 2).waitFor()
         })
         await run(`seen-behind-${cover.toLowerCase()}`, width, async (page, finish) => {
-          await openCover(page, width, cover)
+          await openCover(page, cover)
           await addNotice(page, 1)
           const finished = await finish(1)
           await visibility(page, 'hidden')
@@ -257,7 +260,7 @@ async function main() {
       }
     }
     await run('compact-multi-tab', 320, async page => {
-      await openCover(page, 320, 'Share')
+      await openCover(page, 'Share')
       await search(page, 'Release project', /^Release project$/)
       await chatPage(page, 3).getByText('Fixture reply for Second review.').waitFor()
       await current(page, 'Chats')

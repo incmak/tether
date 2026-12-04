@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Max
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, UNBOUND_APPROVAL, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
@@ -127,6 +127,18 @@ export function boundApproval(agents: Pane[], epochs: ApprovalEpochs, paneId: un
   }
   return { error: `The request in ${pane ? paneTitle(pane) : chat} changed after I asked. Nothing was decided.` }
 }
+
+// eslint-disable-next-line react-refresh/only-export-components -- Test the guard before Friday writes.
+export function boundSend(agents: Pane[], paneId: unknown, thread: unknown, chat: string):
+  { pane: Pane; thread: string } | { error: string } {
+  if (typeof paneId !== 'string' || !paneId || typeof thread !== 'string' || !thread) {
+    return { error: UNBOUND_SEND }
+  }
+  const pane = agents.find(pane => pane.id === paneId)
+  if (pane?.thread === thread) return { pane, thread }
+  return { error: `${pane ? paneTitle(pane) : chat} changed after I read it back. Nothing was sent.` }
+}
+
 const chatState = (pane: Pane) => approvalOf(pane) ? 'needs approval' : pane.needs ? `needs ${pane.needs.kind}` : pane.state.toLowerCase()
 const needsOf = (pane: Pane) => pane.needs?.text ?? (approvalOf(pane) ? shortText(approvalOf(pane)!.text, 140) : '')
 const waitingText = (ask: Waiting['ask']) => shortText(ask.next, 140)
@@ -451,9 +463,11 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       await flow.current.send(target, text)
     },
     /** Type the words into the pane, then watch it for the reply. */
-    async deliver(pane: Pane, text: string) {
+    async deliver(pane: Pane, text: string, thread?: string) {
       const before = await live.current.api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
-      const sent = await live.current.api<{ delivery?: string }>('message', { session: pane.id, thread: before?.thread ?? pane.thread ?? null, message: text })
+      const sent = await live.current.api<{ delivery?: string }>('message', {
+        session: pane.id, thread: thread ?? before?.thread ?? pane.thread ?? null, message: text,
+      })
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.
@@ -549,14 +563,12 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       const { agents, panes, target, attention } = live.current
       return { ...chatList(agents, panes, target, attention, typeof session === 'string' && session.trim() ? session : undefined) }
     },
-    send_to_chat: async ({ chat, prompt }) => {
-      const choice = sessionChoice(live.current.agents, String(chat ?? ''))
-      if (choice) return choice
-      const pane = findPane(live.current.agents, String(chat ?? '')) ?? (chat ? undefined : live.current.target)
-      if (!pane) return { error: `No chat called ${chat}.` }
+    send_to_chat: async ({ chat, prompt, pane: paneId, thread }) => {
+      const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
+      if ('error' in bound) return bound
       if (!String(prompt ?? '').trim()) return { error: 'The prompt is empty.' }
-      const delivery = await flow.current.deliver(pane, String(prompt))
-      return { ok: true, chat: paneTitle(pane), delivery }
+      const delivery = await flow.current.deliver(bound.pane, String(prompt), bound.thread)
+      return { ok: true, chat: paneTitle(bound.pane), delivery }
     },
     answer_approval: async ({ chat, decision, pane: paneId, ticket }) => {
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
@@ -622,11 +634,11 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       const made = await live.current.api<{ ref: string }>(`${BACKLOG_PATH}-add`, { text: String(text) })
       return { ok: true, id: made.ref }
     },
-    backlog_send: async ({ item: wanted, chat }) => {
-      const choice = sessionChoice(live.current.agents, String(chat ?? ''))
-      if (choice) return choice
-      const pane = findPane(live.current.agents, String(chat ?? ''))
-      if (!pane || (pane.agent !== 'claude' && pane.agent !== 'codex')) return { error: `No Claude or Codex chat called ${chat}.` }
+    backlog_send: async ({ item: wanted, chat, pane: paneId, thread }) => {
+      const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
+      if ('error' in bound) return bound
+      const { pane } = bound
+      if (pane.agent !== 'claude' && pane.agent !== 'codex') return { error: `No Claude or Codex chat called ${chat}.` }
       const data = await live.current.api<{ text: string; command?: string }>(BACKLOG_PATH)
       const open = parseBacklog(data.text).filter((row): row is Item => row.kind === 'item' && !row.done)
       const words = String(wanted ?? '').trim()
@@ -635,8 +647,8 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       if (!words || !found.length) return { error: `No open backlog item matches ${wanted}.` }
       if (found.length > 1) return { error: `Several items match: ${found.slice(0, 3).map(item => item.ref).join(', ')}. Ask which one.` }
       const item = found[0]
-      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command))
-      const who = [pane.agent, `pane ${pane.id}`, pane.thread && `chat ${pane.thread}`].filter(Boolean).join(' · ')
+      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread)
+      const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
       await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)
       return { ok: true, item: item.ref, chat: paneTitle(pane), delivery }
     },
@@ -1081,7 +1093,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
           <canvas ref={canvas} aria-hidden="true" onClick={talk} />
         </div>
         <div className="live-status" aria-live="polite" title={`${awake ? 'Screen on' : 'Screen may sleep'}${agentOn ? ` · ${voiceInfo}` : ''}`}>{status}{working ? <span> · {working} working</span> : null}</div>
-        <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
+        <HeldNotes api={api} topics={notes.topics} read={notes.read} sent={notes.sent} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
         <div ref={words} className="live-words" data-no-drag tabIndex={past.length ? 0 : undefined} role={past.length ? 'region' : undefined} aria-label={past.length ? 'Conversation' : undefined} onScroll={onWordsScroll} onWheel={stopJump} onTouchStart={stopJump} onKeyDown={stopJump}>
           {past.length > 0 && <ol className="live-past" aria-label="Earlier in this call">
             {past.map(line => <li key={line.id} data-you={line.you}><span className="live-who">{line.you ? 'You' : line.who}</span>{line.text}</li>)}

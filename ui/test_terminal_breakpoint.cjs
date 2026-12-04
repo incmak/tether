@@ -741,7 +741,15 @@ async function windowControls(browser) {
     await page.locator('.app-shell[data-surface="glass"]').waitFor()
     await assertNarrowOverlay()
     await cross(page, 1280)
-    await page.locator('.workspace[data-wco*="r"]').waitFor()
+    const top = page.locator('.desktop-top-tabs[data-wco*="r"]')
+    await top.waitFor()
+    assert.equal(await top.evaluate(el => getComputedStyle(el).getPropertyValue('--wco-r')), '138px')
+    const shellGeometry = await page.locator('.workspace').evaluate(el => ({
+      chatTop: el.getBoundingClientRect().top,
+      controlsBottom: navigator.windowControlsOverlay.getTitlebarAreaRect().bottom,
+    }))
+    assert.ok(shellGeometry.chatTop >= shellGeometry.controlsBottom, JSON.stringify(shellGeometry))
+    assert.equal(await page.locator('.workspace[data-wco]').count(), 0, 'The desktop workspace starts below the controls')
     assert.equal(await page.locator(`${selectedChat}[data-wco]`).count(), 0, 'The chat loses its narrow overlay insets')
     assert.equal(await page.locator(':is(.pane-host, .pane-host-body, .pane-host-slots, .pane-host-slot)[data-wco]').count(), 0)
     await cross(page, 800)
