@@ -439,6 +439,7 @@ class Session:
         self._check()
         result = self.driver.send_reply(ask['pane'], ask['thread'], ask['id'], text)
         if result.get('uncertain'):
+            self.counts['unconfirmed'] += 1
             self._utter('Maybe sent. Tether pressed Enter but could not confirm it. Check the tab before you answer again.')
             return None
         if result.get('result') in ('sent', 'sent_busy'):
@@ -620,19 +621,27 @@ class Session:
                 continue
             self.seen.add(ask['id'])
             outcome = 'skipped'
+            unconfirmed_before = self.counts['unconfirmed']
             try:
                 topic = self._opening(ask)
                 if topic is not None:
                     outcome = self._ask(ask, topic)
             finally:
+                logged_outcome = 'skipped' if outcome == 'stop' else outcome
+                if logged_outcome in (None, 'skipped') and self.counts['unconfirmed'] > unconfirmed_before:
+                    # The caller can leave an unconfirmed ask without resolving it.
+                    logged_outcome = 'unconfirmed'
                 self.log('ask_end', tab=self.close_names.get(ask['id'], ask['pane']), ask=ask['id'],
-                         outcome='skipped' if outcome == 'stop' else outcome)
+                         outcome=logged_outcome)
             if outcome == 'stop':
                 return
 
     def _summary(self):
         answers = self.counts['answered']
         items = [f'Sent {answers} {"answer" if answers == 1 else "answers"}'] if answers else []
+        unconfirmed = self.counts['unconfirmed']
+        if unconfirmed:
+            items.append(f'{unconfirmed} maybe sent, check {"the tab" if unconfirmed == 1 else "the tabs"}')
         items.extend(f'{action} {self.counts[action]}' for action in ('approved', 'denied') if self.counts[action])
         for seconds, count in sorted(self.snoozes.items()):
             duration, unit = (seconds // 3600, 'hour') if seconds % 3600 == 0 else (seconds // 60, 'minute')

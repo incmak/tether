@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import attention
 import paths
+import server
 import teams_replies
 from terminal_input import DeliveryUncertain, DraftUnverified
 import urgent_ping
@@ -144,14 +146,33 @@ class TeamsRepliesTest(unittest.TestCase):
         self.poll()
         self.assertEqual([item['ask_id'] for _, item in self.delivered], ['ask-a', 'ask-a'])
         self.assertEqual(self.statuses(), [
-            ['--sequence', str(sequence), '--state', 'failed', '--tab=%7', '--reason=' + str(error)]
-            for sequence, error in enumerate(errors, 1)
+            ['--sequence', '1', '--state', 'failed', '--tab=%7', '--reason=' + str(errors[0])],
+            ['--sequence', '2', '--state', 'uncertain', '--tab=%7'],
         ])
         self.assertEqual([argv[-1] for argv in self.confirms()], [
             f'Not sent to %7: {errors[0]} Answer in Tether.',
             'Maybe sent to %7. Tether pressed Enter but could not confirm it. '
             'Check the tab in Tether before you answer again.',
         ])
+
+    def test_uncertain_card_falls_back_to_maybe_sent_and_leaves_the_ask_open(self):
+        self.with_status_tool(code=1)
+        store = attention.Attention(self.root / 'attention.json', clock=lambda: self.now)
+        store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+        ask_id = store.ask('%7', 'thread-a')['id']
+        key = teams_replies.open_key('%7', 'thread-a', ask_id=ask_id, clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'send: Plan B'}], 'last': 1}
+        self.deliver = server.teams_answer
+        result = {'pane': '%7', 'name': 'build', 'result': 'failed', 'uncertain': True}
+        with (mock.patch.object(attention, 'STORE', store),
+              mock.patch.object(server.broadcast, 'deliver', return_value={'results': [result]})):
+            self.poll()
+        self.assertEqual(self.statuses(), [['--sequence', '1', '--state', 'uncertain', '--tab=build']])
+        plain, = self.confirms()
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Maybe sent to build. Tether pressed Enter but could not confirm it. '
+                                   'Check the tab in Tether before you answer again.')
+        self.assertEqual(store.ask('%7', 'thread-a')['id'], ask_id)
 
     def test_command_is_done_and_question_posts_new_card_with_same_target(self):
         self.with_status_tool()

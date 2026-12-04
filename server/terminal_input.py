@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
@@ -2501,6 +2502,25 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
+def _codex_minimum_cells(line):
+    """A lower bound on the cells a Codex row needs: at most one per grapheme cluster. Marks (Mn, Mc, Me),
+    format characters, joined emoji, the second flag letter, conjoining jamo and skin tones join the cluster before them."""
+    cells = 0
+    joined = False
+    odd_indicator = False
+    for char in line:
+        code = ord(char)
+        indicator = 0x1F1E6 <= code <= 0x1F1FF
+        if not (joined or (indicator and odd_indicator) or char.isspace()
+                or unicodedata.category(char) in ('Mn', 'Mc', 'Me', 'Cf')
+                or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF
+                or 0x1F3FB <= code <= 0x1F3FF):
+            cells += 1
+        joined = char == '\u200d'
+        odd_indicator = indicator and not odd_indicator
+    return cells
+
+
 def _codex_draft_exceeds_rows(message, width, visible):
     """Prove overflow at the composer width without assuming unverified wrap points."""
     for line in message.split('\n'):
@@ -2519,7 +2539,7 @@ def _codex_draft_exceeds_rows(message, width, visible):
                 continue
         # With other text, count only the cells we can prove. Codex can split at punctuation,
         # hang whitespace beyond the margin, and give a Unicode grapheme a single cell width.
-        cells = sum('!' <= char <= '~' for char in line)
+        cells = _codex_minimum_cells(line)
         visible -= 1 + max(0, cells - 1) // width
     return visible < 0
 

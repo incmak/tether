@@ -212,22 +212,58 @@ class DriverTests(unittest.TestCase):
                 self.assertNotIn('Use the private queue name', str(self.log.call_args_list))
 
     def test_unconfirmed_answer_warns_the_caller_and_does_not_count_as_sent(self):
-        for result, speech in (
+        for result, speech, summary, outcome in (
                 ({'result': 'failed', 'uncertain': True},
-                 'Maybe sent. Tether pressed Enter but could not confirm it. Check the tab before you answer again.'),
+                 'Maybe sent. Tether pressed Enter but could not confirm it. Check the tab before you answer again.',
+                 '1 maybe sent, check the tab.', 'unconfirmed'),
                 ({'result': 'failed', 'reason': 'Tether did not press Enter.'},
-                 'Not sent: Tether did not press Enter.')):
+                 'Not sent: Tether did not press Enter.', 'No changes.', 'skipped')):
             with self.subTest(result=result):
                 self.clock.now = 0
                 self.make()
                 self.send.reset_mock(return_value=True)
+                self.summary.reset_mock()
+                self.log.reset_mock()
                 self.send.return_value = result
                 self.decision(action='answer', text='Use the private queue name')
                 self.bot.records = ['private transcript', 'Yes!', self.keypad('#', 21)]
                 heard = self.run_session()
                 self.assertIn(speech, heard)
-                self.assertEqual(heard[-2], 'No changes.')
+                self.assertIn('Back to The tab: Fix the private queue?', heard)
+                self.assertEqual(heard[-2], summary)
+                self.summary.assert_called_once_with(summary)
+                self.log.assert_any_call('ask_end', call_id='test-call-id', tab='The tab', ask='ask-a', outcome=outcome)
                 self.assertEqual(self.send.call_count, 1)
+
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
+    def test_summary_keeps_unconfirmed_answers_with_other_results(self):
+        answer = dict(action='answer', text='Use the private queue name')
+        uncertain = {'result': 'failed', 'uncertain': True}
+        for first, results, summary in (
+                ('answer', [{'result': 'sent'}, uncertain], 'Sent 1 answer, 1 maybe sent, check the tab.'),
+                ('approve', [uncertain], '1 maybe sent, check the tab, approved 1.'),
+                ('answer', [uncertain, uncertain], '2 maybe sent, check the tabs.')):
+            with self.subTest(first=first, summary=summary):
+                self.clock.now = 0
+                self.summary.reset_mock()
+                self.make()
+                other = dict(self.ask, id='ask-b', pane='%3', thread='thread-b')
+                self.planner.live_agenda.return_value = [self.ask['id'], other['id']]
+                self.attention.call_candidates.return_value = [self.ask, other]
+                self.attention.ask.side_effect = lambda pane, thread: other if pane == '%3' else self.ask
+                self.send.side_effect = results
+                next_ask = [self.keypad('1', 25)] if len(results) == 2 and results[0] == uncertain else []
+                if first == 'approve':
+                    self.quick()
+                    self.bot.play_after[b'approve'] = [(.6, tone(20, '5'))]
+                    self.bot.play_after[b'pin'] = [(i / 10 + .2, tone(21 + i, digit)) for i, digit in enumerate('4167')]
+                    self.worker.decide.side_effect = [dict(action='approve'), answer]
+                    self.bot.records = ['approve this', 'second answer', 'yes', self.keypad('#', 30)]
+                else:
+                    self.worker.decide.side_effect = [answer, answer]
+                    self.bot.records = ['first answer', 'yes', *next_ask, 'second answer', 'yes', self.keypad('#', 30)]
+                self.assertEqual(self.run_session()[-2], summary)
+                self.summary.assert_called_once_with(summary)
 
     @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_spoken_approve_cannot_use_buffered_approval_tones(self):

@@ -162,7 +162,10 @@ def _report(config, sequence, result, runner):
     if argv is None:
         return False
     kind = result.get('result')
-    state = 'done' if kind in CARD_REPLIES else DELIVERED.get(kind, 'failed')
+    if result.get('uncertain'):
+        state = 'uncertain'
+    else:
+        state = 'done' if kind in CARD_REPLIES else DELIVERED.get(kind, 'failed')
     # --name=value: a tab name or a reason that starts with "-" must not read as an option.
     argv += ['--sequence', str(sequence), '--state', state, '--tab=' + str(result.get('name') or result.get('pane') or '')[:120]]
     if state in ('failed', 'done'):

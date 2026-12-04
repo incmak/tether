@@ -527,9 +527,20 @@ class SubmitTimingTests(unittest.TestCase):
         first, remaining = below.split('\x1b[2m↑', 1)
         top = visible[0]
         blank_first = screen.replace(top, ' ' * len(top), 1)
+        accent, cjk = 'Café déjà vu naïve résumé', '漢' * 40
+
+        def frame_with_first_row(row):
+            old = top.ljust(117)
+            new = row + ' ' * (117 - terminal._terminal_columns(row))
+            return screen.replace(old, new, 1)
+
         for name, outgoing, frame, matches in (
                 ('match', message, screen, True),
                 ('blank first row', message.replace(top, '', 1), blank_first, True),
+                ('accented wrap', '\n'.join(['é' * 117 + ' ' + accent, *visible[1:]]),
+                 frame_with_first_row(accent), True),
+                ('CJK wrap', '\n'.join(['a' * 117 + ' ' + cjk, *visible[1:]]),
+                 frame_with_first_row(cjk), True),
                 ('changed row', message.replace('filler line 12', 'different line 12'), screen, False),
                 ('unknown mark', message, screen.replace('↑', '⇧'), False),
                 ('unknown lower mark', message, below.replace('↓', '⇩'), False),
@@ -568,6 +579,16 @@ class SubmitTimingTests(unittest.TestCase):
         with self.assertRaises(terminal.DraftError):
             terminal.submit(self.entry, message, run)
         self.assertNotIn('paste-buffer', [call.args[0][1] for call in run.call_args_list])
+
+    def test_codex_overflow_counts_at_most_one_cell_per_cluster(self):
+        for line, cells in (
+                ('👨\u200d👩\u200d👧\u200d👦 🇮🇳🇺🇸 cafe\u0301', 7),
+                ('🇮🇳🇺\t👍🏽 한\u200b', 4),
+                # Devanagari vowel signs (Mc) join the consonant before them: two clusters.
+                ('\u0915\u093e \u0915\u093f', 2)):
+            with self.subTest(line=line):
+                self.assertFalse(terminal._codex_draft_exceeds_rows(line, cells, 1))
+                self.assertTrue(terminal._codex_draft_exceeds_rows(line, cells - 1, 1))
 
     def test_collapsed_codex_paste_uses_the_character_count_and_trims_only_the_outer_whitespace(self):
         self.reset_pane('codex', '[Pasted Content 1005 chars]')
