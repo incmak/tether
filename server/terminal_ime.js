@@ -1,6 +1,6 @@
 // Generated file. Do not edit.
 // Regenerate: cd ui && node tools/build-legacy-ime.cjs
-// source-sha256: 8d5512945f513a0833d6158568706ba99b768fc2c7981204950594604c037b86
+// source-sha256: de2e08f35289fefd5c0d8a824185872b5fb50167d7425f584ef629db9ce51fb4
 var TetherTerminalIme = (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -27,6 +27,11 @@ var TetherTerminalIme = (() => {
     installTerminalIme: () => installTerminalIme
   });
 
+  // src/androidBrowser.ts
+  function isAndroidBrowser(nav) {
+    return /Android/i.test(nav.userAgent) || nav.userAgentData?.platform === "Android" || nav.platform === "Linux armv81";
+  }
+
   // src/terminalIme.ts
   function imeDiff(sent, next) {
     const before = Array.from(sent), after = Array.from(next);
@@ -36,7 +41,7 @@ var TetherTerminalIme = (() => {
   }
   function installTerminalIme(win, term) {
     const marked = win;
-    if (marked.__tetherIme || !/Android/i.test(win.navigator.userAgent)) return;
+    if (marked.__tetherIme || !isAndroidBrowser(win.navigator)) return;
     const textarea = term.element?.querySelector(".xterm-helper-textarea");
     if (!textarea) return;
     let send;

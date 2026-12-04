@@ -3,6 +3,7 @@ const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { devices } = require('playwright-core')
 const { getBrowser } = require('./browser_test_helper.cjs')
+const { tabletDesktopSite, assertBrowserIdentity } = require('./android_browser_test_helper.cjs')
 const { origin, livePath, textarea, stubTtyd, waitForTerminal, androidIme, assertPane, replayGboard } = require('./terminal_ime_test_helper.cjs')
 
 const stock = process.argv.includes('--stock')
@@ -15,10 +16,14 @@ if (withoutDocumentGuard) assert.equal(bundle.split(documentGuard).length, 2, 'e
 const firstUrl = origin + livePath + '?arg=z%251'
 const secondUrl = origin + livePath + '?arg=%242'
 
-async function withPage(browser, device, run, initialUrl = firstUrl) {
+async function withPage(browser, device, run, initialUrl = firstUrl, identity) {
   const context = await browser.newContext({ ...device, serviceWorkers: 'block' })
   try {
     const page = await context.newPage()
+    if (identity) {
+      const cdp = await context.newCDPSession(page)
+      await cdp.send('Emulation.setUserAgentOverride', identity)
+    }
     await stubTtyd(page)
     await page.route(origin + '/mobile/terminal-ime.js', route => route.fulfill({
       contentType: 'text/javascript', body: withoutDocumentGuard ? bundle.replace(documentGuard, '') : bundle,
@@ -166,6 +171,12 @@ async function main() {
       await assertPane(frame, 'hello')
       console.log('ok desktop iframe uses xterm input')
     })
+    await withPage(browser, devices['Desktop Chrome'], async page => {
+      const frame = await terminalFrame(page, firstUrl, false)
+      await assertBrowserIdentity(frame, tabletDesktopSite)
+      await frame.waitForFunction(() => window.__tetherIme === true)
+      console.log('ok desktop-site tablet installs the legacy IME fix inside the iframe')
+    }, firstUrl, tabletDesktopSite)
   } finally {
     await browser.close()
   }

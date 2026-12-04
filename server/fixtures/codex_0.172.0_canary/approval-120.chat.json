@@ -1,0 +1,23 @@
+{
+ "state": "Approval",
+ "attention": null,
+ "approval": {
+  "id": "01969f197a43892be8dc5355c3d8407202a5be349d8e719babe40d027717ff85",
+  "text": "Needs you: yes\n\n  Worked for 10s \u2022 12:56\n\n \n\u203a Run touch canary-yes.txt again, with escalated sandbox permissions (require_escalated) so that I am asked to approve\n  it. Do nothing else.\n \n\n\u2022 I\u2019ll retry the exact command with escalated permissions so you can approve it.\n\n\u2022 Running touch canary-yes.txt\n\n  Would you like to run the following command?\n\n  Environment: local\n\n  Reason: May I create canary-yes.txt in the current folder as you requested?\n\n  $ touch canary-yes.txt",
+  "actionable": true,
+  "options": [
+   {
+    "id": 1,
+    "text": "Yes, proceed (y)"
+   },
+   {
+    "id": 2,
+    "text": "Yes, and don't ask again for commands that start with `touch canary-yes.txt` (p)"
+   },
+   {
+    "id": 3,
+    "text": "No, and tell Codex what to do differently (esc)"
+   }
+  ]
+ }
+}

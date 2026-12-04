@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import agent_audit_cli as cli
 import audit
@@ -56,13 +57,17 @@ class AuditCliTests(unittest.TestCase):
         self.assertEqual(self.output('--until', '2026-11-18'), 'Nothing recorded.\n')
 
     def test_calendar_filters_include_both_midnight_folds_and_exclude_next_day(self):
-        with mock.patch.dict(os.environ, TETHER_REMINDER_ZONE='America/Havana'):
+        zone = 'America/Havana'
+        with mock.patch.dict(os.environ, TETHER_REMINDER_ZONE=zone):
             for day, instants, next_day, boundary in (
-                ('2026-11-01', ('2026-11-01T04:30:00Z', '2026-11-01T05:30:00Z'),
-                 '2026-11-02', '2026-11-02T05:00:00Z'),
                 ('2025-11-02', ('2025-11-02T04:30:00Z', '2025-11-02T05:30:00Z'),
                  '2025-11-03', '2025-11-03T05:00:00Z'),
             ):
+                tz = ZoneInfo(zone)
+                midnight = datetime.fromisoformat(day).replace(tzinfo=tz)
+                following_midnight = datetime.fromisoformat(next_day).replace(tzinfo=tz)
+                self.assertNotEqual(following_midnight.timestamp() - midnight.timestamp(), 86400,
+                                    f'{zone} {day} is no longer a clock change in this tzdata; pick another past transition')
                 entries = []
                 for instant in (*instants, boundary):
                     at = datetime.fromisoformat(instant).timestamp()

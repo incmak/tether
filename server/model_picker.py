@@ -5,10 +5,15 @@ Codex a numbered model list followed by a numbered reasoning-level list; Antigra
 slider. This module opens the picker, reads it, moves the selection with arrow keys (checking the screen after every key),
 and always closes it again. Nothing is chosen unless apply() is asked to confirm.
 """
+import json
+import os
 import re
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime
+
+import choice_state
 import detection_rules
 import paths
 
@@ -656,14 +661,14 @@ CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. 
 CHECKED_CLAUDE_PICKER = '2.1.332'
 
 
-def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED):
+def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_CLAUDE_PICKER):
     from terminal_input import _agent_version
 
     version = _agent_version(entry)
     if version:
         return PickerError(f'{message} Claude Code {version} may have changed the model picker.')
     return PickerError(f'{message} A newer Claude Code version may have changed the model picker. '
-                       f'Tether checked version {CHECKED_CLAUDE_PICKER}.')
+                       f'Tether checked version {checked}.')
 
 
 def claude_window(entry, lines):
@@ -996,6 +1001,11 @@ CONFIRMATION = detection_rules.pattern('common', 'MODEL_CONFIRMATION')
 CONFIRMED_MODEL = re.compile(r'(?:set model to|model (?:set|changed) to|changed model to|kept model as)\s+(\S.*)', re.I)
 FAILED_CONFIRMATION = re.compile(r'^(?:could not|failed|error)\b', re.I)
 CLAUDE_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default(?: for new sessions)?)$')
+CLAUDE_SWITCH_BODY = re.compile(
+    r'Your next response will be slower and use more tokens '
+    r'This conversation is cached for the current model\. Switching to (\S.*?) means the full history gets re-read\.'
+)
+CLAUDE_SWITCH_NOTE = 'Claude re-reads the whole conversation on the next reply.'
 CODEX_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default)$')
 RECEIPT_LEVELS = '|'.join(ORDER)
 RECEIPT_EFFORT = {
@@ -1075,6 +1085,79 @@ def recent(text, count=16):
     return text
 
 
+def claude_switch_model(screen):
+    menu = choice_state.claude_confirm_menu(screen)
+    if not menu or menu['title'] != 'Switch model?' or not (body := CLAUDE_SWITCH_BODY.fullmatch(menu['body'])):
+        return None
+    model = body[1]
+    if [(row['text'], row['selected']) for row in menu['options']] == [(f'Yes, switch to {model}', True),
+                                                                       ('No, go back', False)]:
+        return model
+    return None
+
+
+def switch_matches(switch_model, model_label):
+    """Whether Claude's "Switch model?" dialog names the row Mak picked. Claude names the Default row's model with
+    "(default)" ("Switch to Opus 5.5 (default)", 2.1.336), as its receipt does (see confirmation_matches)."""
+    named, picked = normalized_label(switch_model), normalized_label(model_label)
+    return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
+
+
+CLAUDE_COMMAND_OUTPUT = re.compile(r'<local-command-stdout>((?:(?!</?local-command-stdout>).)*)</local-command-stdout>', re.S)
+
+
+def claude_transcript_mark(entry):
+    """Where the Claude transcript ends now, and when. Take it just before the key that confirms the switch. Claude
+    appends each /model result there as a record of its own (checked on 2.1.336), so a new record is the receipt. The
+    screen cannot tell: when the picker closes, Claude redraws old receipts from under it before the new one (B891)."""
+    path = entry.get('transcript')
+    if not path:
+        return None
+    try:
+        # Claude stamps records in whole milliseconds, so round down: a record from after the key is never earlier.
+        return {'path': path, 'offset': os.path.getsize(path), 'at': int(time.time() * 1000) / 1000}
+    except OSError:
+        return None
+
+
+def claude_receipt_output(record):
+    """The /model output of a receipt record, in one of the two shapes Claude 2.1.336 writes, or None:
+    a user record whose content is exactly one command output ("Set model to ..."), or a system local_command record
+    of the model command ("Kept model as ...")."""
+    if record.get('type') == 'user' and 'subtype' not in record:
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
+    elif record.get('type') == 'system' and record.get('subtype') == 'local_command':
+        command = record.get('commandRun')
+        content = record.get('content') if isinstance(command, dict) and command.get('command') == 'model' else None
+    else:
+        return None
+    match = CLAUDE_COMMAND_OUTPUT.fullmatch(content) if isinstance(content, str) else None
+    return ' '.join(match[1].replace('`', '').split()) if match else None
+
+
+def claude_transcript_receipt(mark):
+    """The first /model receipt that Claude wrote to the transcript after the mark, or None."""
+    try:
+        with open(mark['path'], 'rb') as stream:
+            stream.seek(mark['offset'])
+            data = stream.read()
+    except OSError:
+        return None
+    for raw in data.split(b'\n')[:-1]:  # the last piece is still being written
+        try:
+            record = json.loads(raw)
+            at = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if at < mark['at']:
+            continue  # written late, from before the key: such as the "Kept model" of the last picker close
+        line = claude_receipt_output(record)
+        if line and CONFIRMED_MODEL.fullmatch(line):
+            return line
+    return None
+
+
 def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
     before = visible(entry, run)
@@ -1103,18 +1186,43 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         counts = Counter(confirmation_lines(text))
         return next((line for line in reversed(lines) if counts[line] > previous[line]), None)
 
+    mark = claude_transcript_mark(entry) if agent == 'claude' else None
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
+    result = {'applied': True}
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
-        if message := confirmation(screen):
+        if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
+            if not switch_matches(switch_model, model_label):
+                # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
+                # apply()'s close() sees it and closes it; a lone Escape can take a moment to redraw.
+                press(entry, 'Escape', run=run)
+                back = wait_screen(entry, lambda text: picker_open(agent, text) and not claude_switch_model(text),
+                                   run, sleep, REDRAW_TIMEOUT)
+                if back is None:
+                    raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Tether cancelled '
+                                      'it, but the dialog may still be open. Check the terminal view.')
+                raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Nothing changed.')
+            # Receipts already visible in the dialog are history. Require a new receipt after Enter.
+            previous |= Counter(confirmation_lines(screen))
+            mark = claude_transcript_mark(entry) if mark else None  # Enter confirms the switch: the window starts here
+            press(entry, 'Enter', run=run)
+            result['note'] = CLAUDE_SWITCH_NOTE
+            continue
+        message = claude_transcript_receipt(mark) if mark else None
+        if message is None and (message := confirmation(screen)) and mark and CONFIRMED_MODEL.fullmatch(message):
+            message = None  # with a transcript, a receipt on the screen can be an old one that Claude redrew
+        if message:
             if not CONFIRMED_MODEL.fullmatch(message):
                 raise PickerError(f'The terminal said: {message}')
             if not confirmation_matches(agent, message, model_label, effort=effort):
                 if confirmation_matches(agent, message, model_label):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
-            return message
-    raise PickerError('Could not confirm the model change. Check the terminal view.')
+            return {**result, 'message': message}
+    message = 'Could not confirm the model change. Check the terminal view.'
+    if agent == 'claude':
+        raise claude_picker_error(entry, message, checked='2.1.336')
+    raise PickerError(message)
 
 
 def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None, active=False):
@@ -1126,6 +1234,6 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return {'applied': True, 'message': confirm_choice(entry, result, effort, run, sleep, active=active)}
+        return confirm_choice(entry, result, effort, run, sleep, active=active)
     finally:
         close(entry, run, sleep)

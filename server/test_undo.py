@@ -432,6 +432,38 @@ class ApiTests(Private):
         self.assertIn(undo_api.PATH, server.TMUX_WRITES)
 
 
+class CaptureTests(Private):
+    def capture(self, pid, process_table):
+        fields = ['alpha', '$1', str(self.temp), '0', '0'] + [''] * (
+            len(auto_resume.OPTIONS) + len(auto_resume.SESSION_OPTIONS))
+        with mock.patch.object(undo, '_show', side_effect=[fields, [pid]]), \
+                mock.patch.object(undo, '_server', return_value='1:2'), \
+                mock.patch.object(auto_resume, 'saved_tab', return_value=None), \
+                mock.patch('procinfo.table', process_table):
+            tab = undo.capture('%1', mock.Mock())
+        return tab
+
+    def test_capture_without_entry_keeps_the_agent_in_the_pane_tree(self):
+        for process, agent in (('agy', 'antigravity'), ('exe', 'antigravity'), ('claude', 'claude'), ('codex', 'codex')):
+            with self.subTest(process=process):
+                table = mock.Mock(return_value={10: (1, 'sh'), 11: (10, process)})
+                tab = self.capture('10', table)
+                table.assert_called_once_with(fresh=True)
+                self.assertEqual(tab['agent'], agent)
+                self.assertEqual(tab['thread'], '')
+
+    def test_capture_with_an_unknown_pane_pid_keeps_the_agent_empty(self):
+        table = mock.Mock(return_value={11: (10, 'sleep')})
+        self.assertEqual(self.capture('', table)['agent'], '')
+        table.assert_not_called()
+        self.assertEqual(self.capture('10', table)['agent'], '')
+
+    def test_capture_with_a_failed_process_table_keeps_the_agent_empty(self):
+        table = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'ps'))
+        self.assertEqual(self.capture('10', table)['agent'], '')
+        table.assert_called_once_with(fresh=True)
+
+
 class TmuxBase(Private):
     def setUp(self):
         super().setUp()
@@ -688,6 +720,36 @@ class NameTests(TmuxBase):
 
 
 class CloseAndStartTests(TmuxBase):
+    # Job control gives sleep its own foreground process group. The trailing : keeps sh as the pane root.
+    FOREGROUND_SLEEP = ('/bin/sh', '-mc', 'sleep 600; :')
+
+    def wait_for_sleep(self, pane):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.show(pane, '#{pane_current_command}') == 'sleep':
+                return
+        self.fail(f'Sleep did not reach the foreground in pane {pane}')
+
+    def test_close_of_a_shell_running_a_program_reopens_a_shell(self):
+        pane = self.tmux('new-window', '-t', '=alpha:', '-P', '-F', '#{pane_id}', '-c', self.folder,
+                         *self.FOREGROUND_SLEEP).stdout.strip()
+        self.assertTrue(pane)
+        self.wait_for_sleep(pane)
+        self.assertEqual(self.close(pane)['agent'], 'shell')
+        other_panes = self.panes(self.a)
+        self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        reopened, = set(self.panes(self.a)) - set(other_panes)
+        self.assertNotEqual(reopened, pane)
+
+    def test_session_capture_classifies_a_shell_running_a_program(self):
+        pane = self.tmux('new-session', '-d', '-s', 'delta', '-P', '-F', '#{pane_id}', '-c', self.folder,
+                         *self.FOREGROUND_SLEEP).stdout.strip()
+        self.assertTrue(pane)
+        self.wait_for_sleep(pane)
+        session = self.show(pane, '#{session_id}')
+        tab, = undo.capture_session(session, self.run_tmux, [])['tabs']
+        self.assertEqual(tab['agent'], 'shell')
+
     def test_close_of_a_shell_undo_asks_then_reopens_in_place(self):
         run = self.run_tmux
         group = groups.create(self.a, 'Docs', run, pane=self.a2)

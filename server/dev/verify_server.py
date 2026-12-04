@@ -553,6 +553,10 @@ def seed(root, pane, pane_pid, session):
                                      'timestamp': f'2026-01-05T09:{index:02d}:00.000Z',
                                      'message': {'role': role, 'content': text if role == 'user' else [{'type': 'text', 'text': text}],
                                                  **({'model': 'claude-fixture', 'stop_reason': 'end_turn'} if role == 'assistant' else {})}}) + '\n')
+            if index == 2:  # B573: the turn's end record; the chat shows "Worked for 15m 24s" on this reply
+                stream.write(json.dumps({'type': 'system', 'subtype': 'turn_duration', 'durationMs': 924000, 'isSidechain': False,
+                                         'isMeta': False, 'uuid': '00000000-0000-4000-8000-0000000000d2', 'sessionId': SESSION,
+                                         'cwd': work, 'timestamp': '2026-01-05T09:02:30.000Z'}) + '\n')
         advisor = SERVER / 'fixtures' / 'claude_2.1.327_advisor'
         for name in ('answered.jsonl', 'error.jsonl'):
             stream.write((advisor / name).read_text().rstrip('\n') + '\n')

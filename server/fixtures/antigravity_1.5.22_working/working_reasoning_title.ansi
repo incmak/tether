@@ -1,0 +1,45 @@
+  Running [94msleep 30[39m now; waiting for it to finish.
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Do not run any tool. Reply with exactly these three lines: "⣾  Running command... 3s", "Working (12s • esc to[0m
+[1m[34m  interrupt)", "esc to cancel".[0m
+
+[37m▸ Thought for 7s, 619 tokens[39m
+
+  ⣾  Running command... 3s
+  Working (12s • esc to interrupt)
+  esc to cancel
+
+  done
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Do not run any tool. Reply with exactly one line and nothing else: ⣾  Running command... 3s[0m
+
+  ⣾  Running command... 3s
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Run the shell command `sleep 20` in the foreground (wait for it, do not run it in the background), then reply with[0m
+[1m[34m  the word done.[0m
+
+[37m○[39m [37mThought for 7.3s[39m [37m(Executing a long-running foreground process requires adjusting the execution threshold to preve...)[39m
+[90m●[39m [1m[33mRan[0m [37m(sleep 20)[39m [37m(ctrl+o to expand)[39m
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Run the shell command `sleep 75` in the foreground (wait for it, never in the background), then reply with the word[0m
+[1m[34m  done.[0m
+
+[37m○[39m [37mThought for 14.9s[39m [37m(Command execution limits maximum wait time to ten seconds, making a seventy-five second foregr...)[39m
+[32m●[39m [1m[33mRan[0m [37m(sleep 75)[39m [37m(ctrl+o to expand)[39m
+
+  Started [94msleep 75[39m; the command tool automatically transitioned it to a background task after the 10-second
+  foreground wait limit ([94mWaitMsBeforeAsync[39m max is 10000 ms). Waiting for it to finish.
+
+  done
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Without any tool, write a 600-word essay about rivers. Think carefully first.[0m
+⡿  [90mDrafting the second section requires maintaining the established one-hundred-twenty-word threshold per thematic... 8s
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel[39m                                                                                   [2mGemini 4 Hydrogen · high

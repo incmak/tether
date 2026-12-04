@@ -29,5 +29,5 @@ $('key').textContent = search?.shortcut
 $('keys').onclick = () => chrome.tabs.create({url: 'chrome://extensions/shortcuts'});
 setInterval(async () => {
   const s = await chrome.runtime.sendMessage({type: 'state'});
-  if (s.connected) $('status').textContent = s.grant ? 'Connected. One task tab is active.' : 'Connected. Allow each task in Tether.';
+  if (s.connected) $('status').textContent = s.grant ? 'Connected. One task tab is active.' : 'Connected. No task tab is open.';
 }, 2000);
