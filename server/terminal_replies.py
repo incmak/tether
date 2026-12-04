@@ -340,34 +340,55 @@ def _one_message(text):
 
 
 PWD = '• Current working directory: '
-_is_dir = os.path.isdir
 
 
-def _pwd(found):
+def _pwd(found, folder):
     """The /pwd message. Codex wraps it at a space, after a '/' or at a hyphen (wrapping.rs RtOptions::new: Unicode
-    break rules, HyphenSplitter), so a wrap point may or may not have held a space. The path is the one way to join
-    the rows that names an existing directory; none or several -> None."""
+    break rules, HyphenSplitter), so the screen cannot show whether a wrap point held a space. A wrapped path is saved
+    only when one way to join its rows is the folder Codex itself reports (folder(): the cwd of its last turn in the
+    rollout, else the tab's folder); otherwise None."""
     if len(found) != 1 or '' in found[0] or not found[0][0].startswith(PWD) or len(found[0]) > 9:
         return None
     parts = [found[0][0][len(PWD):]] + found[0][1:]
+    if len(parts) == 1:
+        return PWD[2:] + parts[0]
     paths = {parts[0]}
     for part in parts[1:]:
         paths = {path + joint + part for path in paths for joint in ('', ' ')}
-    existing = [path for path in paths if os.path.isabs(path) and _is_dir(path)] if len(parts) > 1 else list(paths)
-    return PWD[2:] + existing[0] if len(existing) == 1 else None
+    known = folder() if folder else None
+    return PWD[2:] + known if known and known in paths else None
 
 
 STATUS_TITLE = re.compile(r'  >_ OpenAI Codex \(v\d+(?:\.\d+)*\)$')
 STATUS_LINK = 'Visit https://chatgpt.com/settings/usage for up-to-date information on rate limits and credits'
-FIELD = re.compile(r'  (\S[^:]*?):( {2,})\S')
+# "  Label:" with the padding that puts every value at one column (status/format.rs FieldFormatter). Thread usage
+# labels start with two spaces of their own. A limit header row has no value.
+FIELD = re.compile(r'  ( {0,2}\S[^:]*?):(?:( {2,})\S|$)')
+# The labels the card can draw, in the order status/card.rs content_lines draws them (rust-v0.172.0); a slot that may
+# hold several rows ends with '+'. Rate-limit labels come from status/rate_limits.rs and all end in " limit".
+STATUS_LABELS = [re.compile(pattern) for pattern in (
+    r'Server', r'Model', r'Model provider', r'Directory', r'Permissions', r'Agents\.md', r'Account',
+    r'ChatGPT workspace', r'Thread name', r'Collaboration mode', r'Session', r'Forked from', r'Token usage',
+    r'Context window', r'(?:.+ limit|Credits|Limits)+', r'Warning', r'Thread usage',
+    r'(?:  Models|  Reasoning|  Speed|  Billed tokens)+')]
+STATUS_REQUIRED = {'Model', 'Directory', 'Permissions', 'Agents.md'}
+
+
+def _status_slot(label, after):
+    """The slot of this label in the card order, at or after slot `after` (a '+' slot may repeat), else None."""
+    for slot in range(max(after, 0), len(STATUS_LABELS)):
+        pattern = STATUS_LABELS[slot].pattern
+        if (slot > after or pattern.endswith('+')) and re.fullmatch(pattern.rstrip('+'), label):
+            return slot
+    return None
 
 
 def _status(found):
     """The /status echo, then the status card (status/card.rs and status/format.rs at rust-v0.172.0), one cell since
-    the card is indented: the title row, the optional usage-link rows, then only field rows ("  Label:" padded so every
-    value starts at one column) and continuation rows indented to that column, in groups split by one blank row. The
-    Model, Directory, Permissions and Agents.md rows, which the card always draws, come in this order. Any other row
-    refuses the reply. Returns the rows as drawn (no join can add a character), or None."""
+    the card is indented: the title row, the optional usage-link rows, then only field rows with known labels in the
+    card's own order, their values at one shared column, and continuation rows indented to that column, in groups
+    split by one blank row. Model, Directory, Permissions and Agents.md must be there. Any other row refuses the reply.
+    Returns the rows as drawn (no join can add a character), or None."""
     if len(found) != 1 or found[0][:2] != ['/status', ''] or len(found[0]) < 4:
         return None
     rows = found[0][2:]
@@ -379,23 +400,27 @@ def _status(found):
         if ' '.join(row.strip() for row in rows[at:end]) != STATUS_LINK or rows[end:end + 1] != ['']:
             return None
         at = end + 1
-    column, labels, previous = None, [], ''
+    column, labels, slot, previous = None, set(), -1, ''
     for row in rows[at:]:
         field = FIELD.match(row)
         if field:
-            if column is None:
-                column = field.end(2)
-            if field.end(2) != column:
+            label = field.group(1)
+            if field.group(2) is None:  # no value: only a limit header has none
+                if not label.endswith(' limit'):
+                    return None
+            else:
+                column = column or field.end(2)
+                if field.end(2) != column:
+                    return None
+            slot = _status_slot(label, slot)
+            if slot is None:
                 return None
-            labels.append(field.group(1))
+            labels.add(label)
         elif row:
             if column is None or not previous or not row.startswith(' ' * column) or row[column].isspace():
                 return None
         previous = row
-    if not previous:  # no field rows, or a blank row last
-        return None
-    order = [label for label in labels if label in ('Model', 'Directory', 'Permissions', 'Agents.md')]
-    if order != ['Model', 'Directory', 'Permissions', 'Agents.md']:
+    if not previous or not STATUS_REQUIRED <= labels:
         return None
     return '\n'.join(['/status', ''] + [row[2:] for row in rows])
 
@@ -408,7 +433,10 @@ def _ps(found):
     if len(found) != 2 or found[0] != ['/ps'] or found[1][:2] != ['Background terminals', ''] or len(found[1]) < 3:
         return None
     items = found[1][2:]
-    if items != ['  • No background terminals running.']:
+    empty = '  • No background terminals running.'
+    if empty in items and items != [empty]:  # the empty state is the whole list
+        return None
+    if items != [empty]:
         previous, more = None, False
         for row in items:
             if more:
@@ -427,7 +455,6 @@ def _ps(found):
 # The reply each captured command draws in Codex 0.172.0, read from live captures and the rust-v0.172.0 source. Each
 # shape reads the whole reply and returns the text to save; a command without a known shape is refused, never saved.
 REPLY_SHAPES = {
-    '/pwd': _pwd,
     '/pwd x': _one_message('■ Usage: /pwd'),  # any argument to /pwd or /cwd
     '/status': _status,
     '/ps': _ps,
@@ -436,7 +463,7 @@ REPLY_SHAPES = {
 }
 
 
-def reply_text(command, block):
+def reply_text(command, block, folder=None):
     """The text to save when the new block is exactly the reply that this command draws, else None."""
     command = (command or '').strip()  # the server decides on message.strip() (codex_local_command)
     if not command:
@@ -446,20 +473,22 @@ def reply_text(command, block):
         key = '/pwd x' if len(words) == 2 else '/pwd'
     else:
         key = command
+    if key == '/pwd':
+        return _pwd(cells(block), folder)
     shape = REPLY_SHAPES.get(key)
     return shape(cells(block)) if shape else None
 
 
-def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None):
+def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None, folder=None):
     """Save a settled block above the input unless the screen, the rollout or another send to the pane vetoes it."""
     try:
-        return _record(entry, before, read, sleep, polls, mark, watch, command)
+        return _record(entry, before, read, sleep, polls, mark, watch, command, folder)
     finally:
         if watch is not None:
             _overlapped(entry, watch, done=True)
 
 
-def _record(entry, before, read, sleep, polls, mark, watch, command):
+def _record(entry, before, read, sleep, polls, mark, watch, command, folder):
     import terminal_input
 
     previous, after = None, before
@@ -479,7 +508,7 @@ def _record(entry, before, read, sleep, polls, mark, watch, command):
         return None
     # The new block must be this command's reply and nothing else: another route (another endpoint, Termius) can add
     # a cell that no watch sees.
-    text = reply_text(command, block)
+    text = reply_text(command, block, folder)
     if not text:
         return None
     if terminal_input.codex_turn_since(entry.get('transcript'), mark):

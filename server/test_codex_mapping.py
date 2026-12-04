@@ -765,9 +765,9 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.event('task_complete')
         return terminal_input.codex_rollout_mark(self.rollout)
 
-    def record(self, before, after, mark=None, command='/pwd'):
+    def record(self, before, after, mark=None, command='/pwd', folder=None):
         return terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None, mark=mark,
-                                       command=command)
+                                       command=command, folder=folder and (lambda: folder))
 
     def assert_pwd_saved(self, mark):
         notice = self.record(self.before, self.after, mark)
@@ -814,27 +814,28 @@ class CodexSlashReplyTests(unittest.TestCase):
         mark = self.finished_mark()
         path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
         # Review of 88c56b25: the saved path had a space at the wrap point. Codex breaks after '/' without one.
-        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == path):
-            notice = self.record(before, after, mark)
+        notice = self.record(before, after, mark, folder=path)
         self.assertEqual(notice['text'], f'Current working directory: {path}')
 
-    def test_a_wrapped_pwd_is_saved_only_when_one_join_names_a_folder(self):
-        # A wrap point may have held a space or not (Codex breaks at a space, after '/' or at a hyphen).
+    def test_a_wrapped_pwd_is_saved_only_as_the_folder_codex_reports(self):
+        # Review of 2e260248: "my project" wrapped at the space was saved as "myproject" because that folder existed.
+        # A folder on disk does not show what Codex printed; the folder Codex reports for the session does.
         mark = self.finished_mark()
         spaced = self.with_block('• Current working directory: /srv/my\nproject')
-        cases = {('/srv/my project',): 'Current working directory: /srv/my project',
-                 ('/srv/myproject',): 'Current working directory: /srv/myproject',
-                 (): None, ('/srv/my project', '/srv/myproject'): None}
-        for folders, text in cases.items():
-            with self.subTest(folders=folders), patch.object(terminal_replies, '_is_dir', lambda f: f in folders):
-                notice = self.record(self.before, spaced, mark)
+        cases = {'/srv/my project': 'Current working directory: /srv/my project',
+                 '/srv/myproject': 'Current working directory: /srv/myproject',
+                 '/srv/other': None, None: None}
+        for folder, text in cases.items():
+            with self.subTest(folder=folder):
+                notice = self.record(self.before, spaced, mark, folder=folder)
                 self.assertEqual(notice and notice['text'], text)
+        # One row needs no join, so the screen alone proves the path.
+        self.assertEqual(self.record(self.before, self.after, mark)['text'], self.pwd)
 
     def test_one_cell_with_wrapped_or_card_rows_is_saved(self):
         mark = self.finished_mark()
         wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n/folder/name')
-        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == '/srv/project/a/very/long/folder/name'):
-            notice = self.record(self.before, wrapped, mark)
+        notice = self.record(self.before, wrapped, mark, folder='/srv/project/a/very/long/folder/name')
         self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long/folder/name')
         self.assertIsNotNone(self.record(self.before, self.with_block(self.real_block('status')), mark, command='/status'))
 
@@ -908,6 +909,35 @@ class CodexSlashReplyTests(unittest.TestCase):
         for command, block in (('/status', status), ('/ps', ps)):
             self.assertIsNotNone(self.record(self.before, self.with_block(block), mark, command=command))
 
+    def test_rows_outside_the_card_and_list_grammar_are_refused(self):
+        # Review of 2e260248: an invented field on the card's value column, and a process after the empty-state row.
+        mark = self.finished_mark()
+        status, ps = self.real_block('status'), self.real_block('ps')
+        column = next(row for row in status.splitlines() if row.startswith('  Model:')).index('GPT')
+        invented = '  Invented:'.ljust(column) + 'value'
+        cases = {
+            ('/status', 'invented label on the value column'): f'{status}\n{invented}',
+            ('/status', 'known label out of the card order'): f'{status}\n' + '  Model:'.ljust(column) + 'again',
+            ('/status', 'required label missing'): status.replace('\n  Permissions:', '\n  Permission:'),
+            ('/ps', 'running process after the empty state'): f'{ps}\n  • npm run dev',
+        }
+        for (command, name), block in cases.items():
+            with self.subTest(command=command, case=name), patch.object(terminal_replies, 'add') as add:
+                self.assertIsNone(self.record(self.before, self.with_block(block), mark, command=command))
+                add.assert_not_called()
+
+    def test_card_rows_the_source_can_draw_are_saved(self):
+        # status/card.rs: a limit header with no value, more limit rows, a stale Warning and thread usage rows.
+        mark = self.finished_mark()
+        status = self.real_block('status')
+        column = next(row for row in status.splitlines() if row.startswith('  Model:')).index('GPT')
+        field = lambda label, value: f'  {label}:'.ljust(column) + value
+        extra = '\n'.join(['  GPT-6.2-Sol limit:', field('5h limit', '[░░░░] 90% left'), field('Warning', 'limits may be stale'),
+                           '', field('Thread usage', '$1.20'), field('  Models', 'GPT-6.2-Sol 100%')])
+        block = f'{status}\n{extra}'
+        notice = self.record(self.before, self.with_block(block), mark, command='/status')
+        self.assertEqual(notice['text'], self.drawn(block))
+
     def test_ps_items_with_output_rows_are_saved_as_drawn(self):
         # history_cell/exec.rs: "  • command", "    ↳ " first output row, "      " later ones, "... and N more running".
         mark = self.finished_mark()
@@ -935,8 +965,7 @@ class CodexSlashReplyTests(unittest.TestCase):
                          for name in ('before', 'after'))
         self.assertIn('\n/probe\n', after)
         path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
-        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == path):
-            notice = self.record(before, after, self.finished_mark())
+        notice = self.record(before, after, self.finished_mark(), folder=path)
         self.assertEqual(notice['text'], f'Current working directory: {path}')
 
     def with_block(self, rows):
@@ -1377,7 +1406,7 @@ class CodexSendTests(unittest.TestCase):
             call.submit_locked('/status', config, user=False, reply_watch=ANY),
         ])
         thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
-                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status'}, daemon=True)
+                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status', 'folder': ANY}, daemon=True)
         thread.return_value.start.assert_called_once_with()
 
     def test_status_with_lock_held_does_not_reacquire(self):
