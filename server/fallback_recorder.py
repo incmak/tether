@@ -341,7 +341,9 @@ def _capture(job, folder, run):
     # A dialog's title, such as "Switch model?": many dialogs share one footer.
     title = next(iter(_title(tail)), '')
     card = prompt_actions.plain(attention.get('text', '')).splitlines()
-    label = ' · '.join(part for part in (title[:60], hint) if part) or next((' '.join(row.split()) for row in card if row.strip()), '')
+    # Without a footer or title, the bottom row names the screen best (a full-screen program's status line).
+    label = ' · '.join(part for part in (title[:60], hint) if part) or next(
+        (' '.join(row.split()) for row in reversed(card) if row.strip()), '')
     folder.mkdir(mode=0o700, exist_ok=True)
     _save_capture(folder / 'screen.ansi', styled)
     _save_capture(folder / 'screen.txt', plain)

@@ -286,6 +286,16 @@ class FallbackRecorderTests(unittest.TestCase):
             self.assertNotIn('aaaa', text)
             self.assertEqual(text.rstrip('\n'), '~\n\nNext line')
 
+    def test_screen_without_footer_or_title_is_named_by_its_bottom_row(self):
+        # Claude 2.1.336 with its external editor (ctrl+g) open: vim fills the pane, so there is no input box.
+        screen = '\n'.join(['~'] * 20 + ['"/tmp/x/claude-prompt.md" 0L, 0B          0,0-1         All'])
+        status = dict(self.status, attention={'id': 'card-id', 'reason': 'no-input-box', 'text': screen})
+        job = self.observe(screen, status)
+        self.assertEqual(job.kind, 'no-input-box')
+        self.record(job)
+        self.assertEqual(self.backlog.call_args.args[0],
+                         'Terminal fallback: claude 2.1.334 "/tmp/…" 0L, 0B 0,0-1 All')
+
     def test_failed_record_waits_an_hour_before_another_try(self):
         job = self.observe()
         jobs = Mock(get=Mock(side_effect=[job, SystemExit]))
