@@ -583,58 +583,57 @@ class MacAccess(signed.Access):
         return device
 
     def allow(self, ident, duration=None):
-        with self.browser.lock:
+        with self.lock:
+            slot = self._request(ident)
+            duration = slot['row']['minutes'] if duration is None else signed.minutes(duration)
+            if duration > slot['row']['minutes']:
+                raise ValueError('Allow may shorten the requested time only.')
+            if self.grants or self.reserved:
+                raise signed.GrantLimit('End the active Chrome grant first.')
+            device = slot['binding']
+            if device.closed:
+                raise browser.BrowserError('Your Chrome disconnected. Ask again.')
+            self.reserved.add(ident)
+        try:
+            self._listen()
+            reply = device.request({'type': 'grant', 'id': ident, 'reason': slot['row']['reason'],
+                                    'minutes': duration, 'url': slot['row']['url']}, timeout=65)
+            if (type(reply.get('tab')) is not int or not isinstance(reply.get('target'), str)
+                    or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', reply['target'])):
+                raise browser.BrowserError('Invalid Chrome tab.')
+            target = reply['target']  # Playwright requires root target id == the main frame id.
+            grant = signed.Grant(slot['row'], target, duration, self.clock(), auto=slot['auto'])
+            grant.row['expires'] = min(grant.row['expires'], reply.get('expires', 0) / 1000)
+            grant.device, grant.tab_id = device, reply['tab']
+            session = secrets.token_urlsafe(12)
+            tab = browser.Tab(target, session, mode='agent')
+            tab.url = slot['row']['url'] or tab.url
+            with self.browser.lock, self.lock, self.history.lock:
+                if (slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped or device.closed
+                        or ident in device.ended or grant.row['expires'] <= self.clock()):
+                    raise browser.BrowserError('That Chrome request has ended.')
+                self._check_hold(slot)
+                self.browser.tabs[target] = self.browser.by_session[session] = tab
+                self.browser.conn.sessions[session] = target
+                self.browser.native_targets[reply['tab']] = target
+                self.browser.order.append(target)
+                self.grants[ident] = grant
+                self._mark(grant, tab)
+                grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end, args=(ident, 'expired'))
+                grant.timer.daemon = True
+                grant.timer.start()
+                self._grant_answer(slot, grant)
+            self.browser.refresh(tab)
+        except Exception:
+            if not device.closed:
+                device.send({'type': 'end', 'id': ident})
             with self.lock:
-                slot = self._request(ident)
-                duration = slot['row']['minutes'] if duration is None else signed.minutes(duration)
-                if duration > slot['row']['minutes']:
-                    raise ValueError('Allow may shorten the requested time only.')
-                if self.grants or self.reserved:
-                    raise signed.GrantLimit('End the active Chrome grant first.')
-                device = slot['binding']
-                if device.closed:
-                    raise browser.BrowserError('Your Chrome disconnected. Ask again.')
-                self.reserved.add(ident)
-            try:
-                self._listen()
-                reply = device.request({'type': 'grant', 'id': ident, 'reason': slot['row']['reason'],
-                                        'minutes': duration, 'url': slot['row']['url']}, timeout=65)
-                if (type(reply.get('tab')) is not int or not isinstance(reply.get('target'), str)
-                        or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', reply['target'])):
-                    raise browser.BrowserError('Invalid Chrome tab.')
-                target = reply['target']  # Playwright requires root target id == the main frame id.
-                grant = signed.Grant(slot['row'], target, duration, self.clock(), auto=slot['auto'])
-                grant.row['expires'] = min(grant.row['expires'], reply.get('expires', 0) / 1000)
-                grant.device, grant.tab_id = device, reply['tab']
-                with self.lock, self.history.lock:
-                    if (slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped or device.closed
-                            or ident in device.ended or grant.row['expires'] <= self.clock()):
-                        raise browser.BrowserError('That Chrome request has ended.')
-                    self._check_hold(slot)
-                    session = secrets.token_urlsafe(12)
-                    tab = browser.Tab(target, session, mode='agent')
-                    tab.url = slot['row']['url'] or tab.url
-                    self.browser.tabs[target] = self.browser.by_session[session] = tab
-                    self.browser.conn.sessions[session] = target
-                    self.browser.native_targets[reply['tab']] = target
-                    self.browser.order.append(target)
-                    self.grants[ident] = grant
-                    self._mark(grant, tab)
-                    grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end, args=(ident, 'expired'))
-                    grant.timer.daemon = True
-                    grant.timer.start()
-                    self._grant_answer(slot, grant)
-                self.browser.refresh(tab)  # a CDP round trip: never under the access lock
-            except Exception:
-                if not device.closed:
-                    device.send({'type': 'end', 'id': ident})
-                with self.lock:
-                    if not slot['auto'] and not slot['event'].is_set():
-                        self._answer(slot, {'ok': False, 'reason': 'denied'})
-                raise
-            finally:
-                with self.lock:
-                    self.reserved.discard(ident)
+                if not slot['auto'] and not slot['event'].is_set():
+                    self._answer(slot, {'ok': False, 'reason': 'denied'})
+            raise
+        finally:
+            with self.lock:
+                self.reserved.discard(ident)
         return self.state()
 
     def end(self, ident, reason='tether_end'):
@@ -694,6 +693,7 @@ class RoutedAccess:
         mac.panel_state = self.state
         mac.browser.peer_browser = server.browser
         self.allow_lock = threading.RLock()
+        self.opening = {}  # request id -> (slot, access), guarded by allow_lock
         request_lock = threading.RLock()
         for access in (server, mac):
             access.request_lock, access.request_peers = request_lock, [server, mac]
@@ -706,45 +706,65 @@ class RoutedAccess:
         access, other = (self.mac, self.server) if browser == 'chrome' else (self.server, self.mac)
         if not verified:
             return access.ask(reason, pane, duration, url)
-        # Keep the host check and queue entry together so approval cannot create a grant between them.
+        auto = False
+        opening = None
+        # Host checks, queue entry and reservation share a lock with phone Allow.
         with self.allow_lock:
             identity = self.server._identity(pane)
             key = signed.process_key(pane, identity)
             if key is not None:
                 auto = self.server.auto() and not self.server.history.is_held(key)
-                for owner in (access, other):
+                for owner in (other, access):
+                    opening = next((slot for slot, host in self.opening.values()
+                                    if host is owner and slot['row']['pane'] == pane
+                                    and slot['identity'] is not None
+                                    and signed.same_chat(slot['identity'], identity)
+                                    and (owner is other or slot['auto'])), None)
                     with owner.lock:
                         grant = next((candidate for candidate in owner.grants.values()
                                       if candidate.row['pane'] == pane and owner.valid(candidate)
                                       and candidate.identity is not None
                                       and signed.same_chat(candidate.identity, identity)), None)
-                        if grant is None:
-                            continue
-                        if owner is other:
+                        if owner is other and (grant is not None or opening is not None):
                             host = 'Your Chrome' if owner is self.mac else 'the Signed-in browser on the Tether server'
                             return {'ok': False, 'reason': 'failed',
-                                    'error': f'This chat has a live grant in {host}. End it before switching browsers.'}
-                        if auto:
-                            return owner.grant_result(grant)
-                        break
+                                    'error': f'This chat has a live grant in {host}. '
+                                             'Use that browser, or ask Mak to end the grant first.'}
+                        if owner is access and grant is not None and auto and opening is None:
+                            return {**owner.grant_result(grant), 'reused': True}
+            if opening is None:
                 if auto:
                     slot = access._request_slot(reason, pane, duration, url, auto=True, identity=identity)
-                    return self._allow_automatically(access, slot)
-            slot, queued = access._queue_prompt(reason, pane, duration, url)
+                    try:
+                        if not access._queue_request(slot):
+                            raise browser.BrowserError('Signed access stopped.')
+                        self._reserve_open(slot['row']['id'])
+                    except Exception as exc:
+                        return self._auto_failure(access, slot, exc)
+                else:
+                    slot, queued = access._queue_prompt(reason, pane, duration, url)
+        if opening is not None:
+            opening['event'].wait()
+            return dict(opening['result'])
+        if auto:
+            return self._allow_automatically(access, slot)
         return access._wait_for_approval(slot, queued)
 
     def _allow_automatically(self, access, slot):
         try:
-            if not access._queue_request(slot):
-                raise browser.BrowserError('Signed access stopped.')
-            self.allow(slot['row']['id'])
+            self._open(slot['row']['id'], access)
         except Exception as exc:
-            message = ' '.join(str(exc).split())
-            # Browser and OS errors can contain local paths or capability URLs.
-            if not message or re.search(r'[/\\]|[A-Za-z0-9_-]{22,}', message):
-                message = 'The signed-in browser could not open a tab.'
-            reason = 'busy' if isinstance(exc, signed.GrantLimit) else 'failed'
-            with access.lock:
+            return self._auto_failure(access, slot, exc)
+        return slot['result']
+
+    def _auto_failure(self, access, slot, exc):
+        message = ' '.join(str(exc).split())
+        # Browser and OS errors can contain local paths or capability URLs.
+        if not message or re.search(r'[/\\]|[A-Za-z0-9_-]{22,}', message):
+            message = 'The signed-in browser could not open a tab.'
+        reason = 'busy' if isinstance(exc, signed.GrantLimit) else 'failed'
+        with access.lock:
+            if not slot['event'].is_set():
                 access._answer(slot, {'ok': False, 'reason': reason, 'error': message[:180]})
         return slot['result']
 
@@ -763,11 +783,33 @@ class RoutedAccess:
         with self.mac.lock:
             return self.mac if ident in self.mac.pending or ident in self.mac.grants else self.server
 
+    def _reserve_open(self, ident):
+        # Call under allow_lock. An open can already have published its grant.
+        ids = set(self.opening)
+        for access in (self.server, self.mac):
+            with access.lock:
+                ids.update(access.grants)
+        if len(ids) >= 2:
+            raise signed.GrantLimit('End a grant first (the limit is 2).')
+        owner = self._owner(ident)
+        if ident in self.opening:
+            raise ValueError('That request is no longer pending.')
+        with owner.lock:
+            slot = owner._request(ident)
+        self.opening[ident] = (slot, owner)
+        return owner
+
+    def _open(self, ident, owner, duration=None):
+        try:
+            owner.allow(ident, duration)
+        finally:
+            with self.allow_lock:
+                self.opening.pop(ident)
+
     def allow(self, ident, duration=None):
         with self.allow_lock:
-            if len(self.server.grants) + len(self.mac.grants) >= 2:
-                raise signed.GrantLimit('End a grant first (the limit is 2).')
-            self._owner(ident).allow(ident, duration)
+            owner = self._reserve_open(ident)
+        self._open(ident, owner, duration)
         return self.state()
 
     def deny(self, ident):

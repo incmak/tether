@@ -394,6 +394,7 @@ class Access:
                 if len(self.grants) + len(self.reserved) >= 2:
                     raise GrantLimit('End a grant first (the limit is 2).')
                 self.reserved.add(ident)
+            created_target = None
             try:
                 self._listen()
                 pane, url = slot['row']['pane'], slot['row']['url']
@@ -403,21 +404,39 @@ class Access:
                         self.browser.navigate(tab.target, url)
                 else:
                     row = self.browser.new_tab(url or 'about:blank', 'saved')
-                    tab = self.browser.tab(row['id'])
+                    created_target = row['id']
+                    tab = self.browser.tab(created_target)
                 grant = Grant(slot['row'], tab.target, duration, self.clock(), auto=slot['auto'])
                 with self.lock, self.history.lock:
                     if slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped:
                         raise ValueError('That request is no longer pending.')
                     self._check_hold(slot)
+                    try:
+                        self._mark(grant, tab)
+                        grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end,
+                                                      args=(ident, 'expired'))
+                        grant.timer.daemon = True
+                        grant.timer.start()
+                        self._grant_answer(slot, grant)
+                    except BaseException:
+                        if grant.timer:
+                            grant.timer.cancel()
+                        if grant.watch:
+                            grant.watch.cancel()
+                        if tab.agent_client is grant:
+                            tab.mode, tab.owner, tab.controller = 'saved', None, 'user'
+                            tab.grant = tab.agent_client = None
+                        raise
                     self.grants[ident] = grant
-                    self._mark(grant, tab)
-                    grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end, args=(ident, 'expired'))
-                    grant.timer.daemon = True
-                    grant.timer.start()
-                    self._grant_answer(slot, grant)
+                    created_target = None
             finally:
                 with self.lock:
                     self.reserved.discard(ident)
+                if created_target is not None:
+                    try:
+                        self.browser.close_tab(created_target)
+                    except (browser.BrowserError, ValueError):
+                        pass  # Preserve the original failure if the tab or browser already closed.
         return self.state()
 
     def _reusable_tab(self, slot):
@@ -437,7 +456,8 @@ class Access:
     def _check_hold(self, slot):
         # Recheck under the history lock at grant creation: End can run while the browser opens a tab.
         if slot['auto'] and self.history.is_held(process_key(slot['row']['pane'], slot['identity'])):
-            raise ValueError('This chat needs phone approval.')
+            raise ValueError("Mak ended this chat's signed-in access. Do not ask again unless Mak says so. "
+                             "The next ask waits for Mak's Allow on the phone.")
 
     def _grant_answer(self, slot, grant):
         self._watch(grant, slot['identity'])

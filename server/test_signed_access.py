@@ -1,6 +1,7 @@
 """Signed grant lifecycle and fail-closed CDP scope. No live browser, profile, or tmux writes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +21,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import agent_browser_cli
 import browser
 import browser_api
 import browser_cdp
@@ -604,17 +607,20 @@ class AutomaticAccessTests(unittest.TestCase):
         return results[0]
 
     def test_verified_auto_reuses_an_active_grant_and_enforces_total_limit(self):
-        result = self.ask(verified=True)
+        result = self.ask(url='https://example.test/first', verified=True)
         self.assertTrue(result['ok'])
+        self.assertNotIn('reused', result)
         tabs = set(self.real.tabs)
         grant, = self.routed.state()['grants']
         self.assertTrue(grant['auto'])
         self.assertTrue(self.routed.state()['auto'])
-        self.assertEqual(self.ask(verified=True), result)
+        self.assertEqual(self.ask(url='https://example.test/next', duration=1, verified=True), {**result, 'reused': True})
+        self.assertEqual(self.real.tab(result['tab']).url, 'https://example.test/first')
         conflict = self.routed.ask('Same task', '%12', browser='chrome', verified=True)
         self.assertFalse(conflict['ok'])
         self.assertEqual(conflict['reason'], 'failed')
-        self.assertIn('Signed-in browser', conflict['error'])
+        self.assertEqual(conflict['error'], 'This chat has a live grant in the Signed-in browser on the Tether server. '
+                         'Use that browser, or ask Mak to end the grant first.')
         self.assertNotIn('cdp', conflict)
         self.assertEqual(set(self.real.tabs), tabs)
         self.assertTrue(self.ask('%13', verified=True)['ok'])
@@ -623,6 +629,24 @@ class AutomaticAccessTests(unittest.TestCase):
         self.assertEqual(len(self.routed.state()['grants']), 2)
         self.assertFalse(self.server.pending)
         self.notifier.assert_not_called()
+
+    def test_live_grant_reuse_reaches_cli_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proxy = browser_cdp.Proxy(browser.Browser(), config_path=Path(folder) / 'config.json', env_runner=Mock(),
+                                      pane_finder=lambda *args: '%12')
+            proxy.signed_access = self.routed
+            proxy.start()
+            try:
+                env = dict(os.environ, TETHER_CDP_URL=proxy.url, TMUX_PANE='')
+                command = [sys.executable, agent_browser_cli.__file__, 'ask-signed', 'Read the account']
+                first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+                second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            finally:
+                proxy.stop()
+        self.assertEqual((first.returncode, first.stderr, second.returncode, second.stderr), (0, '', 0, ''))
+        fresh = json.loads(first.stdout)
+        self.assertNotIn('reused', fresh)
+        self.assertEqual(json.loads(second.stdout), {**fresh, 'reused': True})
 
     def test_unverified_or_missing_identity_or_disabled_policy_uses_phone(self):
         cases = [(False, True, self.identity), (True, False, self.identity), (True, True, None),
@@ -662,21 +686,117 @@ class AutomaticAccessTests(unittest.TestCase):
         self.notifier.assert_not_called()
 
     def test_user_end_during_tab_creation_prevents_an_automatic_grant(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
         self.assertTrue(self.ask(verified=True)['ok'])
         grant, = self.routed.state()['grants']
+        tabs = set(self.real.tabs)
         self.identity = (*self.identity[:3], 'another-thread')
         new_tab = self.real.new_tab
 
-        def end_before_open(*args):
+        def end_after_open(*args):
+            row = new_tab(*args)
             self.routed.end(grant['id'])
-            return new_tab(*args)
+            return row
 
-        with patch.object(self.real, 'new_tab', side_effect=end_before_open):
-            self.assertEqual(self.ask(verified=True),
-                             {'ok': False, 'reason': 'failed', 'error': 'This chat needs phone approval.'})
+        with patch.object(self.real, 'new_tab', side_effect=end_after_open):
+            self.assertEqual(self.ask(verified=True), {
+                'ok': False, 'reason': 'failed',
+                'error': "Mak ended this chat's signed-in access. Do not ask again unless Mak says so. "
+                         "The next ask waits for Mak's Allow on the phone."})
+        self.assertEqual(set(self.real.tabs), tabs)
         self.assertFalse(self.routed.state()['grants'])
         self.assertFalse(self.server.pending)
         self.assertEqual(self.phone(), {'ok': False, 'reason': 'denied'})
+
+    def test_new_chat_replaces_an_opening_grant_and_closes_its_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        opened, finish_open = threading.Event(), threading.Event()
+        new_tab = self.real.new_tab
+
+        def pause_after_open(*args):
+            row = new_tab(*args)
+            opened.set()
+            self.assertTrue(finish_open.wait(10))
+            return row
+
+        with (patch.object(self.real, 'new_tab', side_effect=pause_after_open),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            original = workers.submit(self.ask, verified=True)
+            try:
+                self.assertTrue(opened.wait(2))
+                self.identity = (*self.identity[:3], 'another-thread')
+                self.auto = False
+                replacement = workers.submit(self.ask, verified=True)
+                self.assertTrue(self.notified.wait(2))
+                row, = self.routed.state()['requests']
+                self.routed.deny(row['id'])
+                self.assertEqual(replacement.result(timeout=2), {'ok': False, 'reason': 'denied'})
+            finally:
+                finish_open.set()
+            self.assertEqual(original.result(timeout=2), {'ok': False, 'reason': 'denied'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
+    def test_deadline_or_stop_after_open_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        new_tab = self.real.new_tab
+        new_tab()
+        tabs = set(self.real.tabs)
+
+        def expire(slot):
+            slot['deadline'] = 0
+
+        def stop(slot):
+            self.server.stopped = True  # Leave the slot unanswered to exercise the independent stop check.
+
+        for interrupt in (expire, stop):
+            with self.subTest(interrupt=interrupt.__name__):
+                def open_then_interrupt(*args):
+                    row = new_tab(*args)
+                    slot, = self.server.pending.values()
+                    interrupt(slot)
+                    return row
+
+                with patch.object(self.real, 'new_tab', side_effect=open_then_interrupt):
+                    self.assertEqual(self.ask(verified=True), {
+                        'ok': False, 'reason': 'failed', 'error': 'That request is no longer pending.'})
+                self.assertEqual(set(self.real.tabs), tabs)
+                self.assertFalse(self.routed.state()['grants'])
+
+    def test_grant_setup_exception_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        error = RuntimeError('Grant setup failed.')
+        with patch.object(self.server, '_grant_answer', side_effect=error):
+            self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': str(error)})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.server.grants)
+
+    def test_close_error_preserves_the_original_open_failure(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        for kind in (browser.BrowserError, ValueError):
+            with self.subTest(kind=kind):
+                with (patch.object(self.server, '_check_hold', side_effect=ValueError('Open failed.')),
+                      patch.object(self.real, 'close_tab', side_effect=kind('Close failed.')) as close):
+                    self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': 'Open failed.'})
+                    close.assert_called_once()
+                self.real.close_tab(close.call_args.args[0])
+
+    def test_failed_reuse_leaves_the_saved_tab_open(self):
+        original = self.ask(verified=True)
+        grant, = self.routed.state()['grants']
+        self.server.end(grant['id'], 'expired')
+        tabs = set(self.real.tabs)
+        with (patch.object(self.server, '_check_hold', side_effect=ValueError('Open failed.')),
+              patch.object(self.real, 'new_tab', wraps=self.real.new_tab) as create):
+            self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': 'Open failed.'})
+            create.assert_not_called()
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertEqual(self.real.tab(original['tab']).mode, 'saved')
 
     def test_auto_does_not_reuse_a_tab_that_is_gone_controlled_or_used_by_mak(self):
         # A deferred Target.targetCreated callback can restore a tab after this test removes it from the cache.
