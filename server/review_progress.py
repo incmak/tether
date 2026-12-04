@@ -5,8 +5,8 @@ from notification_priority import status_line
 
 FINDING = re.compile(r'[a-z][a-z0-9-]{0,39}')
 GRANT = re.compile(r'(?:please\s+)?(?:tap\s+)?[“"]?allow 2 more rounds[”"]?(?: in tether)?\.?', re.I)
-HEADING = re.compile(r'^(?:#{1,6}[ \t]+)?What I need from you:[ \t]*(.*)$', re.I)
-END_ASK = re.compile(r'^(?:#{1,6}[ \t]+|(?:Next|Urgent):)', re.I)
+HEADING = re.compile(r'^(?:(#{1,6})[ \t]+)?[*_]*What I need from you[*_]*:[*_]*[ \t]*(.*)$', re.I)
+END_ASK = re.compile(r'^(?:(#{1,6})[ \t]+|(?:Next|Urgent):)', re.I)
 ITEM = re.compile(r'^(?:[0-9]+[.)]|[-*+•])[ \t]+(\S.*)$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 NEEDS_MAK = re.compile(r'^Needs Mak:[ \t]*yes\.?[ \t]*$', re.I)
@@ -60,6 +60,7 @@ def ready(reply):
     if status != 'yes':
         return True
     items, block_start, fence = [], None, ''
+    section_depth = ask_depth = 0
     for line in lines:
         if match := FENCE.match(line):
             if not fence:
@@ -71,13 +72,19 @@ def ready(reply):
             continue
         plain = line.replace('**', '').replace('`', '').strip()
         if heading := HEADING.fullmatch(plain):
-            block_start, plain = len(items), heading[1].strip()
-        elif END_ASK.match(plain):
-            block_start = None
+            if heading[1]:
+                section_depth = len(heading[1])
+            block_start, ask_depth, plain = len(items), section_depth, heading[2].strip()
+        elif heading := END_ASK.match(plain):
+            if heading[1]:
+                section_depth = len(heading[1])
+            if not heading[1] or section_depth <= ask_depth:
+                block_start = None
+            continue
         if block_start is None or not plain:
             continue
         if item := ITEM.fullmatch(plain):
-            items.append(item[1].strip('*'))
+            items.append(item[1].strip('*_'))
         elif len(items) > block_start and line[:1].isspace():
             items[-1] += ' ' + plain
     return not fence and all(GRANT.fullmatch(item) for item in items)

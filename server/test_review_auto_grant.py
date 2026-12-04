@@ -45,7 +45,7 @@ class AutoGrantTests(unittest.TestCase):
     def scope(self, entry):
         return {'commit': self.head, 'folder': '/fixture', 'repo': self.repo, 'dirty': False, 'mark': self.head}
 
-    def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None):
+    def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None, fresh=None):
         self.now += 10
 
         def review_reply(entry, request):
@@ -61,7 +61,7 @@ class AutoGrantTests(unittest.TestCase):
             work_mark=lambda entry: self.head, commit=lambda entry: self.head,
             scope=self.scope if scope is None else scope,
             turn_source=lambda entry: (source, self.user_started if source == 'user' else self.now - 3, self.now - 2),
-            level=lambda entry: self.level, worker_reply=lambda entry: self.finished)
+            level=lambda entry: self.level, worker_reply=lambda entry: self.finished, fresh=fresh)
 
     def request(self, index, *, new_task=False, repeat_user=False):
         self.head = f'{index:040x}'
@@ -128,7 +128,8 @@ class AutoGrantTests(unittest.TestCase):
         self.assert_automatic_then_waits('Ready.', report('id-4'))
 
     def test_worker_ask_keeps_the_existing_pause(self):
-        self.assert_automatic_then_waits('### What I need from you:\n\nThe release needs your direction.\n\n'
+        self.assert_automatic_then_waits('### _What I need from you:_\n\nThe release needs your direction.\n\n'
+                                         '#### Release decision\n\n'
                                          '1. **Choose** the default.\n\nNeeds you: yes')
 
     def test_reviewer_ask_keeps_the_existing_pause(self):
@@ -163,12 +164,24 @@ class AutoGrantTests(unittest.TestCase):
     def test_a_new_blocker_after_an_approval_does_not_prove_a_fix(self):
         self.start_task()
         self.block(3)
-        self.block(4)
-        self.request(5)
+        self.request(4)
         self.observe({'%12': f'APPROVED {self.head}'})
-        self.block(6, report('new'))
+        self.block(5, report('new'))
+        self.assertIn('Stopped after 5 review rounds', self.send.call_args.args[1])
         self.assertEqual(self.paused()['rounds'], 5)
         self.assertEqual(self.auto_limits(), [5])
+
+    def test_successful_approvals_use_the_last_two_rounds(self):
+        for index in range(1, 10):
+            self.block(index)
+        for index in (10, 11):
+            self.request(index)
+            self.observe({'%12': f'APPROVED {self.head}'})
+            self.assertEqual(review_links.approved_commits()['%13']['%12']['commit'], self.head)
+        self.alert.assert_not_called()
+        self.block(12)
+        self.assertEqual(self.paused()['rounds'], 11)
+        self.assertEqual(len(audit.query(kinds=['review.verdict'])['entries']), 11)
 
     def test_stale_approvals_spend_a_round_of_an_automatic_grant(self):
         self.start_task()
@@ -256,6 +269,24 @@ class AutoGrantTests(unittest.TestCase):
         self.assertEqual(scope.call_args.args[0]['review_folder'], '/fixture')
         self.assertEqual(self.paused()['rounds'], 3)
         self.assertEqual(self.grants(), [])
+
+    def test_worker_answer_is_read_after_the_final_scope(self):
+        self.start_task()
+        self.request(3)
+
+        def scope(entry):
+            if entry.get('review_folder'):
+                self.finished = 'What I need from you:\n\n1. Choose the default.\n\nNeeds you: yes'
+            return self.scope(entry)
+
+        self.observe({'%12': report('id-3', 'id-2')}, scope=scope)
+        self.assertEqual(self.auto_limits(), [])
+
+    def test_fresh_working_state_cannot_spend_an_older_reply(self):
+        self.start_task()
+        self.request(3)
+        self.observe({'%12': report('id-3', 'id-2')}, fresh=lambda entry: {'state': 'Working'})
+        self.assertEqual(self.auto_limits(), [])
 
 
 class WorkerReviewReplyTests(unittest.TestCase):

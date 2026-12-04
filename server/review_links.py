@@ -1085,9 +1085,13 @@ def _counts_at_limit(cap, counts, next_round=None):
         counts.get('stale_rounds', 0) >= MAX_ROUNDS)  # approvals in a row that could not be verified
 
 
+def _task_allowance_spent(cap):
+    return 'auto_until' in cap and _failed_rounds(cap) >= cap['auto_until']
+
+
 def _at_round_limit(cap):
-    return ('auto_until' in cap and _failed_rounds(cap) >= cap['auto_until']
-            or any(_counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values()))
+    return _task_allowance_spent(cap) or any(
+        _counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values())
 
 
 def _stale_limit(cap):
@@ -1108,7 +1112,7 @@ def _pause_at_limit(cap, link):
 
 def _record_round(cap, link, field):
     """Stage the increment and its pause for the same locked write in _apply_step."""
-    if 'auto_until' in cap and _failed_rounds(cap) >= cap['auto_until']:
+    if _task_allowance_spent(cap):
         return _pause_at_limit(cap, link)
     reviewer = _reviewer_key(link)
     counts = cap.get('counts', {})
@@ -2116,7 +2120,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         anchored = review_reply is not None and link.get('request_id')
         reply = review_reply(reviewer, link['request_id']) if anchored and reviewer_state == 'Idle' else None
         pending = reply is REPLY_PENDING
-        if reviewer_state == 'Working':
+        if _task_allowance_spent(cap):
+            _pause_at_limit(cap, link)
+            link['awaiting'] = False
+        elif reviewer_state == 'Working':
             link['reviewer_seen_working'] = True
             link.pop('pending_idle_ticks', None)
         elif reviewer_state == 'Idle' and not pending and link.pop('reviewer_busy_send', False) and not anchored:
@@ -2275,6 +2282,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                     if _is_repo(repo) and review_scope.repo_identity(named) == repo:
                                         link['approved_repo'] = deepcopy(repo)
                         if 'auto_rounds' in cap:
+                            cap['auto_rounds'] += 1
                             _remember_findings(cap, link, worker, reviewer, _call(scope, worker),
                                                reply if anchored else '', approved=True)
                         if uncommitted:
@@ -2312,11 +2320,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         tracked = anchored and setting == 5 and 'auto_rounds' in cap
                         current = _call(scope, worker) if tracked else None
                         same_target = _same_finding_scope(_finding_binding(link), current)
-                        automatic = (stop and same_target and state == 'Idle'
+                        automatic = (stop and same_target
                                      and cap['auto_rounds'] + 1 + EXTRA_ROUNDS <= MAX_AUTO_ROUNDS
                                      and not _stale_limit(cap)
-                                     and _peers_clear(cap, link, entries, review_reply)
-                                     and review_progress.ready(_call(worker_reply, worker)))
+                                     and _peers_clear(cap, link, entries, review_reply))
                         live_scope = _call(scope, _review_entry(worker, link.get('review_folder')))
                         verdict = _verdict_state(link, worker, lambda _: live_scope)
                         evidence = dict(cap)
@@ -2324,6 +2331,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                                      live_scope if same_target else None, reply,
                                                      empty=count != 'rounds')
                         automatic = automatic and progress
+                        if automatic:
+                            live = _call(fresh or status, worker)
+                            observed = live.get('state') if isinstance(live, dict) else None
+                            state = observed or state
+                            automatic = observed == 'Idle' and review_progress.ready(_call(worker_reply, worker))
                         stage = None
                         findings = _bounded_reply(reply, reviewer)
                         if stop and not automatic:
