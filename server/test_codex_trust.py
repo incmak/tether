@@ -102,7 +102,7 @@ class Edit(Base):
         backup = self.home / codex_trust.BACKUP
         self.assertEqual((backup.read_text(), stat.S_IMODE(backup.stat().st_mode)), (KEEP, 0o640))
         self.assertEqual(sorted(path.name for path in self.home.iterdir()),
-                         [codex_provider.WRITER_FILE, 'config.toml', codex_trust.BACKUP])
+                         [codex_provider.LOCK_FILE, codex_provider.WRITER_FILE, 'config.toml', codex_trust.BACKUP])
 
     def test_inline_comment_and_single_quotes_kept(self):
         self.write(KEEP + "[projects.'/workspace/app']\ntrust_level = 'untrusted' # important\n")
@@ -160,7 +160,7 @@ class Edit(Base):
             codex_trust.write_trust('/workspace/app')
         self.assertEqual(self.config.read_text(), KEEP + '# Codex wrote this\n')
         self.assertFalse([path for path in self.home.iterdir() if path.name.startswith('.config.toml.tether-')
-                          and path.name != codex_provider.WRITER_FILE])
+                          and path.name not in (codex_provider.LOCK_FILE, codex_provider.WRITER_FILE)])
 
 
 class Api(Base):

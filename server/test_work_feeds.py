@@ -974,7 +974,7 @@ class GraphClient(Home):
         graph_client.save(dict(GRAPH))
         lock = paths.private_file(graph_client.LOCK_NAME)
         self.assertEqual(stat.S_IMODE(os.stat(file_lock.writer_path(lock)).st_mode), 0o200)  # B605
-        self.assertFalse(lock.exists())  # the lock of earlier versions is never made now
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)  # earlier versions lock it too
 
     def test_403_names_the_permissions(self):
         graph_client.save(dict(GRAPH))

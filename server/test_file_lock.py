@@ -17,6 +17,7 @@ import claude_hooks
 import codex_provider
 import command_history
 import commit_gate
+import fallback_recorder
 import advisor_log
 import file_lock
 import friday_calls
@@ -81,10 +82,18 @@ class Helper(unittest.TestCase):
         self.assertEqual((stat.S_IMODE(legacy.stat().st_mode), legacy.read_bytes()), (0o600, b'marker\n'))
         self.assertFalse(self.busy(writer) or self.busy(legacy))
 
-    def test_no_legacy_file_is_made(self):
-        with file_lock.exclusive(self.folder / '.lock'):
-            pass
-        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['.writer.lock'])
+    def test_a_missing_legacy_file_is_made_and_locked_like_before(self):
+        """An earlier version opens the legacy file with O_CREAT: both must lock the same inode."""
+        legacy = self.folder / '.lock'
+        with file_lock.exclusive(legacy):
+            self.assertEqual(stat.S_IMODE(legacy.stat().st_mode), 0o600)
+            old = os.open(legacy, os.O_CREAT | os.O_RDWR, 0o600)  # what an earlier version does
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(old)
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['.lock', '.writer.lock'])
 
     def test_an_old_writer_lock_file_is_made_write_only(self):
         writer = self.folder / '.writer.lock'
@@ -126,7 +135,7 @@ class Helper(unittest.TestCase):
                 with file_lock.exclusive(legacy):
                     self.assertTrue(self.busy(self.folder / '.writer.lock'))
         self.assertEqual(stderr.getvalue().count('is held by another process'), 1)
-        self.assertEqual(len(file_lock._SKIP), 1)
+        self.assertEqual(file_lock._SKIP, set())  # no full wait happened (LEGACY_WAIT is 0 here)
 
     def test_a_skipped_legacy_lock_is_taken_again_once_it_is_free(self):
         legacy = self.folder / '.lock'
@@ -187,6 +196,33 @@ class Helper(unittest.TestCase):
             pass
         self.assertIn(os.O_RDWR, modes)
 
+    def full_wait(self, legacy, **options):
+        ticks = iter(range(100))
+        waits = []
+        with (mock.patch.object(file_lock, 'LEGACY_WAIT', 3),
+              mock.patch.object(file_lock.time, 'monotonic', lambda: next(ticks)),
+              mock.patch.object(file_lock.time, 'sleep', waits.append), redirect_stderr(StringIO())):
+            with file_lock.exclusive(legacy, **options):
+                pass
+        return len(waits)
+
+    def test_a_non_blocking_caller_also_waits_for_an_old_holder(self):
+        legacy = self.folder / '.lock'
+        legacy.touch(mode=0o600)
+        self.hold(legacy, os.O_RDWR)  # an earlier version in the middle of a write
+        self.assertEqual(self.full_wait(legacy, blocking=False), 2)
+        self.assertEqual(len(file_lock._SKIP), 1)  # busy through a full wait: later callers do not wait again
+        self.assertEqual(self.full_wait(legacy), 0)
+
+    def test_a_short_miss_does_not_stop_later_waits(self):
+        legacy = self.folder / '.lock'
+        legacy.touch(mode=0o600)
+        self.hold(legacy)
+        with redirect_stderr(StringIO()), file_lock.exclusive(legacy, blocking=False):
+            pass  # LEGACY_WAIT is 0 here: a miss without a wait
+        self.assertEqual(file_lock._SKIP, set())
+        self.assertEqual(self.full_wait(legacy), 2)
+
     def test_a_directory_can_be_the_legacy_lock(self):
         directory = self.folder / 'calls'
         directory.mkdir()
@@ -237,6 +273,8 @@ class Sites(unittest.TestCase):
             'codex_provider': ([self.codex / codex_provider.LOCK_FILE], lambda: codex_provider.config_lock(self.codex)),
             'codex_provider dir_fd': ([self.codex / codex_provider.LOCK_FILE],
                                       lambda: codex_provider.config_lock(codex_fd)),
+            'fallback_recorder': ([cache / 'fallbacks' / '.lock'],
+                                  lambda: _made(cache / 'fallbacks', fallback_recorder._locked)),
             'friday_calls': ([], lambda: _called(friday_calls.scan, self.calls)),
             'friday_notes': ([notes / '.lock'], lambda: friday_notes._locked(notes)),
             'graph_client': ([config / graph_client.LOCK_NAME], graph_client.locked),
@@ -378,6 +416,11 @@ def _called(function, *args):
     yield
 
 
+def _made(folder, locked):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)  # record() makes it before it locks
+    return locked(folder)
+
+
 @contextmanager
 def _not_none(manager):
     with manager as state:
@@ -389,29 +432,33 @@ def _not_none(manager):
 class NoRawFlock(unittest.TestCase):
     """Cross-process locks go through file_lock.py. These sites stay raw, each for a reason in the B605 audit."""
     ALLOWED = {
-        'audit.py': 2,  # B463: its own writer lock and the legacy lock with a spool
-        'backlog.py': 3,  # ~/.tether/backlog is writable to Codex tabs (--add-dir); .backlog-seen.lock is 0200
-        'reminders.py': 2,  # ~/.tether/reminders: writable to Codex tabs
-        'work_items.py': 1,  # ~/.tether/items: writable to Codex tabs
-        'work_triage.py': 1,  # the old archive script's lock on the data file, in the Codex-writable items folder
-        'share_store.py': 2,  # upload parts: non-blocking, a busy part answers 409
-        'files.py': 2,  # copy leases: made O_EXCL and locked at once; recovery is non-blocking
-        'review_gate.py': 1,  # pre-push hook installer, non-blocking
-        'commit_gate.py': 1,  # commit-msg hook installer in .git/hooks, bounded: a 0200 file breaks copies of .git
-        'leak_gate.py': 1,  # pre-push hook installer, non-blocking
-        'file_lock.py': 2,
+        'server/audit.py': 2,  # B463: its own writer lock and the legacy lock with a spool
+        'server/backlog.py': 3,  # ~/.tether/backlog is writable to Codex tabs (--add-dir); .backlog-seen.lock is 0200
+        'server/reminders.py': 2,  # ~/.tether/reminders: writable to Codex tabs (B933)
+        'server/work_items.py': 1,  # ~/.tether/items: writable to Codex tabs (B933)
+        'server/work_triage.py': 1,  # the old archive script's lock on the data file, in the Codex-writable items folder
+        'server/share_store.py': 2,  # upload parts: non-blocking, a busy part answers 409
+        'server/files.py': 2,  # copy leases: non-blocking, a busy lease refuses the copy (409)
+        'server/review_gate.py': 1,  # pre-push hook installer, non-blocking
+        'server/leak_gate.py': 1,  # pre-push hook installer, non-blocking
+        'server/commit_gate.py': 1,  # commit-msg hook installer in .git/hooks, bounded: a 0200 file breaks copies of .git
+        'server/file_lock.py': 3,  # two calls and its docstring
+        'scripts/deploy-ui.py': 1,  # deploy lock in the checkout, non-blocking
+        'tether': 2,  # non-blocking
     }
+    LOCK_CALL = re.compile(r'\b(?:flock|lockf)\(|\bfrom fcntl import\b|\bfcntl\.fcntl\([^)]*F_(?:OFD_)?SETLKW?\b')
 
-    def test_no_other_module_calls_flock(self):
-        here = Path(__file__).resolve().parent
+    def test_no_other_module_locks_files(self):
+        repo = Path(__file__).resolve().parent.parent
+        sources = [*sorted((repo / 'server').glob('*.py')), *sorted((repo / 'scripts').glob('*.py')), repo / 'tether']
         found = {}
-        for path in sorted(here.glob('*.py')):
+        for path in sources:
             if path.name.startswith('test_'):
                 continue
-            count = len(re.findall(r'\bfcntl\.flock\(', path.read_text(encoding='utf-8')))
+            count = len(self.LOCK_CALL.findall(path.read_text(encoding='utf-8')))
             if count:
-                found[path.name] = count
-        self.assertEqual(found, {name: count for name, count in self.ALLOWED.items() if count})
+                found[str(path.relative_to(repo))] = count
+        self.assertEqual(found, self.ALLOWED)
 
 
 if __name__ == '__main__':

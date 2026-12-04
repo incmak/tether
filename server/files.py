@@ -1144,7 +1144,11 @@ def copy_item(item, target, root):
     counts = {'secret': 0}
     identity = None
     try:
-        fcntl.flock(lease_fd, fcntl.LOCK_EX)
+        try:
+            # Never wait: a reader of this folder (a sandboxed agent) can lock the new lease before us (B605).
+            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FilesError(409, 'busy', 'Another program held the copy. Try again.') from None
         staging = open_copy_destination(target, stage, item.st)
         try:
             staged = os.fstat(staging)

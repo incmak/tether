@@ -13,11 +13,13 @@ Earlier versions locked the legacy file (often `.lock`, mode 0600 or 0644). A pr
 during an update (the server before its restart, a command started before it) or after a rollback. So after its writer
 lock, exclusive() also takes the legacy lock, but waits for it at most LEGACY_WAIT seconds: a sandbox can hold it.
 When it stays busy, the holder goes on without it, warns once, and does not wait for that file again until it gets it
-once more. The legacy file is never created, changed or removed, so an older version keeps working with it.
-The cost: an older process that holds the legacy lock longer than LEGACY_WAIT (graph_client and task_sources do network
-calls under it) is no longer excluded. Old and new processes run together only during an update (between the checkout
-update and the restart) and in long-lived workers (friday_agent.py, attach.py), which hold these locks for file writes
-of milliseconds only.
+once more. Non-blocking callers get the same bounded wait. The legacy file is created when it is missing, as earlier
+versions did (so both lock the same inode), but never changed or removed: an older version keeps working with it.
+The cost: an older process that holds the legacy lock longer than LEGACY_WAIT is no longer excluded. graph_client and
+task_sources do network calls under it, and pane_view.zoom_enter and zoom_leave run tmux commands under the zoom lock.
+Old and new processes run together only during an update (between the checkout update and the restart) and in
+long-lived workers that a backend restart does not end: friday_agent.py (command history, Friday notes, push: file
+writes of milliseconds) and open attach.py views (the zoom lock, only when the view leaves).
 """
 import contextlib
 import errno
@@ -34,7 +36,7 @@ except ImportError:  # Windows: no flock; callers keep their own thread locks
 LEGACY_WAIT = 0.25  # seconds; read at each call, so tests can set 0
 WRITER_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
 # Read-write: NFS emulates flock with POSIX locks, and LOCK_EX there needs a descriptor open for writing.
-LEGACY_FLAGS = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+LEGACY_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
 LEGACY_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 _SKIP = set()  # (st_dev, st_ino) of legacy files that stayed busy: try them without waiting
 _WARNED = set()
@@ -74,7 +76,8 @@ def _warn(path):
 
 
 def _take_legacy(fd, path, wait):
-    """True when the legacy lock is held. False after `wait` seconds (or at once for a file that stayed busy)."""
+    """True when the legacy lock is held. False after `wait` seconds (or at once for a file that stayed busy through
+    a full wait before)."""
     info = os.fstat(fd)
     key = (info.st_dev, info.st_ino)
     deadline = time.monotonic() + (0 if key in _SKIP else wait)
@@ -91,7 +94,8 @@ def _take_legacy(fd, path, wait):
         if left <= 0:
             break
         time.sleep(min(0.01, left))
-    _SKIP.add(key)
+    if wait > 0:
+        _SKIP.add(key)  # it stayed busy for a full wait: a sandbox may hold it for good
     if key not in _WARNED:
         _WARNED.add(key)
         _warn(path)
@@ -102,7 +106,7 @@ def _open_legacy(path, dir_fd):
     """The legacy lock opened for locking, or None when there is none. It must never stop the writer: an earlier
     version made it, and the writer lock already excludes this version."""
     def opened(flags):
-        return os.open(path, flags) if dir_fd is None else os.open(path, flags, dir_fd=dir_fd)
+        return os.open(path, flags, 0o600) if dir_fd is None else os.open(path, flags, 0o600, dir_fd=dir_fd)
     try:
         return opened(LEGACY_FLAGS)
     except IsADirectoryError:
@@ -110,7 +114,7 @@ def _open_legacy(path, dir_fd):
             return opened(LEGACY_DIR_FLAGS)
         except OSError:
             return None
-    except OSError:  # missing, not writable or a link: an earlier version could not lock it either
+    except OSError:  # not writable, a link, or no folder: an earlier version failed to lock it too
         return None
 
 
@@ -139,10 +143,10 @@ def exclusive(path, *, legacy=True, blocking=True, dir_fd=None):
             return
         legacy_fd = _open_legacy(old, dir_fd)
         if legacy_fd is None:
-            yield True  # no earlier version locked here
+            yield True
             return
         try:
-            _take_legacy(legacy_fd, old, LEGACY_WAIT if blocking else 0)
+            _take_legacy(legacy_fd, old, LEGACY_WAIT)
             yield True
         finally:
             os.close(legacy_fd)

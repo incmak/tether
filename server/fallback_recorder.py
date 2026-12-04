@@ -398,6 +398,10 @@ def _file(job, shape, folder, index, save, clock, file_item):
     return None
 
 
+def _locked(root):
+    return file_lock.exclusive(root / '.lock')
+
+
 def record(job, *, run=subprocess.run, file_item=None, clock=time.time):
     """Record one sample. Return the time to revisit a shape blocked by the filing cap."""
     if job.transcript:
@@ -409,7 +413,7 @@ def record(job, *, run=subprocess.run, file_item=None, clock=time.time):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = root / job.digest[:16]
     index_file = root / 'index.json'
-    with file_lock.exclusive(root / '.lock'):
+    with _locked(root):
         try:
             index = json.loads(index_file.read_text(encoding='utf-8'))
         except FileNotFoundError:
