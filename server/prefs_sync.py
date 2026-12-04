@@ -10,6 +10,7 @@ on another device cannot bring it back.
 'files.pinned' ([~/folder, ...]) is the Files explorer's pinned places; the newest list wins. Device-only choices (open pane, text size) never come here.
 """
 import json
+import math
 import os
 import re
 import threading
@@ -164,6 +165,12 @@ def _stored_stamps(data):
             for key, rows in stamps.items() if key in KEYS and isinstance(rows, dict)}
 
 
+class InvalidDrafts(ValueError):
+    def __init__(self, ids, message='Invalid draft.'):
+        super().__init__(message)
+        self.invalid = {'drafts': ids}
+
+
 def save(changes, stamps=None, browser=None):
     """Merge changed keys and report duplicate or stale edits from this browser."""
     if not isinstance(changes, dict) or not changes:
@@ -217,6 +224,8 @@ def save(changes, stamps=None, browser=None):
                 if key == 'repos':
                     value = merge_repos(prefs.get('repos') or {}, value)
                 prefs[key] = value
+            except InvalidDrafts as exc:
+                raise InvalidDrafts(sorted(exc.invalid['drafts'])[:MAX_DRAFTS], 'Invalid preference: drafts.') from None
             except (TypeError, ValueError):
                 raise ValueError('Invalid preference: %s.' % key) from None
         stored['version'] += 1
@@ -246,15 +255,25 @@ def _draft_order(entry):
     return (entry['at'], *stamp) if _valid_stamp(stamp) else (entry['at'], 0, '')
 
 
+def _valid_draft(entry):
+    if not (isinstance(entry, dict) and isinstance(entry.get('text'), str) and len(entry['text']) <= MAX_DRAFT_TEXT
+            and type(entry.get('at')) in (int, float)
+            and ('stamp' not in entry or _valid_stamp(entry['stamp']))):
+        return False
+    try:
+        return math.isfinite(entry['at'])
+    except OverflowError:
+        return False
+
+
 def merge_drafts(stored, incoming, now=None):
     """Newest edit per conversation wins. Raises ValueError for a bad entry."""
+    invalid = [pane for pane, entry in incoming.items() if not _valid_draft(entry)]
+    if invalid:
+        raise InvalidDrafts(invalid)
     now = now or time.time()
     merged = dict(stored)
     for pane, entry in incoming.items():
-        if not (isinstance(entry, dict) and isinstance(entry.get('text'), str) and len(entry['text']) <= MAX_DRAFT_TEXT
-                and isinstance(entry.get('at'), (int, float)) and not isinstance(entry.get('at'), bool)
-                and ('stamp' not in entry or _valid_stamp(entry['stamp']))):
-            raise ValueError('Invalid draft.')
         previous = merged.get(pane)
         if previous is None or _draft_order(entry) > _draft_order(previous):
             merged[pane] = {key: entry[key] for key in ('text', 'at', 'stamp') if key in entry}

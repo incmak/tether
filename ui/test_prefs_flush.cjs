@@ -30,6 +30,8 @@ const pendingKey = 'tmux-chat.prefs.pending'
 const prefsKey = 'tmux-chat.prefs.v1'
 const rejectedKey = 'tmux-chat.prefs.rejected'
 const settle = () => new Promise(setImmediate)
+const browserKey = 'tmux-chat.prefs.browser'
+const livePrefix = 'tether-prefs-live:'
 const queuePrefix = 'tmux-chat.prefs.queue.'
 const idbEnabled = process.env.PREFS_IDB !== '0'
 const baselineR9 = process.env.PREFS_R9_BASELINE === '1'
@@ -41,69 +43,79 @@ let lockCalls = 0
 beforeEach(() => { groups.clear(); lockCalls = 0 })
 afterEach(() => {
   for (const group of groups) group.close()
-  if (!baselineR9) assert.equal(lockCalls, 0, 'finding 5: prefs must never request a Web Lock')
+  if (!baselineR9) assert.equal(lockCalls, 0, 'finding 5: prefs writes must never request a Web Lock')
 })
 
 function fakeLocks() {
-  const waiting = []
-  const idlers = new Set()
-  let held, scheduled
-  function advance() {
-    if (held || scheduled) return
-    if (!waiting.length) {
-      for (const resolve of idlers) resolve()
-      idlers.clear()
+  const names = new Map()
+  const states = name => {
+    if (!names.has(name)) names.set(name, { waiting: [], idlers: new Set() })
+    return names.get(name)
+  }
+  function advance(name, state) {
+    if (state.held) return
+    const request = state.waiting.shift()
+    if (!request) {
+      for (const resolve of state.idlers) resolve()
+      state.idlers.clear()
       return
     }
-    scheduled = setImmediate(() => {
-      scheduled = undefined
-      const request = waiting.shift()
-      if (!request) return advance()
-      held = request
-      request.signal?.removeEventListener('abort', request.abort)
-      const finish = () => {
-        if (held === request) held = undefined
-        advance()
-      }
-      try {
-        Promise.resolve(request.callback({ name: 'tether-prefs', mode: 'exclusive' })).then(
-          value => { request.resolve(value); finish() },
-          error => { request.reject(error); finish() },
-        )
-      } catch (error) {
-        request.reject(error)
-        finish()
+    state.held = request
+    request.signal?.removeEventListener('abort', request.abort)
+    run(name, state, request, { name, mode: 'exclusive' })
+  }
+  function run(name, state, request, lock) {
+    queueMicrotask(async () => {
+      if (lock && state.held !== request) return
+      try { request.resolve(await request.callback(lock)) }
+      catch (error) { request.reject(error) }
+      finally {
+        if (state.held === request) {
+          state.held = undefined
+          advance(name, state)
+        }
       }
     })
   }
-  function drop(request) {
-    waiting.splice(waiting.indexOf(request), 1)
+  function drop(name, state, request) {
+    state.waiting.splice(state.waiting.indexOf(request), 1)
     request.signal?.removeEventListener('abort', request.abort)
     request.reject(new DOMException('Lock request dropped', 'AbortError'))
-    advance()
+    advance(name, state)
   }
   return {
     forTab: owner => ({
-      request(name, { mode, signal } = {}, callback) {
-        assert.equal(name, 'tether-prefs')
+      request(name, options, callback) {
+        if (typeof options === 'function') [options, callback] = [{}, options]
+        const { mode = 'exclusive', signal, ifAvailable } = options
         assert.equal(mode, 'exclusive')
         if (signal?.aborted) return Promise.reject(new DOMException('Already aborted', 'AbortError'))
+        const state = states(name)
         return new Promise((resolve, reject) => {
           const request = { owner, callback, resolve, reject, signal }
-          request.abort = () => drop(request)
-          waiting.push(request)
+          if (ifAvailable && state.held) {
+            run(name, state, request, null)
+            return
+          }
+          request.abort = () => drop(name, state, request)
+          state.waiting.push(request)
           signal?.addEventListener('abort', request.abort, { once: true })
-          advance()
+          advance(name, state)
         })
       },
     }),
     closeTab(owner) {
-      for (const request of waiting.filter(request => request.owner === owner)) drop(request)
-      if (held?.owner === owner) held = undefined
-      advance()
+      for (const [name, state] of names) {
+        for (const request of state.waiting.filter(request => request.owner === owner)) drop(name, state, request)
+        if (state.held?.owner === owner) state.held = undefined
+        advance(name, state)
+      }
     },
-    idle: () => held || scheduled || waiting.length ? new Promise(resolve => idlers.add(resolve)) : Promise.resolve(),
-    heldBy: owner => held?.owner === owner,
+    idle() {
+      const state = states('tether-prefs')
+      return state.held || state.waiting.length ? new Promise(resolve => state.idlers.add(resolve)) : Promise.resolve()
+    },
+    heldBy: (owner, name = 'tether-prefs') => states(name).held?.owner === owner,
   }
 }
 
@@ -265,7 +277,7 @@ function storage({ tabs = false, lag = false } = {}) {
         listeners.clear()
       },
       idle,
-      inLock: () => manager.heldBy(facade),
+      inLock: name => manager.heldBy(facade, name),
       history,
     }
     facade.locks = manager.forTab(facade)
@@ -414,8 +426,9 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (retries) assert.equal(prefs.retryDelay(), 2000)
 }
 
-function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false, tabByte } = {}) {
+function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false, noLocks = false, tabByte } = {}) {
   const lockTimers = new Set()
+  const livenessRequests = []
   const warnings = []
   const errors = []
   if (!reader) localStorage.setItem('tmux-chat.prefs.synced', '1')
@@ -446,13 +459,14 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
     useLayoutEffect: effect => { layouts.push(effect) },
   }
   const globals = {
-    Object, Event, localStorage, AbortController, DOMException,
+    Object, Event, localStorage, AbortController, DOMException, TextEncoder,
     crypto: tabByte === undefined ? globalThis.crypto : {
       getRandomValues: bytes => bytes.fill(tabByte),
     },
-    navigator: !baselineR9 || locksEnabled ? { locks: { request: (...args) => {
-      lockCalls++
-      return localStorage.locks.request(...args)
+    navigator: !noLocks && (!baselineR9 || locksEnabled) ? { locks: { request: (name, ...args) => {
+      if (name.startsWith(livePrefix)) livenessRequests.push(name)
+      else lockCalls++
+      return localStorage.locks.request(name, ...args)
     } } } : {},
     indexedDB: idbEnabled && !noIDB ? localStorage.indexedDB : undefined,
     BroadcastChannel: localStorage.BroadcastChannel,
@@ -496,6 +510,9 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
     localStorage,
     render,
     mount,
+    unmount: () => cleanup?.(),
+    pagehide: () => localStorage.dispatchEvent({ type: 'pagehide' }),
+    livenessRequests,
     close: () => {
       if (reader) return cleanup?.()
       localStorage.dispatchEvent({ type: 'pagehide' })
@@ -3805,6 +3822,7 @@ test('r9 finding 5: no Web Lock call or lock timer before a shared write', requi
   edit(() => ({ textSize: 'large' }))
   await p.idle()
   assert.equal(lockCalls, before)
+  assert.deepEqual(p.livenessRequests, [])
   assert.equal((await stored(p.localStorage)).textSize, 'large')
 })
 
@@ -4155,8 +4173,9 @@ test('r9 rule 6: cache event and channel each read IndexedDB, including useStore
 })
 
 for (const failure of ['missing', 'open error', 'blocked']) {
-  test(`r9 rule 7: ${failure} uses the owner record and sends stamps without browser id`, async () => {
+  test(`r9 rule 7: ${failure} uses the owner record and sends stamps and the stored browser id`, async () => {
     const disk = storage()
+    disk.setItem(browserKey, 'shared-fallback-browser')
     const [peer] = seedRecord(disk, 'peer', 'headerSwipe', false, { closed: true })
     disk.indexedDB.open = () => {
       const request = {}
@@ -4178,7 +4197,7 @@ for (const failure of ['missing', 'open error', 'blocked']) {
     edit(() => ({ theme: 'dark', textSize: 'large' }))
     await p.flush()
     await p.idle()
-    assert.equal(request?.browser, undefined)
+    assert.equal(request?.browser, 'shared-fallback-browser')
     assert.equal(request?.stamps.theme[0] > 0, true)
     assert.equal(p.saved().theme, 'dark')
     const own = Object.values(p.records()).find(record => record.tab !== 'peer')
@@ -4409,7 +4428,7 @@ test('r9 rule 4: two later conversations do not requeue an unchanged rejected dr
   await p.idle()
   edit(prefs => ({ drafts: { ...prefs.drafts, c: third } }))
   await p.flush()
-  assert.deepEqual(posts.map(post => draftContents(post.drafts)), [{ a: rejected }, { b: second, c: third }])
+  assert.deepEqual(posts.map(post => draftContents(post.drafts)), [{ b: second, c: third }])
   assert.equal((await pendingEntries(disk)).drafts.state, 'rejected')
   assert.deepEqual(draftContents((await stored(disk)).drafts), { a: rejected, b: second, c: third })
 })
@@ -4490,7 +4509,8 @@ for (const [first, second, valid] of [
       await a.idle()
     }
     console.log({ draftsSent, server: server.get().prefs.drafts })
-    assert.deepEqual(draftsSent, [[first], [second], [valid]])
+    assert.deepEqual(draftsSent, [[valid]])
+    assert.deepEqual(Object.keys((await pendingEntries(a.localStorage)).drafts.refused), [first, second])
     assert.equal(server.get().prefs.drafts[valid]?.text, 'valid draft')
   })
 }
@@ -4800,4 +4820,571 @@ test('r10 neighbor: a pruned typed draft keeps its local text, a pruned clear le
   await peer.flush()
   assert.deepEqual(posts, [['typed', 'cleared'], ['typed'], ['typed']])
   assert.equal(peer.render()[0].drafts.typed.text, 'keep me')
+})
+
+for (const rejectedLate of [false, true]) {
+  test(`r10 review: a valid draft from another tab survives a mixed batch (${rejectedLate ? 'invalid last' : 'invalid first'})`, requiresIDB, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ drafts: {} })
+    const attempts = []
+    const post = (changes, context) => {
+      const drafts = changes.drafts ?? {}
+      attempts.push(Object.keys(drafts))
+      if (Object.values(drafts).some(draft => draft.text.length > 20_000)) {
+        throw new api.ApiError(400, 'Invalid preference: drafts.')
+      }
+      return server.post(changes, context)
+    }
+    const good = prefsHarness(undefined, server.get, post, tabs.tab())
+    const bad = prefsHarness(undefined, server.get, post, tabs.tab())
+    const [, editGood] = await good.pull()
+    const [, editBad] = await bad.pull()
+    const at = Date.now() / 1000
+    const goodEdit = () => editGood(p => ({ drafts: { ...p.drafts, good: { text: 'valid edit', at } } }))
+    const badEdit = () => editBad(p => ({ drafts: { ...p.drafts, bad: { text: 'X'.repeat(20_001), at } } }))
+    for (const edit of rejectedLate ? [goodEdit, badEdit] : [badEdit, goodEdit]) {
+      edit()
+      await tabs.idle()
+    }
+    await good.flush()
+    await bad.flush()
+    await tabs.idle()
+    await good.pull()
+    await good.flush()
+    const pending = await pendingEntries(good.localStorage)
+    console.log({ attempts, server: server.get().prefs.drafts,
+      validLocally: good.render()[0].drafts.good?.text, refused: Object.keys(pending.drafts?.refused ?? {}) })
+    assert.equal(server.get().prefs.drafts.good?.text, 'valid edit')
+  })
+}
+
+for (const clear of [false, true]) {
+  test(`r10 review: adoption preserves an older unsent fallback draft (${clear ? 'clear' : 'text'})`, async () => {
+    const tabs = storage({ tabs: true, lag: true })
+    const at = Date.now()/1000
+    const server = sharedPrefs({ drafts: { old: { text: 'server original', at: at - 1 } } })
+    const olderDisk = tabs.tab()
+    const newerDisk = tabs.tab()
+    const older = prefsHarness(undefined, server.get, server.post, olderDisk, { noIDB: true, now: () => 100 })
+    const newer = prefsHarness(undefined, server.get, server.post, newerDisk, { noIDB: true, now: () => 101 })
+    const [, editOlder] = await older.pull()
+    const [, editNewer] = await newer.pull()
+    const resumeStorage = newerDisk.holdDelivery()
+    const resumeBroadcast = newerDisk.holdBroadcast()
+    const txt = clear ? '' : 'unsent edit'
+    editOlder(p => ({ drafts: { ...p.drafts, old: { text: txt, at } } }))
+    await tabs.idle()
+    editNewer(p => ({ drafts: { ...p.drafts, other: { text: 'independent', at } } }))
+    await newer.flush()
+    assert.equal(server.get().prefs.drafts.other.text, 'independent')
+    older.close()
+    resumeStorage()
+    resumeBroadcast()
+    await newer.pull()
+    await newer.flush()
+    await newer.pull()
+    await newer.flush()
+    const reloaded = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+    await reloaded.pull()
+    await reloaded.flush()
+    console.log({ clear, server: server.get().prefs.drafts, rendered: reloaded.render()[0].drafts,
+      records: Object.keys(reloaded.records()) })
+    assert.equal(server.get().prefs.drafts.old.text, txt)
+  })
+}
+
+for (const [key, before, edit] of [
+  ['theme', 'light', 'dark'],
+  ['sidePins', [], [{ pane: '%70', note: 'unsent before termination' }]],
+]) {
+  test(`r10 review: an unsealed ${key} edit syncs on the next fallback mount`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: before })
+    const disk = tabs.tab()
+    const page = prefsHarness(undefined, server.get, server.post, disk, { noIDB: true })
+    const [, update] = await page.pull()
+    update(() => ({ [key]: edit }))
+    await page.idle()
+    page.crash()
+    const next = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+    await next.pull()
+    await next.flush()
+    await next.pull()
+    await next.flush()
+    const [record] = Object.values(next.records())
+    console.log({ key, local: next.render()[0][key], server: server.get().prefs[key], closed: record?.closed })
+    assert.deepEqual(server.get().prefs[key], edit)
+  })
+}
+
+test('r10 review: adoption preserves an older unsent fallback seen mark on another pane', async () => {
+  const tabs = storage({ tabs: true, lag: true })
+  const server = sharedPrefs({ seen: {} })
+  const olderDisk = tabs.tab()
+  const newerDisk = tabs.tab()
+  const older = prefsHarness(undefined, server.get, server.post, olderDisk, { noIDB: true, now: () => 100 })
+  const newer = prefsHarness(undefined, server.get, server.post, newerDisk, { noIDB: true, now: () => 101 })
+  const [, markOlder] = await older.pull()
+  const [, markNewer] = await newer.pull()
+  const resumeStorage = newerDisk.holdDelivery()
+  const resumeBroadcast = newerDisk.holdBroadcast()
+  markOlder(p => ({ seen: { ...p.seen, '%1': 100 } }))
+  await tabs.idle()
+  markNewer(p => ({ seen: { ...p.seen, '%2': 101 } }))
+  await newer.flush()
+  older.close()
+  resumeStorage()
+  resumeBroadcast()
+  await newer.pull()
+  await newer.flush()
+  const reloaded = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  await reloaded.pull()
+  await reloaded.flush()
+  console.log({ seen: server.get().prefs.seen, records: Object.keys(reloaded.records()) })
+  assert.deepEqual(server.get().prefs.seen, { '%1': 100, '%2': 101 })
+})
+
+test('r11 F1: IndexedDB queues the other pane from an older sealed seen record', requiresIDB, async () => {
+  const disk = storage()
+  const server = sharedPrefs({ seen: {} })
+  const page = prefsHarness(undefined, server.get, server.post, disk)
+  const [, update] = await page.pull()
+  update(() => ({ seen: { A: 100 } }))
+  await page.idle()
+  await writeIDB(disk, 'prefs', { seen: { at: 10, tab: 'earlier', value: { A: 100 } } })
+  const [source] = seedRecord(disk, 'older', 'seen', { B: 90 }, { closed: true })
+  const remove = disk.removeItem
+  disk.removeItem = key => {
+    if (key === source) {
+      const transaction = disk.transactions.findLast(tx => tx.mode === 'readwrite')
+      assert.equal(transaction.outcome, 'complete', 'remove only after the merged queue is durable')
+    }
+    remove(key)
+  }
+  await page.pull()
+  await page.flush()
+  assert.deepEqual(server.get().prefs.seen, { A: 100, B: 90 })
+  assert.equal(disk.getItem(source), null)
+})
+
+test('r11 F1: a newer fallback edit made first does not cover an older clear of another conversation', async () => {
+  const tabs = storage({ tabs: true, lag: true })
+  const at = Date.now() / 1000
+  const server = sharedPrefs({ drafts: { cleared: { text: 'server text', at: at - 1 } } })
+  const olderDisk = tabs.tab()
+  const newerDisk = tabs.tab()
+  const older = prefsHarness(undefined, server.get, server.post, olderDisk, { noIDB: true, now: () => 100 })
+  const newer = prefsHarness(undefined, server.get, server.post, newerDisk, { noIDB: true, now: () => 101 })
+  const [, clear] = await older.pull()
+  const [, edit] = await newer.pull()
+  const deliver = olderDisk.holdDelivery()
+  const broadcast = olderDisk.holdBroadcast()
+  edit(p => ({ drafts: { ...p.drafts, other: { text: 'newer edit', at } } }))
+  await newer.flush()
+  clear(p => ({ drafts: { ...p.drafts, cleared: { text: '', at } } }))
+  older.close()
+  deliver()
+  broadcast()
+  await tabs.idle()
+  await newer.pull()
+  await newer.flush()
+  const reloaded = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  await reloaded.pull()
+  assert.deepEqual(draftContents(server.get().prefs.drafts), {
+    cleared: { text: '', at }, other: { text: 'newer edit', at },
+  })
+  assert.deepEqual(plain(reloaded.render()[0].drafts), server.get().prefs.drafts)
+})
+
+test('r11 F1: a successful seen POST leaves a pane merged during that POST pending at the same stamp', requiresIDB, async () => {
+  const tabs = storage()
+  const server = sharedPrefs({ seen: {} })
+  const answer = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const batches = []
+  const page = prefsHarness(undefined, server.get, async (changes, context) => {
+    batches.push(changes)
+    if (batches.length === 1) {
+      started.resolve()
+      await answer.promise
+    }
+    return server.post(changes, context)
+  }, tabs)
+  const [, update] = await page.pull()
+  update(() => ({ seen: { A: 100 } }))
+  const saving = page.flush()
+  await started.promise
+  const before = (await pendingEntries(tabs)).seen
+  seedRecord(tabs, 'older', 'seen', { B: 90 }, { closed: true })
+  const peer = prefsHarness(undefined, server.get, offline, tabs)
+  await peer.pull()
+  const merged = (await pendingEntries(tabs)).seen
+  answer.resolve()
+  await saving
+  assert.deepEqual([merged.at, merged.tab], [before.at, before.tab])
+  assert.deepEqual(merged.value, { A: 100, B: 90 })
+  assert.equal((await pendingEntries(tabs)).seen?.value.B, 90)
+  await page.flush()
+  assert.equal(batches[1]?.seen.B, 90)
+  assert.deepEqual(server.get().prefs.seen, { A: 100, B: 90 })
+})
+
+test('r11 F1 guard: newer cached theme covers an older sealed theme', async () => {
+  const disk = storage()
+  const server = sharedPrefs({ theme: 'dark' })
+  disk.setItem(prefsKey, JSON.stringify({ theme: 'dark', _at: { theme: [50, 'newer'] } }))
+  const [source] = seedRecord(disk, 'older', 'theme', 'light', { closed: true })
+  const posts = []
+  const page = prefsHarness(undefined, server.get, (changes, context) => {
+    posts.push(changes)
+    return server.post(changes, context)
+  }, disk, { noIDB: true })
+  await page.pull()
+  await page.flush()
+  assert.deepEqual(posts, [])
+  assert.equal(disk.getItem(source), null)
+})
+
+test('r11 F2: 20000 emoji are sendable and 20001 are refused locally beside another valid draft', async () => {
+  const at = Date.now() / 1000
+  const exact = '😀'.repeat(20_000)
+  const server = sharedPrefs({ drafts: {} })
+  const posts = []
+  const page = prefsHarness(undefined, server.get, (changes, context) => {
+    posts.push(Object.keys(changes.drafts).sort())
+    if (Object.hasOwn(changes.drafts, 'tooLong')) throw new api.ApiError(400, 'Invalid preference: drafts.')
+    return server.post(changes, context)
+  })
+  const [, update] = await page.pull()
+  update(() => ({ drafts: {
+    exact: { text: exact, at }, tooLong: { text: exact + '😀', at }, short: { text: 'valid', at },
+  } }))
+  const attempted = plain(page.render()[0].drafts.tooLong)
+  await page.flush()
+  assert.deepEqual(posts, [['exact', 'short']])
+  assert.equal(server.get().prefs.drafts.exact.text, exact)
+  assert.equal(server.get().prefs.drafts.short.text, 'valid')
+  const refused = (await page.rejectedEntries()).drafts?.refused
+  assert.deepEqual(refused, { tooLong: attempted })
+})
+
+for (const [name, invalid, remaining] of [
+  ['named id', { drafts: ['bad'] }, ['good']],
+  ['old server without ids', undefined, []],
+  ['empty id list', { drafts: [] }, []],
+  ['only unknown ids', { drafts: ['not-sent'] }, []],
+]) {
+  test(`r11 F2: 400 from ${name} settles exactly the appropriate sent drafts and retains theme`, async () => {
+    const drafts = { good: { text: 'good', at: 41 }, bad: { text: 'bad', at: 42 } }
+    const server = sharedPrefs({ drafts: {}, theme: 'light' })
+    const posts = []
+    const page = prefsHarness(undefined, server.get, (changes, context) => {
+      posts.push(changes)
+      if (posts.length === 1) throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, invalid)
+      return server.post(changes, context)
+    })
+    const [, update] = await page.pull()
+    update(() => ({ drafts, theme: 'dark' }))
+    const sent = plain(page.render()[0].drafts)
+    await page.flush()
+    await page.flush()
+    assert.deepEqual(posts.map(changes => Object.keys(changes.drafts ?? {}).sort()), [['bad', 'good'], remaining])
+    assert.equal(server.get().prefs.theme, 'dark')
+    assert.deepEqual(server.get().prefs.drafts, Object.fromEntries(remaining.map(id => [id, sent[id]])))
+    assert.deepEqual((await page.rejectedEntries()).drafts?.refused,
+      Object.fromEntries(Object.keys(sent).filter(id => !remaining.includes(id)).map(id => [id, sent[id]])))
+  })
+}
+
+test('r11 F2: a late named 400 never refuses a newer edit and retries the other sent conversation', async () => {
+  const answer = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const server = sharedPrefs({ drafts: {} })
+  const posts = []
+  const page = prefsHarness(undefined, server.get, async (changes, context) => {
+    posts.push(changes)
+    if (posts.length === 1) {
+      started.resolve()
+      await answer.promise
+      throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, { drafts: ['x'] })
+    }
+    return server.post(changes, context)
+  })
+  const [, update] = await page.pull()
+  update(() => ({ drafts: { x: { text: 'old', at: 10 }, y: { text: 'independent', at: 10 } } }))
+  const saving = page.flush()
+  await started.promise
+  update(p => ({ drafts: { ...p.drafts, x: { text: 'new', at: 11 } } }))
+  answer.resolve()
+  await saving
+  await page.flush()
+  assert.deepEqual(draftContents(server.get().prefs.drafts), {
+    x: { text: 'new', at: 11 }, y: { text: 'independent', at: 10 },
+  })
+  assert.equal((await page.rejectedEntries()).drafts, undefined)
+})
+
+test('r11 F2: four valid 20000-emoji drafts split by the UTF-8 size of the entire request', async () => {
+  const server = sharedPrefs({ drafts: {}, pinned: [] })
+  const sizes = []
+  const page = prefsHarness(undefined, server.get, (changes, context) => {
+    const size = Buffer.byteLength(JSON.stringify({ changes, ...context }))
+    sizes.push(size)
+    if (size > 262_144) throw new api.ApiError(413, 'Request too large.')
+    return server.post(changes, context)
+  })
+  const [, update] = await page.pull()
+  const text = '😀'.repeat(20_000)
+  const drafts = Object.fromEntries(['a', 'b', 'c', 'd'].map(id => [id, { text, at: 42 }]))
+  // Three drafts are just under the budget alone. The other key makes the third draft cross it.
+  update(() => ({ drafts, pinned: ['p'.repeat(6_000)] }))
+  await page.flush()
+  await page.flush()
+  assert.equal(sizes.length, 2)
+  assert.ok(sizes.every(size => size <= 240 * 1024), sizes)
+  assert.deepEqual(draftContents(server.get().prefs.drafts), drafts)
+  assert.equal((await page.rejectedEntries()).drafts, undefined)
+})
+
+test('r11 F2: the HTTP error carries only a valid map of string arrays', async () => {
+  let invalid
+  const client = load('api', { './zone': zone }, {
+    AbortSignal, CustomEvent, window: { dispatchEvent() {} },
+    fetch: async () => new Response(JSON.stringify({ error: 'Invalid preference: drafts.', invalid }), { status: 400 }),
+  })
+  for (const [body, expected] of [
+    [{ drafts: ['bad'] }, { drafts: ['bad'] }],
+    [{ drafts: [] }, { drafts: [] }],
+    [['bad'], undefined],
+    [{ drafts: [1] }, undefined],
+    [{ drafts: ['bad'], theme: 'dark' }, undefined],
+  ]) {
+    invalid = body
+    await assert.rejects(client.request('prefs', { changes: {} }), error => {
+      assert.equal(error.status, 400)
+      assert.deepEqual(error.invalid && plain(error.invalid), expected)
+      return true
+    })
+  }
+})
+
+test('r11 F3: a live fallback owner keeps its marked open record and sends the edit itself', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const owner = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  const [, update] = await owner.pull()
+  update(() => ({ theme: 'dark' }))
+  await owner.idle()
+  const [[key, record]] = Object.entries(owner.records())
+  const posts = []
+  const peer = prefsHarness(undefined, server.get, changes => { posts.push(changes); return server.post(changes) },
+    tabs.tab(), { noIDB: true })
+  await peer.pull()
+  await peer.flush()
+  assert.equal(record.live, true)
+  assert.equal(owner.localStorage.inLock(livePrefix + record.tab), true)
+  assert.equal(peer.records()[key].closed, false)
+  assert.deepEqual(posts, [])
+  await owner.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+})
+
+test('r11 F3: crash recovery sends both a whole-value key and a draft', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light', drafts: {} })
+  const owner = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  const [, update] = await owner.pull()
+  update(() => ({ theme: 'dark', drafts: { chat: { text: 'recover me', at: 42 } } }))
+  await owner.idle()
+  const [key] = Object.keys(owner.records())
+  owner.crash()
+  const peer = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  await peer.pull()
+  await peer.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+  assert.equal(server.get().prefs.drafts.chat?.text, 'recover me')
+  assert.equal(peer.localStorage.getItem(key), null)
+})
+
+test('r11 F3: delayed storage permits a second adopter but its replay cannot undo a newer theme', async () => {
+  const tabs = storage({ tabs: true, lag: true })
+  const server = sharedPrefs({ theme: 'light', drafts: {} })
+  const owner = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true, now: () => 100 })
+  const [, update] = await owner.pull()
+  update(() => ({ theme: 'dark', drafts: { chat: { text: 'recover me', at: 42 } } }))
+  await owner.idle()
+  const firstDisk = tabs.tab()
+  const secondDisk = tabs.tab()
+  const deliver = secondDisk.holdDelivery()
+  const broadcast = secondDisk.holdBroadcast()
+  owner.crash()
+  const first = prefsHarness(undefined, server.get, server.post, firstDisk, { noIDB: true, now: () => 101 })
+  const [, newer] = await first.pull()
+  await first.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+  newer(() => ({ theme: 'system' }))
+  await first.flush()
+  assert.equal(server.get().prefs.theme, 'system')
+  const skipped = []
+  const second = prefsHarness(undefined, () => offline(), (changes, context) => {
+    const result = server.post(changes, context)
+    skipped.push(...result.skipped)
+    return result
+  }, secondDisk, { noIDB: true })
+  await second.pull()
+  await second.flush()
+  deliver()
+  broadcast()
+  await tabs.idle()
+  assert.deepEqual(skipped, ['theme'])
+  assert.equal(server.get().prefs.theme, 'system')
+  assert.equal(server.get().prefs.drafts.chat?.text, 'recover me')
+})
+
+test('r11 F3: a POST that reached the server before a crash cannot roll back a newer theme on replay', async () => {
+  const tabs = storage({ tabs: true, lag: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const posted = Promise.withResolvers()
+  const answer = Promise.withResolvers()
+  const owner = prefsHarness(undefined, server.get, (changes, context) => {
+    const reply = server.post(changes, context)
+    posted.resolve()
+    return answer.promise.then(() => reply)
+  }, tabs.tab(), { noIDB: true, now: () => 100 })
+  const [, edit] = await owner.pull()
+  const liveDisk = tabs.tab()
+  const live = prefsHarness(undefined, server.get, server.post, liveDisk, { noIDB: true, now: () => 101 })
+  const [, newer] = await live.pull()
+  const deliver = liveDisk.holdDelivery()
+  const broadcast = liveDisk.holdBroadcast()
+  edit(() => ({ theme: 'dark' }))
+  const saving = owner.flush()
+  await posted.promise
+  const adopterDisk = tabs.tab()
+  const deliverAdopter = adopterDisk.holdDelivery()
+  owner.crash()
+  answer.resolve()
+  await saving
+  newer(() => ({ theme: 'system' }))
+  await live.flush()
+  const skipped = []
+  const adopter = prefsHarness(undefined, offline, (changes, context) => {
+    const result = server.post(changes, context)
+    skipped.push(...result.skipped)
+    return result
+  }, adopterDisk, { noIDB: true })
+  await adopter.pull()
+  await adopter.flush()
+  deliverAdopter()
+  deliver()
+  broadcast()
+  await tabs.idle()
+  assert.deepEqual(skipped, ['theme'])
+  assert.equal(server.get().prefs.theme, 'system')
+})
+
+test('r11 F3: a persisted pageshow uses a new owner id and lock after adoption', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light', seen: {} })
+  const owner = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  const [, update] = await owner.pull()
+  update(() => ({ theme: 'dark' }))
+  await owner.idle()
+  const [[key, before]] = Object.entries(owner.records())
+  owner.pagehide()
+  const peer = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  await peer.pull()
+  await peer.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+  assert.equal(owner.localStorage.getItem(key), null)
+  owner.revive()
+  await owner.idle()
+  update(() => ({ seen: { pane: 42 } }))
+  await owner.idle()
+  const [after] = Object.values(owner.records())
+  assert.notEqual(after.tab, before.tab)
+  assert.equal(after.live, true)
+  assert.deepEqual(owner.livenessRequests.filter(name => name === livePrefix + before.tab || name === livePrefix + after.tab),
+    [livePrefix + before.tab, livePrefix + after.tab])
+  assert.equal(owner.localStorage.inLock(livePrefix + before.tab), false)
+  await owner.flush()
+  assert.deepEqual(server.get().prefs, { theme: 'dark', seen: { pane: 42 } })
+})
+
+test('r11 F3: unmount and StrictMode remount keep the exact owner lock', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const owner = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  const [, edit] = await owner.pull()
+  edit(() => ({ theme: 'dark' }))
+  await owner.idle()
+  const [[key, { tab }]] = Object.entries(owner.records())
+  owner.unmount()
+  const peer = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  await peer.pull()
+  await peer.flush()
+  assert.equal(peer.localStorage.getItem(key) !== null, true)
+  assert.equal(server.get().prefs.theme, 'light')
+  assert.equal(owner.localStorage.inLock(livePrefix + tab), true)
+  owner.mount()
+  await owner.idle()
+  assert.deepEqual(owner.livenessRequests, [livePrefix + tab])
+  await owner.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+})
+
+for (const [name, live, noLocks] of [['legacy unmarked', false, false], ['Web Locks unavailable', true, true]]) {
+  test(`r11 F3 guard: ${name} leaves an open record with its owner`, async () => {
+    const disk = storage()
+    const [key, text] = seedRecord(disk, 'open-owner', 'theme', 'dark')
+    if (live) disk.setItem(key, JSON.stringify({ ...JSON.parse(text), live: true }))
+    const server = sharedPrefs({ theme: 'light' })
+    const page = prefsHarness(undefined, server.get, server.post, disk, { noIDB: true, noLocks })
+    await page.pull()
+    await page.flush()
+    assert.equal(server.get().prefs.theme, 'light')
+    assert.equal(disk.getItem(key) !== null, true)
+  })
+}
+
+for (const order of ['fallback first', 'IndexedDB first']) {
+  test(`r11 F3b: IndexedDB and fallback POST the same browser id (${order})`, requiresIDB, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ theme: 'light' })
+    const ids = []
+    const post = (changes, context) => {
+      ids.push(context.browser)
+      return server.post(changes, context)
+    }
+    const fallback = prefsHarness(undefined, server.get, post, tabs.tab(), { noIDB: true })
+    const db = prefsHarness(undefined, server.get, post, tabs.tab())
+    for (const [page, value] of order === 'fallback first' ? [[fallback, 'dark'], [db, 'system']] : [[db, 'dark'], [fallback, 'system']]) {
+      const [, edit] = await page.pull()
+      edit(() => ({ theme: value }))
+      await page.flush()
+    }
+    assert.equal(typeof ids[0], 'string')
+    assert.deepEqual(ids, [ids[0], ids[0]])
+    assert.equal(fallback.localStorage.getItem(browserKey), ids[0])
+    assert.deepEqual(db.livenessRequests, [])
+  })
+}
+
+test('r11 F3b: migration uses the stored browser id and restores it after the cache differs', requiresIDB, async () => {
+  const disk = storage()
+  disk.setItem(browserKey, 'profile-id')
+  const server = sharedPrefs({ theme: 'light' })
+  const ids = []
+  const page = prefsHarness(undefined, server.get, (changes, context) => {
+    ids.push(context.browser)
+    return server.post(changes, context)
+  }, disk)
+  const [, edit] = await page.pull()
+  disk.setItem(browserKey, 'different-id')
+  await page.pull()
+  edit(() => ({ theme: 'dark' }))
+  await page.flush()
+  assert.deepEqual(ids, ['profile-id'])
+  assert.equal(disk.getItem(browserKey), 'profile-id')
+  assert.deepEqual(page.livenessRequests, [])
 })

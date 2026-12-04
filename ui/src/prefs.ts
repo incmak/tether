@@ -169,10 +169,12 @@ interface Metadata extends Record<string, unknown> {
 }
 interface Snapshot extends Rows { prefs: Values; pending: Entries; meta: Metadata }
 interface Stored { prefs: Shared; version: number; zone?: string }
-interface QueueRecord { tab: string; w: number; closed: boolean; entries: Entries }
+interface QueueRecord { tab: string; w: number; closed: boolean; live?: true; entries: Entries }
 interface RecordCopy extends QueueRecord { key: string; text: string }
 
 const QUEUE_PREFIX = 'tmux-chat.prefs.queue.'
+const BROWSER_KEY = 'tmux-chat.prefs.browser'
+const LIVE_PREFIX = 'tether-prefs-live:'
 const SYNCED_KEY = 'tmux-chat.prefs.synced'
 const VERSION_KEY = 'tmux-chat.prefs.version'
 const OLD_DRAFTS = 'tether.drafts'
@@ -222,9 +224,16 @@ export function rejectedKeep(changes: Record<string, unknown>, error: unknown): 
   return Object.fromEntries(Object.entries(changes).filter(([key]) => key !== match[1]))
 }
 
+const validBrowserId = (id: unknown): id is string => typeof id === 'string' && /^[!-~]{1,128}$/.test(id)
+
 function validStampPair(stamp: unknown): stamp is StampPair {
   return Array.isArray(stamp) && stamp.length === 2 && Number.isSafeInteger(stamp[0]) &&
-    stamp[0] >= 0 && typeof stamp[1] === 'string'
+    stamp[0] >= 0 && (validBrowserId(stamp[1]) || (stamp[0] === 0 && stamp[1] === ''))
+}
+
+function sendableDraft(draft: Draft) {
+  return typeof draft.text === 'string' && [...draft.text].length <= 20_000 &&
+    Number.isFinite(draft.at) && (!hasOwn(draft, 'stamp') || validStampPair(draft.stamp))
 }
 
 function compareDrafts(a: Draft, b: Draft) {
@@ -309,6 +318,25 @@ function setMarks(snapshot: Snapshot, add: SharedKey[], remove: SharedKey[], zon
   if (differs(previous, next)) snapshot.meta.rejected = next
 }
 
+function parseRecord(key: string, text: string): RecordCopy | undefined {
+  let raw: Record<string, unknown>
+  try { raw = parseObject(text) } catch { return }
+  const tab = raw.tab
+  if (typeof tab !== 'string' || key !== QUEUE_PREFIX + tab || typeof raw.closed !== 'boolean' ||
+    typeof raw.w !== 'number' || !raw.entries || typeof raw.entries !== 'object') return
+  const entries: Entries = {}
+  for (const [name, entry] of Object.entries(raw.entries)) {
+    if (!isPrefKey(name) || !entry || !Number.isSafeInteger(entry.at) || entry.at < 0 ||
+      !['queued', 'rejected'].includes(entry.state)) continue
+    const value = name === 'drafts' ? validDrafts(entry.value) : entry.value
+    if (name === 'drafts' && !value) continue
+    const refused = name === 'drafts' && validDrafts(entry.refused)
+    entries[name] = { value, at: entry.at, tab: typeof entry.tab === 'string' ? entry.tab : tab, state: entry.state,
+      ...(refused ? { refused } : {}) }
+  }
+  return { key, text, tab, w: raw.w, closed: raw.closed, live: raw.live === true ? true : undefined, entries }
+}
+
 function readRecords(except?: string): RecordCopy[] {
   const records: RecordCopy[] = []
   try {
@@ -317,22 +345,8 @@ function readRecords(except?: string): RecordCopy[] {
       if (!key?.startsWith(QUEUE_PREFIX) || key === except) continue
       const text = localStorage.getItem(key)
       if (text === null) continue
-      let raw: Record<string, unknown>
-      try { raw = parseObject(text) } catch { continue }
-      const tab = raw.tab
-      if (typeof tab !== 'string' || key !== QUEUE_PREFIX + tab || typeof raw.closed !== 'boolean' ||
-        typeof raw.w !== 'number' || !raw.entries || typeof raw.entries !== 'object') continue
-      const entries: Entries = {}
-      for (const [name, entry] of Object.entries(raw.entries)) {
-        if (!isPrefKey(name) || !entry || !Number.isSafeInteger(entry.at) || entry.at < 0 ||
-          !['queued', 'rejected'].includes(entry.state)) continue
-        const value = name === 'drafts' ? validDrafts(entry.value) : entry.value
-        if (name === 'drafts' && !value) continue
-        const refused = name === 'drafts' && validDrafts(entry.refused)
-        entries[name] = { value, at: entry.at, tab: typeof entry.tab === 'string' ? entry.tab : tab, state: entry.state,
-          ...(refused ? { refused } : {}) }
-      }
-      records.push({ key, text, tab, w: raw.w, closed: raw.closed, entries })
+      const record = parseRecord(key, text)
+      if (record) records.push(record)
     }
   } catch { /* storage unavailable */ }
   return records
@@ -341,7 +355,6 @@ function readRecords(except?: string): RecordCopy[] {
 function mergeValue(key: PrefKey, current: Value | undefined, incoming: Value) {
   if (!current) return incoming
   const order = compare(incoming, current)
-  if (!order) return current
   const newest = order > 0 ? incoming : current
   const older = order > 0 ? current : incoming
   if (key !== 'drafts' && key !== 'seen') return newest
@@ -376,7 +389,7 @@ function setDraftPending(snapshot: Snapshot, stamp: Stamp, candidates: Prefs['dr
   setMarks(snapshot, marked ? ['drafts'] : [], marked ? [] : ['drafts'])
 }
 
-function moveEntries(snapshot: Snapshot, entries: Entries, cacheBase = false) {
+function moveEntries(snapshot: Snapshot, entries: Entries, cacheBase = false, server?: Shared) {
   for (const key of prefKeys(entries)) {
     const entry = entries[key]!
     const current = snapshot.prefs[key]
@@ -385,22 +398,29 @@ function moveEntries(snapshot: Snapshot, entries: Entries, cacheBase = false) {
       : entry
     const next = mergeValue(key, current, incoming)
     const pending = snapshot.pending[key]
+    const perItem = key === 'drafts' || key === 'seen'
     const cacheReplay = cacheBase && sameStamp(current, entry) && (!pending || compare(pending, entry) < 0)
-    const held = key === 'drafts' ? snapshotRefusals(snapshot) : {}
-    const refused = key === 'drafts' ? mergeDrafts(held, refusedDrafts(entry)) : held
-    const refusalReplay = cacheBase && differs(held, refused)
-    if (next === current && !cacheReplay && !refusalReplay) continue
+    const covered = perItem && handledEntry(snapshot, key, entry, cacheBase, server)
+    const held = key === 'drafts' && !covered ? snapshotRefusals(snapshot) : {}
+    if (!perItem && next === current && !cacheReplay) continue
     const { at, tab, value } = next
     if (next !== current) snapshot.prefs[key] = { at, tab, value }
-    if (!isShared(key)) continue
+    if (!isShared(key) || covered) continue
     if (key === 'drafts') {
       const stamp = pending && compare(pending, entry) > 0 ? pending : entry
       const candidates = mergeDrafts(queuedDrafts(pending), queuedDrafts(entry))
+      const refused = mergeDrafts(held, refusedDrafts(entry))
       setDraftPending(snapshot, stamp, candidates, refused)
       continue
     }
+    if (key === 'seen') {
+      const merged = mergeValue(key, pending, entry)
+      snapshot.pending.seen = { ...merged, state: pending && compare(pending, entry) >= 0 ? pending.state : entry.state }
+      setMarks(snapshot, snapshot.pending.seen.state === 'rejected' ? [key] : [],
+        snapshot.pending.seen.state === 'queued' ? [key] : [])
+      continue
+    }
     if (pending && compare(pending, next) > 0) continue
-    // An older record may add a seen mark without replacing a newer intent.
     const state = pending && compare(entry, pending) <= 0 ? pending.state : entry.state
     snapshot.pending[key] = cacheReplay ? entry : { at, tab, value, state }
     if (state === 'queued') setMarks(snapshot, [], [key])
@@ -415,8 +435,8 @@ function overlay(base: Values, records: RecordCopy[], cacheBase = false): Values
       const entry = record.entries[key]!
       const value = key === 'drafts' ? mergeDrafts(draftValues(entry.value), refusedDrafts(entry)) : entry.value
       const current = result[key]
-      result[key] = cacheBase && sameStamp(current, entry)
-        ? { ...entry, value: key === 'drafts' ? mergeDrafts(draftValues(current!.value), draftValues(value)) : value }
+      result[key] = cacheBase && key !== 'drafts' && key !== 'seen' && sameStamp(current, entry)
+        ? entry
         : mergeValue(key, current, { ...entry, value })
     }
   }
@@ -452,9 +472,32 @@ function tabId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-function handledEntry(snapshot: Snapshot, key: PrefKey, entry: Entry, cacheBase = false) {
+function rememberBrowser(id: string) {
+  try {
+    if (readText(BROWSER_KEY) !== id) localStorage.setItem(BROWSER_KEY, id)
+  } catch { /* prefs still work in this page */ }
+  return id
+}
+
+function browserId() {
+  const stored = readText(BROWSER_KEY)
+  return validBrowserId(stored) ? stored : rememberBrowser(tabId())
+}
+
+function handledEntry(snapshot: Snapshot, key: PrefKey, entry: Entry, cacheBase = false, server?: Shared, own?: Entry) {
   const pending = snapshot.pending[key]
   const current = snapshot.prefs[key]
+  if (key === 'drafts' || key === 'seen') {
+    const confirmed = cacheBase ? server?.[key] : current?.value
+    const values = [pending?.value, own?.value]
+    if (key === 'drafts') {
+      values.push(cacheBase ? validDrafts(confirmed) : confirmed, snapshotRefusals(snapshot), refusedDrafts(own))
+      const items = mergeDrafts(draftValues(entry.value), refusedDrafts(entry))
+      return Object.entries(items).every(([id, item]) => coveredItem(key, id, item, values))
+    }
+    values.push(confirmed)
+    return Object.entries(entry.value as Prefs['seen']).every(([id, item]) => coveredItem(key, id, item, values))
+  }
   return (pending && compare(pending, entry) >= 0) || (current &&
     (compare(current, entry) > 0 || (sameStamp(current, entry) && (!cacheBase || !isShared(key)))))
 }
@@ -477,7 +520,7 @@ function migrate(): Snapshot {
   }
   if (Object.keys(drafts).length) snapshot.prefs.drafts = { ...(snapshot.prefs.drafts ?? LEGACY), value: drafts }
   applyRecords(snapshot, readRecords(), true)
-  snapshot.meta.browser = tabId()
+  snapshot.meta.browser = browserId()
   snapshot.meta.migrated = true
   return snapshot
 }
@@ -495,7 +538,7 @@ function writeCache(snapshot: Snapshot) {
     const values = entryValues(snapshot.prefs)
     const stamps = Object.fromEntries(prefKeys(snapshot.prefs).map(key => {
       const { at, tab } = snapshot.prefs[key]!
-      return [key, [at, tab]]
+      return [key, !tab && at > 0 ? at : [at, tab]]
     }))
     const text = JSON.stringify({ ...values, _at: stamps })
     if (readText(KEY) !== text) localStorage.setItem(KEY, text)
@@ -535,8 +578,9 @@ export function useStoredPrefs(): Prefs {
   useEffect(() => {
     let active = true
     const refresh = () => {
-      void db.run('readonly', rows => snapshotPrefs(rows as Snapshot)).then(next => {
-        if (active) setPrefs(next ?? initialPrefs().prefs)
+      void db.run('readonly', rows => rows as Snapshot).then(snapshot => {
+        if (snapshot?.meta.browser) rememberBrowser(snapshot.meta.browser)
+        if (active) setPrefs(snapshot ? snapshotPrefs(snapshot) : initialPrefs().prefs)
       }).catch(reportError)
     }
     const listener = listenToPrefs(refresh)
@@ -555,8 +599,15 @@ function reportError(error: unknown) {
 const staleReply = (stored: Stored, before: number | undefined, now: number | undefined) =>
   now !== undefined && now !== before && stored.version < now
 
-function coversDrafts(cover: Prefs['drafts'], id: string, draft: Draft) {
-  return hasOwn(cover, id) && compareDrafts(cover[id], draft) >= 0
+function coveredItem(key: 'drafts' | 'seen', id: string, item: Draft | number, values: Prefs[PrefKey][]) {
+  return values.some(value => {
+    if (key === 'drafts') {
+      const drafts = draftValues(value ?? {})
+      return hasOwn(drafts, id) && compareDrafts(drafts[id], item as Draft) >= 0
+    }
+    const seen = (value ?? {}) as Prefs['seen']
+    return hasOwn(seen, id) && seen[id] >= (item as number)
+  })
 }
 
 function sameDraft(drafts: Prefs['drafts'], id: string, draft: Draft) {
@@ -565,7 +616,7 @@ function sameDraft(drafts: Prefs['drafts'], id: string, draft: Draft) {
 
 function uncoveredDrafts(confirmed: Prefs['drafts'], drafts: Prefs['drafts']) {
   return Object.fromEntries(Object.entries(drafts).filter(([id, draft]) =>
-    !coversDrafts(confirmed, id, draft)))
+    !coveredItem('drafts', id, draft, [confirmed])))
 }
 
 function queuedEntries(snapshot: Snapshot, exclude: Entries) {
@@ -579,6 +630,41 @@ function queuedEntries(snapshot: Snapshot, exclude: Entries) {
     } else sent[key] = entry
   }
   return sent
+}
+
+function postBody(sent: Entries, browser?: string) {
+  const changes = entryValues(sent) as Shared
+  const stamps = Object.fromEntries(prefKeys(sent).map(key => [key, [sent[key]!.at, sent[key]!.tab] as StampPair]))
+  return { changes, stamps, browser }
+}
+
+function draftBatch(sent: Entries, browser?: string) {
+  const entry = sent.drafts
+  if (!entry) return
+  const sendable: [string, Draft][] = []
+  const invalid: [string, Draft][] = []
+  for (const item of Object.entries(draftValues(entry.value))) {
+    if (sendableDraft(item[1])) sendable.push(item)
+    else invalid.push(item)
+  }
+  delete sent.drafts
+  if (sendable.length) {
+    const encoder = new TextEncoder()
+    const budget = 240 * 1024
+    const fits = () => encoder.encode(JSON.stringify(postBody(sent, browser))).length <= budget
+    sent.drafts = { ...entry, value: Object.fromEntries(sendable) }
+    if (!fits()) {
+      sendable.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      const included = [sendable[0]]
+      for (const item of sendable.slice(1)) {
+        sent.drafts = { ...entry, value: Object.fromEntries([...included, item]) }
+        if (!fits()) break
+        included.push(item)
+      }
+      sent.drafts = { ...entry, value: Object.fromEntries(included) }
+    }
+  }
+  if (invalid.length) return { ...entry, value: Object.fromEntries(invalid) }
 }
 
 function applyServer(snapshot: Snapshot, stored: Stored, fresh: () => Stamp, clearSettings: boolean, peerDrafts = {} as Prefs['drafts']) {
@@ -597,7 +683,7 @@ function applyServer(snapshot: Snapshot, stored: Stored, fresh: () => Stamp, cle
       const candidates = uncoveredDrafts(peerDrafts, value)
       const uncovered = uncoveredDrafts(mergeDrafts(mergeDrafts(remote, refused), peerDrafts), keptDrafts(local))
       if (clearSettings && !entry && Object.entries(uncovered).some(([id, draft]) => draft.text || id in remote)) {
-        moveEntries(snapshot, { drafts: { ...fresh(), value: candidates, state: 'queued', refused } })
+        setDraftPending(snapshot, fresh(), candidates, refused)
         snapshot.prefs.drafts = { ...snapshot.prefs.drafts!, value }
       } else if (differs(value, local)) {
         // Merging a separate conversation does not acknowledge a pending draft.
@@ -643,6 +729,8 @@ function createPrefsSync(
   let lastServer: Stored | undefined
   let fallbackState: Snapshot | undefined
   let previous: Snapshot | undefined
+  let requestedLive: string | undefined
+  let live: { tab: string; release: () => void } | undefined
 
   function observe(values: Values) {
     for (const value of Object.values(values)) if (value) seenAt = Math.max(seenAt, value.at)
@@ -659,8 +747,10 @@ function createPrefsSync(
       ? normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords(recordKey), true)))
       : snapshotPrefs(snapshot)
     const drafts = prefs.drafts
+    const seen = prefs.seen
     Object.assign(prefs, entryValues(entries))
     prefs.drafts = keptDrafts(mergeDrafts(drafts, prefs.drafts))
+    prefs.seen = mergeSeen(seen, prefs.seen)
     if (selected !== undefined) prefs.selected = selected
     if (changedKeys(latest, prefs).length) {
       latest = prefs
@@ -674,7 +764,7 @@ function createPrefsSync(
     if (sealed) return false
     try {
       if (prefKeys(next).length) {
-        const record: QueueRecord = { tab, w: Date.now(), closed: false, entries: next }
+        const record: QueueRecord = { tab, w: Date.now(), closed: false, live: live?.tab === tab ? true : undefined, entries: next }
         localStorage.setItem(recordKey, JSON.stringify(record))
       } else if (prefKeys(durable).length) localStorage.removeItem(recordKey)
       entries = next
@@ -722,9 +812,12 @@ function createPrefsSync(
       const base = previous ?? legacySnapshot()
       fallbackState = {
         prefs: { ...base.prefs }, pending: previous ? {} : { ...base.pending },
-        meta: { ...base.meta, browser: undefined },
+        meta: { ...base.meta, browser: browserId() },
       }
+      // Keep the seal listener for the life of a fallback page, even after an effect cleanup.
+      window.addEventListener('pagehide', closeRecord)
     }
+    holdLiveness()
     const cache = readCache()
     for (const key of prefKeys(cache)) {
       fallbackState.prefs[key] = mergeValue(key, cache[key], fallbackState.prefs[key] ?? cache[key]!)
@@ -732,29 +825,54 @@ function createPrefsSync(
     return fallbackState
   }
 
-  function adoptClosed(snapshot: Snapshot, records: RecordCopy[]) {
+  function holdLiveness() {
+    const locks = navigator.locks
+    if (!locks || sealed || requestedLive === tab) return
+    const owner = tab
+    requestedLive = owner
+    void locks.request(LIVE_PREFIX + owner, () => {
+      if (sealed || owner !== tab) return
+      return new Promise<void>(release => {
+        live = { tab: owner, release }
+        if (prefKeys(durable).length) writeOwn()
+      })
+    }).catch(reportError)
+  }
+
+  function adoptRecord(snapshot: Snapshot, record: RecordCopy) {
     const next = { ...entries }
-    const adopted: RecordCopy[] = []
-    const coveredRefusals = mergeDrafts(snapshotRefusals(snapshot), validDrafts(lastServer?.prefs.drafts) ?? {})
-    for (const record of records) {
-      if (!record.closed) continue
-      for (const key of prefKeys(record.entries)) {
-        const entry = record.entries[key]!
-        const own = next[key]
-        const newRefusal = key === 'drafts' && Object.keys(uncoveredDrafts(coveredRefusals, refusedDrafts(entry))).length
-        if (!newRefusal && handledEntry(snapshot, key, entry, true)) continue
-        if (key === 'drafts' && own) {
-          const newer = compare(entry, own) > 0 ? entry : own
-          const candidates = mergeDrafts(queuedDrafts(own), queuedDrafts(entry))
-          next.drafts = draftEntry(newer, candidates, mergeDrafts(refusedDrafts(own), refusedDrafts(entry))) ?? newer
-        } else if (!own || compare(entry, own) > 0) next[key] = entry
-      }
-      adopted.push(record)
+    for (const key of prefKeys(record.entries)) {
+      const entry = record.entries[key]!
+      const own = next[key]
+      if (handledEntry(snapshot, key, entry, true, lastServer?.prefs, own)) continue
+      if (key === 'drafts' && own) {
+        const newer = compare(entry, own) > 0 ? entry : own
+        const candidates = mergeDrafts(queuedDrafts(own), queuedDrafts(entry))
+        next.drafts = draftEntry(newer, candidates, mergeDrafts(refusedDrafts(own), refusedDrafts(entry))) ?? newer
+      } else if (key === 'seen' && own) {
+        const newer = compare(entry, own) > 0 ? entry : own
+        next.seen = { ...mergeValue(key, own, entry), state: newer.state }
+      } else if (!own || compare(entry, own) > 0) next[key] = entry
     }
-    if (!adopted.length || !writeOwn(next)) return
-    for (const record of adopted) {
-      if (readText(record.key) === record.text) {
-        try { localStorage.removeItem(record.key) } catch { /* leave the source for another mount */ }
+    if (!writeOwn(next) || readText(record.key) !== record.text) return
+    try { localStorage.removeItem(record.key) } catch { /* leave the source for another mount */ }
+  }
+
+  async function adoptRecords(snapshot: Snapshot, records: RecordCopy[], name: string) {
+    const locks = navigator.locks
+    const canAdopt = () => active && !sealed && recordKey === name
+    for (const record of records) {
+      if (!canAdopt()) return
+      if (record.closed) adoptRecord(snapshot, record)
+      else if (record.live && locks) {
+        try {
+          await locks.request(LIVE_PREFIX + record.tab, { ifAvailable: true }, lock => {
+            if (!lock || !canAdopt()) return
+            const text = readText(record.key)
+            const source = text !== null && parseRecord(record.key, text)
+            if (source && (source.closed || source.live)) adoptRecord(snapshot, source)
+          })
+        } catch (error) { reportError(error) }
       }
     }
   }
@@ -773,6 +891,7 @@ function createPrefsSync(
 
   async function read() {
     const result = await db.run('readonly', rows => rows as Snapshot)
+    if (result?.meta.browser) rememberBrowser(result.meta.browser)
     return result ?? fallbackSnapshot()
   }
 
@@ -836,8 +955,9 @@ function createPrefsSync(
     }, true)
     if (result) return result
     const fallback = fallbackSnapshot()
-    adoptClosed(fallback, records)
-    moveEntries(fallback, durable, true)
+    if (records.length) await adoptRecords(fallback, records, name)
+    if (!active || sealed || name !== recordKey) return fallback
+    moveEntries(fallback, durable, true, lastServer?.prefs)
     writeSnapshot(fallback)
     return fallback
   }
@@ -867,7 +987,7 @@ function createPrefsSync(
             if (!sameDraft(outgoing, id, draft)) return true
             if (hasOwn(remote, id)) {
               const kept = remote[id]
-              return compareDrafts(kept, draft) < 0 && (kept.at !== draft.at || kept.text !== draft.text)
+              return !coveredItem('drafts', id, draft, [remote]) && (kept.at !== draft.at || kept.text !== draft.text)
             }
             if (!applied) return true
             // An omitted draft was pruned. Remove a cleared one from the local copy
@@ -878,12 +998,20 @@ function createPrefsSync(
           if (snapshot.prefs.drafts) snapshot.prefs.drafts = { ...snapshot.prefs.drafts, value: local }
           setDraftPending(snapshot, current, remaining, refused)
         } else {
-          refused = mergeDrafts(refused, outgoing)
+          const ids = error instanceof ApiError && error.status === 400 ? error.invalid?.drafts : undefined
+          const named = ids?.filter(id => hasOwn(outgoing, id))
+          const rejected = (named?.length ? named : Object.keys(outgoing))
+            .filter(id => sameDraft(candidates, id, outgoing[id]))
+          refused = mergeDrafts(refused, Object.fromEntries(rejected.map(id => [id, outgoing[id]])))
           setDraftPending(snapshot, current, candidates, refused)
         }
         continue
       }
-      if (!entry || !current || !sameStamp(current, entry)) continue
+      if (!entry || !current) continue
+      const covered = key === 'seen' && stored
+        ? Object.entries(current.value as Prefs['seen']).every(([id, item]) => coveredItem(key, id, item, [entry.value]))
+        : sameStamp(current, entry)
+      if (!covered) continue
       if (stored) {
         delete snapshot.pending[key]
         accepted.push(key)
@@ -941,17 +1069,25 @@ function createPrefsSync(
     try {
       await moving
       if (prefKeys(entries).length) await move(false, true)
-      const picked = await read()
-      const before = picked.meta.version
-      const sent = queuedEntries(picked, unqueued())
+      let picked = await read()
+      if (!active || sealed) return false
+      let sent = queuedEntries(picked, unqueued())
+      const invalid = draftBatch(sent, picked.meta.browser)
+      if (invalid) {
+        await settle({ drafts: invalid }, picked.meta.version, undefined, new ApiError(400, 'Invalid preference: drafts.'))
+        picked = await read()
+        sent = queuedEntries(picked, unqueued())
+        draftBatch(sent, picked.meta.browser)
+      }
       if (!active || sealed || !prefKeys(sent).length) return false
+      const before = picked.meta.version
       window.clearTimeout(timer)
       timer = 0
-      const changes = entryValues(sent) as Shared
-      const stamps = Object.fromEntries(prefKeys(sent).map(key => [key, [sent[key]!.at, sent[key]!.tab] as [number, string]]))
+      const body = postBody(sent, picked.meta.browser)
+      const { changes } = body
       let stored: Stored | undefined
       let error: unknown
-      try { stored = await requestStored({ changes, stamps, browser: picked.meta.browser }) } catch (cause) { error = cause }
+      try { stored = await requestStored(body) } catch (cause) { error = cause }
       if (error instanceof ApiError && rejectedKeep(changes, error) !== null) {
         console.warn('Preference save rejected:', error.status, error.message)
       }
@@ -984,7 +1120,7 @@ function createPrefsSync(
         const stamp = fresh()
         for (const key of SYNCED) {
           if (!(key in choices) || snapshot.pending[key] || blocked.includes(key)) continue
-          moveEntries(snapshot, { [key]: { ...stamp, value: choices[key], state: 'queued' } })
+          moveEntries(snapshot, { [key]: { ...stamp, value: choices[key], state: 'queued' } }, key === 'drafts' || key === 'seen')
         }
         snapshot.meta.synced = true
       }
@@ -1048,8 +1184,11 @@ function createPrefsSync(
     sealed = true
     try {
       const text = localStorage.getItem(recordKey)
-      if (text !== null) localStorage.setItem(recordKey, JSON.stringify({ ...parseObject(text), closed: true }))
+      if (text !== null) localStorage.setItem(recordKey, JSON.stringify({ ...parseObject(text), closed: true, live: undefined }))
     } catch { /* the unsealed record still replays */ }
+    live?.release()
+    live = undefined
+    if (!active) window.removeEventListener('pagehide', closeRecord)
   }
 
   function reopenRecord(event: PageTransitionEvent) {
@@ -1082,7 +1221,7 @@ function createPrefsSync(
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('focus', visible)
-      window.removeEventListener('pagehide', closeRecord)
+      if (!fallbackState) window.removeEventListener('pagehide', closeRecord)
       window.removeEventListener('pageshow', reopenRecord)
       window.removeEventListener(PREFS_PULL_EVENT, pullNow)
     }

@@ -84,10 +84,12 @@ async function testTabs(context, width) {
     await a.bringToFront()
     const box = a.locator('.composer textarea')
     const text = 'x'.repeat(20_001)
-    const draftReply = Promise.race([a, b].map(page => page.waitForResponse(response => prefsPost(response.request(), 'drafts'))))
-    const [rejected] = await Promise.all([draftReply, box.fill(text)])
-    assert.equal(rejected.status(), 400)
-    assert.deepEqual(await rejected.json(), { error: 'Invalid preference: drafts.' })
+    // The browser applies the server's draft rule itself, so an oversized draft never leaves the page.
+    const attempts = []
+    for (const page of [a, b]) page.on('request', request => {
+      if (prefsPost(request, 'drafts')) attempts.push(request.postDataJSON().changes.drafts)
+    })
+    await box.fill(text)
     const refused = await prefsSettled(a, { pending: { drafts: 'rejected' } })
     assert(refused.meta.rejected.keys.includes('drafts'))
 
@@ -126,6 +128,7 @@ async function testTabs(context, width) {
     await a.waitForFunction(expected => document.querySelector('.composer textarea')?.value === expected, text)
     assert.equal((await box.inputValue()).length, 20_001)
     await a.screenshot({ path: path.join(shots, `reloaded-draft-${width}.png`) })
+    assert.deepEqual(attempts, [], 'The oversized draft is refused locally')
     assert.deepEqual(errors, [], 'The fixture must have no uncaught browser errors')
     console.log(`ok ${width}px live theme follows B and A keeps 20,001 draft characters after reload`)
   } finally {

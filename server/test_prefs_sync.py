@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
 import tempfile
 import time
 import unittest
@@ -15,6 +16,31 @@ class PrefsSyncTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.folder.cleanup)
+
+    def test_r11_drafts_report_all_invalid_ids_and_save_nothing(self):
+        valid = {'text': 'valid', 'at': 42}
+        drafts = {'z': {'text': 'x' * 20001, 'at': 42}, 'valid': valid,
+                  'a': {'text': 'invalid stamp', 'at': 43, 'stamp': [12, 'bad tab']}}
+        with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$') as result:
+            prefs_sync.save({'theme': 'dark', 'drafts': drafts})
+        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0})
+        self.assertFalse(prefs_sync.FILE.exists())
+        self.assertEqual(result.exception.invalid, {'drafts': ['a', 'z']})
+
+    def test_r11_draft_error_limits_the_sorted_ids(self):
+        drafts = {str(i): {'text': 3, 'at': 42} for i in reversed(range(201))}
+        with self.assertRaises(ValueError) as result:
+            prefs_sync.save({'drafts': drafts})
+        self.assertEqual(result.exception.invalid, {'drafts': sorted(drafts)[:200]})
+
+    def test_r11_draft_times_must_be_finite(self):
+        for value in ('NaN', 'Infinity', '-Infinity'):
+            with self.subTest(at=value):
+                body = json.loads('{"drafts": {"chat": {"text": "draft", "at": %s}}}' % value)
+                with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$') as result:
+                    prefs_sync.save(body)
+                self.assertEqual(result.exception.invalid, {'drafts': ['chat']})
+                self.assertFalse(prefs_sync.FILE.exists())
 
     def test_default_session_folder_round_trip_and_resolution(self):
         home = Path(self.folder.name)

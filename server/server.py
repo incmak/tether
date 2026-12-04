@@ -3642,7 +3642,10 @@ class Handler(BaseHTTPRequestHandler):
                         saved.setdefault('skipped', [])
                     self.respond(200, saved)
                 except ValueError as exc:
-                    self.respond(400, {'error': str(exc)})
+                    reply = {'error': str(exc)}
+                    if isinstance(exc, prefs_sync.InvalidDrafts):
+                        reply['invalid'] = exc.invalid
+                    self.respond(400, reply)
                 return
             if self.path == '/mobile/api/codex-provider':
                 try:

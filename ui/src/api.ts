@@ -393,8 +393,11 @@ export class ApiError extends Error {
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
   deliveryUnknown?: AntigravityDelivery | null
-  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null) {
+  invalid?: Record<string, string[]>
+  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null,
+    invalid?: Record<string, string[]>) {
     super(message); this.status = status; this.draft = draft; this.approval = approval; this.deliveryUnknown = deliveryUnknown
+    this.invalid = invalid
   }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
@@ -418,8 +421,14 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     return {}
   })
   if (init.method !== 'GET') announceUndo(response, data, path)
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
-    data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
+  if (!response.ok) {
+    const invalid = data.invalid
+    const valid = invalid && typeof invalid === 'object' && !Array.isArray(invalid) &&
+      Object.values(invalid).every(ids => Array.isArray(ids) && ids.every(id => typeof id === 'string'))
+    throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
+      data.draft === true, data.approval === 'required',
+      path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, valid ? invalid : undefined)
+  }
   return data as T
 }
 
