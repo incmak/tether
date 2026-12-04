@@ -48,9 +48,12 @@ def arguments(argv):
                        help='1 to 3 words that name the new tab. A helper opens in its owner’s stack. '
                             'Use Unstacked or Main for no stack. --group is the old name.')
     start.add_argument('task', nargs='?', default='')
-    stop = actions.add_parser('stop')
-    stop.add_argument('--worker', required=True)
-    stop.add_argument('--reviewer')
+    for action, help_text in (('stop', 'end a review'),
+                              ('hold', 'pause new review requests and keep the link'),
+                              ('resume', 'restart review requests on a held link')):
+        command = actions.add_parser(action, help=help_text)
+        command.add_argument('--worker', required=True)
+        command.add_argument('--reviewer')
     escalate = actions.add_parser('escalate', help='hand a helper tab’s paused review to Mak')
     escalate.add_argument('--pane', required=True, help='pane of the helper tab with a review waiting on you')
     link = actions.add_parser('link')
@@ -81,7 +84,7 @@ def arguments(argv):
             value = getattr(args, key)
             if value is not None:
                 body[key] = os.path.abspath(value) if key == 'cwd' else value
-    elif args.action in ('stop', 'link'):
+    elif args.action in ('stop', 'hold', 'resume', 'link'):
         body['worker'] = args.worker
         if args.reviewer is not None:
             body['reviewer'] = args.reviewer
