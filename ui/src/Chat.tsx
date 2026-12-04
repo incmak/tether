@@ -1096,7 +1096,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (!data) return
     // The queued texts tell the server where Claude's wrapped rows have real line breaks. The server takes at most
     // 20 000 characters (server.UNQUEUE_MAX_CHARS); a longer list is left out and the server checks the transcript alone.
-    const texts = [...ownQueued.map(item => item.text), ...otherQueued.map(entry => entry.text)]
+    const items = [
+      ...ownQueued.map(item => ({ text: item.text, at: item.at })),
+      ...otherQueued.map(entry => ({ text: entry.text, at: Date.parse(entry.time ?? '') })),
+    ]
+    const queueTime = (at: number) => Number.isFinite(at) ? at : Number.MAX_VALUE
+    items.sort((a, b) => queueTime(a.at) - queueTime(b.at))
+    const texts = items.map(item => item.text)
     try {
       const { text, kept } = await api<{ text: string; kept?: string }>('unqueue', {
         session: pane.id, thread: draftThread,

@@ -11,6 +11,7 @@ import terminal_input as terminal
 
 
 BOX = '──────────\n❯\n──────────'
+TURN_START = 1767225601000
 
 
 class StopTurnTests(unittest.TestCase):
@@ -32,42 +33,83 @@ class StopTurnTests(unittest.TestCase):
             [terminal.paths.TMUX, 'send-keys', '-t', '%stop', 'Escape'],
             check=True, capture_output=True, timeout=5)
 
-    def write_prompt(self, text):
+    def write_prompt(self, text, *, timestamp='2026-01-01T00:00:00.900Z'):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.entry['thread'] = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
         self.entry['transcript'] = folder / 'transcript.jsonl'
+        self.entry['registry'] = folder / 'registry.json'
+        self.entry['registry'].write_text(json.dumps({'status': 'busy', 'statusUpdatedAt': TURN_START}))
         self.entry['transcript'].write_text(json.dumps({
-            'type': 'user', 'sessionId': self.entry['thread'], 'message': {'content': text},
+            'type': 'user', 'sessionId': self.entry['thread'], 'message': {'content': text}, 'timestamp': timestamp,
         }) + '\n')
 
     def test_restores_after_redraw_then_clears(self):
         text = 'whole message\n\nsecond line'
         self.write_prompt(text)
-        drafts = [[''], ['partial'], ['whole message', '', 'second line']]
-        with patch.object(terminal, 'prompt_draft', side_effect=drafts):
+        rows = ['whole message', '', 'second line']
+        actions = Mock()
+        actions.attach_mock(self.run, 'run')
+        with patch.object(terminal, 'claude_registry', wraps=terminal.claude_registry) as registry, \
+                patch.object(terminal, 'prompt_draft', side_effect=[[''], ['partial'], rows, rows]):
+            actions.attach_mock(registry, 'registry')
             self.assertEqual(self.stop(), {'restored': text})
         self.assert_escape()
+        self.assertEqual(actions.mock_calls, [call.registry(self.entry),
+            call.run([terminal.paths.TMUX, 'send-keys', '-t', '%stop', 'Escape'],
+                     check=True, capture_output=True, timeout=5)])
         self.clear.assert_called_once_with(self.entry, self.run)
         self.assertEqual(self.sleep.call_count, 2)
 
-    def test_stop_restores_prompt_written_after_the_first_read(self):
+    def test_stop_restores_current_prompt_on_third_read(self):
         text = 'whole message\nsecond line'
-        self.write_prompt(text)
+        self.write_prompt(text, timestamp='2026-01-01T00:00:01.001Z')
         transcript = self.entry['transcript']
         record = transcript.read_text()
-        transcript.write_text('')
+        transcript.write_text(json.dumps({
+            'type': 'user', 'timestamp': '2025-12-31T23:59:59.999Z',
+            'message': {'content': 'whole message second line'},
+        }) + '\n')
 
         def write_on_retry(_):
-            if self.sleep.call_count == 3:
-                transcript.write_text(record)
+            if self.sleep.call_count == 4:
+                with transcript.open('a') as stream:
+                    stream.write(record)
 
         self.sleep.side_effect = write_on_retry
         rows = ['whole message', 'second line']
-        with patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+        with patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows, rows]):
             self.assertEqual(self.stop(), {'restored': text})
         self.assert_escape()
         self.clear.assert_called_once_with(self.entry, self.run)
-        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 3)
+        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 4)
+
+    def test_stop_keeps_a_draft_with_only_a_stale_rolled_back_prompt(self):
+        self.write_prompt('whole message second line', timestamp='2025-12-31T23:59:59.999Z')
+        rows = ['whole message', 'second line']
+        with patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+            self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
+        self.assert_escape()
+        self.clear.assert_not_called()
+        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 7)
+
+    def test_stop_keeps_multiline_draft_when_registry_cannot_prove_a_busy_turn(self):
+        self.write_prompt('whole message\nsecond line')
+        rows = ['whole message', 'second line']
+        for registry in ({'status': 'idle', 'statusUpdatedAt': TURN_START},
+                         {'status': 'busy', 'statusUpdatedAt': str(TURN_START)}, {}):
+            with self.subTest(registry=registry), patch.object(terminal, 'claude_registry', return_value=registry), \
+                    patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+                self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
+        self.clear.assert_not_called()
+
+    def test_stop_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
+        self.write_prompt('whole message\nsecond line')
+        rows = ['whole message', 'second line']
+        for latest in (['whole message', 'edited line'], RuntimeError('No input box')):
+            with self.subTest(latest=latest), \
+                    patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows, latest]):
+                self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
+        self.clear.assert_not_called()
 
     def test_unproven_restored_draft_stays_in_claude(self):
         self.write_prompt('a different message')
@@ -113,7 +155,7 @@ class StopTurnTests(unittest.TestCase):
         self.clear.assert_not_called()
 
     def test_unknown_screen_keeps_waiting_for_restored_draft(self):
-        with patch.object(terminal, 'prompt_draft', side_effect=[[]] * 6 + [['restored']] * 2):
+        with patch.object(terminal, 'prompt_draft', side_effect=[[]] * 6 + [['restored']] * 3):
             self.assertEqual(self.stop(), {'restored': 'restored'})
         self.capture.assert_called_once_with(self.entry, self.run)
         self.clear.assert_called_once_with(self.entry, self.run)
@@ -156,6 +198,7 @@ class StopTurnTests(unittest.TestCase):
         for placeholder in ('Try "edit a file"', 'A suggested next prompt'):
             self.capture.side_effect = [
                 '──────────\n❯ \x1b[2m' + placeholder + '\x1b[22m\n──────────',
+                '──────────\n❯ write about rivers\n──────────',
                 '──────────\n❯ write about rivers\n──────────',
                 '──────────\n❯ write about rivers\n──────────',
             ]

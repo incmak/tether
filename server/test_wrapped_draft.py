@@ -14,10 +14,11 @@ UP_THREAD = '8d9ca11f-0257-40f2-befd-191452cecee2'
 SOFT = 'Probe four: write a 400 word essay about forests.'
 HARD = 'Probe four: write a 400 word essay about\nforests.'
 QUEUED = ['Queued A: a note that is long enough to wrap on this screen.', 'Queued B: short.']
+TURN_START = 1767225601000
 
 
-def user_prompt(content, **fields):
-    return dict(type='user', message={'content': content}, **fields)
+def user_prompt(content, *, timestamp='2026-01-01T00:00:00Z', **fields):
+    return dict(type='user', timestamp=timestamp, message={'content': content}, **fields)
 
 
 def queue_operation(operation, content, **fields):
@@ -41,6 +42,8 @@ class ClaudeDraftTextTests(unittest.TestCase):
         return self.recover_rows(self.rows(fixture), **kwargs)
 
     def recover_rows(self, rows, **kwargs):
+        if not kwargs:
+            kwargs = {'turn_start': TURN_START}
         return terminal.claude_draft_text(self.entry, rows, **kwargs)
 
     def test_soft_wrap_uses_one_line_from_last_typed_prompt(self):
@@ -91,6 +94,12 @@ class ClaudeDraftTextTests(unittest.TestCase):
     def test_older_matching_prompt_cannot_replace_last_typed_prompt(self):
         self.write_transcript(user_prompt(SOFT), user_prompt('a different prompt'))
         self.assertIsNone(self.recover('soft_wrap.ansi'))
+
+    def test_stale_or_unreadable_prompt_timestamp_refuses_recovery(self):
+        for timestamp in ('2025-12-31T23:59:59.999Z', 'unreadable', None):
+            with self.subTest(timestamp=timestamp):
+                self.write_transcript(user_prompt(SOFT, timestamp=timestamp))
+                self.assertIsNone(self.recover('soft_wrap.ansi'))
 
     def test_sidechain_and_other_session_records_are_ignored(self):
         excluded = (

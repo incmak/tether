@@ -329,20 +329,25 @@ async function main() {
         })
       }
 
+      const queuedAt = Date.now()
       const ownQueue = [
         { text: 'First from this page\nwith a real line break' },
         { text: 'Failed to send', failed: 'Send failed' },
         { text: 'Delivery unknown', deliveryUnknown: null },
         { text: 'Second from this page' },
-      ].map((item, id) => ({ ...item, id, key: item.text, seen: 0, at: Date.now(), thread: pane.thread }))
-      const otherQueue = [{ text: 'First from the terminal', time }, { text: 'Second from the terminal', time }]
-      await run('Unqueue sends queued texts in bubble order', width,
+      ].map((item, id) => ({ ...item, id, key: item.text, seen: 0, at: queuedAt + id * 1000, thread: pane.thread }))
+      const otherQueue = [
+        { text: 'First from the terminal without a time', time: null },
+        { text: 'From the terminal between the page messages', time: new Date(queuedAt + 1500).toISOString() },
+        { text: 'Second from the terminal without a time', time: 'unknown' },
+      ]
+      await run('Unqueue sends interleaved texts in queue order, with untimed texts last', width,
         { ownQueue, initial: { ...working, queued: otherQueue } }, async ({ page }) => {
-          await page.getByRole('button', { name: '4 queued · 1 not sent · 1 delivery unknown', exact: true }).press('Enter')
+          await page.getByRole('button', { name: '5 queued · 1 not sent · 1 delivery unknown', exact: true }).press('Enter')
           const cancel = page.getByRole('button', { name: 'Cancel all queued messages', exact: true }).last()
           const [request] = await Promise.all([requestFor(page, 'unqueue'), cancel.press('Enter')])
           assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread,
-            queued: [ownQueue[0].text, ownQueue[3].text, ...otherQueue.map(entry => entry.text)] })
+            queued: [ownQueue[0].text, otherQueue[1].text, ownQueue[3].text, otherQueue[0].text, otherQueue[2].text] })
         })
 
       await run('reset closes the old preview and leaves uploads independent', width, {}, async ({ page, advance, hold, uploads }) => {
