@@ -747,7 +747,7 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  "When this tab's task is finished and verified and your reply ends Needs you: no, run "
                  '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
                  'Helper and reviewer tabs skip this. '
-                 'Coordinate tabs with `agent_coordinator_cli.py claim` (same folder).\n')
+                 'To coordinate tabs: `agent_coordinator_cli.py claim` (same folder).\n')
     backlog = f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}'
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
                  'Commands: `list`, `add "title" --detail "why"`, `detail B12 "text"`, `start B12`, `done B12 "result"`, `move B12 PROJECT`. '
