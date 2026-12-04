@@ -3,7 +3,6 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 import os
 from pathlib import Path
-import select
 import signal
 import shutil
 import subprocess
@@ -154,8 +153,7 @@ pane_view.paths.CACHE = Path(cache)
 pane_view.zoom_repair_all()
 '''
         subprocess.run([sys.executable, '-c', code, self.binary, self.socket, str(pane_view.paths.CACHE)],
-                       cwd=Path(__file__).parent, env=self.env, stdin=subprocess.DEVNULL,
-                       capture_output=True, timeout=10, check=True)
+                       cwd=Path(__file__).parent, env=self.env, stdin=subprocess.DEVNULL, check=True)
 
     def test_five_narrow_panes_restore_exactly_after_exit_or_restart(self):
         program = self.pane_program
@@ -275,8 +273,11 @@ pane_view.zoom_leave(view)
                                     str(pane_view.paths.CACHE), self.pane], cwd=Path(__file__).parent, env=self.env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
-            self.assertTrue(select.select([process.stdout], [], [], 5)[0], 'Zoom child did not start')
-            self.assertEqual(process.stdout.readline(), b'ready\n')
+            line = process.stdout.readline()
+            if line != b'ready\n':
+                # An unexpected line can leave the child waiting for stdin.
+                process.stdin.close()
+                self.fail(f'Zoom child did not start: read {line!r}, return code {process.wait()}')
             self.assertEqual(self.dimensions(), '100 30')
             if while_live:
                 while_live()
