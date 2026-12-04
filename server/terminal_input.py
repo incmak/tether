@@ -1858,7 +1858,11 @@ def _unverified_restart_prompt(entry):
                         f'Open the tab to check. {changed} may have changed its screen.')
 
 
-def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True):
+class UnverifiedBox(RuntimeError):
+    """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
+
+
+def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
     styled = capture(entry, run, styled=True)
     screen = ANSI_SGR.sub('', styled)
@@ -1880,7 +1884,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
             # Tether owns agent window sizes (window_size.py); a small client may have shrunk this one.
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
-            return prompt_draft(entry, run, _size_retry=False)
+            return prompt_draft(entry, run, verified_box=verified_box, _size_retry=False)
         name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
@@ -1902,6 +1906,10 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
         raise RuntimeError(f'{name} is asking you to pick an option. Answer it above, then send again.')
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
+    if verified_box and agent == 'claude' and not claude_box:
+        # A draft row that starts with a box character would otherwise end the draft early (B572).
+        raise UnverifiedBox('Cannot verify the Claude input box on screen. '
+                            'Open the pane in Terminals to see what it shows.')
     if agent != 'antigravity':
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
@@ -1926,16 +1934,25 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
 
 
-def _claude_transcript_size(entry):
+def _claude_transcript_mark(entry):
+    """Where the transcript ends now, and which file that is: (device, inode, size). None when it cannot be read."""
     try:
-        return os.path.getsize(path) if (path := entry.get('transcript')) else None
+        info = os.stat(path) if (path := entry.get('transcript')) else None
     except OSError:
         return None
+    return (info.st_dev, info.st_ino, info.st_size) if info else None
 
 
 def _claude_draft_records(path, thread, markers, *, offset):
+    """Records written after `offset`: a byte offset, or a (device, inode, size) mark that must name this same file.
+    A replaced or shortened file yields nothing, so an old record at the old offset cannot count."""
     try:
         with open(path, 'rb') as stream:
+            if isinstance(offset, tuple):
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != offset[:2] or info.st_size < offset[2]:
+                    return
+                offset = offset[2]
             end = stream.seek(0, os.SEEK_END)
             if offset >= end:
                 return
@@ -2205,20 +2222,23 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
         before = None
     prompt_after = None
     if not drop_double_escape(entry, run):
-        prompt_after = _claude_transcript_size(entry)
+        prompt_after = _claude_transcript_mark(entry)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
             check=True, capture_output=True, timeout=5)
     if before != []:
         return {'restored': ''}
+    unverified = False
     for attempt in range(10):
         sleep(.2)
         try:
-            draft = prompt_draft(entry, run)
+            draft = prompt_draft(entry, run, verified_box=True)
             if any(draft):
                 sleep(.2)
-                draft = prompt_draft(entry, run)
-        except RuntimeError:
+                draft = prompt_draft(entry, run, verified_box=True)
+        except RuntimeError as exc:
+            unverified = isinstance(exc, UnverifiedBox)
             continue  # Claude may temporarily hide its input while it redraws.
+        unverified = False
         if any(draft):
             text = claude_draft_text(entry, draft, prompt_after=prompt_after, sleep=sleep)
             try:
@@ -2230,6 +2250,8 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
             return {'restored': text}
         if attempt >= 4 and claude_screen_working(capture(entry, run)) is False:
             break
+    if unverified:
+        return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
     return {'restored': ''}
 
 
@@ -2309,7 +2331,7 @@ def clear_draft(entry, run=subprocess.run, *, expect=None):
     """Clear the agent input. With `expect`, clear only if the box still shows exactly those rows (else DraftChanged)."""
     verify(entry, run)
     try:
-        draft = prompt_draft(entry, run)
+        draft = prompt_draft(entry, run, verified_box=expect is not None)
     except RuntimeError as exc:
         if expect is None:
             raise
@@ -2360,14 +2382,22 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
         raise RuntimeError('Nothing is queued. Claude may already have taken the message.')
     if ANSI_SGR.search(styled) and placeholder_text(styled, '❯') != prompts[-1][1:].strip():
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-    popped_after = _claude_transcript_size(entry)
+    popped_after = _claude_transcript_mark(entry)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Up'], check=True, capture_output=True, timeout=5)
+    unverified = False
     for _ in range(10):
         sleep(.15)
-        draft = prompt_draft(entry, run)
+        try:
+            draft = prompt_draft(entry, run, verified_box=True)
+        except UnverifiedBox:
+            unverified = True  # Claude may still be redrawing; wait for a box Tether can verify.
+            continue
+        unverified = False
         if any(draft):
             break
     else:
+        if unverified:
+            raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
     text = claude_draft_text(entry, draft, popped_after=popped_after, sleep=sleep)
     try:

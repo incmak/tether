@@ -53,13 +53,13 @@ class StopTurnTests(unittest.TestCase):
         self.run.side_effect = lambda *args, **kwargs: self.append_prompt(text)
         rows = ['whole message', '', 'second line']
         actions = Mock()
-        actions.size.side_effect = lambda path: path.stat().st_size
+        actions.size.side_effect = terminal._claude_transcript_mark
         actions.attach_mock(self.run, 'run')
-        with patch.object(terminal.os.path, 'getsize', actions.size), \
+        with patch.object(terminal, '_claude_transcript_mark', actions.size), \
                 patch.object(terminal, 'prompt_draft', side_effect=[[''], ['partial'], rows]):
             self.assertEqual(self.stop(), {'restored': text})
         self.assert_escape()
-        self.assertEqual(actions.mock_calls, [call.size(transcript),
+        self.assertEqual(actions.mock_calls, [call.size(self.entry),
             call.run([terminal.paths.TMUX, 'send-keys', '-t', '%stop', 'Escape'],
                      check=True, capture_output=True, timeout=5)])
         self.clear.assert_called_once_with(self.entry, self.run, expect=rows)
@@ -96,12 +96,34 @@ class StopTurnTests(unittest.TestCase):
         self.prepare_transcript()
         self.run.side_effect = lambda *args, **kwargs: self.append_prompt('whole message\nsecond line')
         rows = ['whole message', 'second line']
-        with patch.object(terminal.os.path, 'getsize', side_effect=OSError), \
+        with patch.object(terminal, '_claude_transcript_mark', return_value=None), \
                 patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
             self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
         self.assert_escape()
         self.clear.assert_not_called()
         self.assertEqual(self.sleep.call_args_list, [call(.2)] * 2)
+
+    def test_a_draft_row_that_looks_like_a_rule_keeps_the_draft(self):
+        """B572 review: a typed row that starts with ─ must not end the draft early and pass as one row."""
+        for row in ('─ keep this line', '  ─ keep this line'):
+            with self.subTest(row=row):
+                self.run.reset_mock()
+                self.clear.reset_mock()
+                screens = iter([BOX])
+                screen = f'──────────\n❯ first row\n{row}\n──────────'
+                self.capture.side_effect = lambda *args, **kwargs: next(screens, screen)
+                self.verify.reset_mock()
+                self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
+                self.assert_escape()
+                self.clear.assert_not_called()
+
+    def test_a_verified_box_keeps_every_row(self):
+        screen = '──────────\n❯ first row\n  second row\n──────────'
+        self.capture.return_value = screen
+        self.assertEqual(terminal.prompt_draft(self.entry, self.run, verified_box=True), ['first row', 'second row'])
+        self.capture.return_value = '──────────\n❯ first row\n─ keep this line\n──────────'
+        with self.assertRaises(terminal.UnverifiedBox):
+            terminal.prompt_draft(self.entry, self.run, verified_box=True)
 
     def test_stop_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
         self.clear.side_effect = self.real_clear

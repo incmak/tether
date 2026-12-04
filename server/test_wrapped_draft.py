@@ -149,6 +149,24 @@ class ClaudeDraftTextTests(unittest.TestCase):
         self.transcript.write_bytes(b' ' + self.transcript.read_bytes())
         self.assertIsNone(self.recover('soft_wrap.ansi', prompt_after=1))
 
+    def test_mark_from_a_replaced_or_shortened_transcript_cannot_match(self):
+        """B572 review: an offset is valid only for the file it was taken from."""
+        import os
+        self.write_transcript(user_prompt('earlier prompt', sessionId=THREAD))
+        info = self.transcript.stat()
+        mark = (info.st_dev, info.st_ino, info.st_size)
+        with self.transcript.open('a') as transcript:
+            transcript.write(json.dumps(user_prompt(SOFT, sessionId=THREAD)) + '\n')
+        self.assertEqual(self.recover('soft_wrap.ansi', prompt_after=mark), SOFT)
+        replacement = self.transcript.with_name('replacement.jsonl')
+        replacement.write_text(json.dumps(user_prompt('x' * info.st_size, sessionId=THREAD)) + '\n'
+                               + json.dumps(user_prompt(HARD, sessionId=THREAD)) + '\n')
+        os.replace(replacement, self.transcript)
+        self.assertNotEqual(self.transcript.stat().st_ino, info.st_ino)
+        self.assertIsNone(self.recover('hard_newline.ansi', prompt_after=mark))
+        self.transcript.write_text('')
+        self.assertIsNone(self.recover('hard_newline.ansi', prompt_after=(*mark[:2], 10 ** 9)))
+
     def test_only_pop_all_after_up_can_match(self):
         transcript = (FIXTURES / 'transcript_up_and_stop.jsonl').read_bytes()
         first_pop = next(line for line in transcript.splitlines() if b'"popAll"' in line)

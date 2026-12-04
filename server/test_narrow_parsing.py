@@ -151,7 +151,7 @@ class NarrowControlTests(unittest.TestCase):
             transcript.write_text(json.dumps({
                 'type': 'user', 'message': {'content': 'Probe four: write a 400 word essay about forests.'},
             }) + '\n')
-            with patch.object(terminal.os.path, 'getsize', side_effect=OSError), patch.object(terminal, 'verify'), \
+            with patch.object(terminal, '_claude_transcript_mark', return_value=None), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'clear_draft') as clear:
                 with self.assertRaises(terminal.DraftKept):
                     terminal.unqueue(entry, run=run, sleep=lambda _: None)
@@ -182,6 +182,19 @@ class NarrowControlTests(unittest.TestCase):
                     clear.assert_not_called()
                     self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.2)] * 5)
 
+    def test_unqueue_keeps_a_draft_whose_row_looks_like_a_rule(self):
+        """B572 review: a pulled row that starts with ─ must not end the draft early and pass as one row."""
+        entry = {'id': '%test', 'agent': 'claude'}
+        screen = '──────────\n❯ first row\n─ keep this line\n──────────'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture', side_effect=['❯ Press up to edit queued messages'] + [screen] * 10):
+            with self.assertRaises(terminal.DraftKept):
+                terminal.unqueue(entry, run=run, sleep=Mock())
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
     def test_unqueue_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
         entry = {'id': '%test', 'agent': 'claude'}
         rows = ['original']
@@ -208,7 +221,7 @@ class NarrowControlTests(unittest.TestCase):
             entry['transcript'] = transcript
             transcript.write_bytes(b''.join(records))
             actions = Mock()
-            actions.size.side_effect = lambda path: path.stat().st_size
+            actions.size.side_effect = terminal._claude_transcript_mark
 
             def write_batch(*args, **kwargs):
                 with transcript.open('ab') as stream:
@@ -227,13 +240,13 @@ class NarrowControlTests(unittest.TestCase):
                 with self.subTest(delayed=delayed):
                     actions.reset_mock()
                     transcript.write_bytes(b''.join(records))
-                    with patch.object(terminal.os.path, 'getsize', actions.size), patch.object(terminal, 'verify'), \
+                    with patch.object(terminal, '_claude_transcript_mark', actions.size), patch.object(terminal, 'verify'), \
                             patch.object(terminal, 'capture', side_effect=capture), \
                             patch.object(terminal, 'clear_draft') as clear:
                         self.assertEqual(terminal.unqueue(entry, run=actions.run, sleep=actions.sleep),
                                          'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
                     self.assertEqual(actions.mock_calls, [
-                        call.size(transcript),
+                        call.size(entry),
                         call.run([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
                                  check=True, capture_output=True, timeout=5),
                         call.sleep(.15),
