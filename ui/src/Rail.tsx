@@ -83,14 +83,18 @@ function outboxCounts(entries: ReturnType<typeof useOutbox>) {
 }
 
 const badgeText = (count: number) => count > 99 ? '99+' : count
+// Three narrow characters fit beside the rail icon: "+3" and "9+" waiting, "!2" and "!9+" not sent. The failed
+// chip keeps its "!" so it does not depend on color. The button's accessible name has the exact counts.
+const waitingText = (count: number) => count > 9 ? '9+' : `+${count}`
+const failedText = (count: number) => `!${count > 9 ? '9+' : count}`
 
 function Figure({ children, count = 0, outbox }: { children: ReactNode; count?: number; outbox?: ReturnType<typeof outboxCounts> }) {
   return <span className="desktop-rail-figure" aria-hidden="true">
     {children}
     {count > 0 && <span className="desktop-rail-badge">{badgeText(count)}</span>}
     {outbox && (outbox.waiting > 0 || outbox.failed > 0) && <span className="desktop-rail-outbox">
-      {outbox.waiting > 0 && <span className="desktop-rail-waiting">+{badgeText(outbox.waiting)}</span>}
-      {outbox.failed > 0 && <span className="desktop-rail-failed">!{badgeText(outbox.failed)}</span>}
+      {outbox.waiting > 0 && <span className="desktop-rail-waiting">{waitingText(outbox.waiting)}</span>}
+      {outbox.failed > 0 && <span className="desktop-rail-failed">{failedText(outbox.failed)}</span>}
     </span>}
   </span>
 }

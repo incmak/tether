@@ -158,6 +158,40 @@ async function withoutClockSample(t, page, skew) {
   return release
 }
 
+// Counts the page's API fetches that have no reply yet. The count drops before the caller's own continuation runs,
+// and that continuation announces API success in the same microtask checkpoint, before any later page task.
+async function countApiFetches(page) {
+  await page.addInitScript(() => {
+    const fetch = window.fetch
+    window.apiFetches = 0
+    window.fetch = function (input, init) {
+      const reply = fetch.call(this, input, init)
+      if (new URL(input instanceof Request ? input.url : String(input), location.href).pathname.startsWith('/mobile/api/')) {
+        window.apiFetches++
+        reply.then(() => { window.apiFetches-- }, () => { window.apiFetches-- })
+      }
+      return reply
+    }
+  })
+}
+
+// Every API success wakes the outbox, and a row whose delete fails resends on each wake (B877). A test that counts
+// sends quiets the page first: after quiet(op), only that operation's write reaches the server (nothing when op is
+// omitted). quiet() returns once each API reply that started earlier has arrived and any replay it woke has ended.
+async function quietableApi(page) {
+  let quiet = false
+  let allowed
+  await countApiFetches(page)
+  await page.route('**/mobile/api/**', request => !quiet || (allowed !== undefined && request.request().headers()['x-tether-op'] === allowed)
+    ? request.continue() : request.abort())
+  return async op => {
+    quiet = true
+    allowed = op
+    await page.waitForFunction(() => window.apiFetches === 0)
+    await replayIdle(page)
+  }
+}
+
 async function abortEntryWrites(page, methods) {
   await page.evaluate(methods => {
     for (const method of methods) {
@@ -443,7 +477,8 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
   for (const mode of [500, 'lost reply']) {
     await t.test(`A ${mode} with failed outcome storage still replays the first ID`, async t => {
       const { origin, fault, attempts } = await proxy(t, info)
-      const { context, page, sheet } = await open(t, browser, origin, info)
+      let quiet
+      const { context, page, sheet } = await open(t, browser, origin, info, { beforeOpen: async page => { quiet = await quietableApi(page) } })
       const first = await holdPost(page, route)
       const text = `Keep the durable ID after a ${mode}`
       await add(sheet, text)
@@ -465,6 +500,9 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       assert.equal(entry?.op, op)
       assert.equal((await reminders(text)).length, mode === 500 ? 0 : 1)
       fault.clear()
+      // This page keeps the row and cannot delete it. Only the second page may send it, so the test can count.
+      await quiet()
+      assert.equal(attempts.length, 1)
       const other = await openSecondPage(context, origin, { time: entry.sendingUntil - 15_000 })
       await replayIdle(other.page)
       assert.equal(attempts.length, 1)
@@ -908,7 +946,8 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
 
   await t.test('A failed delete after a first-send 200 still confirms the change', async t => {
     const { origin, attempts } = await proxy(t, info)
-    const { context, page, sheet } = await open(t, browser, origin, info)
+    let quiet
+    const { context, page, sheet } = await open(t, browser, origin, info, { beforeOpen: async page => { quiet = await quietableApi(page) } })
     await abortEntryWrites(page, ['delete'])
     const text = 'Trust the confirmed write when cleanup fails'
     await add(sheet, text)
@@ -918,8 +957,10 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     const op = attempts[0].op
     const entry = await storedEntry(page, op)
     assert.equal(entry?.op, op)
-    // Only the replay's own API success can wake this tab while its delete still fails.
-    await page.route('**/mobile/api/**', request => request.request().method() === 'GET' ? request.abort() : request.continue())
+    // Only the replay may reach the server now. The row is still inside its first-send window, so a wake from an
+    // earlier reply cannot send it.
+    await quiet(op)
+    assert.deepEqual(attempts.map(attempt => attempt.op), [op])
     await page.clock.setFixedTime(entry.sendingUntil + 1)
     const failedCleanup = page.waitForResponse(response => response.request().headers()['x-tether-op'] === op)
     await wake(page)
@@ -1286,26 +1327,43 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     })
   }
 
-  await t.test('The desktop rail distinguishes waiting and failed entries for each list', async t => {
-    const { origin } = await proxy(t, info)
-    const { page } = await open(t, browser, origin, info, { chat: true })
-    const now = Date.now()
-    const entries = []
-    for (const [path, pending] of [[route, 1], ['projects/backlog-add', 2]]) {
-      for (const state of ['pending', 'failed']) {
-        for (let i = 0; i < (state === 'pending' ? pending : 3 - pending); i++) {
-          entries.push({ op: randomUUID(), path, body: {}, label: path, state, created: now / 1000, attempts: 0, retryAt: now + 3600_000 })
+  // Reminders has `few` waiting and `many` failed, Backlog the reverse. 10 and 100 pass the cap; [1, 10] caps one chip only.
+  for (const [few, many] of [[1, 2], [1, 10], [10, 10], [100, 100]]) {
+    await t.test(`The desktop rail shows ${few} and ${many} outbox entries without covering the icon`, async t => {
+      const { origin } = await proxy(t, info)
+      const { page } = await open(t, browser, origin, info, { chat: true })
+      const now = Date.now()
+      const counts = [['Reminders', route, few, many], ['Backlog', 'projects/backlog-add', many, few]]
+      const entries = []
+      for (const [, path, pending, failed] of counts) {
+        for (const [state, count] of [['pending', pending], ['failed', failed]]) {
+          for (let i = 0; i < count; i++) {
+            // A retry time past the 4 min backoff limit counts as a clock error and sends at once. Keep the rows waiting.
+            entries.push({ op: randomUUID(), path, body: {}, label: path, state, created: now / 1000, attempts: 1, retryAt: now + 180_000 })
+          }
         }
       }
-    }
-    await seedEntries(page, entries)
-    await wake(page)
-    for (const [name, pending, failed] of [['Reminders', 1, 2], ['Backlog', 2, 1]]) {
-      const button = page.getByRole('navigation', { name: 'Tether' }).getByRole('button', { name: new RegExp(`^${name}.*${pending} waiting, ${failed} not sent$`) })
-      await button.getByText(`+${pending}`, { exact: true }).waitFor()
-      await button.getByText(`!${failed}`, { exact: true }).waitFor()
-    }
-  })
+      await seedEntries(page, entries)
+      await wake(page)
+      const chip = (mark, count) => mark === '!' ? '!' + (count > 9 ? '9+' : count) : count > 9 ? '9+' : '+' + count
+      for (const [name, , pending, failed] of counts) {
+        const button = page.getByRole('navigation', { name: 'Tether' }).getByRole('button', { name: new RegExp(`^${name}.*, ${pending} waiting, ${failed} not sent$`) })
+        const waiting = button.locator('.desktop-rail-waiting')
+        const notSent = button.locator('.desktop-rail-failed')
+        // The name and the counts come from the same render.
+        await button.waitFor()
+        assert.equal(await waiting.textContent(), chip('+', pending))
+        assert.equal(await notSent.textContent(), chip('!', failed))
+        const box = locator => locator.evaluate(node => node.getBoundingClientRect().toJSON())
+        const [frame, icon, label, ...chips] = await Promise.all([button, button.locator('svg'), button.locator('.desktop-rail-label'), waiting, notSent].map(box))
+        for (const part of chips) {
+          assert.ok(part.right <= icon.left, `${name}: a count ends at ${part.right}, the icon starts at ${icon.left}`)
+          assert.ok(part.left >= frame.left, `${name}: a count starts at ${part.left}, the button at ${frame.left}`)
+          assert.ok(part.bottom <= label.top, `${name}: a count ends at ${part.bottom}, the label starts at ${label.top}`)
+        }
+      }
+    })
+  }
 
   await t.test('Home can discard a failed change and act on the due reminder again', async t => {
     const { origin, fault } = await proxy(t, info)

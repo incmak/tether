@@ -144,21 +144,22 @@
   line-height: 12px;
   text-align: center;
 }
-/* Outbox counts sit in the top-left corner, stacked, clear of the icon, the label and the top-right badge. */
+/* Outbox counts sit left of the icon, stacked, and end 1 px before it: a wider font grows them toward the button edge.
+   The widest, "!9+", is about 14 px, so it fits the 16 px beside the 20 px icon. */
 .desktop-rail-outbox {
   position: absolute;
   inset-block-start: 2px;
-  inset-inline-start: 2px;
+  inset-inline-end: calc(50% + 11px);
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: flex-end;
   gap: 1px;
   white-space: nowrap;
   font-size: 8px;
   font-weight: 700;
   line-height: 10px;
 }
-.desktop-rail-outbox > span { padding-inline: 2px; border-radius: 5px; }
+.desktop-rail-outbox > span { padding-inline: 1px; border-radius: 5px; }
 .desktop-rail-waiting { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
 .desktop-rail-failed { background: var(--attention); color: var(--bg); }
 .app-rail .desktop-rail-badge { inset-block-start: 4px; inset-inline-end: 4px; }
