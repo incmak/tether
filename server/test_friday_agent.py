@@ -5800,7 +5800,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assert_browser_timeout_notice(requests[1], 'read', friday.BROWSER_TIMEOUT_READ)
         self.assertEqual(speech, ['Reading it.', friday.BROWSER_TIMEOUT_READ, 'Ready.'])
 
-    def assert_browser_timeout_notice(self, messages, ident, line=None):
+    def assert_browser_timeout_notice(self, messages, ident, line=None, *, told=True):
         from pipecat.processors.aggregators import async_tool_messages
 
         # The OpenAI adapter converts developer messages to user for Friday's provider.
@@ -5813,10 +5813,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         notice, = notices
         self.assertEqual(notice.status, 'finished')
         self.assertEqual(notice.result, 'TIMEOUT: the browser did not answer in time.')
-        expected = (f'The user was already told: {line} Do not repeat it. '
-                    'Do not say this call failed or succeeded; the outcome is unknown.' if line else
-                    'No result will arrive. If the user still needs it, say the browser did not answer; '
-                    'do not guess the result.')
+        if line is None:
+            expected = ('No result will arrive. If the user still needs it, say the browser did not answer; '
+                        'do not guess the result.')
+        else:
+            expected = (f'The user was already told: {line} Do not repeat it. ' if told else
+                        'The user has not heard this unless a later assistant message says it. '
+                        f'If not, tell them: {line} ')
+            expected += 'Do not say this call failed or succeeded; the outcome is unknown.'
         self.assertEqual(notice.description, expected)
 
     async def test_browser_action_timeout_speaks_once_even_if_sibling_triggers_inference(self):
@@ -6018,9 +6022,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(session.llm.tools_in_flight)
                     self.assertIsNone(session.llm.tool_followup)
                     self.assertTrue(stream_cancelled.is_set())
-                    # Known gap B565: the notice says the user heard the line the tap cut off.
-                    # A B565 fix changes this assertion.
-                    self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', timeout_line)
+                    self.assert_browser_timeout_notice(
+                        session.context.get_messages(), 'switch', timeout_line, told=False)
                     release_reply.set()
 
                     # Wait for the event speech. The cancelled reply's end frame can be dropped.
@@ -6052,6 +6055,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
                     await session.client_message('interrupt', {'source': 'tap'})
                     await receive(self.rt.InterruptionFrame)
+                    self.assert_browser_timeout_notice(
+                        session.context.get_messages(), 'switch', timeout_line, told=False)
                     self.assertIsNone(session.llm.tool_followup)
                     self.assertFalse(session.llm.tool_work_pending)
                     await session.llm.push_frame(self.rt.BotStoppedSpeakingFrame())
@@ -6068,12 +6073,136 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.fail('The browser timeout pipeline did not finish')
                 if timing == 'in_flight':
                     self.assertEqual(len(requests), 3)
+                    self.assert_browser_timeout_notice(requests[1], 'switch', timeout_line)
                     self.assertTrue(requests[2][-1]['content'].startswith(friday.EVENT_PREFIX))
+                    self.assert_browser_timeout_notice(requests[2], 'switch', timeout_line, told=False)
                     self.assertEqual(speech, ['Reading it.', 'Ready.'])
                 else:
                     self.assertEqual(len(requests), 1)
                     self.assertEqual(speech, ['Reading it.'])
                 self.assertFalse(session.llm.tool_work_pending)
+
+    async def test_tap_drops_standalone_browser_timeout_line_and_request_override(self):
+        for name, line in (('switch_chat', friday.BROWSER_TIMEOUT_ACTION),
+                           ('read_last_reply', friday.BROWSER_TIMEOUT_READ)):
+            with self.subTest(tool=name):
+                async def check(session, clocks, receive):
+                    speech_waiting, request_ready, release = (asyncio.Event() for _ in range(3))
+                    completions = session.llm._client.chat.completions.create
+                    complete = completions.side_effect
+
+                    async def record_request(**kwargs):
+                        stream = await complete(**kwargs)
+                        request_ready.set()
+                        return stream
+
+                    completions.side_effect = record_request
+
+                    @session.tts.event_handler('on_before_process_frame')
+                    async def hold_timeout_speech(processor, frame):
+                        if isinstance(frame, self.rt.TTSSpeakFrame) and frame.text == line:
+                            speech_waiting.set()
+                            await release.wait()
+
+                    try:
+                        clocks['timeout'].set()
+                        cancel = await receive(self.rt.FunctionCallCancelFrame)
+                        self.assertFalse(cancel.run_llm)
+                        await speech_waiting.wait()
+                        session.context.add_message({'role': 'user', 'content': 'Are you still there?'})
+                        user = session.aggregators.user()
+                        await user.push_frame(self.rt.LLMContextFrame(session.context))
+                        await request_ready.wait()
+                        self.assert_browser_timeout_notice(
+                            session.context.get_messages(), 'timeout', line, told=False)
+
+                        await session.client_message('interrupt', {'source': 'tap'})
+                        await receive(self.rt.InterruptionFrame)
+                        self.assert_browser_timeout_notice(
+                            session.context.get_messages(), 'timeout', line, told=False)
+                        session.context.add_message({'role': 'user', 'content': 'What happened?'})
+                        await user.push_frame(self.rt.LLMContextFrame(session.context))
+                        await receive(self.rt.LLMFullResponseEndFrame)
+                    finally:
+                        release.set()
+
+                session, requests, _, speech = await self.browser_timeout_pipeline(
+                    {'timeout': (name, {'chat': 'Docs'})}, check)
+                self.assertEqual(len(requests), 3)
+                self.assert_browser_timeout_notice(requests[1], 'timeout', line)
+                self.assert_browser_timeout_notice(requests[2], 'timeout', line, told=False)
+                self.assert_browser_timeout_notice(session.context.get_messages(), 'timeout', line, told=False)
+                self.assertEqual(speech, ['Reading it.', 'Ready.'] if name == 'read_last_reply' else ['Ready.'])
+
+    async def test_user_turn_speaks_deferred_browser_timeout_line_before_reply(self):
+        from pipecat.frames.frames import UserStartedSpeakingFrame, UserStoppedSpeakingFrame
+
+        tools = {'switch': ('switch_chat', {'chat': 'Docs'}),
+                 'read': ('read_last_reply', {'chat': 'Docs'})}
+        line, followup = friday.BROWSER_TIMEOUT_ACTION, 'The last reply says Done.'
+
+        async def check(session, clocks, receive):
+            result = self.rt.FunctionCallResultFrame(
+                'read_last_reply', 'read', {'chat': 'Docs'}, {'text': 'Done.'})
+            await session.llm.push_frame(result)
+            self.assertIs(await receive(self.rt.FunctionCallResultFrame), result)
+            await session.llm.push_frame(UserStartedSpeakingFrame())
+            await receive(UserStartedSpeakingFrame)
+            clocks['switch'].set()
+            cancel = await receive(self.rt.FunctionCallCancelFrame)
+            self.assertTrue(cancel.run_llm)
+            self.assertIs(session.llm.tool_followup, cancel)
+            self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', line, told=False)
+
+            # The new turn can replace the notice dict before the marker arrives.
+            old_notice = session.context.get_messages()[-1]
+            prepare = session.prepare_messages
+            session.prepare_messages = lambda messages: copy.deepcopy(prepare(messages))
+            await session.llm.push_frame(UserStoppedSpeakingFrame())
+            await receive(UserStoppedSpeakingFrame)
+            session.context.add_message({'role': 'user', 'content': 'What did the last reply say?'})
+            user_context = self.rt.LLMContextFrame(session.context)
+            await session.aggregators.user().push_frame(user_context)
+            await receive(self.rt.LLMFullResponseEndFrame)
+            self.assertFalse(any(message is old_notice for message in session.context.get_messages()))
+            self.assert_browser_timeout_notice([old_notice], 'switch', line, told=False)
+
+        session, requests, _, speech = await self.browser_timeout_pipeline(
+            tools, check, followup=followup, user_text='Switch to Docs and read the last reply.')
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(speech, ['Reading it.', line, followup])
+        self.assert_browser_timeout_notice(requests[1], 'switch', line)
+        self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', line)
+
+    async def test_browser_timeout_line_pushed_after_tap_still_upgrades_notice(self):
+        line = friday.BROWSER_TIMEOUT_READ
+
+        async def check(session, clocks, receive):
+            release_speech = asyncio.Event()
+            broadcast = session.llm.broadcast_frame
+
+            async def hold_after_cancel(frame_type, *args, **kwargs):
+                await broadcast(frame_type, *args, **kwargs)
+                if frame_type is self.rt.FunctionCallCancelFrame:
+                    await release_speech.wait()
+
+            session.llm.broadcast_frame = hold_after_cancel
+            try:
+                clocks['read'].set()
+                cancel = await receive(self.rt.FunctionCallCancelFrame)
+                self.assertFalse(cancel.run_llm)
+                await session.client_message('interrupt', {'source': 'tap'})
+                await receive(self.rt.InterruptionFrame)
+                self.assert_browser_timeout_notice(session.context.get_messages(), 'read', line, told=False)
+            finally:
+                release_speech.set()
+            await receive(self.rt.FridayToolSpeechCompleteFrame)
+            self.assert_browser_timeout_notice(session.context.get_messages(), 'read', line)
+
+        _, requests, _, speech = await self.browser_timeout_pipeline(
+            {'read': ('read_last_reply', {'chat': 'Docs'})}, check)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(speech, ['Reading it.', line])
 
     async def test_browser_timeout_and_sibling_reply_share_one_device_voice_turn(self):
         tools = {'switch': ('switch_chat', {'chat': 'Docs'}),
@@ -6091,6 +6220,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             followup=followup, user_text='Switch to Docs and read the last reply.')
         self.assertEqual(len(requests), 2)
         self.assertEqual(synth, [])
+        self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', friday.BROWSER_TIMEOUT_ACTION)
         voice = [call.args[0] for call in session.rtvi.send_server_message.call_args_list
                  if call.args[0]['t'] in ('say', 'say_end')]
         turn = voice[-1]['d']['turn']
