@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import contextlib
 import datetime
 import io
 from itertools import count
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from textwrap import fill
 import unittest
 from unittest.mock import Mock, patch
@@ -3417,9 +3419,22 @@ class ModelPickerTests(unittest.TestCase):
         else:
             record['content'] = output
             record['commandRun'] = {'command': command, 'args': ''}
-        stamp = datetime.datetime.fromtimestamp(time.time() - age, datetime.timezone.utc)
+        stamp = datetime.datetime.fromtimestamp(self.now - age, datetime.timezone.utc)
         record['timestamp'] = stamp.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         return json.dumps(record) + '\n'
+
+    @contextlib.contextmanager
+    def controlled_clock(self):
+        """model_picker and receipt_record read self.now. Each mocked tmux call (tick) moves it 10 ms forward, so a
+        record written after a key is later than the mark, whatever real time the test takes."""
+        import model_picker
+        self.now = 1_800_000_000.0
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep, time=lambda: self.now)
+        with patch.object(model_picker, 'time', clock):
+            yield
+
+    def tick(self):
+        self.now += 0.01
 
     def fable_picker(self, top):
         return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
@@ -3429,13 +3444,14 @@ class ModelPickerTests(unittest.TestCase):
         """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
         transcript gains the records in `appends` at that read (a callable builds its record at the write)."""
         import model_picker
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, self.controlled_clock():
             transcript = Path(folder) / 'session.jsonl'
-            transcript.write_text(history)
+            transcript.write_text(history() if callable(history) else history)
             entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336', 'transcript': str(transcript)}
             keys, reads = [], []
 
             def run(argv, **kwargs):
+                self.tick()
                 if argv[1] == 'send-keys':
                     keys.append(argv[-1])
                     return subprocess.CompletedProcess(argv, 0, stdout='')
@@ -3468,7 +3484,7 @@ class ModelPickerTests(unittest.TestCase):
         result, keys = self.transcript_switch(
             self.fable_picker(top), [redrawn, redrawn, final],
             {2: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
-            history=self.receipt_record('kept', 'Kept model as `Opus 5.5 (default)`', age=5))
+            history=lambda: self.receipt_record('kept', 'Kept model as `Opus 5.5 (default)`', age=5))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s'])
 
@@ -3481,7 +3497,7 @@ class ModelPickerTests(unittest.TestCase):
         result, keys = self.transcript_switch(
             self.fable_picker(rows[:2]), [redrawn, final],
             {1: [lambda: self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]},
-            history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
+            history=lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
         self.assertIsInstance(result, Exception)
         self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
         self.assertEqual(keys, ['s'])
@@ -3495,7 +3511,7 @@ class ModelPickerTests(unittest.TestCase):
         final = '\n'.join([*rows, '❯ /model', receipt, '❯ '])
         result, keys = self.transcript_switch(
             picker, [final], {0: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
-            history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
+            history=lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
 
     def test_claude_ignores_a_late_record_from_before_the_key(self):
@@ -3506,8 +3522,8 @@ class ModelPickerTests(unittest.TestCase):
             with self.subTest(age=age):
                 result, _ = self.transcript_switch(
                     self.fable_picker(['● ready']), [final],
-                    {0: [self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=age)],
-                     1: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=-0.05)]})
+                    {0: [lambda: self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=age)],
+                     1: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]})
                 self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
 
     def test_claude_ignores_a_record_that_arrives_while_the_switch_dialog_is_open(self):
@@ -3521,19 +3537,19 @@ class ModelPickerTests(unittest.TestCase):
             keys = []
 
             def run(argv, **kwargs):
+                self.tick()
                 if argv[1] == 'send-keys':
                     keys.append(argv[-1])
                     if argv[-1] == 'Enter':
                         with transcript.open('a') as stream:
-                            stream.write(self.receipt_record('set', 'Set model to `Fable 5.2` for this session only',
-                                                             age=-0.05))
+                            stream.write(self.receipt_record('set', 'Set model to `Fable 5.2` for this session only'))
                     return subprocess.CompletedProcess(argv, 0, stdout='')
                 if keys == ['s']:
                     with transcript.open('a') as stream:  # stamped after s, before Enter: not the receipt
                         stream.write(self.receipt_record('kept', 'Kept model as `Haiku 5.5`'))
                 return subprocess.CompletedProcess(argv, 0, stdout=receipt if 'Enter' in keys else dialog if keys else picker)
 
-            with patch.object(model_picker, 'open_picker'):
+            with patch.object(model_picker, 'open_picker'), self.controlled_clock():
                 result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
@@ -3545,12 +3561,12 @@ class ModelPickerTests(unittest.TestCase):
         final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
         text = 'Set model to `Fable 5.2` for this session only'
         for name, record in (
-                ('assistant quote', self.receipt_record('assistant', text, age=-0.05)),
-                ('other command', self.receipt_record('kept', text, age=-0.05, command='status')),
-                ('no command', self.receipt_record('kept', text, age=-0.05, command=None)),
-                ('extra text', self.receipt_record('set', text, age=-0.05,
+                ('assistant quote', lambda: self.receipt_record('assistant', text)),
+                ('other command', lambda: self.receipt_record('kept', text, command='status')),
+                ('no command', lambda: self.receipt_record('kept', text, command=None)),
+                ('extra text', lambda: self.receipt_record('set', text,
                                                    content=f'note <local-command-stdout>{text}</local-command-stdout>')),
-                ('two outputs', self.receipt_record('set', text, age=-0.05, content=(
+                ('two outputs', lambda: self.receipt_record('set', text, content=(
                     f'<local-command-stdout>{text}</local-command-stdout><local-command-stdout>x</local-command-stdout>')))):
             with self.subTest(record=name):
                 result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final], {0: [record]})
@@ -3560,14 +3576,14 @@ class ModelPickerTests(unittest.TestCase):
             with self.subTest(shape=shape):
                 line = text if shape == 'set' else 'Kept model as `Fable 5.2`'
                 result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final],
-                                                   {0: [self.receipt_record(shape, line, age=-0.05)]})
+                                                   {0: [lambda: self.receipt_record(shape, line)]})
                 self.assertEqual(result['message'], line.replace('`', ''))
 
     def test_claude_refuses_a_new_receipt_for_another_model(self):
         final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
         result, _ = self.transcript_switch(
             self.fable_picker(['● ready']), [final],
-            {0: [self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only', age=-0.05)]})
+            {0: [lambda: self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]})
         self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
 
     def test_claude_does_not_trust_a_screen_receipt_when_the_transcript_has_none(self):
