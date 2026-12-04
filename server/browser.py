@@ -396,6 +396,7 @@ class Browser:
         self.signed = signed
         self.window_view = False
         self.window_watched = 0.0  # Last time Mak's panel showed the whole window, where any tab can be in front.
+        self.window_unsure = None  # A tab whose window may not match window_view: a toggle is under way or failed.
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
@@ -640,11 +641,17 @@ class Browser:
         current = window.get('bounds', {}).get('windowState')
         wanted = 'maximized' if window_view else 'fullscreen'
         if current == wanted:
+            self._window_known(tab, window_view)
             return
         if window_view and current != 'normal':
             # Chromium requires a fullscreen or minimized window to return to normal before maximizing.
             self.conn.call('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': {'windowState': 'normal'}})
         self.conn.call('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': {'windowState': wanted}})
+        self._window_known(tab, window_view)
+
+    def _window_known(self, tab, window_view):
+        if window_view == self.window_view and tab.target == self.window_unsure:
+            self.window_unsure = None
 
     def set_window_view(self, target, enabled):
         if not self.signed or self.container is None:
@@ -654,6 +661,9 @@ class Browser:
         self.ensure()
         with self.lock:
             tab = self.tab(target)
+            # Until the window is known to match window_view again, any tab can show: polls count as whole-window.
+            self.window_unsure = tab.target
+            self.mark_window_watched()
             try:
                 if not enabled:
                     self.conn.call('Target.activateTarget', {'targetId': tab.target})
@@ -667,10 +677,13 @@ class Browser:
                         self._apply_preset(tab, tab.preset)
                 except BrowserError:
                     pass  # the window may have closed
-                raise
-            if self.window_view != enabled:
+                # A command that timed out can still land after the restore: a later call must set the window again.
+                self.window_unsure = tab.target
                 self.mark_window_watched()
+                raise
             self.window_view = enabled
+            self.window_unsure = None
+            self.mark_window_watched()
             if not enabled:
                 self._set_front(tab.target)
             self._bump()
@@ -697,6 +710,10 @@ class Browser:
 
     def mark_window_watched(self):
         self.window_watched = self.clock()
+
+    def shows_whole_window(self):
+        """The live view may show Chromium's tab strip: the whole-window view is on, or a toggle has not settled."""
+        return self.window_view or self.window_unsure is not None
 
     def tab(self, target):
         tab = self.tabs.get(target)

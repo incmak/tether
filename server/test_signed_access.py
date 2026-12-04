@@ -764,26 +764,47 @@ class AutomaticAccessTests(unittest.TestCase):
                 self.server.last_tab.clear()
                 self.real.tabs.clear()
 
-    def set_up_window_view_reuse(self, *, window_view, poll_before_end=False):
+    def set_up_window_view_reuse(self, *, window_view, poll_before_end=None, after_end=30, before_end=None):
         from test_browser_container import FakeContainer
         self.real.stop()
         self.real = browser.Browser(signed=True, container=FakeContainer(self.fake))
         self.addCleanup(self.real.stop)
         self.server.browser = self.real
-        now = [1000.0]
+        now = self.now = [1000.0]
         self.real.clock = lambda: now[0]
         original = self.ask(verified=True)
         self.assertTrue(original['ok'])
         panel_tab = self.real.new_tab()['id']
         self.assertNotEqual(original['tab'], panel_tab)
         self.real.window_view = window_view
-        if poll_before_end:
+        if before_end:
+            before_end(panel_tab)  # 60 s before the end: its own stamp is older than the grace
+        if poll_before_end is not None:
+            now[0] += 60 - poll_before_end
             self.poll_panel_tab(panel_tab)
-        now[0] += 60
+            now[0] += poll_before_end
+        else:
+            now[0] += 60
         grant, = self.routed.state()['grants']
         self.server.end(grant['id'], 'expired')
-        now[0] += 30
+        now[0] += after_end
         return original['tab'], panel_tab
+
+    def window_calls(self, fail=False):
+        # The fake Chrome has no window: answer the two window calls so the real _set_window_bounds runs.
+        state = ['maximized' if self.real.window_view else 'fullscreen']
+        call = self.real.conn.call
+
+        def answer(method, params=None, *args, **kwargs):
+            if method == 'Browser.getWindowForTarget':
+                return {'windowId': 7, 'bounds': {'windowState': state[0]}}
+            if method == 'Browser.setWindowBounds':
+                if fail:
+                    raise browser.BrowserError('Chrome did not answer.')
+                state[0] = params['bounds']['windowState']
+                return {}
+            return call(method, params, *args, **kwargs)
+        return patch.object(self.real.conn, 'call', side_effect=answer)
 
     def poll_panel_tab(self, target):
         handler = FakeHandler(f'/mobile/api/browser/tabs?browser=signed&tab={target}')
@@ -819,7 +840,7 @@ class AutomaticAccessTests(unittest.TestCase):
         self.assert_window_view_reuse(original, reused=False)
 
     def test_whole_window_with_old_poll_allows_reuse(self):
-        original, _ = self.set_up_window_view_reuse(window_view=True, poll_before_end=True)
+        original, _ = self.set_up_window_view_reuse(window_view=True, poll_before_end=60)
         self.assert_window_view_reuse(original, reused=True)
 
     def test_whole_window_poll_of_closed_tab_blocks_reuse(self):
@@ -828,6 +849,39 @@ class AutomaticAccessTests(unittest.TestCase):
         self.assertNotIn(panel_tab, self.real.tabs)
         self.poll_panel_tab(panel_tab)
         self.assert_window_view_reuse(original, reused=False)
+
+    def test_turning_off_whole_window_without_a_later_poll_blocks_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=True, poll_before_end=60)
+        with self.window_calls():
+            self.assertEqual(self.real.set_window_view(panel_tab, False), {'window_view': False})
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_whole_window_poll_just_before_the_end_blocks_a_quick_ask(self):
+        # The next 2 s poll has not come yet: only the grace says the panel was open at the end.
+        original, _ = self.set_up_window_view_reuse(window_view=True, poll_before_end=5, after_end=1)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def fail_turn_on(self, panel_tab):
+        with self.window_calls(fail=True), self.assertRaises(browser.BrowserError):
+            self.real.set_window_view(panel_tab, True)
+
+    def test_failed_turn_on_counts_polls_as_whole_window_until_the_window_is_known(self):
+        # A failed toggle (and failed restore) can leave the tab strip on display while window_view stays False.
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=self.fail_turn_on)
+        self.assertFalse(self.real.window_view)
+        self.assertTrue(self.real.shows_whole_window())
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_failed_turn_on_stops_counting_after_the_window_is_set_again(self):
+        def fail_then_show(panel_tab):
+            self.fail_turn_on(panel_tab)
+            with self.window_calls():
+                self.real.show(panel_tab)
+            self.assertFalse(self.real.shows_whole_window())
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=fail_then_show)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=True)
 
     def test_turning_on_whole_window_without_poll_blocks_reuse(self):
         original, panel_tab = self.set_up_window_view_reuse(window_view=False)

@@ -108,7 +108,7 @@ def get(handler, the_browser=None, the_proxy=None, the_setup=None, signed_browse
                 the_browser.wait_for_popup_change(_int(query, 'wait_version', 0))
             state = the_browser.list_tabs()
             target = query.get('tab', [''])[0]
-            if target and getattr(the_browser, 'window_view', False):  # any tab can be in front, also if this one closed
+            if target and the_browser.shows_whole_window():  # any tab can be in front, also if this one closed
                 the_browser.mark_window_watched()
             if target and target in the_browser.tabs:  # the live view has no stream, so its poll asks for these
                 tab = the_browser.tabs[target]
