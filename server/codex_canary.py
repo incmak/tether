@@ -3,12 +3,14 @@
 Codex runs embedded, so the shared daemon's title binding is outside this check.
 Test at 120 and 60 columns. The 0.170.0 fixtures queued_four_60col.ansi and
 working_60col.ansi cover 60 columns. The effort menu has a 44-column fixture.
-Run model, menu, queue, stop, approve-yes, approve-no, then command center at
-the last width only. Approval refusals on 0.172.0 (B892) close the launch, so
-approvals follow the other write cases. Remove the trust answer's config entry
-after each launch and on recovery. Like the Claude canary, the prompts also land
-in Codex's own files (history.jsonl, the thread index, rollouts). The first
-untrust may create Codex's one-time config backup; it then holds the canary key.
+At each width, check the read-only composer before the first message and continue
+even if it refuses. Then run model, queue, stop, menu, approve-yes, approve-no,
+and command center at the last width only. Approval refusals on 0.172.0 (B892)
+close the launch, so approvals follow the other write cases. Remove the trust
+answer's config entry after each launch and on recovery. Like the Claude canary,
+the prompts also land in Codex's own files (history.jsonl, the thread index,
+rollouts). The first untrust may create Codex's one-time config backup; it then
+holds the canary key.
 An approval card that reads fine but names another command is inconclusive:
 that is the model's choice, not a screen change.
 """
@@ -24,6 +26,7 @@ import sqlite3
 import subprocess
 import time
 import tomllib
+from urllib.parse import urlencode
 
 import agents
 import claude_canary as shared
@@ -36,13 +39,17 @@ import prompt_actions
 import terminal_input
 
 CODEX_WIDTHS = (120, 60)
-MAIN_CASES = ('model', 'menu', 'queue', 'stop', 'approve-yes', 'approve-no')
+MAIN_CASES = ('composer', 'model', 'queue', 'stop', 'menu', 'approve-yes', 'approve-no')
 SKIP = {'command-center': 'not tested: the command center card is B832, not on main'}
 TRUST_LABELS = ('Trust and continue', 'Back to Agent Command Center')
 APPROVAL_LABELS = ('Yes, proceed', "Yes, and don't ask again", 'No')
 PRIME = 'Reply with the single word OK.'
 QUEUE = 'After that, reply with the single word QUEUED.'
 RETRY_SEND = 'Tether could not check the Codex conversation. Try again.'
+# Codex sets its terminal title a second or two after start; a send before that gets this "Try again" (B890 run 2).
+RETRY_TITLE = ('Tether could not read the Codex tab title. Try again. A custom tui.terminal_title must '
+               'show "thread-name" and "project-name", or "thread-id".')
+RETRY_SENDS = (RETRY_SEND, RETRY_TITLE)
 STEPS_FAILED = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError,
                 codex_trust.TrustError)
 
@@ -255,7 +262,7 @@ class Trial(shared.Trial):
             state['running'].update(changes)
             shared._save(state, CODEX)
 
-    def start(self, folder, width):
+    def start(self, folder):
         self.cwd = self.work / folder
         self.cwd.mkdir(mode=0o700)
         trust = folder.startswith('trust-')
@@ -271,7 +278,7 @@ class Trial(shared.Trial):
                 record.pop(key, None)
             record['session'] = self.name
             shared._save(state, CODEX)
-        listing = self.launch(launch_arguments(), cwd=self.cwd, size=('-x', str(width), '-y', '40'))
+        listing = self.launch(launch_arguments(), cwd=self.cwd, size=('-x', str(CODEX_WIDTHS[0]), '-y', '40'))
 
         def pending():
             self.require_owned()
@@ -281,12 +288,14 @@ class Trial(shared.Trial):
                     and isinstance(thread, str) and thread.startswith('pending-')):
                 return thread
 
-        self.thread = self.poll(90, pending, 'Codex did not register a writable pending conversation')
-        self.require_width(width)
+        thread = self.poll(90, pending, 'Codex did not register a writable pending conversation')
+        # Trust needs a bound thread for its card. For the main launch, bind on the first send:
+        # the pending id can still change while the preflight reads and split run.
         if trust:
-            return
-        self.wait_idle('Codex did not open its normal composer')
-        self.empty()
+            self.thread = thread
+        return listing
+
+    def prime(self, listing):
         self.send(PRIME)
         self.thread = None  # The accepted first send is the only expected conversation identity change.
 
@@ -319,6 +328,33 @@ class Trial(shared.Trial):
         except RuntimeError as exc:
             raise Refused(shared._short(self.redact(str(exc)))) from None
 
+    def wait_ready(self, reason, seconds=20):
+        """Idle is not enough before a picker write: the composer must also verify (B890 run 3, right after a switch)."""
+        refusal = None
+        passed = 0
+
+        def ready():
+            nonlocal refusal, passed
+            refusal = None
+            if not self.idle(self.chat()):
+                passed = 0
+                return None
+            try:
+                self.empty()
+            except Refused as exc:
+                refusal, passed = exc, 0
+                return None
+            passed += 1
+            # Two passing reads in a row: Codex redraws for a moment after a switch (probe: fails at 1 s, passes at 3 s).
+            return True if passed >= 2 else None
+        try:
+            return self.poll(seconds, ready, reason)
+        except CanaryError:
+            # poll already checks at the deadline. Use the last check for both chat and composer.
+            if refusal is not None:
+                raise refusal from None
+            raise
+
     def wait_idle(self, reason, seconds=20):
         return self.poll(seconds, lambda: self.idle(self.chat()) or None, reason)
 
@@ -334,23 +370,50 @@ class Trial(shared.Trial):
         except ApiError as exc:
             if (exc.code in (400, 503) and exc.error.strip()
                     and exc.error != TRANSPORT_ERROR and exc.delivery != 'unknown'
-                    and not (endpoint == 'message' and body.get('message') == PRIME and exc.error == RETRY_SEND)):
+                    and not (endpoint == 'message' and body.get('message') == PRIME and exc.error in RETRY_SENDS)):
                 raise Refused(shared._short(self.redact(exc.error))) from None
             raise
 
+    def refresh_pending(self):
+        self.require_owned()
+        # A write can race a pending id change. The normal chat reader requires the old id.
+        chat = self.request(shared.API + 'chat?' + urlencode(dict(session=self.pane, watch=1, limit=1)))
+        thread = chat.get('thread')
+        if not isinstance(thread, str) or not thread.startswith('pending-'):
+            raise CanaryError('Codex started a conversation before the first message was confirmed')
+        if chat.get('agent') != 'codex' or chat.get('writable') is not True:
+            raise CanaryError('Codex did not report a writable pending conversation')
+        self.thread = thread
+        return chat
+
     def send(self, message):
+        last = None
+
         def attempt():
+            nonlocal last
+            if message == PRIME and not self.idle(self.refresh_pending()):
+                raise CanaryError('Codex was not idle before the first message')
             try:
                 return self.screen_post('message', message=message)
             except ApiError as exc:
-                if (message != PRIME or not self.thread or not self.thread.startswith('pending-')
-                        or (exc.code, exc.error, exc.delivery) != (503, RETRY_SEND, None)):
+                retry = (exc.code == 503 and exc.error in RETRY_SENDS) or exc.code == 409
+                if message != PRIME or not retry or exc.delivery is not None:
                     raise
-                if not self.idle(self.chat()):
+                if not self.idle(self.refresh_pending()):
                     raise  # The draft or conversation may already have advanced.
                 self.empty()
+                last = exc
                 return None
-        return self.poll(20, attempt, RETRY_SEND)
+        try:
+            return self.poll(30, attempt, RETRY_SEND)
+        except CanaryError as exc:
+            if type(exc) is CanaryError and str(exc) == RETRY_SEND and last is not None:
+                if last.code == 409:
+                    raise last from None
+                if last.error == RETRY_TITLE:
+                    # The title never became readable: Tether cannot write to this Codex version's tabs.
+                    raise Refused(RETRY_TITLE) from None
+            raise
 
     def choose(self, card, option):
         self.screen_post('menu', choice=option['id'], label=option['text'], revision=card['menu_verified'])
@@ -358,7 +421,8 @@ class Trial(shared.Trial):
     def card(self, field, reason):
         return self.poll(30, lambda: self.chat().get(field) or None, reason)
 
-    def trust(self):
+    def trust(self, width):
+        self.require_width(width)
         card = self.card('attention', 'Codex did not show a trust card')
         if not _menu(card) or tuple(row['text'] for row in card['options']) != TRUST_LABELS:
             raise Refused('Trust prompt card did not verify')
@@ -377,6 +441,7 @@ class Trial(shared.Trial):
                 raise CanaryError('The Codex folder changed during the run')
             record.setdefault('trust_keys', []).append(key)
             shared._save(state, CODEX)
+        self.require_width(width)
         self.choose(card, card['options'][0])
         self.wait_idle('Codex did not open the composer after trust')
         self.empty()
@@ -423,19 +488,19 @@ class Trial(shared.Trial):
         return current[0], models, effort, efforts
 
     def model(self, width):
-        self.wait_idle('Codex was not idle before opening the model menu')
+        self.wait_ready('Codex was not idle before opening the model menu')
         original, models, effort, efforts = self.options()
         other = next((row for row in models if row['label'] != original['label']), None)
         if not other:
             raise CanaryError('Only one model in the picker')
 
         def switch(target, level):
-            self.wait_idle('Codex was not idle before switching model or effort')
+            self.wait_ready('Codex was not idle before switching model or effort')
             reply = self.screen_post('model', require_accepted=False, model=target['id'],
                                      label=target['label'], effort=level, active=False)
             if reply.get('applied') is not True or not (reply.get('message') or '').endswith('for this session only'):
                 raise Refused('model did not confirm a session-only change')
-            self.wait_idle('Codex did not return to idle after switching model or effort')
+            self.wait_ready('Codex did not return to idle after switching model or effort')
             current, _, actual, _ = self.options()
             if (current['label'], actual) != (target['label'], level):
                 raise Refused('model-options did not confirm the chosen model and effort')
@@ -448,7 +513,7 @@ class Trial(shared.Trial):
         switch(original, effort)
 
     def menu(self):
-        self.wait_idle('Codex was not idle before checking the numbered menu')
+        self.wait_ready('Codex was not idle before checking the numbered menu')
         original, models, effort, _ = self.options()
 
         def verified_models(card):
@@ -603,23 +668,29 @@ class Trial(shared.Trial):
             record['result'] = self.result
             shared._save(state, CODEX)
 
-    def main_width(self, width, *, start=False):
-        steps = (('model', lambda: self.model(width)), ('menu', self.menu),
-                 ('queue', self.queue), ('stop', self.stop),
+    def main_width(self, width):
+        # Queue and Stop leave no screen open; a refused menu or approval card does, and stops the launch.
+        steps = (('model', lambda: self.model(width)), ('queue', self.queue), ('stop', self.stop),
+                 ('menu', self.menu),
                  ('approve-yes', lambda: self.approve(width, yes=True)),
                  ('approve-no', lambda: self.approve(width, yes=False)))
         center = f'command-center-{width}'
         if self.result['cases'].get(center, {}).get('status') == 'not run':
             steps += (('command-center', self.command_center),)
-        keys = [f'{case}-{width}' for case, _ in steps]
+        composer = f'composer-{width}'
+        keys = [composer, *(f'{case}-{width}' for case, _ in steps)]
 
         # Launch errors and width failures belong to this width's first case. No later case may touch its pane.
         try:
-            if start:
-                self.start('main' if width == CODEX_WIDTHS[0] else f'main-{width}', CODEX_WIDTHS[0])
+            listing = self.start('main' if width == CODEX_WIDTHS[0] else f'main-{width}')
             with self.narrow(width):
                 self.require_width(width)
-                for (_, action), key in zip(steps, keys):
+                self.wait_idle('Codex did not open its normal composer')
+                # This probe sends no keys. The message route verifies its own write. The footer can show a startup
+                # effort ("default") for a moment, so refuse only when the composer never verifies (Claude: 90 s).
+                self.check(composer, lambda: self.wait_ready('Codex did not open a composer Tether verifies', 60))
+                self.prime(listing)
+                for (_, action), key in zip(steps, keys[1:]):
                     if not self.check(key, action):
                         self.not_run(keys, key)
                         return False
@@ -632,21 +703,23 @@ class Trial(shared.Trial):
             return False
         return True
 
+    def trust_width(self, width):
+        key = f'trust-{width}'
+        try:
+            self.start(key)
+            with self.narrow(width):
+                self.check(key, lambda: self.trust(width))
+        except STEPS_FAILED as exc:
+            self.record_failure(key, exc)
+
     def exercise(self, only):
         self.update_record(config_digest=_config_digest(), codex_home=codex_trust._identity(
             codex_trust.home(), follow=False))
-        start = True
         for width in CODEX_WIDTHS:
-            start = not self.main_width(width, start=start)
-            if start:
-                self.close_launch()
-        if not start:
+            self.main_width(width)
             self.close_launch()
         for width in CODEX_WIDTHS:
-            def trust_launch():
-                self.start(f'trust-{width}', width)
-                self.trust()
-            self.check(f'trust-{width}', trust_launch)
+            self.trust_width(width)
             self.close_launch()
 
 
