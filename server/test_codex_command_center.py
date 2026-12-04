@@ -71,7 +71,7 @@ class ParseTests(unittest.TestCase):
         }
         special = {'help_120', 'thread_locked_120', 'narrow_60', 'narrow_44', 'chat_after_new_120',
                    'scrolled_headless_120', 'more_below_120', 'scroll_edge_120', 'scroll_after_up_120',
-                   'loading_more_120'}
+                   'loading_more_120', 'thread_locked_60', 'thread_locked_44', 'thread_locked_30'}
         self.assertEqual(set(cases) | special, {path.stem for path in FIXTURES.glob('*.ansi')})
         for name, (group, filter_name, sizes, cursor, more, detail, back, above) in cases.items():
             with self.subTest(name=name):
@@ -471,20 +471,22 @@ def lock_screen(*card):
     return '\n'.join([*frame('thread_locked_120').rstrip('\n').split('\n')[:-4], *card]) + '\n'
 
 
-# Codex 0.172.0's own layouts (rendering_tests.rs external_writer_command_center_60; background_exit_tests.rs
-# external_writer_view_respects_remapped_left), with the glyphs a live tmux capture shows.
+# Live captures of Codex 0.172.0's lock card at 60, 44 and 30 columns (two throwaway tabs, one task). The 60-column
+# one matches rendering_tests.rs external_writer_command_center_60. The remapped Left key is from
+# background_exit_tests.rs external_writer_view_respects_remapped_left, with the glyphs a live tmux capture shows.
 LOCK_LAYOUTS = {
-    'wrapped at 60 columns': lock_screen(
-        f'{TITLE}  {ACCENT}r{E} to retry', MESSAGE, '',
-        f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command center   {B}^c/q{E} exit   {B}^t{E}', '  transcript'),
+    'live, 60 columns': frame('thread_locked_60'),
+    'live, 44 columns': frame('thread_locked_44'),
+    'live, 30 columns': frame('thread_locked_30'),
     'remapped Left key': lock_screen(
         f'{TITLE}{" " * 46}{ACCENT}r{E} to retry', MESSAGE, '',
         f'   {B}r{E} retry   {B}f{E} fork   {B}esc{E} command center   {B}^c/q{E} exit   {B}←{E} transcript'),
-    # Not from the review: at 40 columns the title, the retry hint and the message all wrap.
-    'wrapped at 40 columns': lock_screen(
-        f'  🔒  {B}This conversation is open in{E}', f'  {B}another app{E}', f'  {ACCENT}r{E} to retry',
-        '      \x1b[2mClose it there and press R to', f'      continue here.{E}', '',
-        f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command', f'  center   {B}^c/q{E} exit   {B}^t{E} transcript'),
+    # A later Codex may reword the key row or the title (advisor replay): the card's place still marks it.
+    'changed key row': lock_screen(
+        f'{TITLE}{" " * 46}{ACCENT}r{E} to retry', MESSAGE, '',
+        f'   {B}r{E} retry   {B}k{E} kill   {B}←/esc{E} command center   {B}^c/q{E} exit'),
+    'reworded title': lock_screen(
+        f'  🔒  {B}This task is open in another window{E}', MESSAGE, '', f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command center'),
 }
 
 

@@ -17,9 +17,8 @@ LOCK_TEXT = 'This conversation is open in another app'
 LOCK_NEXT = 'Close it there and press R to continue here.'
 LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t transcript'
 # Codex 0.172.0 draws the lock card at any width and names a remapped Left key in its footer (rendering.rs
-# read_only_card_lines and footer_lines). R, F and the title are fixed there (read_only.rs 22-29).
-LOCK_START = re.compile(r'  🔒 +This conversation\b')
-LOCK_FOOTER = '   r retry   f fork   '
+# read_only_card_lines and footer_lines). A later version may reword it. The card replaces the composer.
+LOCK_MARK = '  🔒 '
 # The card reads the screen and sends nothing. Every key goes through the terminal view.
 # tmux cannot check the screen and send a key in one step. A key's meaning depends on the screen and the live
 # keymap, which /cd can replace. B871 and B880 bring back actions through a channel that does not use the screen.
@@ -239,15 +238,20 @@ def _list(rows, group, filters, footer):
 
 
 def _lock_like(texts):
-    """Codex's lock card at the foot of the screen, in any layout: the key row after the last blank row, the 🔒
-    title in the card above it. A chat that quotes the card still has its composer below, so it does not match."""
+    """Codex's lock card at the foot of the screen, in any layout or wording: a 🔒 row in the last block above the
+    last blank row (the card), a short key block below it, and no composer row (›) in either. A chat that quotes
+    the card keeps its composer below it, so it does not match."""
     texts = list(texts)
     while texts and not texts[-1].strip():
         texts.pop()
     blank = next((at for at in range(len(texts) - 1, -1, -1) if not texts[at].strip()), None)
-    if blank is None or not texts[blank + 1].startswith(LOCK_FOOTER):
+    if blank is None or len(texts) - blank - 1 > 4:
         return False
-    return any(LOCK_START.match(text) for text in texts[max(0, blank - 6):blank])
+    top = next((at + 1 for at in range(blank - 1, -1, -1) if not texts[at].strip()), 0)
+    card, keys = texts[top:blank], texts[blank + 1:]
+    if any(text.startswith('›') for text in card + keys):
+        return False
+    return any(text.startswith(LOCK_MARK) for text in card)
 
 
 def _parse(styled_frame):
