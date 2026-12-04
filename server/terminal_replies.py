@@ -20,10 +20,10 @@ MAX_TEXT = 2000
 SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 BOX = detection_rules.pattern('codex', 'REPLIES_BOX')
 
-# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0.
-CODEX_LOCAL_COMMANDS = frozenset({
-    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
-})
+# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0 whose reply is one history
+# cell with one row at column 0 (live 0.172.0). /ps and /debug-config print several column-0 headers, which the screen
+# cannot tell apart from two replies; /rollout and the debug-m commands exist only in debug builds.
+CODEX_LOCAL_COMMANDS = frozenset({'/pwd', '/cwd', '/status'})
 
 
 def codex_local_command(message):
@@ -311,6 +311,23 @@ def reply_block(before, after):
     return None
 
 
+def cell_starts(block):
+    """Count history cells: column-0 rows after a blank row (indented rows after one belong to a card body).
+    A block whose first row is indented has no known start: 0."""
+    rows = [line for line in block if line.strip()]
+    if not rows or rows[0][0].isspace():
+        return 0
+    starts, after_blank = 0, True
+    for line in block:
+        if not line.strip():
+            after_blank = True
+            continue
+        if after_blank and not line[0].isspace():
+            starts += 1
+        after_blank = False
+    return starts
+
+
 def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None):
     """Save a settled block above the input unless the screen, the rollout or another send to the pane vetoes it."""
     try:
@@ -337,6 +354,11 @@ def _record(entry, before, read, sleep, polls, mark, watch):
         return None
     block = reply_block(before, after)
     if not block or any(PICKER.search(line) or SPINNER.search(line) or line.strip().startswith('›') for line in block):
+        return None
+    # One slash command adds one history cell. Codex separates cells with a blank row, and a cell starts at column 0;
+    # a wrapped message continues on the next row, also at column 0 (live 0.172.0). A second cell means another send
+    # reached the pane by a route no watch sees (another endpoint, Termius).
+    if cell_starts(block) != 1:
         return None
     if terminal_input.codex_turn_since(entry.get('transcript'), mark):
         return None

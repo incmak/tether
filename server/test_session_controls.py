@@ -1725,6 +1725,7 @@ class TerminalReplyTests(unittest.TestCase):
     FOOTER = '  GPT-6.2-Sol medium · ~/work · Context 100% left\n  ← for agents · ? for shortcuts'
     BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n' + FOOTER
     AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /srv/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    REPLY = '  >_ OpenAI Codex\n     ~/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER  # one cell
 
     def setUp(self):
         import terminal_replies
@@ -1748,11 +1749,11 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_reply_is_saved_and_merged_by_time_even_when_text_repeats(self):
         for _ in range(2):
-            self.replies.record(self.entry, self.BEFORE, lambda entry: self.AFTER, sleep=lambda seconds: None)
+            self.replies.record(self.entry, self.BEFORE, lambda entry: self.REPLY, sleep=lambda seconds: None)
         merged = self.replies.merge(self.entry, [{'id': '1', 'role': 'user', 'text': 'hi', 'time': '2000-01-01T00:00:00Z'}])
         self.assertEqual([message['id'] for message in merged][0], '1')
         self.assertEqual(sum(message.get('kind') == 'notice' for message in merged), 2)
-        self.assertIn('Working directory changed', merged[-1]['text'])
+        self.assertIn('Current working directory', merged[-1]['text'])
 
 
 class CodexMetricsTests(unittest.TestCase):

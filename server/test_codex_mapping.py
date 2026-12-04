@@ -794,6 +794,35 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.assertIsNone(mark)
         self.assert_pwd_saved(mark)
 
+    def test_two_history_cells_in_one_block_are_refused(self):
+        # Review of 372538c3: /status typed by another route (legacy /mobile/api/type, Termius) while /pwd settled.
+        # One slash command adds one history cell; a second cell starts at column 0 again.
+        mark = self.finished_mark()
+        card = '/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol\n'
+        for extra in (card, '• Working directory changed to: /srv/project/sub\n', '■ Usage: /pwd\n'):
+            with self.subTest(extra=extra.splitlines()[0]):
+                after = self.after.replace(self.prompt, f'{extra}\n{self.prompt}')
+                self.assert_refused(self.before, after, mark)
+                before_reply = self.after.replace(f'• {self.pwd}', f'{extra}\n• {self.pwd}')
+                self.assert_refused(self.before, before_reply, mark)
+
+    def test_real_narrow_pwd_wraps_without_indent_and_is_saved(self):
+        # Real Codex 0.172.0 at 64 columns: the /pwd message wraps to a second row at column 0 with no blank row.
+        before, after = (self.real(f'narrow_pwd_{name}') for name in ('before', 'after'))
+        self.assertIn('\nwwwwwwwwww/probe', after)
+        notice = self.record(before, after, self.finished_mark())
+        self.assertIsNotNone(notice)
+        self.assertTrue(notice['text'].startswith('Current working directory: /srv/pppppppppppppppppppppppppp/'))
+        self.assertTrue(notice['text'].endswith('wwwwwwwwww/probe'))
+
+    def test_one_cell_with_wrapped_or_card_rows_is_saved(self):
+        mark = self.finished_mark()
+        wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n  /folder/name')
+        notice = self.record(self.before, wrapped, mark)
+        self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long /folder/name')
+        card = self.after.replace(f'• {self.pwd}', '/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol')
+        self.assertIsNotNone(self.record(self.before, card, mark))
+
     def test_watched_replies_one_after_another_both_save(self):
         self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
         after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
@@ -879,7 +908,7 @@ class CodexSlashReplyTests(unittest.TestCase):
 
     def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
         before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
-        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n◦ Second paragraph.\n──────\n{self.prompt}{self.footer()}'
+        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n  Second paragraph.\n  ──────\n{self.prompt}{self.footer()}'
         notice = self.record(before, after, self.finished_mark())
         self.assertIsNotNone(notice)
         self.assertEqual(notice['text'], 'First paragraph wraps here.\n\nSecond paragraph.')
@@ -1091,6 +1120,20 @@ class CodexSendTests(unittest.TestCase):
                 thread.assert_not_called()
                 self.assertEqual(terminal_replies.WATCHES, {})
 
+    def test_a_recorder_that_cannot_start_releases_its_watch(self):
+        # Review of 372538c3: Thread.start() raised after the submit and left the pane's watch registered.
+        import server
+        config = {'agent': 'codex', 'id': '%fixture'}
+        with patch.object(server, 'capture', return_value=''), patch.object(server, 'submit_locked'), \
+                patch.object(server.threading, 'Thread') as thread:
+            thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+            with self.assertRaises(RuntimeError):
+                server.send_text(config, '/pwd', state='Idle')
+        self.assertEqual(terminal_replies.WATCHES, {})
+        watch = terminal_replies.watch(config)
+        self.assertFalse(terminal_replies.WATCHES['%fixture'][watch])  # the next /pwd is not treated as overlapping
+        terminal_replies.unwatch(config, watch)
+
     def test_first_reply_ending_during_the_second_submit_drops_both(self):
         # Review of 85020558: the /pwd recorder ended during the /status submit, so /status registered as clear.
         self.overlap_run('submit')
@@ -1111,11 +1154,10 @@ class CodexSendTests(unittest.TestCase):
 
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
-        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
-                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
+        local = ('/pwd', '/cwd', '/status', '/pwd x', '/cwd\tx', '/pwd\nsecond line')
         other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
                  '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
-                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
                  '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
                  '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
         for message in local + other:

@@ -2207,8 +2207,12 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             except BaseException:
                 terminal_replies.unwatch(config, watch)
                 raise
-        threading.Thread(target=terminal_replies.record, args=(config, before, capture),
-                         kwargs={'mark': mark, 'watch': watch}, daemon=True).start()
+        try:
+            threading.Thread(target=terminal_replies.record, args=(config, before, capture),
+                             kwargs={'mark': mark, 'watch': watch}, daemon=True).start()
+        except BaseException:
+            terminal_replies.unwatch(config, watch)  # no recorder will release it
+            raise
     elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
