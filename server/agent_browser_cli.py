@@ -19,11 +19,21 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Playwright MCP already uses it. Do not pass --isolated or launch another browser.
 - In scripts, connect instead of launching: Node `chromium.connectOverCDP(process.env.TETHER_CDP_URL)`, Python `p.chromium.connect_over_cdp(os.environ["TETHER_CDP_URL"])`. Use `browser.contexts[0]`. You get a private context; the user's logins are not in it.
 - Limit: 3 tabs. Close tabs you no longer need.
-- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]` gives you one tab with Mak's sign-ins. The default (`auto`) uses the Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`) for Your Chrome. It prints JSON with a CDP URL. When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
+- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]`
+  gives you one tab with Mak's sign-ins. The default (`auto`) uses the
+  Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`)
+  for Your Chrome. It prints JSON with a CDP URL.
+  When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
+  If this chat already has a live grant, you get that grant again with
+  "reused":true: same tab and end time; --url and --minutes do not apply,
+  so navigate the tab yourself.
 - Use signed-in access only for a task Mak asked for.
 - Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes: send, post or reply as Mak; pay or buy; delete; change account, security or sharing settings; accept terms. You decide what else is risky. When unsure, ask.
 - "reason":"busy" means other chats hold all signed-in tabs. Tell Mak, or ask again later.
-- If the signed CDP URL returns 410 or its socket closes with "Access ended": when the time ran out, ask again if the task still needs it. When Mak ended it, tell Mak and do not ask again unless Mak says so.
+- If the signed CDP URL returns 410 or its socket closes with "Access ended":
+  when the time ran out, ask again if the task still needs it.
+  When Mak ended it, tell Mak and do not ask again unless Mak says so.
+  After Mak ends a grant, this chat's next ask waits for Mak's Allow on the phone.
 - If you need the user in the browser (2FA code, captcha, a password you must not see), run `{command}`, then wait for the user to reply in chat.
 - Sign-ins: the test browser is headless. Ask for signed-in access when the task needs Mak's account; Mak signs in through the panel.'''
 

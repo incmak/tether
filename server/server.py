@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -46,6 +46,7 @@ import broadcast
 import catalog
 import claude_probe
 import claude_canary
+import codex_canary
 import claude_hooks
 import ask_bridge
 import footer
@@ -56,7 +57,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
-from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
+from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_mark, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
@@ -83,6 +84,7 @@ import attention
 import friday_notes
 import friday_drafts
 import reminders
+import op_log
 import task_sources
 import suggest_groups
 import suggest_names
@@ -776,6 +778,10 @@ def monitor_notices():
             claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
         except Exception as exc:
             print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
+        try:
+            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+        except Exception as exc:
+            print(f'Codex canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
@@ -1364,7 +1370,8 @@ def codex_action_lines(payload):
 
 # The Factory view reads each agent tab's latest tool calls with the agent's own transcript parser (factory.py).
 FACTORY_READERS = {
-    'claude': (lambda: {'messages': []}, lambda state, index, record: claude_consume(state['messages'], index, record, display_text)),
+    'claude': (lambda: {'messages': []},
+               lambda state, index, record: claude_consume(state['messages'], index, record, display_text, state=state)),
     'codex': (lambda: codex_state(), lambda state, index, record: codex_consume(state, index, record)),
     'antigravity': (antigravity.factory_state, antigravity.factory_consume),
 }
@@ -1442,6 +1449,7 @@ def codex_consume(state, index, entry, *, offset=None):
         state['settings_notices'] = notices
         return
     if entry.get('type') == 'event_msg':
+        turn_id = payload.get('turn_id')
         if kind in ('error', 'warning'):
             text = error_message(payload)
             if text:
@@ -1462,7 +1470,26 @@ def codex_consume(state, index, entry, *, offset=None):
         if kind == 'task_started':
             state['busy'] = True
             state['busy_since'] = transcript_time(entry.get('timestamp'))
+            state['turn_id'] = turn_id
+            state['turn_since'] = state['busy_since']
+            state['turn_start'] = index
         elif kind in ('task_complete', 'turn_aborted'):
+            # Each rollout holds one thread's turns, one at a time: a guardian review or a sub-agent has its own file.
+            # So the end record closes the open turn of this file when the IDs match. root_turn_id does not tell a
+            # user turn from a sub-turn: a sub-agent's user turns carry the root agent's turn there.
+            # An end record for another turn leaves the open turn and its start as they are.
+            started_id = state.get('turn_id')
+            if not (started_id and turn_id and started_id != turn_id):
+                if kind == 'task_complete':
+                    duration = payload.get('duration_ms')
+                    if (type(duration) is not int or duration < 0) and turn_id and turn_id == started_id:
+                        started, ended = state.get('turn_since'), transcript_time(entry.get('timestamp'))
+                        if started is not None and ended is not None and ended >= started:
+                            duration = round((ended - started) * 1000)
+                    activity.mark_worked(messages, duration, state.get('turn_start', 0))
+                state.pop('turn_id', None)
+                state.pop('turn_since', None)
+                state['turn_start'] = index + 1
             state['busy'] = False
             state['busy_since'] = None
     if entry.get('type') == 'compacted' or (entry.get('type') == 'response_item' and kind == 'compaction'):
@@ -1570,6 +1597,12 @@ def antigravity_cwd(entry):
         return reported.get('cwd') or None
     except (OSError, KeyError, ValueError):
         return None
+
+
+def codex_session_folder(entry):
+    """The one folder that a wrapped Codex /pwd reply may spell: the entry's current thread_cwd when it is set, else the
+    cwd of the latest turn. An older turn never overrides thread_cwd: it predates a /cd until the next turn."""
+    return entry.get('thread_cwd') or codex_cwd(entry)
 
 
 def agent_folder(entry):
@@ -2114,9 +2147,11 @@ def _require_writable(config):
         raise RuntimeError('Messaging is unavailable for this session. Use Termius.')
 
 
-def submit_locked(message, config, *, user=False, exact=False):
-    """submit for a caller that holds SEND_LOCK already."""
+def submit_locked(message, config, *, user=False, exact=False, reply_watch=None):
+    """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures."""
     _require_writable(config)
+    # A slash reply still settling on this pane would mix in this send's output.
+    terminal_replies.note_send(config, keep=reply_watch)
     wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
     if marker:
         continuations.stage(config, wrapped, marker)
@@ -2165,20 +2200,34 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
     wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
-                   and re.match(r'^/[a-z][a-z0-9_-]*(?:\s|$)', message.strip(), re.I) and message.strip() != '/model')
-    before = capture(config) if wants_reply else ''
+                   and terminal_replies.codex_local_command(message.strip()))
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
-    if exact:
+    if wants_reply:
+        with nullcontext() if held else SEND_LOCK:
+            watch = terminal_replies.watch(config)  # before the starting screen: see terminal_replies.watch
+            try:
+                before = capture(config)
+                mark = codex_rollout_mark(config.get('transcript'))
+                delivery = submit_locked(message, config, user=user, reply_watch=watch)
+            except BaseException:
+                terminal_replies.unwatch(config, watch)
+                raise
+        try:
+            threading.Thread(target=terminal_replies.record, args=(config, before, capture),
+                             kwargs={'mark': mark, 'watch': watch, 'command': message,
+                                     'folder': lambda: codex_session_folder(config)}, daemon=True).start()
+        except BaseException:
+            terminal_replies.unwatch(config, watch)  # no recorder will release it
+            raise
+    elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
         delivery = submit_locked(message, config, user=user)
     else:
         delivery = submit(message, config, user=user)
-    if wants_reply:  # Codex answers its slash commands on the terminal only
-        threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
     return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
@@ -3374,7 +3423,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -3587,6 +3636,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if attention.handles(self.path):
                 attention.serve(self, body, partial(choose, allow_stale=False))
+                return
+            if self.path == op_log.DISCARD_PATH:
+                op_log.discard(self, body)
                 return
             if reminders.handles(self.path):
                 reminders.serve(self, body)
@@ -4247,9 +4299,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/unqueue':
-                with SEND_LOCK:
-                    text = unqueue(config)
-                self.respond(200, {'text': text})
+                try:
+                    with SEND_LOCK:
+                        text = unqueue(config)
+                except DraftKept as exc:
+                    self.respond(200, {'text': '', 'kept': str(exc)})
+                else:
+                    self.respond(200, {'text': text})
                 return
             if self.path == '/mobile/api/clear-draft':
                 with SEND_LOCK:

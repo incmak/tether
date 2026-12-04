@@ -1,5 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import advisor_log
 import agent_audit_cli
@@ -169,6 +170,15 @@ class TetherZoneTests(unittest.TestCase):
                 self.assertEqual(tether_zone.stamp_exact(at), row['stamp'])
                 self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(at)), at)
 
+    def test_reminder_wall_time_vectors_round_trip_with_an_explicit_offset(self):
+        rows = json.loads((Path(__file__).parent / 'fixtures' / 'wall_time_vectors.json').read_text())
+        for row in rows:
+            prefs_sync.save({'timeZone': row['zone']})
+            wall = datetime.fromisoformat(row['when'])
+            for due in tether_zone.wall_times(wall, ZoneInfo(row['zone'])):
+                with self.subTest(**row, due=due):
+                    self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(due)), due)
+
     def test_explicit_offset_ignores_the_current_zone(self):
         prefs_sync.save({'timeZone': 'Pacific/Auckland'})
         for stamp, instant in (('2026-11-01 01:30 -0400', '2026-11-01T05:30:00Z'),
@@ -254,10 +264,14 @@ class TetherZoneTests(unittest.TestCase):
                 self.assertEqual(work_triage.parse_time(exact), minute)
 
     def test_day_start_uses_the_first_instant_at_a_fold_or_gap(self):
-        for zone, day, instant in (('America/Havana', '2026-11-01', '2026-11-01T04:00:00Z'),
-                                    ('America/Havana', '2026-03-08', '2026-03-08T05:00:00Z'),
+        for zone, day, instant in (('America/Havana', '2025-11-02', '2025-11-02T04:00:00Z'),
+                                    ('America/Havana', '2025-03-09', '2025-03-09T05:00:00Z'),
                                     ('Asia/Kathmandu', '1986-01-01', '1985-12-31T18:30:00Z')):
             with self.subTest(zone=zone, day=day):
+                if zone == 'America/Havana':
+                    midnight = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(zone))
+                    self.assertNotEqual((midnight + timedelta(days=1)).timestamp() - midnight.timestamp(), 86400,
+                                        f'{zone} {day} is no longer a clock change in this tzdata; pick another past transition')
                 prefs_sync.save({'timeZone': zone})
                 at = datetime.fromisoformat(instant).timestamp()
                 self.assertEqual(tether_zone.day_start(day), at)

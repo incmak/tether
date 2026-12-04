@@ -262,8 +262,9 @@ def record_session_name(session_id, old, new):
 
 def capture(pane, run=subprocess.run, entry=None):
     """What a reopen needs, read before the pane closes: the auto-resume record when Tether has one (Claude and Codex
-    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'shell', or another
-    agent that cannot resume."""
+    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'antigravity', 'shell',
+    or '' when unknown. Without a record or an entry, the pane's process tree decides, as in agents.discover: a pane
+    with no agent process is a shell, whatever its foreground program (B593: a shell still in its profile is a shell)."""
     fields = _show(run, pane, '\t'.join(['#{session_name}', '#{session_id}', '#{pane_current_path}', '#{window_index}',
                                          '#{pane_index}', *('#{' + o + '}' for o in auto_resume.OPTIONS),
                                          *('#{' + o + '}' for o in auto_resume.SESSION_OPTIONS)]))
@@ -288,8 +289,25 @@ def capture(pane, run=subprocess.run, entry=None):
             tab.update(thread=thread, profile=entry.get('codex_profile'), transcript=entry.get('transcript') or '',
                        folder=entry.get('thread_cwd') or folder)
     if not tab['agent']:
-        command = _show(run, pane, '#{pane_current_command}')
-        tab['agent'] = 'shell' if command and command[0] in ('bash', 'zsh', 'sh', 'fish', 'dash', 'ksh') else ''
+        import agents
+        import procinfo
+
+        pid = _show(run, pane, '#{pane_pid}')
+        if pid and pid[0].isdigit():
+            try:
+                pane_pid = int(pid[0])
+                processes = procinfo.table(fresh=True)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+            else:
+                if pane_pid in processes:
+                    tree = agents.descendants(pane_pid, processes)
+                    registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)
+                    owner, agent = agents._pane_agent(pane_pid, processes, tree, registered)
+                    if owner is None:
+                        tab['agent'] = 'shell'
+                    else:
+                        tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
     if reviews := review_links.capture_close(pane):
         tab['reviews'] = reviews
     label = options.get('@group')

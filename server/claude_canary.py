@@ -4,7 +4,8 @@ Claude Code redraws its question screen between versions, and the screen parser 
 (AGENTS.md). When Tether first sees a new Claude version on a live tab, this opens one throwaway Claude tab (its own
 tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and 47 columns, reads each card through
 /mobile/api/chat, answers it through /mobile/api/menu or /mobile/api/pick, and checks the answer in the transcript.
-At each width it then changes the model and changes it back through /mobile/api/model.
+At 120 columns it then changes the model and changes it back through /mobile/api/model. The model check at
+47 columns is skipped because Claude cuts the Default model name and Tether refuses cut names (B893).
 
 Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
 changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked. The model checks
@@ -58,8 +59,10 @@ PID = re.compile(r'[1-9][0-9]*')
 IDENTITY = '#{pane_id}|#{pane_pid}|#{pid}'
 IDENTITY_LIST = '#{pane_id}|#{pane_pid}|#{@tether_canary}|#{pane_start_command}|#{pid}'
 SPLIT_COMMAND = re.compile(r'env TETHER_CANARY_SPLIT=[a-f0-9]{32} sleep 900')
-# Tether refuses these layouts on purpose, so a test there cannot find a regression. The canary does not ask them.
-SKIP = {'wrap-47': 'not tested: Tether refuses this layout on purpose (B776)'}
+# Tether refuses these layouts on purpose, so the canary skips them.
+SKIP = {'wrap-47': 'not tested: Tether refuses this layout on purpose (B776)',
+        'model-47': "not tested: Claude cuts the name 'Default (recommended)' below 49 columns, "
+                    'and Tether refuses a cut model name on purpose (B893)'}
 FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission prompt', re.I)
 SIGN_IN = re.compile(r'signin|login|/login|code|token|password|apikey|https?://|oauth', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
@@ -109,17 +112,64 @@ def _settings():
     return paths.CONFIG / 'claude-canary.json'
 
 
-def _store():
-    return paths.CACHE / 'claude-canary'
+class Profile:
+    agent = 'claude'
+    name = 'Claude'
+    example = '2.1.335'
+
+    @property
+    def slug(self):
+        return self.agent + '-canary'
+
+    def version(self, entry):
+        return version_of(entry.get('agent_version'))
+
+    def ready(self):
+        return True
+
+    def result(self, version, directory, *, only=None):
+        return _result(version, directory, only=only)
+
+    def rows(self, result):
+        return _rows(result)
+
+    def counts(self, result):
+        return (('asks', 'cards'), ('model', 'model checks'))
+
+    def changelog(self, version):
+        return _changelog(version)
+
+    def alert(self, version, result, reasons):
+        return _alert(version, result, reasons)
+
+    def trial(self, *args):
+        return Trial(*args)
+
+    def cleanup(self, record):
+        return []
 
 
-def _save(state):
-    _write(_store() / 'state.json', state)
+CLAUDE = Profile()
+
+
+def _enabled(settings, agent):
+    overrides = settings.get('agents')
+    if isinstance(overrides, dict) and isinstance(overrides.get(agent), bool):
+        return overrides[agent]
+    return settings.get('enabled') is True
+
+
+def _store(profile=CLAUDE):
+    return paths.CACHE / profile.slug
+
+
+def _save(state, profile=CLAUDE):
+    _write(_store(profile) / 'state.json', state)
 
 
 @contextmanager
-def _state(*, blocking=True):
-    directory = _store()
+def _state(*, blocking=True, profile=CLAUDE):
+    directory = _store(profile)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / 'state.lock').open('a') as lock:
         try:
@@ -274,8 +324,8 @@ def _stamp(now):
     return datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%d-%H%M%S')
 
 
-def _result_dir(version, now):
-    base = _store() / f'{version}-{_stamp(now)}'
+def _result_dir(version, now, profile=CLAUDE):
+    base = _store(profile) / f'{version}-{_stamp(now)}'
     directory = base
     while True:
         try:
@@ -290,8 +340,9 @@ def _result(version, directory, *, only=None):
         key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP
         else dict(status='not run', reason='', hook=False, seconds=0)
         for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)}
-    model = {f'model-{width}': {'status': 'not run', 'reason': '', 'seconds': 0, 'from': None, 'to': None}
-             for width in WIDTHS}
+    model = {key: {'status': 'skipped' if key in SKIP else 'not run', 'reason': SKIP.get(key, ''),
+                   'seconds': 0, 'from': None, 'to': None}
+             for key in (f'model-{width}' for width in WIDTHS)}
     return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model)
 
 
@@ -356,7 +407,7 @@ def _alert(version, result, reasons):
     return dict(version=version, title=title, body=body, details=details)
 
 
-def _publish_alerts(state):
+def _publish_alerts(state, profile=CLAUDE):
     """Reserve the inbox ID before saving the item, for recovery after a crash."""
     for checked in state['checked'].values():
         alert = checked.get('alert')
@@ -364,11 +415,11 @@ def _publish_alerts(state):
             continue
         def reserve(line):
             alert['reserved'] = 'B' + backlog.ID.search(line)[1]
-            _save(state)
+            _save(state, profile)
 
         item = alert.get('reserved')
         if not item or not backlog.has_id(item):
-            backlog.add(alert['title'], source='Claude canary', project='', details=alert['details'],
+            backlog.add(alert['title'], source=f'{profile.name} canary', project='', details=alert['details'],
                         literal=True, before_write=reserve)
         for version in alert['versions']:
             state['checked'][version]['item'] = alert['reserved']
@@ -378,12 +429,12 @@ def _publish_alerts(state):
         else:
             state['notify'] = notice
         del checked['alert']
-        _save(state)
+        _save(state, profile)
 
 
-def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
+def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, profile=CLAUDE):
     version, tested = result['version'], result['tested_version']
-    rows = _rows(result)
+    rows = profile.rows(result)
     reasons = [row['reason'] for row in rows if row['status'] in ('inconclusive', 'refused')] + result['issues']
     if any(row['status'] == 'refused' for row in rows):
         status = 'refused'
@@ -391,18 +442,20 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
         status = 'pass'
     else:
         status = 'inconclusive'
-    flags = _changelog(tested or version)
+    flags = profile.changelog(tested or version)
     result.update(result=status, changelog=flags)
     (directory / 'changelog.txt').write_text(('\n'.join(flags) if isinstance(flags, list) else flags) + '\n')
     _write(directory / 'result.json', result)
     passed = []
-    for key, label in (('asks', 'cards'), ('model', 'model checks')):
+    for key, label in profile.counts(result):
         if checks := result.get(key):
             passed.append(f'{sum(row["status"] == "pass" for row in checks.values())} {label} passed')
+    if skipped := sum(row['status'] == 'skipped' for row in rows):
+        passed.append(f'{skipped} skipped')
     summary = reasons[0] if reasons else ', '.join(passed)
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
-    with (_store() / 'log.txt').open('a') as log:
+    with (_store(profile) / 'log.txt').open('a') as log:
         log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} {status} '
                   f'{_short(summary)} {result["dir"]}\n')
     if cleanup_pending:
@@ -410,7 +463,7 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
     else:
         state['running'] = None
     if only:
-        _save(state)
+        _save(state, profile)
         return
     state['last'] = result
     previous = state.setdefault('reasons', {})
@@ -419,7 +472,7 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
         previous[version] = reasons
         count = state['attempts'][version] = state['attempts'].get(version, 0) + 1
         if count < ATTEMPTS:
-            _save(state)
+            _save(state, profile)
             return
     targets = {version, tested} if tested and status != 'inconclusive' else {version}
     owner = tested if tested in targets else version
@@ -433,17 +486,17 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
         checked[target] = record
         previous.pop(target, None)
     if status != 'pass' and not item:
-        checked[owner]['alert'] = dict(_alert(owner, result, reasons), versions=sorted(targets))
+        checked[owner]['alert'] = dict(profile.alert(owner, result, reasons), versions=sorted(targets))
     # Save the outcome before touching the backlog. Observe can finish an interrupted publication.
-    _save(state)
-    _publish_alerts(state)
+    _save(state, profile)
+    _publish_alerts(state, profile)
 
 
 def _cleanup_issue(session):
     return f'Could not remove the canary tab in tmux session {session}; close it by hand'
 
 
-def _interrupted(state, now, *, run=subprocess.run):
+def _interrupted(state, now, *, run=subprocess.run, profile=CLAUDE):
     record = state['running']
     version = record['version']
     result = record.get('result')
@@ -455,12 +508,12 @@ def _interrupted(state, now, *, run=subprocess.run):
     if not reclaimed:
         session = record['session']
         failures = record['reclaim_failures'] = record.get('reclaim_failures', 0) + 1
-        with (_store() / 'log.txt').open('a') as log:
+        with (_store(profile) / 'log.txt').open('a') as log:
             log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} '
                       f'could not remove canary pane in {session} (reclaim {failures}/{ATTEMPTS})\n')
         if failures < ATTEMPTS:
-            if finished or not result or not any(row['status'] == 'refused' for row in _rows(result)):
-                _save(state)
+            if finished or not result or not any(row['status'] == 'refused' for row in profile.rows(result)):
+                _save(state, profile)
                 return
             cleanup_pending = True
         else:
@@ -468,9 +521,11 @@ def _interrupted(state, now, *, run=subprocess.run):
             if session not in orphans:
                 orphans.append(session)
         issues.append(_cleanup_issue(session))
+    if reclaimed:
+        issues.extend(profile.cleanup(record))
     if reclaimed and isinstance(record.get('work'), str):
         work = Path(record['work'])
-        if work.parent == (paths.TETHER / 'claude-canary').absolute() and work.name.startswith('work-'):
+        if work.parent == (paths.TETHER / profile.slug).absolute() and work.name.startswith('work-'):
             try:
                 if stat.S_ISDIR(work.lstat().st_mode):
                     shutil.rmtree(work)
@@ -479,18 +534,23 @@ def _interrupted(state, now, *, run=subprocess.run):
             except (OSError, ValueError) as exc:
                 issues.append(_reason(exc))
     if finished:
+        if issues and result and profile is not CLAUDE:
+            # Recovery can find a config issue after a refused result was already published.
+            result['issues'].extend(issues)
+            _write(_store(profile) / record['directory'] / 'result.json', result)
+            state['last'] = result
         state['running'] = None
-        _save(state)
+        _save(state, profile)
         return
     if result is None:
-        directory = _result_dir(version, now)
-        result = _result(version, directory, only=only)
+        directory = _result_dir(version, now, profile)
+        result = profile.result(version, directory, only=only)
     else:
-        directory = _store() / record['directory']
-    if reclaimed and any(row['status'] == 'not run' for row in _rows(result)):
+        directory = _store(profile) / record['directory']
+    if reclaimed and any(row['status'] == 'not run' for row in profile.rows(result)):
         issues.insert(0, 'Runner was interrupted')
     result['issues'].extend(issues)
-    _finish(state, result, directory, now, cleanup_pending=cleanup_pending, only=only)
+    _finish(state, result, directory, now, cleanup_pending=cleanup_pending, only=only, profile=profile)
 
 
 def _notices(state):
@@ -507,22 +567,22 @@ def _notice_due(notice, now):
             and now - notice.get('last_try', float('-inf')) >= NOTICE_RETRY_SECONDS)
 
 
-def _send_notice(send, key, now):
+def _send_notice(send, key, now, profile=CLAUDE):
     try:
-        with _state() as state:
+        with _state(profile=profile) as state:
             notice = next((notice for notice in _notices(state) if _notice_key(notice) == key), None)
             if notice is None or not _notice_due(notice, now):
                 return
             notice.update(tries=notice.get('tries', 0) + 1, last_try=now)
-            _save(state)
+            _save(state, profile)
         try:
-            delivered = send(dict(title=notice['title'], body=notice['body'], tag=f'claude-canary-{notice["version"]}',
+            delivered = send(dict(title=notice['title'], body=notice['body'], tag=f'{profile.slug}-{notice["version"]}',
                                   priority='important', silent=False, url='/chat/'))
         except Exception:
             return
         if not delivered:
             return
-        with _state() as state:
+        with _state(profile=profile) as state:
             remaining = [notice for notice in _notices(state) if _notice_key(notice) != key]
             state.pop('notify', None)
             if remaining:
@@ -531,13 +591,14 @@ def _send_notice(send, key, now):
                 state['notices'] = remaining
             else:
                 state.pop('notices', None)
-            _save(state)
+            _save(state, profile)
     except (OSError, ValueError, CanaryError) as exc:
-        print(f'Claude canary notice state failed ({type(exc).__name__})', file=sys.stderr)
+        print(f'{profile.name} canary notice state failed ({type(exc).__name__})', file=sys.stderr)
 
 
 class Canary:
-    def __init__(self):
+    def __init__(self, profile=CLAUDE):
+        self.profile = profile
         self.next_check = float('-inf')
         self.seen = set()
         self.child = None
@@ -545,48 +606,51 @@ class Canary:
 
     def observe(self, entries, send, *, spawn=subprocess.Popen, clock=time.monotonic, now=time.time,
                 run=subprocess.run):
+        profile = self.profile
         tick = clock()
         if tick < self.next_check:
             return
         self.next_check = tick + 30
         if self.child is not None and self.child.poll() is not None:
             self.child = None
-        if _read(_settings()).get('enabled') is not True:
+        if not _enabled(_read(_settings()), profile.agent):
             return
-        with _state(blocking=False) as state:
+        with _state(blocking=False, profile=profile) as state:
             if state is None:
                 return
-            _publish_alerts(state)
+            _publish_alerts(state, profile)
             if self.sending is None or not self.sending.is_alive():
                 observed_at = now()
                 notice = next((notice for notice in _notices(state) if _notice_due(notice, observed_at)), None)
                 if notice:
-                    self.sending = Thread(target=_send_notice, args=(send, _notice_key(notice), observed_at), daemon=True)
+                    self.sending = Thread(target=_send_notice, args=(send, _notice_key(notice), observed_at, profile),
+                                          daemon=True)
                     self.sending.start()
             running = state['running']
             pane = running.get('pane') if running else None
             self.seen.update(version for entry in entries
-                             if entry.get('agent') == 'claude' and not entry.get('canary')
-                             and entry.get('id') != pane and (version := version_of(entry.get('agent_version'))))
+                             if entry.get('agent') == profile.agent and not entry.get('canary')
+                             and entry.get('id') != pane and (version := profile.version(entry)))
             self.seen.update(state['attempts'])
             if running and _alive(running):
                 return
             if running:
-                _interrupted(state, now(), run=run)
+                _interrupted(state, now(), run=run, profile=profile)
                 return
             candidates = self.seen - state['checked'].keys()
-            if not candidates:
+            if not candidates or not profile.ready():
                 return
             version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
             record = dict(version=version, pid=0, started=now())
             state['running'] = record
-            _save(state)
-            self.child = spawn([sys.executable, __file__, 'run', '--version', version],
+            _save(state, profile)
+            self.child = spawn([sys.executable, str(Path(__file__).with_name(profile.slug.replace('-', '_') + '.py')),
+                                'run', '--version', version],
                                start_new_session=True, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
             record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
-            _save(state)
+            _save(state, profile)
 
 
 CANARY = Canary()
@@ -597,16 +661,17 @@ class CanaryError(RuntimeError):
 
 
 class ApiError(CanaryError):
-    def __init__(self, route, code, hold=False, error=''):
+    def __init__(self, route, code, hold=False, error='', delivery=None):
         super().__init__(f'{route} returned HTTP {code}')
         self.code, self.hold, self.error = code, hold, error
+        self.delivery = delivery
 
 
 class ModelRefusal(CanaryError):
     pass
 
 
-def _connection():
+def _connection(profile=CLAUDE):
     try:
         port = int(os.environ.get('MOBILE_TMUX_PORT') or ask_bridge.install_settings().get('port') or 0)
         token = auth.TOKEN_FILE.read_text().strip()
@@ -615,7 +680,7 @@ def _connection():
     if not token or not 1 <= port <= 65535:
         raise CanaryError('Local HTTP settings or credential unavailable')
     url = f'http://127.0.0.1:{port}'
-    headers = {'Origin': url, 'X-Codex-Mobile': '1', 'X-Tether-Client': 'claude-canary',
+    headers = {'Origin': url, 'X-Codex-Mobile': '1', 'X-Tether-Client': profile.slug,
                'Cookie': auth.COOKIE + '=' + auth.session_value(token), 'Content-Type': 'application/json'}
     opener = build_opener(ProxyHandler({}))
 
@@ -634,7 +699,7 @@ def _connection():
                     details = {}
                 error = details.get('error')
                 raise ApiError(route.split('?')[0], exc.code, details.get('hold') is True,
-                               error if isinstance(error, str) else '') from None
+                               error if isinstance(error, str) else '', details.get('delivery')) from None
         except (OSError, ValueError):
             raise CanaryError(f'{route.split("?")[0]} failed') from None
     return request
@@ -730,6 +795,8 @@ def _redact_card(value, redact):
 
 
 class Trial:
+    profile = CLAUDE
+
     def __init__(self, result, directory, work, name, run, request, clock, wait):
         self.result, self.directory, self.work = result, directory, work
         self.name = name
@@ -820,9 +887,9 @@ class Trial:
         return '\n'.join(groups)
 
     def save_progress(self):
-        with _state() as state:
+        with _state(profile=self.profile) as state:
             state['running']['result'] = self.result
-            _save(state)
+            _save(state, self.profile)
 
     def save_startup(self):
         self.require_owned()
@@ -832,10 +899,10 @@ class Trial:
         else:
             (self.directory / 'startup.ansi').write_text(self.redact_screen(screen, self.width()))
 
-    def start(self):
+    def launch(self, arguments, *, cwd=None, size=()):
         if not terminal_input.valid_name(self.name):
             raise CanaryError('Invalid canary session name')
-        reply = self.run([*paths.tmux_new_session(), 'new-session', '-d', '-s', self.name, '-c', str(self.work),
+        reply = self.run([*paths.tmux_new_session(), 'new-session', '-d', '-s', self.name, '-c', str(cwd or self.work), *size,
                           '-P', '-F', IDENTITY, ';', 'set-option', '-p', '-t', f'={self.name}:', '@tether_canary', self.name],
                          check=True, capture_output=True, text=True, timeout=5)
         fields = reply.stdout.strip().split('|')
@@ -844,12 +911,12 @@ class Trial:
         self.pane = fields[0]
         pid, self.server_pid = map(int, fields[1:])
         self.pane_pids[self.pane] = pid
-        with _state() as state:
+        with _state(profile=self.profile) as state:
             state['running'].update(pane=self.pane, pane_pid=pid, server_pid=self.server_pid)
-            _save(state)
+            _save(state, self.profile)
         self.require_owned()
         for name, value in (('@tether_role', 'canary'), ('@chat_name_by', 'tether'),
-                            ('@chat_name', f'Claude canary {self.result["version"]}')):
+                            ('@chat_name', f'{self.profile.name} canary {self.result["version"]}')):
             self.set_option(self.pane, name, value)
 
         def listing():
@@ -873,7 +940,11 @@ class Trial:
 
         entry = self.poll(30, shell, 'Idle shell did not appear in the session list')
         self.require_owned()
-        terminal_input.start_agent(entry, 'claude', run=self.run, arguments=('--model', 'haiku'))
+        terminal_input.start_agent(entry, self.profile.agent, run=self.run, arguments=arguments)
+        return listing
+
+    def start(self):
+        listing = self.launch(('--model', 'haiku'))
 
         def claude():
             chat = self.chat(starting=True)
@@ -918,7 +989,8 @@ class Trial:
 
         self.poll(60, answered, 'Claude did not reply and return to idle')
 
-    def check_width(self, width):
+    @contextmanager
+    def narrow(self, width):
         self.chat()
         self.require_owned()
         split = None
@@ -927,9 +999,9 @@ class Trial:
             if actual > width + 1:
                 # tmux 3.4 joins these arguments as-is in pane_start_command (no quoting needed).
                 command = f'env TETHER_CANARY_SPLIT={uuid4().hex} sleep 900'
-                with _state() as state:
+                with _state(profile=self.profile) as state:
                     state['running']['split_pending'] = command
-                    _save(state)
+                    _save(state, self.profile)
                 reply = self.tmux('split-window', '-d', '-h', '-t', self.pane, '-l', str(actual - width - 1),
                                   '-P', '-F', '#{pane_id}|#{pane_pid}', *command.split())
                 fields = reply.stdout.strip().split('|')
@@ -941,30 +1013,39 @@ class Trial:
                 if _pane_identity(self.run, split, self.name) != (pid, self.server_pid):
                     raise CanaryError('Could not verify the canary split')
                 self.pane_pids[split] = pid
-                with _state() as state:
+                with _state(profile=self.profile) as state:
                     state['running'].update(split=split, split_pid=pid)
                     state['running'].pop('split_pending')
-                    _save(state)
+                    _save(state, self.profile)
                 actual = self.width()
-            if actual != width:
-                for key, row in self.result['asks'].items():
-                    if key.endswith(f'-{width}') and key not in SKIP:
-                        row.update(status='inconclusive', reason=f'pane is {actual} columns')
-                self.result['model'][f'model-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
-                self.save_progress()
-                return True
-            for name in ASKS if self.result['asks'] else ():
-                if f'{name}-{width}' not in SKIP and not self.check_ask(name, width):
-                    return False
-            return self.check_model(width)
+            yield actual
         finally:
             if split != self.pane and split in self.pane_pids:
                 _kill_owned(self.run, self.name, split, self.pane_pids[split], self.server_pid)
                 del self.pane_pids[split]
-                with _state() as state:
+                with _state(profile=self.profile) as state:
                     state['running'].pop('split', None)
                     state['running'].pop('split_pid', None)
-                    _save(state)
+                    _save(state, self.profile)
+
+    def check_width(self, width):
+        model_key = f'model-{width}'
+        asks = [name for name in ASKS if self.result['asks'] and f'{name}-{width}' not in SKIP]
+        if model_key in SKIP and not asks:
+            return True
+        with self.narrow(width) as actual:
+            if actual != width:
+                for key, row in self.result['asks'].items():
+                    if key.endswith(f'-{width}') and key not in SKIP:
+                        row.update(status='inconclusive', reason=f'pane is {actual} columns')
+                if model_key not in SKIP:
+                    self.result['model'][model_key].update(status='inconclusive', reason=f'pane is {actual} columns')
+                self.save_progress()
+                return True
+            for name in asks:
+                if not self.check_ask(name, width):
+                    return False
+            return model_key in SKIP or self.check_model(width)
 
     def check_model(self, width):
         key = f'model-{width}'
@@ -1192,7 +1273,7 @@ class Trial:
         self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision)
 
     def close(self):
-        with _state() as state:
+        with _state(profile=self.profile) as state:
             record = state['running']
         if self.pane is None or record.get('split_pending'):
             if _reclaim(self.run, record):
@@ -1208,6 +1289,14 @@ class Trial:
                 closed = False
         return closed
 
+    def exercise(self, only):
+        self.start()
+        if only == 'model':
+            self.prime_model()
+        for width in WIDTHS:
+            if not self.check_width(width):
+                break
+
 
 def _reason(exc):
     if isinstance(exc, CanaryError):
@@ -1218,13 +1307,17 @@ def _reason(exc):
 
 def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait=time.sleep, now=time.time,
         observed=False, only=None):
+    return _run(CLAUDE, version, run=run, request=request, clock=clock, wait=wait, now=now, observed=observed, only=only)
+
+
+def _run(profile, version, *, run, request, clock, wait, now, observed, only=None):
     if not version_of(version):
-        raise ValueError('Expected a Claude version such as 2.1.335')
+        raise ValueError(f'Expected a {profile.name} version such as {profile.example}')
     pid = os.getpid()
     identifier = f'{_stamp(now())}-{uuid4().hex[:8]}'
-    work = (paths.TETHER / 'claude-canary' / f'work-{identifier}').absolute()
+    work = (paths.TETHER / profile.slug / f'work-{identifier}').absolute()
     name = f'tether-canary-{identifier}'
-    with _state() as state:
+    with _state(profile=profile) as state:
         running = state['running']
         if observed and (not running or (running['pid'], running['version']) != (pid, version)):
             return None
@@ -1234,75 +1327,108 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
                     raise CanaryError('A canary is already running')
                 if only and not running.get('only'):
                     raise CanaryError('A normal canary needs recovery before starting a developer check')
-                _interrupted(state, now(), run=run)
+                _interrupted(state, now(), run=run, profile=profile)
                 if state['running']:
                     raise CanaryError('could not remove canary pane')
+            if not profile.ready():
+                raise CanaryError('A canary is already running')
             if not only:
-                _publish_alerts(state)
+                _publish_alerts(state, profile)
             state['running'] = dict(version=version, pid=pid, started=now(), process_start=_process_start(pid))
             if only:
                 state['running']['only'] = only
-        directory = _result_dir(version, now())
-        result = _result(version, directory, only=only)
+        directory = _result_dir(version, now(), profile)
+        result = profile.result(version, directory, only=only)
         state['running'].update(session=name, work=str(work), directory=directory.name, result=result)
-        _save(state)
+        _save(state, profile)
 
-    trial = Trial(result, directory, work, name, run, request, clock, wait)
+    trial = profile.trial(result, directory, work, name, run, request, clock, wait)
     created = False
     try:
         work.mkdir(mode=0o700, parents=True)
         created = True
         if trial.request is None:
-            trial.request = _connection()
-        trial.start()
-        if only == 'model':
-            trial.prime_model()
-        for width in WIDTHS:
-            if not trial.check_width(width):
-                break
+            trial.request = _connection(profile)
+        trial.exercise(only)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         result['issues'].append(_reason(exc))
     finally:
-        closed = trial.close()
+        try:
+            closed = trial.close()
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            if profile is CLAUDE:
+                raise
+            result['issues'].append(_reason(exc))
+            closed = False
         if closed:
+            with _state(profile=profile) as state:
+                result['issues'].extend(issue for issue in profile.cleanup(state['running'])
+                                        if issue not in result['issues'])
             if created:
                 try:
                     shutil.rmtree(work)
                 except OSError as exc:
                     result['issues'].append(_reason(exc))
         else:
-            result['issues'].append(_cleanup_issue(name))
-        with _state() as state:
-            _finish(state, result, directory, now(), cleanup_pending=not closed, only=only)
+            result['issues'].append(_cleanup_issue(trial.name))
+        with _state(profile=profile) as state:
+            _finish(state, result, directory, now(), cleanup_pending=not closed, only=only, profile=profile)
     return result
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    return _main(argv, CLAUDE, run, __doc__)
+
+
+def _main(argv, profile, run_trial, description):
+    parser = argparse.ArgumentParser(description=description)
     commands = parser.add_subparsers(dest='command', required=True)
     runner = commands.add_parser('run')
     runner.add_argument('--version', required=True)
-    runner.add_argument('--only', choices=('model',))
+    if profile is CLAUDE:
+        runner.add_argument('--only', choices=('model',))
+    else:
+        runner.set_defaults(only=None)
     for command in ('status', 'enable', 'disable'):
-        commands.add_parser(command)
+        command_parser = commands.add_parser(command)
+        if command != 'status':
+            command_parser.add_argument('--agent', choices=('claude', 'codex'))
     args = parser.parse_args(argv)
     if args.command == 'run' and not version_of(args.version):
-        parser.error('expected a Claude version such as 2.1.335')
+        parser.error(f'expected a {profile.name} version such as {profile.example}')
     try:
         if args.command == 'run':
             paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
             observed = not args.only and os.environ.get('TETHER_CANARY_OBSERVED') == '1'
-            result = run(args.version, observed=observed, only=args.only)
+            result = run_trial(args.version, observed=observed, only=args.only)
             if result is not None and not observed:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             return int(not result or result['result'] != 'pass')
+        settings = _read(_settings())
         if args.command == 'status':
-            state = _read(_store() / 'state.json')
-            print(json.dumps(dict(enabled=_read(_settings()).get('enabled') is True, checked=state.get('checked', {}),
-                                  running=state.get('running'), last=state.get('last'), orphans=state.get('orphans', [])),
-                             indent=2))
+            states = {}
+            for agent in ('claude', 'codex'):
+                state = _read(paths.CACHE / (agent + '-canary') / 'state.json')
+                states[agent] = dict(enabled=_enabled(settings, agent), checked=state.get('checked', {}),
+                                     running=state.get('running'), last=state.get('last'), orphans=state.get('orphans', []))
+            status = states[profile.agent].copy()
+            if profile is CLAUDE and not settings.get('agents') and states['codex'] == dict(
+                    enabled=status['enabled'], checked={}, running=None, last=None, orphans=[]):
+                # Keep the original JSON shape for callers using the legacy shared setting.
+                print('Canaries: ' + ', '.join(f'{agent} {"on" if row["enabled"] else "off"}'
+                                               for agent, row in states.items()), file=sys.stderr)
+            else:
+                status['agents'] = states
+            print(json.dumps(status, indent=2))
         else:
-            _write(_settings(), {'enabled': args.command == 'enable'})
+            enabled = args.command == 'enable'
+            if args.agent:
+                if not isinstance(settings.get('agents'), dict):
+                    settings['agents'] = {}
+                settings['agents'][args.agent] = enabled
+            else:
+                settings['enabled'] = enabled
+            _write(_settings(), settings)
     except (RuntimeError, OSError, ValueError) as exc:
         print(_reason(exc), file=sys.stderr)
         return 1

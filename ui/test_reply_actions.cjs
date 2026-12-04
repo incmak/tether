@@ -74,7 +74,8 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     const actions = page.locator('.chat-page .assistant-message .message-actions').last()
     await actions.waitFor()
 
-    // Order and names, as in the Claude app.
+    // Order and names, as in the Claude app. The rating buttons show after the ratings request answers.
+    await actions.getByRole('button', { name: 'Good response' }).waitFor()
     const names = await actions.locator('button').evaluateAll(list => list.map(item => item.getAttribute('aria-label')))
     check('the reply actions are Copy, Share, Read aloud, Good, Bad', JSON.stringify(names.filter(name => name !== 'Read aloud')) === JSON.stringify(['Copy message', 'Share message (copies the text)', 'Good response', 'Bad response']), JSON.stringify(names))
     const sizes = await actions.locator('button').evaluateAll(list => list.map(item => { const box = item.getBoundingClientRect(); return [box.width, box.height] }))
