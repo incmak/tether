@@ -5931,6 +5931,150 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(requests[2][-1]['content'].startswith(friday.EVENT_PREFIX))
                 self.assertEqual(speech, ['Reading it.', friday.BROWSER_TIMEOUT_ACTION, followup, 'Ready.'])
 
+    async def test_interruption_during_browser_timeout_followup_releases_the_gate(self):
+        tools = {'switch': ('switch_chat', {'chat': 'Docs'}),
+                 'read': ('read_last_reply', {'chat': 'Docs'})}
+        timeout_line = friday.BROWSER_TIMEOUT_ACTION
+
+        async def check(session, clocks, receive):
+            stream_started, stream_cancelled, release_reply = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            timeout_waiting, pump_checked = asyncio.Event(), asyncio.Event()
+            completions = session.llm._client.chat.completions.create
+            complete = completions.side_effect
+            followup_context = None
+
+            @session.llm.event_handler('on_before_process_frame')
+            async def record_context(processor, frame):
+                nonlocal followup_context
+                if isinstance(frame, self.rt.LLMContextFrame) and followup_context is None:
+                    followup_context = frame
+
+            async def complete_with_hold(**kwargs):
+                chunks = await complete(**kwargs)
+                if completions.await_count != 2:
+                    return chunks
+
+                async def held_reply():
+                    stream_started.set()
+                    try:
+                        await release_reply.wait()
+                    except asyncio.CancelledError:
+                        stream_cancelled.set()
+                        raise
+                    async for chunk in chunks:
+                        yield chunk
+
+                return held_reply()
+
+            completions.side_effect = complete_with_hold
+
+            @session.tts.event_handler('on_before_process_frame')
+            async def hold_timeout_speech(processor, frame):
+                if isinstance(frame, self.rt.AggregatedTextFrame) and frame.text == timeout_line:
+                    # The fixed timeout line bypasses the model stream. Hold it too.
+                    timeout_waiting.set()
+                    await release_reply.wait()
+
+            event = {'id': 'e1', 'chat': 'Docs', 'kind': 'done', 'priority': 'idle', 'text': 'Done.'}
+            popped = []
+            pop = session.events.pop
+
+            def check_pump(*args):
+                item = pop(*args)
+                if item is not None:
+                    popped.append(item['data'])
+                pump_checked.set()
+                return item
+
+            session.events.pop = check_pump
+            pump = None
+            try:
+                async with asyncio.timeout(5):
+                    result = self.rt.FunctionCallResultFrame('read_last_reply', 'read', {'chat': 'Docs'},
+                                                             {'text': 'Done.'})
+                    await session.llm.push_frame(result)
+                    self.assertIs(await receive(self.rt.FunctionCallResultFrame), result)
+                    clocks['switch'].set()
+                    cancel = await receive(self.rt.FunctionCallCancelFrame)
+                    self.assertIs(cancel.run_llm, True)
+                    await stream_started.wait()
+                    self.assertEqual(completions.await_count, 2)
+                    self.assertFalse(session.llm.tools_in_flight)
+                    self.assertTrue(session.llm.tool_work_pending, 'The rerun must hold the tool gate')
+                    self.assertIsInstance(followup_context, self.rt.LLMContextFrame)
+                    self.assertIs(session.llm.tool_followup, followup_context)
+                    await timeout_waiting.wait()
+
+                    self.assertTrue(session.events.put('event', event))
+                    pump = asyncio.create_task(session.pump())
+                    session.wake.set()
+                    await pump_checked.wait()
+                    self.assertEqual(len(session.events.items), 1)
+                    self.assertEqual(popped, [])
+
+                    await session.client_message('interrupt', {'source': 'tap'})
+                    await receive(self.rt.InterruptionFrame)
+                    self.assertFalse(session.llm.tool_work_pending, 'The tap must release the tool gate')
+                    self.assertFalse(session.llm.tools_in_flight)
+                    self.assertIsNone(session.llm.tool_followup)
+                    self.assertTrue(stream_cancelled.is_set())
+                    # Known gap B565: the notice says the user heard the line the tap cut off.
+                    # A B565 fix changes this assertion.
+                    self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', timeout_line)
+                    release_reply.set()
+
+                    # Wait for the event speech. The cancelled reply's end frame can be dropped.
+                    while (await receive(self.rt.TTSTextFrame)).text != 'Ready.':
+                        pass
+                    self.assertEqual(popped, [event])
+            except TimeoutError:
+                self.fail('Timed out waiting for the browser timeout, interruption, or queued event')
+            finally:
+                release_reply.set()
+                if pump is not None:
+                    pump.cancel()
+                    await asyncio.gather(pump, return_exceptions=True)
+
+        async def check_deferred(session, clocks, receive):
+            try:
+                async with asyncio.timeout(5):
+                    result = self.rt.FunctionCallResultFrame('read_last_reply', 'read', {'chat': 'Docs'},
+                                                             {'text': 'Done.'})
+                    await session.llm.push_frame(result)
+                    self.assertIs(await receive(self.rt.FunctionCallResultFrame), result)
+                    await session.llm.push_frame(self.rt.BotStartedSpeakingFrame())
+                    await receive(self.rt.BotStartedSpeakingFrame)
+                    clocks['switch'].set()
+                    cancel = await receive(self.rt.FunctionCallCancelFrame)
+                    self.assertIs(cancel.run_llm, True)
+                    self.assertIs(session.llm.tool_followup, cancel)
+                    self.assertTrue(session.llm.tool_work_pending)
+
+                    await session.client_message('interrupt', {'source': 'tap'})
+                    await receive(self.rt.InterruptionFrame)
+                    self.assertIsNone(session.llm.tool_followup)
+                    self.assertFalse(session.llm.tool_work_pending)
+                    await session.llm.push_frame(self.rt.BotStoppedSpeakingFrame())
+                    await receive(self.rt.BotStoppedSpeakingFrame)
+            except TimeoutError:
+                self.fail('Timed out waiting for the deferred timeout, interruption, or end of speech')
+
+        for timing, exercise in (('in_flight', check), ('deferred', check_deferred)):
+            with self.subTest(timing=timing):
+                try:
+                    session, requests, _, speech = await self.browser_timeout_pipeline(tools, exercise,
+                        followup='The last reply says Done.', user_text='Switch to Docs and read the last reply.')
+                except TimeoutError:
+                    self.fail('The browser timeout pipeline did not finish')
+                if timing == 'in_flight':
+                    self.assertEqual(len(requests), 3)
+                    self.assertTrue(requests[2][-1]['content'].startswith(friday.EVENT_PREFIX))
+                    self.assertEqual(speech, ['Reading it.', 'Ready.'])
+                else:
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(speech, ['Reading it.'])
+                self.assertFalse(session.llm.tool_work_pending)
+
     async def test_browser_timeout_and_sibling_reply_share_one_device_voice_turn(self):
         tools = {'switch': ('switch_chat', {'chat': 'Docs'}),
                  'read': ('read_last_reply', {'chat': 'Docs'})}
