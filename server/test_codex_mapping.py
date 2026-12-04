@@ -811,16 +811,31 @@ class CodexSlashReplyTests(unittest.TestCase):
         # Real Codex 0.172.0 at 64 columns: the /pwd message wraps to a second row at column 0 with no blank row.
         before, after = (self.real(f'narrow_pwd_{name}') for name in ('before', 'after'))
         self.assertIn('\nwwwwwwwwww/probe', after)
-        notice = self.record(before, after, self.finished_mark())
-        self.assertIsNotNone(notice)
-        self.assertTrue(notice['text'].startswith('Current working directory: /srv/pppppppppppppppppppppppppp/'))
-        self.assertTrue(notice['text'].endswith('wwwwwwwwww/probe'))
+        mark = self.finished_mark()
+        path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
+        # Review of 88c56b25: the saved path had a space at the wrap point. Codex breaks after '/' without one.
+        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == path):
+            notice = self.record(before, after, mark)
+        self.assertEqual(notice['text'], f'Current working directory: {path}')
+
+    def test_a_wrapped_pwd_is_saved_only_when_one_join_names_a_folder(self):
+        # A wrap point may have held a space or not (Codex breaks at a space, after '/' or at a hyphen).
+        mark = self.finished_mark()
+        spaced = self.with_block('• Current working directory: /srv/my\nproject')
+        cases = {('/srv/my project',): 'Current working directory: /srv/my project',
+                 ('/srv/myproject',): 'Current working directory: /srv/myproject',
+                 (): None, ('/srv/my project', '/srv/myproject'): None}
+        for folders, text in cases.items():
+            with self.subTest(folders=folders), patch.object(terminal_replies, '_is_dir', lambda f: f in folders):
+                notice = self.record(self.before, spaced, mark)
+                self.assertEqual(notice and notice['text'], text)
 
     def test_one_cell_with_wrapped_or_card_rows_is_saved(self):
         mark = self.finished_mark()
-        wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n  /folder/name')
-        notice = self.record(self.before, wrapped, mark)
-        self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long /folder/name')
+        wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n/folder/name')
+        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == '/srv/project/a/very/long/folder/name'):
+            notice = self.record(self.before, wrapped, mark)
+        self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long/folder/name')
         self.assertIsNotNone(self.record(self.before, self.with_block(self.real_block('status')), mark, command='/status'))
 
     def real_block(self, command):
@@ -871,6 +886,36 @@ class CodexSlashReplyTests(unittest.TestCase):
             with self.subTest(repr(command)):
                 self.assertIsNotNone(self.record(*self.real_pair('status'), mark, command=command))
 
+    def test_a_real_reply_followed_by_rows_outside_its_shape_is_refused(self):
+        # Review of 88c56b25: the shapes read the start of each body and took any indented tail.
+        mark = self.finished_mark()
+        status, ps = self.real_block('status'), self.real_block('ps')
+        card = status.split('\n\n', 1)[1]
+        cases = {
+            ('/ps', 'status card after a blank row'): f'{ps}\n\n{card}',
+            ('/ps', 'status card right under the item'): f'{ps}\n{card}',
+            ('/ps', 'unknown indented row'): f'{ps}\n  Something else',
+            ('/ps', 'item after the last row'): f'{ps}\n  • ... and 2 more running\n  • echo',
+            ('/status', 'unknown indented row'): f'{status}\n  Something else',
+            ('/status', 'unknown row after a blank row'): f'{status}\n\n  Something else',
+            ('/status', 'field off the value column'): f'{status}\n  Extra:  value',
+            ('/status', '/ps body after the card'): f'{status}\n\n' + ps.split('\n\n', 1)[1].replace('Background', '  Background'),
+        }
+        for (command, name), block in cases.items():
+            with self.subTest(command=command, case=name), patch.object(terminal_replies, 'add') as add:
+                self.assertIsNone(self.record(self.before, self.with_block(block), mark, command=command))
+                add.assert_not_called()
+        for command, block in (('/status', status), ('/ps', ps)):
+            self.assertIsNotNone(self.record(self.before, self.with_block(block), mark, command=command))
+
+    def test_ps_items_with_output_rows_are_saved_as_drawn(self):
+        # history_cell/exec.rs: "  • command", "    ↳ " first output row, "      " later ones, "... and N more running".
+        mark = self.finished_mark()
+        block = ('/ps\n\nBackground terminals\n\n  • npm run dev\n    ↳ ready on :5173\n      compiled\n  • tail -f log'
+                 '\n  • ... and 2 more running')
+        notice = self.record(self.before, self.with_block(block), mark, command='/ps')
+        self.assertEqual(notice['text'], self.drawn(block))
+
     def test_ps_counts_only_with_its_real_card(self):
         # A second echo command of the same kind: the rule is the command's own shape, not a /status special case.
         mark = self.finished_mark()
@@ -880,18 +925,19 @@ class CodexSlashReplyTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self.record(*self.real_pair('ps', block), mark, command='/ps'))
         notice = self.record(*self.real_pair('ps'), mark, command='/ps')
-        self.assertEqual(notice['text'], '/ps\n\nBackground terminals\n\nNo background terminals running.')
+        self.assertEqual(notice['text'], '/ps\n\nBackground terminals\n\n• No background terminals running.')
         self.assertIsNone(self.record(*self.real_pair('ps'), mark, command='/status'))
         self.assertIsNone(self.record(*self.real_pair('status'), mark, command='/ps'))
 
     def test_a_wrapped_path_row_that_starts_with_a_slash_stays_in_its_reply(self):
         # Review of 67901f02: at 64 columns the path can wrap just before "/probe"; that row is no command echo.
-        before, after = (self.real(f'narrow_pwd_{name}').replace('\nwwwwwwwwww/probe', '\n/probe')
+        before, after = (self.real(f'narrow_pwd_{name}').replace('pp/\nwwwwwwwwww/probe', 'pp/wwwwwwwwww\n/probe')
                          for name in ('before', 'after'))
         self.assertIn('\n/probe\n', after)
-        notice = self.record(before, after, self.finished_mark())
-        self.assertIsNotNone(notice)
-        self.assertTrue(notice['text'].endswith('/probe'))
+        path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
+        with patch.object(terminal_replies, '_is_dir', lambda folder: folder == path):
+            notice = self.record(before, after, self.finished_mark())
+        self.assertEqual(notice['text'], f'Current working directory: {path}')
 
     def with_block(self, rows):
         return self.after.replace(f'• {self.pwd}', rows)
@@ -1024,9 +1070,11 @@ class CodexSlashReplyTests(unittest.TestCase):
         before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
         after = f'Old last row\n\n{self.real_block("status")}\n\n{self.prompt}{self.footer()}'
         notice = self.record(before, after, self.finished_mark(), command='/status')
-        self.assertIsNotNone(notice)
-        self.assertTrue(notice['text'].startswith('/status\n\n>_ OpenAI Codex (v0.172.0)\n\nVisit https://chatgpt.com/'
-                                                  'settings/usage for up-to-date information on rate limits and credits\n\n'))
+        self.assertEqual(notice['text'], self.drawn(self.real_block('status')))
+
+    def drawn(self, block):
+        """A card or list saved as Codex drew it: the two-column card indent removed, nothing joined."""
+        return '\n'.join(row[2:] if row.startswith('  ') else row for row in block.splitlines())
 
     def test_screen_with_no_history_overlap_is_refused(self):
         before = f'Old history\n{self.prompt}{self.footer()}'

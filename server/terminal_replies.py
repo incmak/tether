@@ -330,47 +330,104 @@ def cells(block):
     return out
 
 
-def _one_message(text, prefix=False):
-    """One message cell with this text; its rows may wrap at a word or inside a long path, never past a blank row."""
+def _one_message(text):
+    """One message cell with exactly this text, which Codex may wrap at a space. Returns the text, or None."""
     def shape(found):
-        if len(found) != 1 or found[0][0][0].isspace() or '' in found[0]:
-            return False
-        return found[0][0].startswith(text) if prefix else ' '.join(row.strip() for row in found[0]) == text
+        if len(found) != 1 or '' in found[0] or found[0][0][0].isspace():
+            return None
+        return text if ' '.join(row.strip() for row in found[0]) == text else None
     return shape
 
 
+PWD = '• Current working directory: '
+_is_dir = os.path.isdir
+
+
+def _pwd(found):
+    """The /pwd message. Codex wraps it at a space, after a '/' or at a hyphen (wrapping.rs RtOptions::new: Unicode
+    break rules, HyphenSplitter), so a wrap point may or may not have held a space. The path is the one way to join
+    the rows that names an existing directory; none or several -> None."""
+    if len(found) != 1 or '' in found[0] or not found[0][0].startswith(PWD) or len(found[0]) > 9:
+        return None
+    parts = [found[0][0][len(PWD):]] + found[0][1:]
+    paths = {parts[0]}
+    for part in parts[1:]:
+        paths = {path + joint + part for path in paths for joint in ('', ' ')}
+    existing = [path for path in paths if os.path.isabs(path) and _is_dir(path)] if len(parts) > 1 else list(paths)
+    return PWD[2:] + existing[0] if len(existing) == 1 else None
+
+
+STATUS_TITLE = re.compile(r'  >_ OpenAI Codex \(v\d+(?:\.\d+)*\)$')
+STATUS_LINK = 'Visit https://chatgpt.com/settings/usage for up-to-date information on rate limits and credits'
+FIELD = re.compile(r'  (\S[^:]*?):( {2,})\S')
+
+
 def _status(found):
-    """The /status echo, then the status card (status/card.rs at rust-v0.172.0), one cell since the card is indented:
-    the title row first, and the Model, Directory, Permissions and Agents.md rows, which the card always draws, in
-    this order. A card row at column 0 would start another cell."""
-    if len(found) != 1 or found[0][0] != '/status' or len(found[0]) < 2:
-        return False
-    card = [row for row in found[0][1:] if row]
-    if not card or not all(row.startswith('  ') for row in card) or not re.match(r'  >_ OpenAI Codex \(v\d', card[0]):
-        return False
-    labels = iter(('Model', 'Directory', 'Permissions', 'Agents.md'))
-    label = next(labels)
-    for row in card[1:]:
-        if re.match(rf'  {re.escape(label)}:\s', row):
-            label = next(labels, None)
-            if label is None:
-                return True
-    return False
+    """The /status echo, then the status card (status/card.rs and status/format.rs at rust-v0.172.0), one cell since
+    the card is indented: the title row, the optional usage-link rows, then only field rows ("  Label:" padded so every
+    value starts at one column) and continuation rows indented to that column, in groups split by one blank row. The
+    Model, Directory, Permissions and Agents.md rows, which the card always draws, come in this order. Any other row
+    refuses the reply. Returns the rows as drawn (no join can add a character), or None."""
+    if len(found) != 1 or found[0][:2] != ['/status', ''] or len(found[0]) < 4:
+        return None
+    rows = found[0][2:]
+    if not STATUS_TITLE.match(rows[0]) or rows[1:2] != ['']:
+        return None
+    at = 2
+    if rows[at:at + 1] and rows[at].startswith('  Visit '):
+        end = rows.index('', at) if '' in rows[at:] else len(rows)
+        if ' '.join(row.strip() for row in rows[at:end]) != STATUS_LINK or rows[end:end + 1] != ['']:
+            return None
+        at = end + 1
+    column, labels, previous = None, [], ''
+    for row in rows[at:]:
+        field = FIELD.match(row)
+        if field:
+            if column is None:
+                column = field.end(2)
+            if field.end(2) != column:
+                return None
+            labels.append(field.group(1))
+        elif row:
+            if column is None or not previous or not row.startswith(' ' * column) or row[column].isspace():
+                return None
+        previous = row
+    if not previous:  # no field rows, or a blank row last
+        return None
+    order = [label for label in labels if label in ('Model', 'Directory', 'Permissions', 'Agents.md')]
+    if order != ['Model', 'Directory', 'Permissions', 'Agents.md']:
+        return None
+    return '\n'.join(['/status', ''] + [row[2:] for row in rows])
 
 
 def _ps(found):
-    """The /ps echo cell, then the terminals cell (history_cell/exec.rs at rust-v0.172.0): the header at column 0, then
-    indented rows, the first one an item."""
-    if len(found) != 2 or found[0] != ['/ps'] or found[1][0] != 'Background terminals':
-        return False
-    items = [row for row in found[1][1:] if row]
-    return bool(items) and items[0].startswith('  • ') and all(row.startswith('  ') for row in items)
+    """The /ps echo, then the terminals cell (history_cell/exec.rs at rust-v0.172.0): "Background terminals", one
+    blank row, then either the one "No background terminals running." row, or items ("  • command"), each with its
+    output rows ("    ↳ ", then "      "), and a last "... and N more running" item. Rows are cut, never wrapped.
+    Any other row refuses the reply. Returns the rows as drawn, or None."""
+    if len(found) != 2 or found[0] != ['/ps'] or found[1][:2] != ['Background terminals', ''] or len(found[1]) < 3:
+        return None
+    items = found[1][2:]
+    if items != ['  • No background terminals running.']:
+        previous, more = None, False
+        for row in items:
+            if more:
+                return None
+            if row.startswith('  • ') and row[4:].strip():
+                previous, more = 'item', bool(re.fullmatch(r'  • \.\.\. and \d+ more running', row))
+            elif row.startswith('    ↳ ') and previous == 'item':
+                previous = 'output'
+            elif row.startswith('      ') and row.strip() and previous == 'output':
+                pass
+            else:
+                return None
+    return '\n'.join(['/ps', '', 'Background terminals', ''] + [row[2:] for row in items])
 
 
-# The reply each captured command draws in Codex 0.172.0, read from live captures and the rust-v0.172.0 source. A
-# command without a known shape is refused, never saved.
+# The reply each captured command draws in Codex 0.172.0, read from live captures and the rust-v0.172.0 source. Each
+# shape reads the whole reply and returns the text to save; a command without a known shape is refused, never saved.
 REPLY_SHAPES = {
-    '/pwd': _one_message('• Current working directory: ', prefix=True),
+    '/pwd': _pwd,
     '/pwd x': _one_message('■ Usage: /pwd'),  # any argument to /pwd or /cwd
     '/status': _status,
     '/ps': _ps,
@@ -379,18 +436,18 @@ REPLY_SHAPES = {
 }
 
 
-def answers(command, block):
-    """True when the new block is exactly the reply that this command draws: its own cells in its own shape."""
+def reply_text(command, block):
+    """The text to save when the new block is exactly the reply that this command draws, else None."""
     command = (command or '').strip()  # the server decides on message.strip() (codex_local_command)
     if not command:
-        return False
+        return None
     words = command.split(maxsplit=1)
     if words[0] in ('/pwd', '/cwd'):  # one command with an alias
         key = '/pwd x' if len(words) == 2 else '/pwd'
     else:
         key = command
     shape = REPLY_SHAPES.get(key)
-    return bool(shape) and shape(cells(block))
+    return shape(cells(block)) if shape else None
 
 
 def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None):
@@ -422,13 +479,12 @@ def _record(entry, before, read, sleep, polls, mark, watch, command):
         return None
     # The new block must be this command's reply and nothing else: another route (another endpoint, Termius) can add
     # a cell that no watch sees.
-    if not answers(command, block):
+    text = reply_text(command, block)
+    if not text:
         return None
     if terminal_input.codex_turn_since(entry.get('transcript'), mark):
         return None
-    lines = [re.sub(r'^\s*[•◦]\s?', '', line).rstrip() for line in block if not line or not is_noise(line)]
-    text = unwrap(lines)
-    return add(entry, text) if text else None
+    return add(entry, text)
 
 
 def merge(entry, messages):
