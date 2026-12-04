@@ -3373,6 +3373,34 @@ class ModelPickerTests(unittest.TestCase):
             model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape'])
 
+    def default_frames(self):
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        return [terminal.ANSI_SGR.sub('', (folder / f'default-{name}-120.ansi').read_text())
+                for name in ('picker', 'switch', 'receipt')]
+
+    def test_claude_confirms_the_default_row_when_claude_names_the_default_model(self):
+        # B891, found by the canary: the Default row switches to "Opus 5.5 (default)" in Claude's own words.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, receipt = self.default_frames()
+        run, keys = self.replay_picker(picker, dialog, receipt)
+        with patch.object(model_picker, 'open_picker'):
+            result = model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
+                                  'message': 'Set model to Opus 5.5 (default) for this session only'})
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_cancels_the_default_row_when_the_dialog_names_a_plain_model(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.default_frames()
+        plain = dialog.replace('Opus 5.5 (default)', 'Opus 5.5')
+        run, keys = self.replay_slow_escape(picker, plain, stale_reads=0)
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
+                model_picker.PickerError, r'^Claude asked to switch to Opus 5\.5, not Default \(recommended\)\. Nothing changed\.$'):
+            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Escape', 'Escape'])
+
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}

@@ -1093,6 +1093,13 @@ def claude_switch_model(screen):
     return None
 
 
+def switch_matches(switch_model, model_label):
+    """Whether Claude's "Switch model?" dialog names the row Mak picked. Claude names the Default row's model with
+    "(default)" ("Switch to Opus 5.5 (default)", 2.1.336), as its receipt does (see confirmation_matches)."""
+    named, picked = normalized_label(switch_model), normalized_label(model_label)
+    return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
+
+
 def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
     before = visible(entry, run)
@@ -1126,7 +1133,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     result = {'applied': True}
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
         if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
-            if normalized_label(switch_model) != normalized_label(model_label):
+            if not switch_matches(switch_model, model_label):
                 # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
                 # apply()'s close() sees it and closes it; a lone Escape can take a moment to redraw.
                 press(entry, 'Escape', run=run)
