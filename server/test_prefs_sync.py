@@ -234,5 +234,83 @@ class PrefsSyncTests(unittest.TestCase):
         self.assertEqual(prefs_sync.load()['version'], 0)
 
 
+class PrefsStampTests(unittest.TestCase):
+    setUp = PrefsSyncTests.setUp
+
+    def _post(self, key, value, at, browser='a', tab='tab'):
+        return prefs_sync.save({key: value}, stamps={key: [at, tab]}, browser=browser)
+
+    def test_equal_stamp_is_skipped(self):
+        self._post('theme', 'dark', 10)
+        reply = self._post('theme', 'light', 10)
+        self.assertEqual(reply['skipped'], ['theme'])
+        self.assertEqual(reply['prefs']['theme'], 'dark')
+
+    def test_older_stamp_is_skipped_and_newer_applies(self):
+        self._post('theme', 'dark', 10, tab='a')
+        self.assertEqual(self._post('theme', 'light', 9, tab='z')['skipped'], ['theme'])
+        self.assertEqual(self._post('theme', 'light', 10, tab='b')['prefs']['theme'], 'light')
+        self.assertEqual(self._post('theme', 'dark', 10, tab='a')['skipped'], ['theme'])
+        self.assertEqual(self._post('theme', 'system', 11, tab='a')['prefs']['theme'], 'system')
+
+    def test_other_browser_and_undo_keep_stamps(self):
+        self._post('order', ['a'], 10)
+        self._post('order', ['b'], 1, browser='b')
+        self.assertEqual(self._post('order', ['old'], 9)['prefs']['order'], ['b'])
+        prefs_sync.save({'order': ['undo']})
+        self.assertEqual(self._post('order', ['old'], 9)['skipped'], ['order'])
+        self.assertEqual(prefs_sync.load()['prefs']['order'], ['undo'])
+        prefs_sync.save({'paneOrder': {'unseen': ['undo']}})
+        self.assertEqual(self._post('paneOrder', {'unseen': ['first']}, 1)['prefs']['paneOrder'], {'unseen': ['first']})
+
+    def test_restart_keeps_stamps(self):
+        import importlib.util
+        self._post('theme', 'dark', 10)
+        spec = importlib.util.spec_from_file_location('reopened_prefs_sync', prefs_sync.__file__)
+        reopened = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reopened)
+        reopened.FILE = prefs_sync.FILE
+        self.assertEqual(reopened.save({'theme': 'light'}, {'theme': [9, 'tab']}, 'a')['skipped'], ['theme'])
+        self.assertEqual(reopened.load()['prefs']['theme'], 'dark')
+        self.assertNotIn('stamps', reopened.load())
+
+    def test_malformed_or_missing_context_is_unstamped(self):
+        for stamps, browser in [(None, None), ([], 'a'), ({'theme': [1, 'tab']}, []),
+                                ({'theme': [1, 'tab']}, None), ({'theme': [False, 'tab']}, 'a'),
+                                ({'theme': [1.5, 'tab']}, 'a'), ({'theme': [1, {}]}, 'a')]:
+            with self.subTest(stamps=stamps, browser=browser):
+                self._post('theme', 'dark', 11)
+                reply = prefs_sync.save({'theme': 'light'}, stamps, browser)
+                self.assertEqual(reply['prefs']['theme'], 'light')
+                self.assertEqual(reply.get('skipped', []), [])
+
+    def test_33rd_browser_drops_the_oldest_stamp(self):
+        import json
+        for i in range(33, 0, -1):
+            self._post('theme', 'dark', i, browser=f'b{i}')
+        stamps = json.loads(prefs_sync.FILE.read_text())['stamps']['theme']
+        self.assertEqual(len(stamps), 32)
+        self.assertNotIn('b1', stamps)
+        self.assertEqual(stamps['b2'], [2, 'tab'])
+
+    def test_drafts_and_seen_keep_their_per_item_merge(self):
+        entry = {'text': 'new', 'at': 10}
+        prefs_sync.save({'drafts': {'a': entry}, 'seen': {'a': 10}},
+                        {'drafts': [12, 'tab'], 'seen': [12, 'tab']}, 'a')
+        reply = prefs_sync.save({'drafts': {'a': {'text': 'old', 'at': 1}, 'b': entry}, 'seen': {'a': 1, 'b': 10}},
+                                {'drafts': [1, 'tab'], 'seen': [1, 'tab']}, 'a')
+        self.assertEqual(reply['prefs'], {'drafts': {'a': entry, 'b': entry}, 'seen': {'a': 10, 'b': 10}})
+        self.assertEqual(reply['skipped'], [])
+
+    def test_only_skipped_leaves_the_file_values_and_version_unchanged(self):
+        self._post('theme', 'dark', 10)
+        before = prefs_sync.FILE.read_bytes()
+        version = prefs_sync.load()['version']
+        reply = self._post('theme', 'light', 10)
+        self.assertEqual(reply['skipped'], ['theme'])
+        self.assertEqual(reply['version'], version)
+        self.assertEqual(prefs_sync.FILE.read_bytes(), before)
+
+
 if __name__ == '__main__':
     unittest.main()

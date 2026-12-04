@@ -691,15 +691,10 @@ async function splitDesk(browser) {
     const selectedSlot = '.workspace .slot.focused[data-slot="1"]'
     await page.locator(`${selectedSlot} ${selectedChat}`).waitFor()
     assert.deepEqual(await page.locator('.slot .chat-panel').evaluateAll(panels => panels.map(panel => panel.dataset.pane)), [beta.id, alpha.id])
-    // Unsent edits wait in one tmux-chat.prefs.queue.* record for each page (src/prefs.ts), after the prefs pass.
-    const saved = async () => (await prefsSettled(page), page.evaluate(session => {
-      const prefs = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1'))
-      const records = Object.keys(localStorage).filter(key => key.startsWith('tmux-chat.prefs.queue.'))
-        .map(key => JSON.parse(localStorage.getItem(key)))
-      const pending = [...new Set([...Object.keys(JSON.parse(localStorage.getItem('tmux-chat.prefs.pending') ?? '{}')),
-        ...records.flatMap(record => Object.keys(record.entries ?? {}))])]
-      return { desk: prefs.layout.desks[session], pending }
-    }, session))
+    const saved = async () => {
+      const { prefs, pending } = await prefsSettled(page)
+      return { desk: prefs.layout.desks[session], pending: Object.keys(pending) }
+    }
     const arg = await markTerminal(page, chat)
     const writesBefore = prefsWrites.length
     const narrow = await terminalCross(page, chat, 800)

@@ -70,6 +70,7 @@ async function openFixture(context, origin, { sessions = PANES, groups, preferen
     if (localStorage.getItem('tether.backlog.seen') === null) localStorage.setItem('tether.backlog.seen', '1')
     if (!sessionStorage.getItem('tablet-fixture-prefs')) {
       sessionStorage.setItem('tablet-fixture-prefs', '1')
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
     }
   }, initialPrefs)

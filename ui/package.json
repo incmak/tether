@@ -54,6 +54,7 @@
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.7",
+    "fake-indexeddb": "6.2.8",
     "globals": "^16.0.0",
     "playwright-core": "1.56.1",
     "tailwindcss": "^4.3.3",

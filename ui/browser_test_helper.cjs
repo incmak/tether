@@ -156,10 +156,41 @@ function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   return { get, post }
 }
 
-// src/prefs.ts writes tmux-chat.prefs.* storage in a pass that holds the 'tether-prefs' Web Lock. Grants are first in,
-// first out, so an empty request resolves after every pass requested before it. Await this before a test reads that
-// storage after an action. It waits on a condition, not on a time.
-const prefsSettled = page => page.evaluate(() => navigator.locks?.request('tether-prefs', { mode: 'exclusive' }, () => {}))
+// Read the database until the expected commit is visible in a consistent snapshot.
+const prefsSettled = (page, expected = {}) => page.evaluate(async expected => {
+  const read = () => new Promise((resolve, reject) => {
+    const open = indexedDB.open('tether-prefs')
+    open.onupgradeneeded = () => open.transaction.abort()
+    open.onerror = () => open.error?.name === 'AbortError' ? resolve(null) : reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      const names = ['prefs', 'pending', 'meta']
+      const tx = db.transaction(names)
+      const result = names.map(name => {
+        const store = tx.objectStore(name)
+        return [name, store.getAllKeys(), store.getAll()]
+      })
+      tx.oncomplete = () => {
+        db.close()
+        resolve(Object.fromEntries(result.map(([name, keys, rows]) =>
+          [name, Object.fromEntries(keys.result.map((key, i) => [key, name === 'prefs' ? rows.result[i].value : rows.result[i]]))])))
+      }
+      tx.onabort = () => { db.close(); reject(tx.error) }
+    }
+  })
+  let last
+  for (let i = 0; i < 500; i++) {
+    last = await read()
+    const records = Object.keys(localStorage).filter(key => key.startsWith('tmux-chat.prefs.queue.'))
+    if (last?.meta.migrated && Object.entries(expected.prefs ?? {}).every(([key, value]) =>
+      JSON.stringify(last.prefs[key]) === JSON.stringify(value)) &&
+      Object.entries(expected.pending ?? {}).every(([key, state]) => (last.pending[key]?.state ?? null) === state) &&
+      Object.entries(expected.seenAtLeast ?? {}).every(([pane, minimum]) => (last.prefs.seen?.[pane] ?? 0) >= minimum) &&
+      (!expected.emptyRecords || !records.length) &&
+      (Object.keys(expected).length || records.every(key => JSON.parse(localStorage.getItem(key))?.closed))) return last
+  }
+  throw Error(`Preferences did not settle after 500 IndexedDB reads. Expected ${JSON.stringify(expected)}. Last keys: ${Object.keys(last?.prefs ?? {})}.`)
+}, expected)
 
 // Empty server responses for tests that load these surfaces or run their background polls.
 const emptyApiFixtures = {

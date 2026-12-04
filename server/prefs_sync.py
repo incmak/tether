@@ -28,6 +28,8 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
+MAX_STAMP_BROWSERS = 32
+STAMP_ID = re.compile(r'[!-~]{1,128}')
 MAX_SEEN = 500
 MAX_DRAFTS = 200
 MAX_DRAFT_TEXT = 20000
@@ -38,15 +40,23 @@ _lock = threading.RLock()
 LOCK = _lock  # undo.py holds it over an undo's check and change, so a save cannot slip in between
 
 
-def load():
+def _read():
     try:
         data = json.loads(FILE.read_text())
     except (OSError, ValueError):
-        data = {}
-    prefs = data.get('prefs') if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _stored(data):
+    prefs = data.get('prefs')
     prefs = prefs if isinstance(prefs, dict) else {}
     return {'prefs': {key: value for key, value in prefs.items() if isinstance(value, KEYS.get(key, ()))},
-            'version': data.get('version', 0) if isinstance(data, dict) and isinstance(data.get('version'), int) else 0}
+            'version': data['version'] if isinstance(data.get('version'), int) else 0}
+
+
+def load():
+    return _stored(_read())
 
 
 ORIGIN = re.compile(r'https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?')
@@ -85,10 +95,7 @@ def session_folder(value=None):
     return str(folder.resolve())
 
 
-def save(changes):
-    """Merge changed keys and return the stored copy. Raises ValueError for a bad body."""
-    if not isinstance(changes, dict) or not changes:
-        raise ValueError('Invalid preferences.')
+def _validate_changes(changes):
     for key, value in changes.items():
         if key == 'sessionFolder':
             session_folder(value)
@@ -137,10 +144,53 @@ def save(changes):
             raise ValueError('Invalid preference: waitingOrder.')
         if key == 'mainModel' and value not in ('auto', 'none', 'claude', 'codex'):
             raise ValueError('Invalid preference: mainModel.')
+
+
+def _valid_id(value):
+    return isinstance(value, str) and STAMP_ID.fullmatch(value) is not None
+
+
+def _valid_stamp(value):
+    return (isinstance(value, list) and len(value) == 2 and type(value[0]) is int
+            and 0 <= value[0] <= 2**53 - 1 and (_valid_id(value[1]) or value == [0, '']))
+
+
+def _stored_stamps(data):
+    stamps = data.get('stamps')
+    if not isinstance(stamps, dict):
+        return {}
+    return {key: {browser: stamp for browser, stamp in rows.items() if _valid_id(browser) and _valid_stamp(stamp)}
+            for key, rows in stamps.items() if key in KEYS and isinstance(rows, dict)}
+
+
+def save(changes, stamps=None, browser=None):
+    """Merge changed keys and report duplicate or stale edits from this browser."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError('Invalid preferences.')
     with _lock:
-        stored = load()
+        data = _read()
+        stored = _stored(data)
         prefs = stored['prefs']
+        saved_stamps = _stored_stamps(data)
+        skipped = []
+        accepted = {}
         for key, value in changes.items():
+            stamp = stamps.get(key) if _valid_id(browser) and isinstance(stamps, dict) else None
+            if key in KEYS and key not in ('drafts', 'seen') and _valid_stamp(stamp):
+                rows = saved_stamps.setdefault(key, {})
+                previous = rows.get(browser)
+                if previous is not None and previous >= stamp:
+                    skipped.append(key)
+                    continue
+                rows[browser] = stamp
+                if len(rows) > MAX_STAMP_BROWSERS:
+                    oldest = min(rows, key=lambda client: (rows[client], client))
+                    del rows[oldest]
+            accepted[key] = value
+        if not accepted:
+            return {**stored, 'skipped': skipped}
+        _validate_changes(accepted)
+        for key, value in accepted.items():
             try:
                 if key == 'colors':
                     value = {item: color for item, color in value.items()
@@ -171,9 +221,9 @@ def save(changes):
         stored['version'] += 1
         FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = FILE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(stored))
+        temporary.write_text(json.dumps({**stored, 'stamps': saved_stamps}))
         os.replace(temporary, FILE)
-        return stored
+        return {**stored, 'skipped': skipped} if stamps is not None or browser is not None else stored
 
 
 def merge_repos(stored, incoming):

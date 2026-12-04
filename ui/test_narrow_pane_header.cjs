@@ -88,6 +88,7 @@ async function main() {
       await page.goto(origin)
       storedPrefs = prefsStore({ prefs })
       await page.evaluate(prefs => {
+        indexedDB.deleteDatabase('tether-prefs')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
         localStorage.removeItem('tmux-chat.prefs.pending')

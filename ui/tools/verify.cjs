@@ -365,6 +365,8 @@ function init(pane) {
   if (window !== window.top) return // Preview frames have their own origins and storage.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('The verify run turns off service workers'))
   localStorage.clear()
+  // Prefs live in IndexedDB (src/prefsStore.ts). The cache below seeds it only when the database is new.
+  indexedDB.deleteDatabase('tether-prefs')
   localStorage.setItem('tmux-chat.prefs.synced', '1')
   localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: pane, theme: 'light', voiceOff: true, voiceSound: false }))
 }

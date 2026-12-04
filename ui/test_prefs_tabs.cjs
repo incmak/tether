@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const { mkdir } = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, shotsDir } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const shots = shotsDir('prefs-tabs')
@@ -31,7 +31,7 @@ async function openChat(context, origin, width, stored, errors, beforeThemePost,
   try {
     page.setDefaultTimeout(6000)
     await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
-    page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join('\n') ?? error.message))
+    page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join('\n') || error.message || String(error)))
     await page.routeWebSocket('**/*', socket => socket.close())
     await page.route('**/*', async route => {
       const request = route.request()
@@ -49,6 +49,7 @@ async function openChat(context, origin, width, stored, errors, beforeThemePost,
         if ('theme' in body.changes && beforeThemePost) await beforeThemePost
         return route.fulfill({ json: stored.post(body) })
       }
+      if (url.pathname === '/sealed-probe') return route.fulfill({ contentType: 'text/html', body: '<title>Record probe</title>' })
       if (!url.pathname.startsWith('/chat/') || url.pathname === '/chat/sw.js') return route.fulfill({ status: 404 })
       const asset = url.pathname === '/chat/' ? path.join(dist, 'index.html') : path.resolve(dist, '.' + url.pathname.slice('/chat'.length))
       assert(asset.startsWith(dist + path.sep))
@@ -76,17 +77,21 @@ async function testTabs(context, width) {
   const stored = prefsStore({ prefs: { theme: 'light' } })
   const errors = []
   const themePost = Promise.withResolvers()
-  const a = await openChat(context, origin, width, stored, errors)
+  const a = await openChat(context, origin, width, stored, errors, themePost.promise)
   let b
   try {
     b = await openChat(context, origin, width, stored, errors, themePost.promise)
+    await a.bringToFront()
     const box = a.locator('.composer textarea')
     const text = 'x'.repeat(20_001)
-    const [rejected] = await Promise.all([a.waitForResponse(response => prefsPost(response.request(), 'drafts')), box.fill(text)])
+    const draftReply = Promise.race([a, b].map(page => page.waitForResponse(response => prefsPost(response.request(), 'drafts'))))
+    const [rejected] = await Promise.all([draftReply, box.fill(text)])
     assert.equal(rejected.status(), 400)
     assert.deepEqual(await rejected.json(), { error: 'Invalid preference: drafts.' })
-    await a.waitForFunction(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.rejected'))?.keys.includes('drafts'))
+    const refused = await prefsSettled(a, { pending: { drafts: 'rejected' } })
+    assert(refused.meta.rejected.keys.includes('drafts'))
 
+    await b.bringToFront()
     if (width === 320) await b.getByRole('button', { name: 'Open sessions', exact: true }).click()
     const launcher = b.locator(width === 320 ? 'dialog.drawer[open]' : '.app-rail')
     await launcher.getByRole('button', { name: 'Settings', exact: true }).click()
@@ -96,8 +101,9 @@ async function testTabs(context, width) {
     const light = choice.getByRole('radio', { name: 'Light', exact: true })
     const dark = choice.getByRole('radio', { name: 'Dark', exact: true })
     assert(await light.isChecked())
+    const themeReply = Promise.race([a, b].map(page => page.waitForResponse(response => prefsPost(response.request(), 'theme'))))
     const [saved] = await Promise.all([
-      b.waitForResponse(response => prefsPost(response.request(), 'theme')),
+      themeReply,
       (async () => {
         try {
           await light.press('ArrowRight')
@@ -143,26 +149,25 @@ async function testConcurrentEdits(context) {
   let b
   try {
     b = await openChat(context, origin, 1280, stored, errors)
-    assert(await a.evaluate(() => !!navigator.locks))
+    for (const page of [a, b]) await prefsSettled(page, { prefs: { theme: 'light', showPaths: false } })
     const aSettings = await settings(a, 'theme')
     const bSettings = await settings(b, 'folder paths')
     const dark = await aSettings.getByRole('radio', { name: 'Dark', exact: true }).elementHandle()
     const paths = await bSettings.getByRole('switch', { name: /^Folder paths/ }).elementHandle()
-    const received = [a.waitForResponse(r => prefsPost(r.request(), 'theme')), b.waitForResponse(r => prefsPost(r.request(), 'showPaths'))]
+    const received = ['theme', 'showPaths'].map(key => Promise.race([a, b].map(page =>
+      page.waitForResponse(response => prefsPost(response.request(), key)))))
     await Promise.all([a.evaluate(el => el.click(), dark), b.evaluate(el => el.click(), paths)])
     await Promise.all(received)
     assert.equal(stored.get().prefs.theme, 'dark')
     assert.equal(stored.get().prefs.showPaths, true)
     for (const page of [a, b]) {
-      await page.waitForFunction(() => {
-        const prefs = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1'))
-        return prefs.theme === 'dark' && prefs.showPaths && document.documentElement.dataset.theme === 'dark'
-      })
+      await prefsSettled(page, { prefs: { theme: 'dark', showPaths: true } })
+      await page.locator('html[data-theme=dark]').waitFor({ state: 'attached' })
       await page.getByRole('searchbox', { name: 'Search settings' }).fill('folder paths')
       assert(await page.getByRole('switch', { name: /^Folder paths/ }).isChecked())
     }
     assert.deepEqual(errors, [])
-    console.log('ok concurrent edits reached the server, PREFS and both screens under real Web Locks')
+    console.log('ok concurrent edits reached the server, IndexedDB and both screens through IndexedDB')
   } finally {
     await Promise.all([a.close(), b?.close()])
   }
@@ -177,46 +182,67 @@ async function testCloseBeforeFlush(context) {
   try {
     const dialog = await settings(a, 'theme')
     const dark = await dialog.getByRole('radio', { name: 'Dark', exact: true }).elementHandle()
-    const closed = a.waitForEvent('close')
+    await prefsSettled(a, { prefs: { theme: 'light' } })
     let originalPosts = 0
     a.on('request', r => { if (prefsPost(r, 'theme')) originalPosts++ })
-    await a.evaluate(async el => {
-      if (!navigator.locks) throw Error('Web Locks unavailable')
-      // Hold the lock so the edit is durable but its store and flush passes cannot start.
-      await new Promise(resolve => {
-        void navigator.locks.request('tether-prefs', { mode: 'exclusive' }, () => {
-          resolve()
-          return new Promise(() => {})
-        })
+    const source = await a.evaluate(async el => {
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('tether-prefs')
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
       })
+      // Keep a real overlapping transaction open until the page leaves.
+      const blocker = db.transaction('prefs', 'readwrite')
+      const store = blocker.objectStore('prefs')
+      const hold = () => { store.get('theme').onsuccess = hold }
+      hold()
       el.click()
+      return Object.keys(localStorage).find(key => key.startsWith('tmux-chat.prefs.queue.') &&
+        JSON.parse(localStorage.getItem(key)).entries.theme?.value === 'dark')
     }, dark)
-    const durable = await a.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('tmux-chat.prefs.queue.') &&
-      JSON.parse(localStorage.getItem(key)).entries.theme?.value === 'dark'))
-    assert(durable, 'the edit has an owner record before the lock is granted')
-    await a.close({ runBeforeUnload: true })
-    await closed
+    assert(source, 'the edit has an owner record before any transaction')
+    await a.goto(origin + '/sealed-probe')
+    const sealed = await a.evaluate(key => JSON.parse(localStorage.getItem(key)), source)
+    assert.equal(sealed.closed, true, 'pagehide seals before the replacement page opens')
+    assert.equal(sealed.entries.theme.value, 'dark')
     assert.equal(originalPosts, 0)
     let replayed = 0
     const onRequest = r => { if (prefsPost(r, 'theme')) replayed++ }
     context.on('request', onRequest)
     try {
       b = await openChat(context, origin, 1280, stored, errors, undefined, 'dark')
-      await b.waitForFunction(() => {
-        const prefix = 'tmux-chat.prefs.queue.'
-        return !Object.keys(localStorage).some(key => key.startsWith(prefix)) &&
-          JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).theme === 'dark'
-      })
+      await prefsSettled(b, { prefs: { theme: 'dark' }, pending: { theme: null }, emptyRecords: true })
       assert.equal(stored.get().prefs.theme, 'dark')
       assert.equal(replayed, 1)
     } finally {
       context.off('request', onRequest)
     }
     assert.deepEqual(errors, [])
-    console.log('ok closed tab replayed one unsent edit and removed the queue records under real Web Locks')
+    console.log('ok closed tab replayed one unsent edit and deleted the sealed record')
   } finally {
     await Promise.all([a.close(), b?.close()])
   }
+}
+
+async function testStaleCache(context) {
+  const origin = 'http://localhost:39523'
+  const stored = prefsStore({ prefs: { theme: 'light' } })
+  const errors = []
+  const page = await openChat(context, origin, 1280, stored, errors)
+  try {
+    const dialog = await settings(page, 'theme')
+    const dark = dialog.getByRole('radio', { name: 'Dark', exact: true })
+    await prefsSettled(page, { prefs: { theme: 'light' } })
+    const old = await page.evaluate(() => localStorage.getItem('tmux-chat.prefs.v1'))
+    await dark.click()
+    await prefsSettled(page, { prefs: { theme: 'dark' } })
+    await page.addInitScript(old => localStorage.setItem('tmux-chat.prefs.v1', old), old)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('html[data-theme=dark]').waitFor({ state: 'attached' })
+    assert.equal((await prefsSettled(page)).prefs.theme, 'dark')
+    assert.deepEqual(errors, [])
+    console.log('ok reload renders IndexedDB after an older cache write')
+  } finally { await page.close() }
 }
 
 async function main() {
@@ -229,6 +255,7 @@ async function main() {
     if (!only) for (const width of [320, 1280]) await testTabs(context, width)
     if (!only || only === 'concurrent') await testConcurrentEdits(context)
     if (!only || only === 'close') await testCloseBeforeFlush(context)
+    if (!only || only === 'stale-cache') await testStaleCache(context)
     console.log(`Screenshots: ${shots}`)
   } finally {
     await browser.close()
