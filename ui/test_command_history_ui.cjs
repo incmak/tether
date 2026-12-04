@@ -107,7 +107,11 @@ function historyFixture({
     if (method === 'POST' && endpoint === 'command-history/delete') {
       // Choose the outcome in request order, but apply the write when its response is released.
       const outcome = outcomes.shift()
-      return () => respond(method, endpoint, params, body, outcome)
+      return () => {
+        const response = respond(method, endpoint, params, body, outcome)
+        if (failGetAfterDelete) failGet = true
+        return response
+      }
     }
     // A held GET keeps the snapshot it read, even if a later delete finishes before it answers.
     const response = respond(method, endpoint, params, body)
@@ -186,10 +190,10 @@ function historyFixture({
       all = all.filter(entry => entry !== matches[0])
       return { status: 503, json: { error: partialDeleteError } }
     }
+    if (outcome === 'fail-500') return { status: 500, json: { error: deleteError } }
     if (outcome === 'fail' || (outcome === undefined && failDelete)) return { status: 503, json: { error: deleteError } }
     all = all.filter(entry => !matches.includes(entry))
     if (scope.all) unreadable = []
-    if (failGetAfterDelete) failGet = true
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
   return { receive, requests, replaceRecord, removeRecord, get records() { return all } }
@@ -309,6 +313,7 @@ async function main() {
     const settings = page.locator('dialog.preferences[open]')
     const section = settings.locator('section.command-history')
     const rows = section.locator('.history-row')
+    const rowWords = rows.locator('.history-words')
     const exchange = rows.filter({ hasText: 'Set a reminder.' })
     const search = section.getByRole('searchbox', { name: 'Search the command history' })
     const bulk = section.getByRole('button', { name: 'Delete…', exact: true })
@@ -1006,28 +1011,66 @@ async function main() {
         await dialog.getByText(countText, { exact: true }).waitFor()
       }
 
+      async function reopenHistorySettings(fromDeleteDialog = false) {
+        if (fromDeleteDialog) {
+          await dialog.getByRole('button', { name: 'Deleting…', exact: true }).waitFor()
+          // The busy modal blocks a pointer click on Settings. Browser Back can leave both layers.
+          await page.goBack()
+          await page.goBack()
+        } else {
+          await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
+        }
+        await settings.waitFor({ state: 'detached' })
+        await openHistorySettings(width)
+      }
+
       for (const mode of ['row', 'A word']) {
         await check(`reopened Settings reflects a pending ${mode} delete after it succeeds`, settingsHistory, async () => {
           let deletion
           if (mode === 'row') {
             deletion = await startRowDelete(rowB)
-            await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
           } else {
             await openWordDelete('notes', '1 entry will be deleted.')
             deletion = holdResponse('command-history/delete')
             await submit.click()
             await deletion.requested
-            await dialog.getByRole('button', { name: 'Deleting…', exact: true }).waitFor()
-            // The busy modal blocks a pointer click on Settings. Browser Back can leave both layers.
-            await page.goBack()
-            await page.goBack()
           }
-          await settings.waitFor({ state: 'detached' })
-          await openHistorySettings(width)
+          await reopenHistorySettings(mode !== 'row')
           await rowC.waitFor()
           await releaseDelete(deletion, 200)
           await rowB.waitFor({ state: 'hidden' })
+          // A bulk success takes all rows off until its reload answers; wait for the reloaded list.
+          await rowC.waitFor()
           assert.deepEqual(await rows.locator('.history-words').allTextContents(), [entries[3].text])
+        })
+      }
+
+      for (const second of ['row', 'bulk']) {
+        await check(`reopened Settings updates after a row delete while a ${second} delete is held`, settingsHistory, async () => {
+          const first = await startRowDelete(rowB)
+          let last
+          if (second === 'row') {
+            last = await startRowDelete(rowC)
+          } else {
+            await openWordDelete('calendar', '1 entry will be deleted.')
+            last = holdResponse('command-history/delete')
+            await submit.click()
+            await last.requested
+          }
+          await reopenHistorySettings(second === 'bulk')
+          await rowB.waitFor()
+          await rowC.waitFor()
+
+          await releaseDelete(first, 200)
+          // Capture the result before releasing the second delete, even if the first row stays.
+          await Promise.allSettled([rowB.waitFor({ state: 'hidden' })])
+          await rowC.waitFor()
+          const wordsWhileHeld = await rowWords.allTextContents()
+
+          await releaseDelete(last, 200)
+          await emptyHistory.waitFor()
+          assert.deepEqual(await rowWords.allTextContents(), [])
+          assert.deepEqual(wordsWhileHeld, [entries[3].text], 'The first deleted row stayed until the second delete answered')
         })
       }
 
@@ -1442,6 +1485,178 @@ async function main() {
         assert.deepEqual(bodies('delete'), [{ ...scope, confirm: allConfirm }])
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
       })
+      const fixtureWords = entries.map(entry => entry.text ?? entry.answer)
+      async function oldWordsInSection() {
+        const text = await section.innerText()
+        return fixtureWords.filter(word => text.includes(word))
+      }
+      const failedReloadRetry = section.getByRole('alert').filter({ hasText: 'Fixture load failure.' })
+        .getByRole('button', { name: 'Retry', exact: true })
+
+      await check('reopened Settings hides deleted text after Everything succeeds and the reload fails', {
+        failGetAfterDelete: true,
+      }, async () => {
+        await exchange.waitFor()
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'Everything' }).check()
+        const deletion = holdResponse('command-history/delete')
+        await dialog.getByRole('button', { name: 'Delete all 4 entries', exact: true }).click()
+        await deletion.requested
+        await reopenHistorySettings(true)
+        await rowC.waitFor()
+        assert.deepEqual(await oldWordsInSection(), fixtureWords)
+
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 200)
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        assert.deepEqual(await oldWordsInSection(), [], 'Deleted text remained after the reload failed in reopened Settings')
+      })
+
+      await check('reopened Settings hides a successfully deleted row while its reload is held', settingsHistory, async () => {
+        const deletion = await startRowDelete(rowB)
+        await reopenHistorySettings()
+        await rowB.waitFor()
+
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 200)
+        await reload.requested
+        const copiesWhileHeld = await sectionCopies(entries[2].text)
+        await releaseHistoryRead(reload)
+        await rowB.waitFor({ state: 'hidden' })
+        assert.equal(copiesWhileHeld, 0, 'The deleted row stayed visible while the reload was held')
+      })
+
+      await check('a partial row delete moves its error to page status when the reload fails, then Retry shows survivors', {
+        ...twoRows, deleteOutcomes: ['partial'], failGetAfterDelete: true,
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 503)
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        const [answer, prompt] = crossMonthExchange
+        const afterFailure = {
+          promptCopies: await sectionCopies(prompt.text),
+          answerCopies: await sectionCopies(answer.answer),
+          statusCopies: copies(await pageStatus.innerText(), partialDeleteError),
+        }
+
+        const retry = holdResponse('command-history', 'GET')
+        await failedReloadRetry.click()
+        await releaseHistoryRead(retry)
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        assert.deepEqual(await rowWords.allTextContents(), [entries[2].text, prompt.text])
+        assert.deepEqual(afterFailure, { promptCopies: 0, answerCopies: 0, statusCopies: 1 },
+          'The failed reload should hide both lines of the exchange and show the partial error once in page status')
+      })
+
+      await check('a row delete 500 hides the row and puts its error in page status when the reload fails', {
+        deleteOutcomes: ['fail-500'], failGetAfterDelete: true,
+      }, async () => {
+        const deletion = await startRowDelete(rowB)
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 500)
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        assert.deepEqual({
+          rowCopies: await sectionCopies(entries[2].text),
+          statusCopies: copies(await pageStatus.innerText(), deleteError),
+        }, { rowCopies: 0, statusCopies: 1 }, 'The failed reload should hide the row and put the delete error in page status')
+      })
+
+      await check('a row delete 409 keeps the row with the refresh error when the reload fails', {
+        deleteOutcomes: ['conflict-without-change'], failGetAfterDelete: true,
+      }, async () => {
+        const deletion = await startRowDelete(rowB)
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 409)
+        await releaseHistoryRead(reload, 503)
+        await section.getByRole('alert').filter({ hasText: 'Could not refresh. Fixture load failure.' }).waitFor()
+        assert.equal(await rowB.isVisible(), true, 'The row should stay visible after a conflict and a failed reload')
+      })
+
+      await check('a partial row delete keeps its row error while the reload is held', {
+        ...twoRows, deleteOutcomes: ['partial'],
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 503)
+        await reload.requested
+        const alert = exchange.getByRole('alert').getByText(`Could not delete. ${partialDeleteError}`, { exact: true })
+        await alert.waitFor()
+        assert.deepEqual(await exchange.locator('.history-words').allTextContents(), ['Set a reminder.', 'Your reminder is set.'])
+        assert.equal(await sectionCopies(partialDeleteError), 1)
+        await releaseHistoryRead(reload)
+        await alert.waitFor({ state: 'hidden' })
+        await section.getByText(/\b2 entries since\b/).waitFor()
+      })
+
+      await check('Everything keeps deleted text off screen after a reload failure and Retry shows empty history', {
+        failGetAfterDelete: true,
+      }, async () => {
+        await exchange.waitFor()
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'Everything' }).check()
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const reload = holdResponse('command-history', 'GET')
+        await dialog.getByRole('button', { name: 'Delete all 4 entries', exact: true }).click()
+        assert.equal((await deletion).status(), 200)
+        await releaseHistoryRead(reload, 503)
+        await status('Deleted 4 entries.')
+        await failedReloadRetry.waitFor()
+        const wordsAfterFailure = await oldWordsInSection()
+
+        const retry = holdResponse('command-history', 'GET')
+        await failedReloadRetry.click()
+        await releaseHistoryRead(retry)
+        await emptyHistory.waitFor()
+        assert.deepEqual(wordsAfterFailure, [], 'Deleted text remained on screen after the reload failed')
+      })
+
+      await check('A word hides old rows during reload and after failure, then Retry shows survivors', {
+        failGetAfterDelete: true,
+      }, async () => {
+        await rowB.waitFor()
+        await openWordDelete('notes', '1 entry will be deleted.')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const reload = holdResponse('command-history', 'GET')
+        await submit.click()
+        assert.equal((await deletion).status(), 200)
+        await reload.requested
+        await status(success)
+        const loading = section.locator('.audit-skeleton').filter({ hasText: 'Loading the command history' })
+        const whileHeld = { loading: await loading.isVisible(), oldWords: await oldWordsInSection() }
+
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        const wordsAfterFailure = await oldWordsInSection()
+
+        const retry = holdResponse('command-history', 'GET')
+        await failedReloadRetry.click()
+        await releaseHistoryRead(retry)
+        await failedReloadRetry.waitFor({ state: 'hidden' })
+        assert.deepEqual(await rowWords.allTextContents(), ['Set a reminder.', 'Your reminder is set.', 'Check the calendar.'])
+        assert.deepEqual({ whileHeld, wordsAfterFailure }, {
+          whileHeld: { loading: true, oldWords: [] }, wordsAfterFailure: [],
+        }, 'The reload should replace the old list with loading, then the error with Retry')
+      })
+
+      await check('a bulk delete 409 leaves the old rows on screen', {
+        deleteOutcomes: ['conflict-without-change'],
+      }, async () => {
+        await exchange.waitFor()
+        await openWordDelete('notes', '1 entry will be deleted.')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        // Keep a fast reload from masking any gap in the rows when the conflict appears.
+        holdResponse('command-history', 'GET')
+        await submit.click()
+        assert.equal((await deletion).status(), 409)
+        await dialog.getByRole('alert')
+          .getByText('Could not delete. The history changed since the count. Check the new count, then delete again.', { exact: true }).waitFor()
+        assert.deepEqual(await oldWordsInSection(), fixtureWords)
+      })
+
       await check('bulk delete 409 shows the alert and recounts without deleting or closing', { conflict: true }, async () => {
         await openBulk()
         await dialog.getByRole('radio', { name: 'Everything' }).check()
@@ -1683,6 +1898,66 @@ async function main() {
       const [firstPageEntry, keptPage2Entry, deletedPage2Entry] = entries.slice(1)
       const pagedHistory = { records: [firstPageEntry, keptPage2Entry, { ...deletedPage2Entry, project: 'Studio' }], pageSize: 1 }
       const deletedWords = section.getByText(deletedPage2Entry.text, { exact: true })
+
+      async function assertLoadMoreAfterRefresh(reload, boundary, expectedWords) {
+        await reload.requested
+        const visible = await more.isVisible()
+        const whileHeld = { visible, disabled: visible && await more.isDisabled() }
+        await releaseHistoryRead(reload)
+        await rows.getByText(boundary.text, { exact: true }).waitFor()
+        await more.and(page.locator(':enabled')).waitFor()
+
+        const beforeLoadMore = reads().length
+        const page2 = holdResponse('command-history', 'GET')
+        await more.click()
+        await releaseHistoryRead(page2)
+        await rows.getByText(expectedWords.at(-1), { exact: true }).waitFor()
+        assert.deepEqual(reads().slice(beforeLoadMore), [{ before: `${boundary.time}:${boundary.id}` }])
+        assert.deepEqual(await rowWords.allTextContents(), expectedWords)
+        assert.deepEqual(whileHeld, { visible: true, disabled: true }, 'Load more should stay visible and disabled until the refresh answers')
+      }
+
+      await check('Load more waits until history refreshes after clearing Settings search', pagedHistory, async () => {
+        await more.waitFor()
+        await settingsSearch.fill('font')
+        await settingsSearchResults('font').waitFor()
+        await section.waitFor({ state: 'hidden' })
+
+        const refreshed = { ...firstPageEntry, text: 'Move the reminder.' }
+        history.replaceRecord(firstPageEntry, { text: refreshed.text })
+        const reload = holdResponse('command-history', 'GET')
+        await settingsSearch.fill('')
+        await assertLoadMoreAfterRefresh(reload, refreshed, [refreshed.text, keptPage2Entry.text, deletedPage2Entry.text])
+      })
+
+      const invoiceEntry = reusedEntries[2]
+      await check('A word delete keeps the loaded second page after the reload', {
+        records: [...entries.slice(1), invoiceEntry], pageSize: 2,
+      }, async () => {
+        await more.waitFor()
+        assert.deepEqual(await rowWords.allTextContents(), [firstPageEntry.text, keptPage2Entry.text])
+        await more.click()
+        await section.getByText(invoiceEntry.text, { exact: true }).waitFor()
+        assert.deepEqual(await rowWords.allTextContents(), [firstPageEntry.text, keptPage2Entry.text, deletedPage2Entry.text, invoiceEntry.text])
+
+        await openWordDelete('notes', '1 entry will be deleted.')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        await submit.click()
+        assert.equal((await deletion).status(), 200)
+        await section.getByText(/\b3 entries since\b/).waitFor()
+        assert.deepEqual(await rowWords.allTextContents(), [firstPageEntry.text, deletedPage2Entry.text, invoiceEntry.text],
+          'The reload should keep both second-page entries without another Load more')
+      })
+
+      await check('Load more waits for the reload after a row delete', {
+        records: [...entries.slice(1), invoiceEntry], pageSize: 2,
+      }, async () => {
+        await more.waitFor()
+        const deletion = await startRowDelete(rowB)
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 200)
+        await assertLoadMoreAfterRefresh(reload, deletedPage2Entry, [firstPageEntry.text, deletedPage2Entry.text, invoiceEntry.text])
+      })
 
       async function startHeldPage2() {
         await more.waitFor()
