@@ -8,7 +8,6 @@ import sqlite3
 import subprocess
 import tempfile
 from threading import Barrier
-import time
 import unittest
 from unittest.mock import call, Mock, patch
 from types import SimpleNamespace
@@ -741,12 +740,12 @@ class CodexTerminalNoiseTests(unittest.TestCase):
 
 class CodexSlashReplyTests(unittest.TestCase):
     fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+    pwd = 'Current working directory: /srv/project'
+    prompt = '› Ask Codex to do anything'
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(terminal_replies, 'CACHE', root / 'replies'))
-        self.sessions = root / 'sessions'
-        self.enterContext(patch.object(terminal_input, 'codex_sessions_root', return_value=self.sessions, create=True))
         self.rollout = root / 'rollout.jsonl'
         self.entry = {'agent': 'codex', 'owner_pid': 42, 'process_start': '7', 'transcript': self.rollout}
         self.before = self.screen('before_pwd')
@@ -766,137 +765,161 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.event('task_complete')
         return terminal_input.codex_rollout_mark(self.rollout)
 
-    def new_rollout(self, name, now=None):
-        folder = self.sessions / time.strftime('%Y/%m/%d', time.localtime(now))
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f'rollout-{name}.jsonl'
-        path.write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n'
-                        '{"type":"event_msg","payload":{"type":"task_complete"}}\n')
-        return path
+    def record(self, before, after, mark=None):
+        return terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None, mark=mark)
 
     def assert_pwd_saved(self, mark):
-        terminal_replies.record(self.entry, self.before, lambda _: self.after, sleep=lambda _: None, mark=mark)
-        self.assertIn('Current working directory: /srv/project',
-                      [notice['text'] for notice in terminal_replies.saved(self.entry)])
+        notice = self.record(self.before, self.after, mark)
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice['text'], self.pwd)
+        self.assertEqual(terminal_replies.saved(self.entry), [notice])
 
-    def assert_refused(self, entry, before, after, **kwargs):
+    def assert_refused(self, before, after, mark=None):
         with patch.object(terminal_replies, 'add') as add:
-            self.assertIsNone(terminal_replies.record(entry, before, lambda _: after, sleep=lambda _: None, **kwargs))
+            self.assertIsNone(self.record(before, after, mark))
         add.assert_not_called()
 
     def test_pwd_after_history_quotes_hints_with_rollout(self):
-        self.new_rollout('existing')
         self.assert_pwd_saved(self.finished_mark())
 
     def test_pwd_after_history_quotes_hints_without_rollout(self):
         self.entry.pop('transcript')
         mark = terminal_input.codex_rollout_mark(None)
+        self.assertIsNone(mark)
         self.assert_pwd_saved(mark)
-        self.assertIsNotNone(mark)
 
     def test_pwd_with_missing_pending_transcript(self):
         self.entry['transcript'] = pending = self.rollout.with_name('pending')
         mark = terminal_input.codex_rollout_mark(pending)
+        self.assertIsNone(mark)
         self.assert_pwd_saved(mark)
-        self.assertIsNotNone(mark)
 
-    def test_first_quick_turn_in_new_rollout_is_refused(self):
-        self.entry.pop('transcript')
-        mark = terminal_input.codex_rollout_mark(None)
-        self.new_rollout('first')
-        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checked the code', mark=mark)
-
-    def test_quick_turn_after_clear_is_refused_when_old_rollout_stays_idle(self):
+    def test_pwd_twice_saves_both_replies(self):
         mark = self.finished_mark()
-        self.new_rollout('after-clear')
-        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checked the code', mark=mark)
+        after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
+        self.record(self.before, self.after, mark)
+        self.record(self.after, after2, mark)
+        self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
 
-    def test_new_picker_is_refused(self):
-        picker = self.screen('picker')
-        self.assert_refused({}, self.after, picker)
-        self.assert_refused({}, self.after, picker, mark=terminal_input.codex_rollout_mark(None))
-        self.assert_refused(self.entry, self.after, picker, mark=self.finished_mark())
+    def test_footer_change_does_not_enter_reply(self):
+        body, prompt, _ = self.after.partition(self.prompt)
+        after = body + prompt + '\n20% left\nPress enter to select a shortcut'
+        notice = self.record(self.before, after, self.finished_mark())
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice['text'], self.pwd)
+
+    def test_rewrapped_history_is_refused(self):
+        after = self.after.replace('Worked for 3s • 22:09', 'Worked for 3s\n  • 22:09')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_missing_input_row_is_refused(self):
+        mark = self.finished_mark()
+        for before, after in (('Ready', 'Ready\n• Reply\n› Input'),
+                              ('Ready\n› Input', 'Ready\n• Reply')):
+            with self.subTest(before=before, after=after):
+                self.assert_refused(before, after, mark)
+
+    def test_submitted_prompt_in_reply_block_is_refused(self):
+        after = self.after.replace(f'• {self.pwd}', f'› Check this code\n\n• {self.pwd}')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_picker_hint_in_reply_block_is_refused(self):
+        hint = next(line for line in self.screen('picker').splitlines() if 'enter select' in line)
+        after = self.after.replace(self.prompt, f'{hint}\n{self.prompt}')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
+        before = f'Old first row  \n\nOld last row  \n{self.prompt}'
+        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n◦ Second paragraph.\n──────\n{self.prompt}'
+        notice = self.record(before, after, self.finished_mark())
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice['text'], 'First paragraph wraps here.\n\nSecond paragraph.')
+
+    def test_screen_with_no_history_overlap_is_refused(self):
+        self.assert_refused(f'Old history\n{self.prompt}', f'• Entirely new screen\n{self.prompt}', self.finished_mark())
 
     def test_new_turn_without_spinner_is_refused(self):
         mark = self.finished_mark()
         self.event('task_started')
-        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checking the code', mark=mark)
+        self.assert_refused(self.before, self.after, mark)
 
     def test_quick_turn_without_spinner_is_refused(self):
         mark = self.finished_mark()
         self.event('task_started')
         self.event('task_complete')
-        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checked the code', mark=mark)
+        self.assert_refused(self.before, self.after, mark)
 
-    def test_running_turn_without_mark_is_refused(self):
+    def test_running_turn_at_mark_is_refused_even_if_it_finishes(self):
         self.event('task_started')
-        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checking the code')
+        mark = terminal_input.codex_rollout_mark(self.rollout)
+        self.assertEqual(mark['last'], 'task_started')
+        self.assert_refused(self.before, self.after, mark)
+        self.event('task_complete')
+        self.assert_refused(self.before, self.after, mark)
 
-    def test_pwd_without_mark_is_refused(self):
-        self.assert_refused(self.entry, self.before, self.after)
+    def test_valid_shape_is_saved_without_mark(self):
+        self.assert_pwd_saved(None)
 
-    def test_new_spinner_without_rollout_is_refused(self):
-        self.assert_refused({}, 'Ready', 'Ready\n• Checking the code\n• Working (1s • esc to interrupt)')
-
-    def test_new_spinner_refuses_before_late_rollout_write(self):
-        mark = self.finished_mark()
-        after = 'Ready\n• Checking the code\n• Working (1s • esc to interrupt)'
-        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
-        self.assert_refused(self.entry, 'Ready', after, mark=mark)
-        self.event('task_started')
-        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+    def test_new_spinner_is_refused_with_or_without_rollout(self):
+        after = self.after.replace(self.prompt, f'• Working (1s • esc to interrupt)\n{self.prompt}')
+        for mark in (None, self.finished_mark()):
+            with self.subTest(mark=mark):
+                self.assert_refused(self.before, after, mark)
 
     def test_new_reply_that_quotes_spinner_is_refused(self):
-        mark = self.finished_mark()
-        after = 'Ready\n• Model: GPT\n• Use esc to interrupt a turn\n• Approval policy: default'
-        self.assert_refused(self.entry, 'Ready', after, mark=mark)
+        after = self.after.replace(f'• {self.pwd}', '• Model: GPT\n• Use esc to interrupt a turn\n• Approval policy: default')
+        self.assert_refused(self.before, after, self.finished_mark())
 
     def test_pwd_reply_with_picker_words_in_directory_is_refused(self):
-        after = self.after.replace('/srv/project', '/srv/press enter')
-        self.assert_refused(self.entry, self.before, after, mark=self.finished_mark())
+        after = self.after.replace(self.pwd, 'Current working directory: /srv/press enter')
+        self.assert_refused(self.before, after, self.finished_mark())
 
-    def test_replaced_rollout_has_no_evidence(self):
+    def test_replaced_rollout_vetoes_reply(self):
         mark = self.finished_mark()
         self.rollout.rename(self.rollout.with_suffix('.old'))
         self.event('task_complete')
-        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+        self.assert_refused(self.before, self.after, mark)
 
-    def test_shrunk_rollout_has_no_evidence(self):
+    def test_shrunk_rollout_vetoes_reply(self):
         mark = self.finished_mark()
         self.rollout.write_text('')
-        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
-
-    def test_unterminated_event_leaves_no_evidence(self):
-        mark = self.finished_mark()
-        self.event('task_started', end='')
-        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
-
-    def test_last_state_read_error_leaves_no_evidence_without_append(self):
-        mark = self.finished_mark()
-        with patch.object(terminal_input, '_rollout_read', side_effect=OSError('read failed')):
-            self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
-
-    def test_last_state_read_error_never_proves_idle_for_active_turn(self):
-        self.event('task_started')
-        mark = terminal_input.codex_rollout_mark(self.rollout)
-        with patch.object(terminal_input, '_rollout_read', side_effect=OSError('read failed')):
-            self.assertIsNot(terminal_input.codex_turn_since(self.rollout, mark), False)
-
-    def test_active_turn_at_mark_is_detected_without_append(self):
-        self.event('task_started')
-        mark = terminal_input.codex_rollout_mark(self.rollout)
         self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+        self.assert_refused(self.before, self.after, mark)
 
-    def test_append_read_error_leaves_no_evidence(self):
+    def test_unterminated_event_tail_vetoes_reply(self):
+        mark = self.finished_mark()
+        with self.rollout.open('ab') as stream:
+            stream.write(b'{"type":"event_msg","pay')
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_append_read_error_vetoes_reply(self):
         mark = self.finished_mark()
         self.event('task_started')
         with patch.object(terminal_input, '_rollout_read', side_effect=OSError('read failed')):
-            self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+            self.assert_refused(self.before, self.after, mark)
 
-    def test_response_item_quoting_lifecycle_event_does_not_count(self):
+    def test_mark_read_errors_veto_reply(self):
+        self.event('task_complete')
+        for function in ('_rollout_read', '_codex_rollout_state'):
+            with self.subTest(function=function), patch.object(terminal_input, function, side_effect=OSError('read failed')):
+                mark = terminal_input.codex_rollout_mark(self.rollout)
+                self.assertEqual(mark, {'file': None, 'last': None, 'error': True})
+                self.assert_refused(self.before, self.after, mark)
+
+    def test_response_item_quoting_lifecycle_event_does_not_veto(self):
         mark = self.finished_mark()
         self.append({'type': 'response_item', 'payload': {'text': 'task_started'}})
-        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
+        self.append({'type': 'response_item', 'payload': {'text': 'task_started'}}, end='')
+        self.assert_pwd_saved(mark)
+
+    def test_rollout_is_scanned_once_after_the_mark(self):
+        mark = self.finished_mark()
+        self.append({'type': 'response_item'})
+        with patch.object(terminal_input, '_codex_rollout_state') as state:
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
+        state.assert_not_called()
 
     def test_event_that_completes_after_partial_line_at_mark_is_detected(self):
         self.event('task_complete')
@@ -912,34 +935,19 @@ class CodexSlashReplyTests(unittest.TestCase):
         info = self.rollout.stat()
         self.assertEqual(mark['file'], (info.st_dev, info.st_ino, offset))
 
-    def test_sessions_listing_error_leaves_no_evidence(self):
-        mark = self.finished_mark()
-        self.sessions.write_text('not a directory')
-        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
-
-    def test_sessions_listing_error_prevents_mark(self):
-        self.event('task_complete')
-        self.sessions.write_text('not a directory')
-        self.assertIsNone(terminal_input.codex_rollout_mark(self.rollout))
-
-    def test_new_rollout_after_date_window_moves_is_detected(self):
-        now = time.mktime((2026, 12, 4, 12, 0, 0, 0, 0, -1))
-        mark = terminal_input.codex_rollout_mark(None, now=now)
-        later = now + 2 * 86400
-        self.new_rollout('two-days-later', now=later)
-        self.assertIs(terminal_input.codex_turn_since(None, mark, now=later), True)
-
-    def test_missing_transcript_that_appears_outside_sessions_has_no_evidence(self):
+    def test_nonregular_rollout_vetoes_reply(self):
+        self.rollout.mkdir()
         mark = terminal_input.codex_rollout_mark(self.rollout)
-        self.event('task_complete')
-        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
+        self.assertEqual(mark, {'file': None, 'last': None, 'error': True})
+        self.assert_refused(self.before, self.after, mark)
 
     def test_mark_refuses_tail_without_newline_in_bounded_scan(self):
         self.event('task_complete')
         with self.rollout.open('ab') as stream:
             stream.write(b'x' * 262144)
         with patch.object(terminal_input, '_rollout_read', wraps=terminal_input._rollout_read) as read:
-            self.assertIsNone(terminal_input.codex_rollout_mark(self.rollout))
+            self.assertEqual(terminal_input.codex_rollout_mark(self.rollout),
+                             {'file': None, 'last': None, 'error': True})
         self.assertGreater(sum(item.args[1] for item in read.call_args_list), 0)
         self.assertLessEqual(sum(item.args[1] for item in read.call_args_list), 262144)
 
@@ -954,14 +962,23 @@ class CodexSlashReplyTests(unittest.TestCase):
 
 
 class CodexSendTests(unittest.TestCase):
-    def test_upload_paths_are_messages_and_only_commands_capture_terminal_replies(self):
+    def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
-        for message, expected in (('/uploads/shot.png See this bug', False), ('/fixtures/screenshots/shot.png See this', False), ('/goal Finish this task', True), ('/status', True), ('/model', False)):
+        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
+                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
+        other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
+                 '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cd /srv', '/mcp', '/mcp verbose',
+                 '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
+                 '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
+        for message in local + other:
+            expected = message in local
             with self.subTest(message=message), patch.object(server, 'submit') as submit, \
                     patch.object(server, 'submit_locked') as submit_locked, \
                     patch.object(server, 'capture', return_value='') as capture, \
                     patch.object(server, 'codex_rollout_mark') as mark, \
-                    patch.object(server.threading, 'Thread') as thread:
+                    patch.object(server.threading, 'Thread') as thread, \
+                    patch.object(server.shell_log, 'folder_note', return_value=''), patch.object(server, 'agent_folder'):
                 config = {'agent': 'codex', 'id': '%fixture'}
                 server.send_text(config, message, state='Idle')
                 self.assertEqual(capture.called, expected)
@@ -975,7 +992,7 @@ class CodexSendTests(unittest.TestCase):
         import server
         config = {'agent': 'codex', 'id': '%fixture', 'transcript': '/r/status.jsonl'}
         trace = Mock()
-        mark = {'path': config['transcript'], 'names': frozenset(), 'dates': (), 'file': (1, 2, 3)}
+        mark = {'file': (1, 2, 3), 'last': 'task_complete'}
 
         def under_lock(result=None):
             def check(*args, **kwargs):

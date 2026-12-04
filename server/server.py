@@ -2191,11 +2191,11 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
     wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
-                   and re.match(r'^/[a-z][a-z0-9_-]*(?:\s|$)', message.strip(), re.I) and message.strip() != '/model')
+                   and terminal_replies.codex_local_command(message.strip()))
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
-    if wants_reply:  # Codex answers its slash commands on the terminal only
+    if wants_reply:
         with nullcontext() if held else SEND_LOCK:
             before = capture(config)
             mark = codex_rollout_mark(config.get('transcript'))

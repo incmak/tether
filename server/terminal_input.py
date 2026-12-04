@@ -1,7 +1,6 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import date, timedelta
 import hashlib
 from io import BytesIO
 import json
@@ -1310,80 +1309,48 @@ def _codex_rollout_state(path, window):
     return last, usage_info
 
 
-def codex_sessions_root():
-    return Path(os.environ.get('CODEX_HOME') or paths.CODEX) / 'sessions'
-
-
-def _codex_rollout_dates(now):
-    local_day = date(*time.localtime(now)[:3])
-    return tuple((local_day + timedelta(days=days)).strftime('%Y/%m/%d') for days in (-1, 0, 1))
-
-
-def _codex_rollout_names(dates):
-    root = codex_sessions_root()
-    names = set()
-    for day in dates:
-        try:
-            items = os.listdir(root / day)
-        except FileNotFoundError:
-            continue
-        names.update(name for name in items if name.startswith('rollout-') and name.endswith('.jsonl'))
-    return frozenset(names)
-
-
-def codex_rollout_mark(path, now=None):
-    """Record the rollout names and the current file's last complete line boundary."""
+def codex_rollout_mark(path):
+    """Mark the bound rollout's last complete line boundary and lifecycle state."""
+    if not path:
+        return None
+    window = 262144
     try:
-        dates = _codex_rollout_dates(now)
-        mark = dict(names=_codex_rollout_names(dates), dates=dates, path=path, file=None)
-        if not path:
-            return mark
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError:
-            return mark
+            return None
         with os.fdopen(fd, 'rb', buffering=0) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
-                return None
+                raise OSError('Codex rollout is not a regular file')
             offset = 0
             if info.st_size:
-                start = max(0, info.st_size - 262144)
+                start = max(0, info.st_size - window)
                 stream.seek(start)
                 newline = _rollout_read(stream, info.st_size - start).rfind(b'\n')
                 if newline == -1:
-                    return None
+                    raise OSError('No complete Codex rollout line in the mark window')
                 offset = start + newline + 1
-            mark['file'] = info.st_dev, info.st_ino, offset
-        return mark
+            last, _ = _codex_rollout_state(path, window)
+        return {'file': (info.st_dev, info.st_ino, offset), 'last': last}
     except (OSError, TypeError, ValueError):
-        return None
+        return {'file': None, 'last': None, 'error': True}
 
 
-def codex_turn_since(path, mark, window=262144, now=None):
-    """Return whether a turn is active or ran since the mark, or None without evidence."""
+def codex_turn_since(path, mark, window=262144):
+    """Veto a terminal reply on lifecycle evidence or a failed read of the marked rollout."""
     if mark is None:
-        return None
+        return False
+    if mark.get('error') or mark['last'] == 'task_started':
+        return True
     try:
-        dates = set(mark['dates']).union(_codex_rollout_dates(now))
-        if _codex_rollout_names(dates) - mark['names']:
-            return True
-        if mark['file'] is None:
-            if path:
-                try:
-                    os.stat(path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    return None
-            return False
         dev, ino, offset = mark['file']
         window = max(1, window)
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, ino)
                     or info.st_size < offset):
-                return None
+                return True
             stream.seek(offset)
             partial, remaining = b'', info.st_size - offset
             while remaining:
@@ -1394,11 +1361,9 @@ def codex_turn_since(path, mark, window=262144, now=None):
                 for line in lines:
                     if _rollout_event(line)[0] in _TURN_EVENTS:
                         return True
-            if partial:
-                return None
-        return _codex_rollout_state(path, window)[0] == 'task_started'
+        return b'"event_msg"' in partial
     except (OSError, TypeError, ValueError):
-        return None
+        return True
 
 
 def transcript_busy(path, window=262144):

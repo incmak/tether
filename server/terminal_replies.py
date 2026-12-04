@@ -1,5 +1,4 @@
-"""Codex answers its slash commands (/cd, /pwd, /status ...) on the terminal only; nothing reaches its history file.
-After such a command is sent, read what the terminal added and keep it as a chat notice."""
+"""Keep terminal-only Codex replies, start-up banners, and side answers as chat notices."""
 import difflib
 import hashlib
 import json
@@ -20,6 +19,20 @@ KEEP = 50
 MAX_TEXT = 2000
 SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 BOX = detection_rules.pattern('codex', 'REPLIES_BOX')
+
+# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0.
+CODEX_LOCAL_COMMANDS = frozenset({
+    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
+})
+
+
+def codex_local_command(message):
+    """Check the whole trimmed message for a history-only command."""
+    if message in CODEX_LOCAL_COMMANDS:
+        return True
+    # Only /pwd and its alias handle nonempty arguments by printing a usage error.
+    words = message.split(maxsplit=1)
+    return len(words) == 2 and words[0] in ('/pwd', '/cwd')
 
 
 def key(entry):
@@ -233,19 +246,30 @@ def saved_side(entry):
         return []
 
 
-def gained_lines(before, after):
-    """Return the raw lines added or replaced between two captures."""
-    old = [line.rstrip() for line in before.splitlines()]
-    new = [line.rstrip() for line in after.splitlines()]
-    result = []
-    for tag, _, _, start, end in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
-        if tag in ('insert', 'replace'):
-            result.extend(new[start:end])
-    return result
+def reply_block(before, after):
+    """Find the new block above the input, anchored to a suffix of the old history."""
+    def above_input(screen):
+        rows = [line.rstrip() for line in screen.splitlines()]
+        for index in range(len(rows) - 1, -1, -1):
+            if rows[index].strip().startswith('›'):
+                return rows[:index]
+        return None
+
+    old, new = above_input(before), above_input(after)
+    if old is None or new is None:
+        return None
+    old_text = [row for row in old if row]
+    new_positions = [index for index, row in enumerate(new) if row]
+    new_text = [new[index] for index in new_positions]
+    for start in range(len(old_text)):
+        overlap = len(old_text) - start
+        if old_text[start:] == new_text[:overlap]:
+            return new[new_positions[overlap - 1] + 1:] if overlap < len(new_text) else []
+    return None
 
 
 def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
-    """Save a settled slash reply only when rollout evidence shows no turn."""
+    """Save a settled block above the input unless the screen or rollout vetoes it."""
     import terminal_input
 
     previous, after = None, before
@@ -258,15 +282,12 @@ def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
         if after == previous and poll >= 1:
             break
         previous = after
-    gained = gained_lines(before, after)
-    if any(PICKER.search(line) for line in gained):
+    block = reply_block(before, after)
+    if not block or any(PICKER.search(line) or SPINNER.search(line) or line.strip().startswith('›') for line in block):
         return None
-    if any(SPINNER.search(line) for line in gained):
+    if terminal_input.codex_turn_since(entry.get('transcript'), mark):
         return None
-    turn = terminal_input.codex_turn_since(entry.get('transcript'), mark)
-    if turn is not False:
-        return None
-    lines = added_lines(before, after)
+    lines = [re.sub(r'^\s*[•◦]\s?', '', line).rstrip() for line in block if not line or not is_noise(line)]
     text = unwrap(lines)
     return add(entry, text) if text else None
 
