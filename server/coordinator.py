@@ -188,6 +188,9 @@ def _change_mark(body, caller, entries, run, *, send_rules=None):
             return {'released': pane}
         mode = _mode(body, None)
         _set(run, pane, mode)
+        queue = FEED.queues.get(pane)
+        if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
+            queue.pop('delivery_error', None)
         return {'events': mode}
 
     # Hold the record lock from the placement check to the mark: a move, sort or Undo cannot place the tab in a task
@@ -762,14 +765,12 @@ class Feed:
             queue = self.queues[target]
             if not wanted(event, queue['mode']):
                 continue
-            # Keep the failed batch intact and retain each update until the feed's pause is cleared.
-            paused = queue.get('delivery_error')
-            if not paused:
+            # Keep the failed batch while paused, subject to the same oldest-first cap.
+            if not queue.get('delivery_error'):
                 queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
             queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
                                         session=entry.get('tmux_session'), chat=entry.get('transcript')))
-            if not paused:
-                del queue['events'][:-MAX_EVENTS]
+            del queue['events'][:-MAX_EVENTS]
         for pane in found:
             if _chat_known(by_pane[pane]):
                 self._flush(pane, by_pane[pane], self.queues[pane], status, deliver, now)

@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 from itertools import count
+from functools import partial
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
@@ -180,7 +181,8 @@ class ReviewDraftTests(unittest.TestCase):
                 patch.object(server, 'send_text', return_value='queued') as send, \
                 patch.object(server, 'restore_check', side_effect=restore):
             self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
-        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=True)
+        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=True,
+                                     expected_restore='my draft')
         self.run.assert_not_called()
 
     def test_every_review_send_marks_config_without_mutating_the_caller(self):
@@ -250,7 +252,82 @@ class ReviewDraftTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server.review_send(self.entry, self.message)
 
-    def test_review_delivery_with_restored_draft_is_uncertain_and_runs_no_cleanup(self):
+    def test_blocked_review_deliveries_leave_no_prompt_files(self):
+        message = self.message + '\n\n' + 'review details ' * 100
+
+        def stash(entry):
+            self.assertFalse((paths.CACHE / 'prompt-files').exists())
+            return self.stash()
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(paths, 'CACHE', Path(folder)), \
+                    patch.object(server, 'stash_quiet_draft', side_effect=stash), \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server, 'clear_unsent'), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                for _ in range(5):
+                    with self.assertRaises(terminal.DraftError):
+                        server.review_send(dict(self.entry, agent=agent), message, 'Idle', receipt=True)
+                self.assertEqual(list((Path(folder) / 'prompt-files').glob('*.txt')), [])
+
+    def test_oversize_review_pointer_is_refused_before_touching_the_draft_or_creating_a_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder).joinpath(*(['long-cache-path' * 10] * 6))
+            entry = dict(self.entry, agent_version='2.1.336')
+            with patch.object(paths, 'CACHE', cache), \
+                    patch.object(server, 'stash_quiet_draft', return_value=None) as stash, \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                with self.assertRaisesRegex(terminal.DraftUnverified, 'too long'):
+                    server.review_send(entry, 'review details ' * 100, 'Idle', receipt=True)
+            stash.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_review_pointer_cleanup_depends_on_whether_enter_may_have_reached_tmux(self):
+        message = 'review details ' * 100
+        for stage, failure in (('load-buffer', RuntimeError), ('verify draft', terminal.DraftUnverified),
+                               ('send-keys', terminal.DeliveryUncertain)):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(paths, 'CACHE', Path(folder)), \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server, 'clear_unsent'), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                self.draft.return_value = []
+                self.run.reset_mock()
+                wire = None
+
+                def run(command, **kwargs):
+                    nonlocal wire
+                    operation = command[1]
+                    if operation == 'load-buffer':
+                        wire = kwargs['input'].decode()
+                    if operation == stage:
+                        raise subprocess.TimeoutExpired(operation, 5)
+                    if operation == 'paste-buffer':
+                        self.draft.return_value = ['Unexpected draft'] if stage == 'verify draft' else [wire]
+                    return subprocess.CompletedProcess(command, 0, stdout='')
+
+                self.run.side_effect = run
+                with self.assertRaises(failure) as caught:
+                    server.review_send(dict(self.entry, agent='codex'), message, 'Idle', receipt=True)
+                self.assertIs(type(caught.exception), failure)
+                keys = [call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys']
+                files = list((Path(folder) / 'prompt-files').glob('*.txt'))
+                if stage == 'send-keys':
+                    self.assertEqual(keys, ['Enter'])
+                    self.assertEqual([path.read_text() for path in files], [message])
+                else:
+                    self.assertEqual((keys, files), ([], []))
+
+    def test_review_delivery_accepts_the_exact_restored_draft(self):
+        self.check_review_delivery_with_restored_draft('my draft', sent=True)
+
+    def test_review_delivery_with_a_changed_restored_draft_is_uncertain(self):
+        self.check_review_delivery_with_restored_draft('my draft with more text', sent=False)
+
+    def check_review_delivery_with_restored_draft(self, restored, *, sent):
         self.quiet()
         enters = []
         def run(argv, **kwargs):
@@ -260,21 +337,27 @@ class ReviewDraftTests(unittest.TestCase):
                 self.draft.return_value = self.message.splitlines()
             elif argv[-1] == 'Enter':
                 enters.append(self.draft.return_value)
-                self.draft.return_value = ['my draft'] if len(enters) == 1 else []
+                self.draft.return_value = [restored] if len(enters) == 1 else []
             return subprocess.CompletedProcess(argv, 0, stdout='')
         self.run.side_effect = run
         with patch.object(server, 'stash_quiet_draft', side_effect=lambda entry: self.stash()), \
-                patch.object(server, 'send_text', side_effect=lambda entry, text, state, **_: terminal.submit(entry, text, self.run)), \
+                patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
                 patch.object(server, 'restore_check') as restore, patch.object(server, 'clear_unsent') as clear, \
                 patch.object(server, 'terminal_clear_draft') as clear_draft, \
                 patch.object(terminal, 'leave_scrollback'), \
                 own_time(terminal, monotonic=count(step=.05).__next__):
-            with self.assertRaises(terminal.DeliveryUncertain):
-                server.review_send(self.entry, self.message, 'Working')
-        for action in (restore, clear, clear_draft):
+            if sent:
+                self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
+                restore.assert_called_once_with(dict(self.entry, _review=True), 'my draft')
+            else:
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    server.review_send(self.entry, self.message, 'Working')
+                restore.assert_not_called()
+        for action in (clear, clear_draft):
             action.assert_not_called()
         self.assertEqual(len(enters), 1, 'The second Enter would submit the person\'s restored draft.')
-        self.assertEqual(self.draft.return_value, ['my draft'])
+        self.assertEqual(self.draft.return_value, [restored])
 
 
 class SessionControlTests(unittest.TestCase):

@@ -1654,12 +1654,12 @@ REVIEW_POINTERS = {
 }
 
 
-def track_delivery(entry, text, *, folder_note):
+def track_delivery(entry, text, *, folder_note, prepare_draft=None):
     """Keep the request ID and prompt source when the review text moves to a file."""
     request = REQUEST_PATTERN.match(text)
     label = (f'{REQUEST_POINTER} Review id: {request[1]}.' if request
              else REVIEW_POINTERS.get(_relay_source(text), '[Tether review]'))
-    return tracked_tether_delivery(entry, folder_note + text, label, 'review')
+    return tracked_tether_delivery(entry, folder_note + text, label, 'review', prepare_draft=prepare_draft)
 
 
 def prompt_source(entry, record, text):

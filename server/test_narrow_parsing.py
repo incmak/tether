@@ -344,6 +344,7 @@ class CapturedScreenTests(unittest.TestCase):
                              and item['width'] == fixture['width'] and item['kind'] == 'typed')
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
+                message = '/rewind' if agent == 'claude' else '/model'
 
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
@@ -351,13 +352,18 @@ class CapturedScreenTests(unittest.TestCase):
                         enters.append(True)
                         state.styled = fixture['screen']
                     elif argv[1] == 'paste-buffer':
-                        state.styled = typed['screen'].replace('keep this draft', '/model')
+                        state.styled = typed['screen'].replace('keep this draft', message)
                     elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 
                 with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), own_time(terminal, sleep=Mock()):
-                    terminal.submit({'id': '%test', 'agent': agent}, '/model', run=run)
+                    entry = {'id': '%test', 'agent': agent}
+                    if fixture['kind'] == 'clipped_menu' and (agent == 'claude' or agent == 'codex' and fixture['width'] < 30):
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(entry, message, run=run)
+                    else:
+                        terminal.submit(entry, message, run=run)
                 self.assertEqual(enters, [True])
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')

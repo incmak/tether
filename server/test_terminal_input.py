@@ -688,6 +688,22 @@ class SubmitTimingTests(unittest.TestCase):
 
         self.assert_delivery_unconfirmed(run)
 
+    def test_picker_for_a_different_slash_command_leaves_delivery_unconfirmed(self):
+        for agent, fixture in (
+                ('claude', 'claude_2.1.332_model_picker/tall_120x40.txt'),
+                ('codex', 'codex_0.170.0_menus/model-wide.ansi')):
+            picker = (FIXTURES / fixture).read_text()
+
+            def run(command, **kwargs):
+                if command[1] == 'capture-pane' and self.enters:
+                    return Mock(stdout=picker)
+                return self.run_tmux(command, **kwargs)
+
+            for message in ('/rename my-chat', '/resume'):
+                with self.subTest(agent=agent, message=message), patch.object(self, 'message', message):
+                    self.reset_pane(agent)
+                    self.assert_delivery_unconfirmed(run)
+
     def test_unsafe_screen_after_either_enter_is_unconfirmed(self):
         failures = (
             RuntimeError('Respond to the pending approval before sending a message.'),

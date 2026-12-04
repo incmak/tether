@@ -998,6 +998,43 @@ class Feed(unittest.TestCase):
         self.wait_for_send()
         self.assertEqual(self.world.sent, [])
 
+    def test_a_paused_queue_keeps_only_the_newest_twenty_updates(self):
+        world = self.world
+        world.run_turn('%2')
+        world.fail = terminal.DeliveryUncertain()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.wait_for_send()
+        for i in range(10, 32):
+            pane = f'%{i}'
+            world.entries.append(tab(pane))
+            world.run_turn(pane)
+        self.assertEqual([event['pane'] for event in world.feed.queues['%1']['events']],
+                         [f'%{i}' for i in range(12, 32)])
+        self.assertEqual(world.sent, [])
+
+    def test_turning_events_back_on_resumes_delivery_with_queued_updates(self):
+        for failure in (terminal.DraftUnverified(), terminal.DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                world = World()
+                world.act('%1', action='claim')
+                world.run_turn('%2')
+                world.fail = failure
+                with contextlib.redirect_stderr(io.StringIO()):
+                    world.tick(coordinator.JOIN)
+                world.run_turn('%3')
+                world.fail = None
+                with patch.object(coordinator, 'FEED', world.feed):
+                    world.act('%1', action='events', events='off')
+                    world.tick(coordinator.JOIN)
+                    self.assertEqual(world.sent, [])
+                    self.assertEqual([e['pane'] for e in world.feed.queues['%1']['events']], ['%2', '%3'])
+                    world.act('%1', action='events', events='all')
+                    self.assertNotIn('delivery_error', world.act('%1', action='tabs'))
+                world.tick(coordinator.JOIN)
+                self.assertEqual(len(world.sent), 1)
+                self.assertIn('`tab 2` (%2)', world.sent[0][1])
+                self.assertIn('`tab 3` (%3)', world.sent[0][1])
+
     def test_release_stops_the_feed(self):
         self.world.act('%1', action='release')
         self.world.run_turn('%2')
@@ -1154,10 +1191,18 @@ class Feed(unittest.TestCase):
                 self.assertIn('tab 2', world.sent[0][1])
 
     def test_release_drops_an_existing_queue_immediately(self):
-        self.world.run_turn('%2')
-        self.world.act('%1', action='release')
-        self.world.tick(0)
-        self.assertEqual((self.world.sent, self.world.feed.queues), ([], {}))
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                world = World()
+                world.act('%1', action='claim')
+                world.run_turn('%2')
+                if paused:
+                    world.fail = terminal.DeliveryUncertain()
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        world.tick(coordinator.JOIN)
+                world.act('%1', action='release')
+                world.tick(0)
+                self.assertEqual((world.sent, world.feed.queues), ([], {}))
 
     def test_a_new_chat_after_a_shell_gap_drops_the_previous_chats_queue(self):
         self.world.entries[0]['transcript'] = 'first.jsonl'

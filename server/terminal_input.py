@@ -12,7 +12,6 @@ import shlex
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -1867,6 +1866,35 @@ def _unverified_restart_prompt(entry):
 class _PickerOpen(RuntimeError):
     """The capture showed a picker, where the draft reader expects the input box."""
 
+    def __init__(self, message, *, title=None):
+        super().__init__(message)
+        self.title = title
+
+
+# Only a picker identified by the draft reader can confirm its command.
+_CODEX_RESUME_TITLE = 'Resume a previous session'
+_COMMAND_PICKERS = {
+    'claude': {'/model': 'Select model', '/resume': 'Resume session', '/rewind': 'Rewind',
+               '/effort': 'Effort', '/mcp': 'Manage MCP servers', '/memory': 'Memory'},
+    'codex': {'/model': model_picker.CODEX_MODEL_HEADER, '/resume': _CODEX_RESUME_TITLE},
+}
+
+
+def _draft_picker_title(agent, screen, styled, lines):
+    if agent == 'claude':
+        if model_picker.picker_open(agent, screen):
+            return 'Select model'
+        import claude_dialog
+        dialog = claude_dialog.parse(styled)
+        return dialog['title'] if dialog else None
+    if model_picker.codex_kind(screen) == 'models':
+        return model_picker.CODEX_MODEL_HEADER
+    menu = menu_question(menu_lines(lines), agent) if menu_open(agent, lines) else None
+    if (menu and menu['question'] == _CODEX_RESUME_TITLE
+            and model_picker.picker_tail(screen).endswith(model_picker.CODEX_SELECT_HINT)):
+        return _CODEX_RESUME_TITLE
+    return None
+
 
 class _DraftRows(list):
     """Visual rows, with the bounds the same snapshot could prove."""
@@ -1922,14 +1950,16 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
     if agent == 'claude' and (picker := cursor_picker(screen)):
-        raise _PickerOpen(f'Claude has the {picker["title"]} picker open. Choose an item or press Esc in the card.')
+        title = picker['title']
+        raise _PickerOpen(f'Claude has the {title} picker open. Choose an item or press Esc in the card.', title=title)
     markers = PROMPT_MARKERS[agent]
     lines = screen.removesuffix('\n').split('\n') if agent != 'antigravity' else screen.splitlines()
     start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
     if start is None:
         # On a fresh Claude tab, the model picker has only indented markers and no chat history.
         if agent == 'claude' and model_picker.picker_open(agent, screen):
-            raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.')
+            raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.',
+                              title='Select model')
         if not _size_retry:
             raise PaneTooSmall(SIZE_HELP)
         reason = small_pane_reason(entry, run)
@@ -1958,7 +1988,8 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
                  or re.match(r'^[>❯›»]\s+\S', lines[start]) and INPUT_HINT.search(joined_lines(lines[start + 1:])))):
         # Codex marks the chosen row of a menu ("› 1. Review hooks") the same way as its input line.
         name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
-        raise _PickerOpen(f'{name} is asking you to pick an option. Answer it above, then send again.')
+        raise _PickerOpen(f'{name} is asking you to pick an option. Answer it above, then send again.',
+                          title=_draft_picker_title(agent, screen, styled, lines))
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
     if agent == 'codex':
@@ -2396,7 +2427,7 @@ def _pending_draft(draft, message):
         if index == len(draft) - 1:
             return offset == len(message)
         separator = message[offset:offset + 1]
-        # A newline typed exactly where a wrap would fall looks identical in the capture.
+        # The capture cannot distinguish a newline typed where a wrap would fall from the wrap itself.
         if separator == '\n':
             offset += 1
             continue
@@ -2424,37 +2455,51 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
-def _tether_delivery_text(entry, text, label, *, receipt):
-    """Keep short automatic sends inline and send a pointer to the full text otherwise."""
-    agent = entry['agent']
-    version = (_agent_version(entry) or '').removeprefix('v')
-    # Receipts append a blank line and a line with a 16-digit delivery ID.
-    wire = text + '\n\n[Tether id 0000000000000000]' if receipt else text
-    if (wire.count('\n') < 3 and len(wire.encode('utf-16-le')) <= 1600
-            and not _paste_too_long(agent, version, wire, [wire])):
-        return text
-    folder = (paths.CACHE / 'prompt-files').absolute()
-    try:
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='', suffix='.txt',
-                                         dir=folder, delete=False) as output:
-            os.fchmod(output.fileno(), 0o600)
-            output.write(text)
-    except OSError as exc:
-        raise RuntimeError('Could not save the full Tether message.') from exc
-    return f'{label} Read the full text in {shlex.quote(output.name)}'
-
-
 @contextmanager
-def tracked_tether_delivery(entry, text, label, kind, *, tabs=None):
-    """Shape the complete message before binding its receipt. Submit the result exactly as yielded."""
+def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draft=None):
+    """Bind the receipt before touching the draft, and write a long prompt only after that check."""
     import continuations
     import injected_prompts
 
     full, marker = continuations.prepare(entry, text)
-    delivery = _tether_delivery_text(entry, full, label, receipt=injected_prompts.keeps_receipts(entry))
-    with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
-        yield wire
+    agent = entry['agent']
+    version = (_agent_version(entry) or '').removeprefix('v')
+    # Receipts append a blank line and a line with a 16-digit delivery ID.
+    probe = full + '\n\n[Tether id 0000000000000000]' if injected_prompts.keeps_receipts(entry) else full
+    path = None
+    delivery = full
+    if (probe.count('\n') >= 3 or len(probe.encode('utf-16-le')) > 1600
+            or _paste_too_long(agent, version, probe, [probe])):
+        path = (paths.CACHE / 'prompt-files' / f'{uuid.uuid4().hex}.txt').absolute()
+        delivery = f'{label} Read the full text in {shlex.quote(str(path))}'
+    created = False
+    try:
+        with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
+            if path is not None and _paste_too_long(agent, version, wire, [wire]):
+                raise DraftUnverified(too_long=True)
+            if prepare_draft is not None:
+                prepare_draft()
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    with open(path, 'x', encoding='utf-8', newline='',
+                              opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
+                        created = True
+                        output.write(full)
+                except OSError as exc:
+                    raise RuntimeError('Could not save the full Tether message.') from exc
+            yield wire
+    except DeliveryUncertain:
+        raise  # The agent may already have received the pointer.
+    except Exception as exc:
+        if created and agent in ENTER_POLL:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as cleanup:
+                exc.add_note(f'Could not remove the unsent Tether message file: {cleanup}')
+        raise
+
+
     if marker:
         # The handoff wrapper exceeds the line limit. Its text went into the file with the message.
         try:
@@ -2464,7 +2509,7 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None):
                                     'Check the tab before you retry.') from exc
 
 
-def wait_for_draft(entry, run, *, present, budget, submitted=None):
+def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None):
     """Wait for bracketed paste to appear, or check the draft after Enter."""
     deadline = time.monotonic() + budget
     while True:
@@ -2481,7 +2526,8 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None):
             raise
         except RuntimeError as exc:
             if submitted is not None and isinstance(exc, _PickerOpen):
-                if submitted.startswith('/'):
+                command = submitted.split(maxsplit=1)[0] if submitted.startswith('/') else ''
+                if exc.title and _COMMAND_PICKERS[entry['agent']].get(command) == exc.title:
                     return []  # The verified slash command opened its picker after Enter.
                 raise
             if 'approval' in str(exc):
@@ -2490,8 +2536,11 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None):
                 raise
             error = exc
             draft = None  # Wait through a redraw: the input box may be missing for a frame.
-        if submitted is not None and any(draft or ()) and not _pending_draft(draft, submitted):
-            raise DraftUnverified()
+        if submitted is not None and any(draft or ()):
+            if expected_restore is not None and _pending_draft(draft, expected_restore):
+                return []  # Claude restored the caller's stash after accepting the message.
+            if not _pending_draft(draft, submitted):
+                raise DraftUnverified()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
             if error is not None:
@@ -2510,11 +2559,13 @@ ENTER_SETTLE = {'codex': 0}
 ENTER_POLL = ('claude', 'codex')
 
 
-def submit(entry, message, run=subprocess.run, *, hold=None):
+def submit(entry, message, run=subprocess.run, *, hold=None, expected_restore=None):
     """Send a verified draft, preserving it whenever delivery cannot be confirmed."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     agent = entry['agent']
+    if agent != 'claude':
+        expected_restore = None
     parts = [message]
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if agent == 'codex':
@@ -2565,23 +2616,25 @@ def submit(entry, message, run=subprocess.run, *, hold=None):
             for attempt in range(4):
                 with hold() if hold is not None else nullcontext():
                     # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
-                    # A human keystroke can still land between the tmux capture and send-keys.
+                    # A terminal keystroke can still land between the final capture and Enter.
                     if attempt or settle or hold is not None:
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
-                                                 submitted=message if attempt else None)
+                                                 submitted=message if attempt else None, expected_restore=expected_restore)
                     if attempt and not any(current):
                         return
                     if not _pending_draft(current, message):
                         raise DraftUnverified()
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.3, submitted=message)
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
+                                       submitted=message, expected_restore=expected_restore)
                 if not any(draft):
                     return
                 if attempt == 3:
                     break
                 verify(entry, run)
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.2, submitted=message)
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
+                                       submitted=message, expected_restore=expected_restore)
                 if not any(draft):
                     return
             raise DeliveryUncertain()
