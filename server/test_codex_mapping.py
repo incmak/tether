@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from threading import Barrier
 import unittest
-from unittest.mock import call, Mock, patch
+from unittest.mock import ANY, call, Mock, patch
 from types import SimpleNamespace
 
 import agents
@@ -794,6 +794,79 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.assertIsNone(mark)
         self.assert_pwd_saved(mark)
 
+    def cd_screens(self):
+        return tuple((self.fixtures / f'cd_{name}.txt').read_text() for name in ('before', 'after'))
+
+    def test_cd_confirmation_from_real_redraw_is_saved(self):
+        # Real Codex 0.172.0 /cd at 60 columns: the whole screen is redrawn, so the new-block rule refuses it,
+        # and only Codex's own confirmation row for the asked folder is kept.
+        before, after = self.cd_screens()
+        self.assertIsNone(terminal_replies.reply_block(before, after))
+        self.assert_refused(before, after, self.finished_mark())
+        notice = terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
+                                         mark=self.finished_mark(), command='/cd /srv/project/sub')
+        self.assertEqual(notice['text'], 'Working directory changed to: /srv/project/sub')
+
+    def test_cd_confirmation_must_name_the_asked_folder(self):
+        before, after = self.cd_screens()
+        for command in ('/cd /srv/other', '/cd sub', '/cd ../project/sub', '/cd'):
+            with self.subTest(command=command):
+                self.assertIsNone(terminal_replies.cd_reply(command, before, after))
+        with patch.object(terminal_replies.paths, 'HOME', Path('/srv/project/sub')):
+            self.assertEqual(terminal_replies.cd_reply('/cd', before, after), 'Working directory changed to: /srv/project/sub')
+            self.assertEqual(terminal_replies.cd_reply('/cd ~/', before, after), 'Working directory changed to: /srv/project/sub')
+
+    def test_cd_refuses_old_row_picker_turn_and_overlap(self):
+        before, after = self.cd_screens()
+        command = '/cd /srv/project/sub'
+        self.assertIsNone(terminal_replies.cd_reply(command, after, after))  # the row was already on screen
+        self.assertIsNone(terminal_replies.cd_reply(command, before, self.screen('picker')))
+        twice = after.replace('• Working directory changed to: /srv/project/sub',
+                              '• Working directory changed to: /srv/project/sub\n\n• Working directory changed to: /srv/project/sub')
+        self.assertIsNone(terminal_replies.cd_reply(command, before, twice))
+        mark = self.finished_mark()
+        self.event('task_started')
+        with patch.object(terminal_replies, 'add') as add:
+            self.assertIsNone(terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
+                                                      mark=mark, command=command))
+            self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+            watch = terminal_replies.watch(self.entry)
+            terminal_replies.note_send(self.entry)
+            self.assertIsNone(terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
+                                                      watch=watch, command=command))
+        add.assert_not_called()
+
+    def test_watched_replies_one_after_another_both_save(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
+        for before, after in ((self.before, self.after), (self.after, after2)):
+            watch = terminal_replies.watch(self.entry)
+            self.assertIsNotNone(terminal_replies.record(self.entry, before, lambda _, a=after: a,
+                                                         sleep=lambda _: None, watch=watch))
+        self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_any_send_while_a_reply_settles_drops_it(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        watch = terminal_replies.watch(self.entry)
+        terminal_replies.note_send({'id': 'other pane'})  # another pane does not count
+        self.assertFalse(terminal_replies.WATCHES[self.entry.get('id')][watch])
+        terminal_replies.note_send(self.entry)  # a prompt, or a command such as /title, sent to the same pane
+        self.assertIsNone(terminal_replies.record(self.entry, self.before, lambda _: self.after,
+                                                  sleep=lambda _: None, watch=watch))
+        self.assertEqual(terminal_replies.saved(self.entry), [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_a_failed_read_still_releases_its_watch(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        watch = terminal_replies.watch(self.entry)
+
+        def fail(_):
+            raise OSError('pane gone')
+
+        self.assertIsNone(terminal_replies.record(self.entry, self.before, fail, sleep=lambda _: None, watch=watch))
+        self.assertEqual(terminal_replies.WATCHES, {})
+
     def test_pwd_twice_saves_both_replies(self):
         mark = self.finished_mark()
         after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
@@ -801,9 +874,14 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.record(self.after, after2, mark)
         self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
 
+    def footer(self):
+        """The real Codex 0.172.0 rows below the input box: a blank row, then the footer."""
+        return self.after.partition(self.prompt)[2]
+
     def test_footer_change_does_not_enter_reply(self):
-        body, prompt, _ = self.after.partition(self.prompt)
-        after = body + prompt + '\n20% left\nPress enter to select a shortcut'
+        body, prompt, footer = self.after.partition(self.prompt)
+        self.assertIn('Context 3% used', footer)
+        after = body + prompt + footer.replace('Context 3% used', 'Context 4% used').replace('20% left', '19% left')
         notice = self.record(self.before, after, self.finished_mark())
         self.assertIsNotNone(notice)
         self.assertEqual(notice['text'], self.pwd)
@@ -823,20 +901,36 @@ class CodexSlashReplyTests(unittest.TestCase):
         after = self.after.replace(f'• {self.pwd}', f'› Check this code\n\n• {self.pwd}')
         self.assert_refused(self.before, after, self.finished_mark())
 
-    def test_picker_hint_in_reply_block_is_refused(self):
-        hint = next(line for line in self.screen('picker').splitlines() if 'enter select' in line)
-        after = self.after.replace(self.prompt, f'{hint}\n{self.prompt}')
-        self.assert_refused(self.before, after, self.finished_mark())
+    def test_real_picker_captures_are_refused(self):
+        # Real Codex 0.172.0 screens: the picker's selected row ("› 2. Approve for me", "› 1. GPT-6.2-Sol (current)")
+        # starts with the prompt marker, and the picker hint sits below it. The input box does not verify.
+        cases = (('/permissions', self.after, self.screen('picker')),
+                 ('/model', self.real('pwd_then_model_before'), self.real('pwd_then_model_after')))
+        for command, before, after in cases:
+            with self.subTest(command=command):
+                self.assertIn('›', after)
+                self.assertIsNotNone(terminal_input.codex_composer_row(before.splitlines()))
+                self.assertIsNone(terminal_input.codex_composer_row(after.splitlines()))
+                self.assertIsNone(terminal_replies.reply_block(before, after))
+                for mark in (None, self.finished_mark()):
+                    self.assert_refused(before, after, mark)
+        self.assertEqual(terminal_replies.saved(self.entry), [])
+
+    def real(self, name):
+        return prompt_actions.plain((self.fixtures / f'{name}.ansi').read_text())
 
     def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
-        before = f'Old first row  \n\nOld last row  \n{self.prompt}'
-        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n◦ Second paragraph.\n──────\n{self.prompt}'
+        before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
+        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n◦ Second paragraph.\n──────\n{self.prompt}{self.footer()}'
         notice = self.record(before, after, self.finished_mark())
         self.assertIsNotNone(notice)
         self.assertEqual(notice['text'], 'First paragraph wraps here.\n\nSecond paragraph.')
 
     def test_screen_with_no_history_overlap_is_refused(self):
-        self.assert_refused(f'Old history\n{self.prompt}', f'• Entirely new screen\n{self.prompt}', self.finished_mark())
+        before = f'Old history\n{self.prompt}{self.footer()}'
+        after = f'• Entirely new screen\n{self.prompt}{self.footer()}'
+        self.assertEqual(terminal_replies.reply_block(before, before), [])
+        self.assert_refused(before, after, self.finished_mark())
 
     def test_new_turn_without_spinner_is_refused(self):
         mark = self.finished_mark()
@@ -962,13 +1056,48 @@ class CodexSlashReplyTests(unittest.TestCase):
 
 
 class CodexSendTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+
+    def test_two_captures_on_one_pane_before_either_settles_save_nothing(self):
+        # Review: /pwd then /status reached the pane before the /pwd reply settled; both read one final screen.
+        import server
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', directory / 'replies'))
+        config = {'agent': 'codex', 'id': '%fixture', 'owner_pid': 1, 'process_start': '1'}
+        fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+        before = prompt_actions.plain((fixtures / 'history_quotes_hint_before_pwd.ansi').read_text())
+        after = prompt_actions.plain((fixtures / 'history_quotes_hint_after_pwd.ansi').read_text())
+        both = after.replace('› Ask Codex to do anything', '• Status card\n\n› Ask Codex to do anything')
+        screens = iter((before, after))
+        with patch.object(server, 'submit_locked'), patch.object(server, 'capture', side_effect=lambda _: next(screens)), \
+                patch.object(server.threading, 'Thread') as thread:
+            server.send_text(config, '/pwd', state='Idle')
+            server.send_text(config, '/status', state='Idle')
+        for started in thread.call_args_list:
+            kwargs = dict(started.kwargs['kwargs'], sleep=lambda _: None)
+            self.assertIsNone(started.kwargs['target'](*started.kwargs['args'][:2], lambda _: both, **kwargs))
+        self.assertEqual(terminal_replies.saved(config), [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_every_submit_marks_replies_settling_on_its_pane(self):
+        import server
+
+        class Marked(Exception):
+            pass
+
+        with patch.object(terminal_replies, 'note_send', side_effect=Marked) as note:
+            with self.assertRaises(Marked):
+                server.submit_locked('hello', {'agent': 'codex', 'id': '%fixture'})
+        note.assert_called_once_with({'agent': 'codex', 'id': '%fixture'})
+
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
         local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
-                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
+                 '/pwd x', '/cwd\tx', '/pwd\nsecond line', '/cd', '/cd /srv', '/cd ~/work')
         other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
                  '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
-                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cd /srv', '/mcp', '/mcp verbose',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cdx', '/mcp', '/mcp verbose',
                  '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
                  '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
         for message in local + other:
@@ -1021,7 +1150,7 @@ class CodexSendTests(unittest.TestCase):
             call.submit_locked('/status', config, user=False),
         ])
         thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
-                                       kwargs={'mark': mark}, daemon=True)
+                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status'}, daemon=True)
         thread.return_value.start.assert_called_once_with()
 
     def test_status_with_lock_held_does_not_reacquire(self):

@@ -1721,8 +1721,10 @@ class ShortcutTests(unittest.TestCase):
 
 
 class TerminalReplyTests(unittest.TestCase):
-    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
-    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /home/user/work\n\n• Current working directory: /home/user/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
+    # A footer in the Codex 0.172.0 layout, so the input box verifies.
+    FOOTER = '  GPT-6.2-Sol medium · ~/work · Context 100% left\n  ← for agents · ? for shortcuts'
+    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /srv/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER
 
     def setUp(self):
         import terminal_replies
@@ -1738,7 +1740,7 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_only_what_the_terminal_added_is_kept_without_prompt_or_footer(self):
         self.assertEqual(self.replies.added_lines(self.BEFORE, self.AFTER),
-                         ['Working directory changed to: /home/user/work', 'Current working directory: /home/user/work'])
+                         ['Working directory changed to: /srv/work', 'Current working directory: /srv/work'])
 
     def test_nothing_new_means_no_notice(self):
         self.assertIsNone(self.replies.record(self.entry, self.BEFORE, lambda entry: self.BEFORE, sleep=lambda seconds: None))

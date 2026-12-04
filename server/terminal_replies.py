@@ -22,7 +22,7 @@ BOX = detection_rules.pattern('codex', 'REPLIES_BOX')
 
 # History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0.
 CODEX_LOCAL_COMMANDS = frozenset({
-    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
+    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update', '/cd',
 })
 
 
@@ -30,9 +30,43 @@ def codex_local_command(message):
     """Check the whole trimmed message for a history-only command."""
     if message in CODEX_LOCAL_COMMANDS:
         return True
-    # Only /pwd and its alias handle nonempty arguments by printing a usage error.
+    # /pwd and its alias answer any argument with a usage error. /cd takes a folder (bare /cd means ~) and prints
+    # "Working directory changed to: ..." (app/working_directory.rs); a trust or hooks dialog fails the input-box check.
     words = message.split(maxsplit=1)
-    return len(words) == 2 and words[0] in ('/pwd', '/cwd')
+    return len(words) == 2 and words[0] in ('/pwd', '/cwd', '/cd')
+
+
+WATCH_LOCK = threading.Lock()
+WATCHES = {}  # pane id -> {token: True when another send reached the pane while this reply settled}
+
+
+def note_send(entry):
+    """A send to a pane mixes its output into the screen of every reply still settling there, so those are dropped."""
+    with WATCH_LOCK:
+        watches = WATCHES.get(entry.get('id'))
+        for token in watches or ():
+            watches[token] = True
+
+
+def watch(entry):
+    """Register the reply of a command just submitted to this pane. Call it under SEND_LOCK, right after the submit."""
+    token = object()
+    with WATCH_LOCK:
+        watches = WATCHES.setdefault(entry.get('id'), {})
+        if watches:  # an older reply is still settling on the same screen: neither block is one reply
+            for other in watches:
+                watches[other] = True
+        watches[token] = bool(watches)
+    return token
+
+
+def _overlapped(entry, token, done=False):
+    with WATCH_LOCK:
+        watches = WATCHES.get(entry.get('id'), {})
+        overlapped = watches.pop(token, True) if done else watches.get(token, True)
+        if done and not watches:
+            WATCHES.pop(entry.get('id'), None)
+    return overlapped
 
 
 def key(entry):
@@ -248,12 +282,13 @@ def saved_side(entry):
 
 def reply_block(before, after):
     """Find the new block above the input, anchored to a suffix of the old history."""
+    import terminal_input
+
     def above_input(screen):
+        # The input box must verify by its footer: a picker's selected row ("› 2. ...") also starts with "›".
         rows = [line.rstrip() for line in screen.splitlines()]
-        for index in range(len(rows) - 1, -1, -1):
-            if rows[index].strip().startswith('›'):
-                return rows[:index]
-        return None
+        index = terminal_input.codex_composer_row(rows)
+        return None if index is None else rows[:index]
 
     old, new = above_input(before), above_input(after)
     if old is None or new is None:
@@ -268,8 +303,38 @@ def reply_block(before, after):
     return None
 
 
-def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
-    """Save a settled block above the input unless the screen or rollout vetoes it."""
+CD_DONE = 'Working directory changed to: '
+
+
+def cd_reply(command, before, after):
+    """Codex 0.172.0 redraws its whole screen after /cd, so the new-block rule cannot hold. Accept only Codex's own
+    confirmation row (app/working_directory.rs) for the folder that was asked for, above a verified input box."""
+    import terminal_input
+    words = command.split(maxsplit=1)
+    target = words[1].strip() if len(words) == 2 else '~'  # bare /cd is /cd ~ (slash_dispatch.rs)
+    if target == '~' or target.startswith('~/'):
+        target = str(paths.HOME) + target[1:]
+    if not os.path.isabs(target):  # a relative folder resolves against a cwd this reader cannot verify
+        return None
+    expected = '• ' + CD_DONE + os.path.normpath(target)
+    rows = [line.rstrip() for line in after.splitlines()]
+    index = terminal_input.codex_composer_row(rows)
+    if index is None or expected in {line.strip() for line in before.splitlines()}:
+        return None
+    found = [row.strip() for row in rows[:index] if row.strip().startswith('• ' + CD_DONE)]
+    return expected[2:] if found == [expected] else None
+
+
+def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None):
+    """Save a settled block above the input unless the screen, the rollout or another send to the pane vetoes it."""
+    try:
+        return _record(entry, before, read, sleep, polls, mark, watch, command)
+    finally:
+        if watch is not None:
+            _overlapped(entry, watch, done=True)
+
+
+def _record(entry, before, read, sleep, polls, mark, watch, command):
     import terminal_input
 
     previous, after = None, before
@@ -282,6 +347,13 @@ def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
         if after == previous and poll >= 1:
             break
         previous = after
+    if watch is not None and _overlapped(entry, watch):
+        return None
+    if command is not None and command.split(maxsplit=1)[0] == '/cd':
+        text = cd_reply(command, before, after)
+        if not text or terminal_input.codex_turn_since(entry.get('transcript'), mark):
+            return None
+        return add(entry, text)
     block = reply_block(before, after)
     if not block or any(PICKER.search(line) or SPINNER.search(line) or line.strip().startswith('›') for line in block):
         return None

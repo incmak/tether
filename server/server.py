@@ -2143,6 +2143,7 @@ def _require_writable(config):
 def submit_locked(message, config, *, user=False, exact=False):
     """submit for a caller that holds SEND_LOCK already."""
     _require_writable(config)
+    terminal_replies.note_send(config)  # a slash reply still settling on this pane would mix in this send's output
     wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
     if marker:
         continuations.stage(config, wrapped, marker)
@@ -2200,8 +2201,9 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             before = capture(config)
             mark = codex_rollout_mark(config.get('transcript'))
             delivery = submit_locked(message, config, user=user)
+            watch = terminal_replies.watch(config)
         threading.Thread(target=terminal_replies.record, args=(config, before, capture),
-                         kwargs={'mark': mark}, daemon=True).start()
+                         kwargs={'mark': mark, 'watch': watch, 'command': message}, daemon=True).start()
     elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
