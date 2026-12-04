@@ -1100,7 +1100,7 @@ def switch_matches(switch_model, model_label):
     return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
 
 
-def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
+def confirm_choice(entry, expected, effort, run, sleep, *, active=False, history=''):
     agent = entry['agent']
     before = visible(entry, run)
     if not picker_open(agent, before):
@@ -1121,7 +1121,9 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         check_current_model(row, active)
     if effort and agent != 'codex' and picker_effort(agent, before) != expected['effort']:
         raise PickerError('The effort changed before confirmation. Choose again.')
-    previous = Counter(confirmation_lines(before))
+    # Receipts already in the history are not the answer. The picker covers the bottom rows, so count the screen from
+    # before it opened too: when the picker closes, Claude can redraw an old receipt before the new one (2.1.336, B891).
+    previous = Counter(confirmation_lines(before)) | Counter(confirmation_lines(history))
 
     def confirmation(text):
         lines = confirmation_lines(recent(text))
@@ -1166,11 +1168,12 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
         raise ValueError('Choose a model first.')
+    history = visible(entry, run) if confirm else ''
     open_picker(entry, run, sleep)
     try:
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return confirm_choice(entry, result, effort, run, sleep, active=active)
+        return confirm_choice(entry, result, effort, run, sleep, active=active, history=history)
     finally:
         close(entry, run, sleep)

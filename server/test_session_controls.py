@@ -3401,6 +3401,42 @@ class ModelPickerTests(unittest.TestCase):
             model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
+    def test_claude_ignores_an_old_receipt_that_the_picker_hid(self):
+        # B891 rerun of the canary (2.1.336): the picker covered "Kept model as Opus 5.5 (default)". When the picker
+        # closed, Claude redrew that old line before the new receipt, and Tether read it as a different model.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        lines = terminal.ANSI_SGR.sub('', (folder / 'canary-back-120.ansi').read_text()).splitlines()
+        start = next(i for i, line in enumerate(lines) if 'Kept model as Haiku 5.5' in line) - 1
+        end = next(i for i, line in enumerate(lines) if 'Kept model as Opus 5.5 (default)' in line) + 1
+        last = next(i for i, line in enumerate(lines) if 'Set model to Haiku 5.5' in line)  # the canary's own switch back
+        top, old, bottom = lines[:start], lines[start:end], lines[last + 1:]
+        picker = '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
+            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+        history = '\n'.join([*top, *old, *bottom])
+        new = ['', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only']
+        final = '\n'.join([*top, *old, *new, *bottom])
+        state, keys = {'open': False, 'after': 0}, []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, stdout='')
+            if not state['open']:
+                text = history
+            elif not keys:
+                text = picker
+            else:
+                state['after'] += 1
+                text = history if state['after'] <= 2 else final  # the old line is back before the new receipt
+            return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+        with patch.object(model_picker, 'open_picker', lambda *args, **kwargs: state.update(open=True)):
+            result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s'])
+
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
