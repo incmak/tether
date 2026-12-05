@@ -1,19 +1,29 @@
-"""Read Codex's queued follow-up preview from a visible tmux frame."""
+"""Read Codex's pending input preview from a visible tmux frame."""
 from itertools import pairwise
 import re
 import subprocess
 import sys
 import threading
 
+import detection_rules
 import paths
 from terminal_input import _agent_version, _terminal_columns, codex_composer_row
 
-TITLE = 'Queued follow-up inputs'
-HEADER = '• ' + TITLE
+TITLES = (
+    ('steer', 'Messages to be submitted after next tool call'),
+    ('rejected', 'Messages to be submitted at end of turn'),
+    ('queued', 'Queued follow-up inputs'),
+)
+HEADERS = tuple(re.compile(re.escape(title) + (
+    r'(?: \(press .+ to interrupt and send immediately\))?' if kind == 'steer' else ''))
+    for kind, title in TITLES)
+VISIBLE_TITLE = re.compile('|'.join(r'(?: |\n  )'.join(title.split()) for _, title in TITLES))
+HEADER_CONTINUATION = re.compile(r'^  \S')
 ENTRY = '  ↳ '
 INDENT = '    '
 CUT = INDENT + '…'
 HINT = re.compile(r'^    \S.* edit last queued message$')
+SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 INTERRUPTED = '■ Conversation interrupted - use /feedback if something went wrong'
 
 _refusals = set()
@@ -29,7 +39,7 @@ def _restored_draft(lines):
     return above == INTERRUPTED and all(not row or row.startswith('  ') for row in lines[top + 1:])
 
 
-def _entry(index, rows, cut, width):
+def _entry(index, rows, cut, width, kind):
     available = width - len(INDENT) if width is not None else None
     # Codex wraps at spaces, so a full row is normal. It clips only a token too long for one row (a URL).
     partial = cut or (available is not None and any(
@@ -42,7 +52,61 @@ def _entry(index, rows, cut, width):
         parts.extend((' ' if wrapped else '\n', row))
     if partial:
         parts.append('…')
-    return {'id': index, 'text': ''.join(parts), 'time': None, 'partial': partial}
+    return {'id': index, 'text': ''.join(parts), 'time': None, 'partial': partial, 'kind': kind}
+
+
+def _entry_row(row):
+    return row.startswith((ENTRY, INDENT))
+
+
+def _section_start(lines, end):
+    body = end
+    while body > 0 and (not lines[body - 1] or _entry_row(lines[body - 1])):
+        body -= 1
+    header = body - 1
+    while header >= 0 and HEADER_CONTINUATION.match(lines[header]):
+        header -= 1
+    if header >= 0 and lines[header].startswith('• '):
+        title = ' '.join(row[2:] for row in lines[header:body])
+        for order, pattern in enumerate(HEADERS):
+            if pattern.fullmatch(title):
+                return header, body, order
+    return header, body, None
+
+
+def _has_status_above(lines, header):
+    if header < 2 or lines[header - 1]:
+        return False
+    status = header - 2
+    while status > 0 and lines[status].startswith('  └ '):
+        status -= 1
+    # A status at row zero means the bottom pane may have clipped the preview.
+    return status > 0 and SPINNER.search(lines[status]) is not None
+
+
+def _read_entries(body, kind, entries, width):
+    rows, cut = [], False
+    for row in body:
+        if row.startswith(ENTRY):
+            if rows:
+                if not rows[-1] and not cut:
+                    return 'unexpected blank row'
+                entries.append(_entry(len(entries), rows, cut, width, kind))
+            rows, cut = [row[len(ENTRY):]], False
+        elif not rows or cut:
+            return 'unexpected row'
+        elif row == CUT:
+            cut = True
+        elif len(rows) == 3:
+            return 'unexpected row'
+        else:
+            rows.append(row[len(INDENT):])
+    if not rows:
+        return 'unexpected row'
+    if not rows[-1] and not cut:
+        return 'unexpected blank row'
+    entries.append(_entry(len(entries), rows, cut, width, kind))
+    return None
 
 
 def _parse(plain_screen, width):
@@ -61,45 +125,49 @@ def _parse(plain_screen, width):
         bottom -= 1
     if bottom < 0:
         return []
-    if not HINT.fullmatch(lines[bottom]):
-        # A clipped preview ends on an entry or continuation row, with the queued header above those rows.
-        # Rows under a steer header only are not a queue.
-        if not lines[bottom].startswith((ENTRY, INDENT)):
-            return []
-        while bottom >= 0 and (not lines[bottom] or lines[bottom].startswith((ENTRY, INDENT))):
-            bottom -= 1
-        return 'clipped' if bottom >= 0 and lines[bottom] == HEADER else []
+    hint = HINT.fullmatch(lines[bottom]) is not None
+    if not hint and not _entry_row(lines[bottom]):
+        return []
 
-    top = bottom - 1
-    while top >= 0 and (not lines[top] or lines[top].startswith((ENTRY, INDENT))):
-        top -= 1
-    if top < 0 or lines[top] != HEADER:
+    end = bottom if hint else bottom + 1
+    header, body, order = _section_start(lines, end)
+    if order is None:
+        return 'unexpected row'
+    kind = TITLES[order][0]
+    if not hint and kind == 'queued':
+        return 'clipped'
+    if hint and kind != 'queued':
         return 'unexpected row'
 
-    # Only the rows below this header belong to the queue. Steer sections, including
-    # any wrapped headers and separators, stay above it.
-    entries, rows, cut = [], [], False
-    for row in lines[top + 1:bottom]:
-        if row.startswith(ENTRY):
-            if rows:
-                if not rows[-1] and not cut:
-                    return 'unexpected blank row'
-                entries.append(_entry(len(entries), rows, cut, width))
-            rows, cut = [row[len(ENTRY):]], False
-        elif not rows or cut:
+    # Read preceding sections in reverse order, across exactly one separator row.
+    sections = [(kind, body, end)]
+    while header > 0:
+        end = header
+        while end > 0 and not lines[end - 1]:
+            end -= 1
+        if end == 0:
+            break
+        earlier, body, previous = _section_start(lines, end)
+        if previous is None and not _entry_row(lines[end - 1]):
+            break
+        if previous is None or previous >= order or header - end != 1:
             return 'unexpected row'
-        elif row == CUT:
-            cut = True
-        else:
-            rows.append(row[len(INDENT):])
-    if not rows or (not rows[-1] and not cut):
-        return 'unexpected blank row'
-    entries.append(_entry(len(entries), rows, cut, width))
+        order, header = previous, earlier
+        sections.append((TITLES[order][0], body, end))
+
+    if not hint and not _has_status_above(lines, header):
+        return 'clipped'
+
+    entries = []
+    for kind, body, end in reversed(sections):
+        reason = _read_entries(lines[body:end], kind, entries, width)
+        if reason is not None:
+            return reason
     return entries[-50:]
 
 
 def parse(plain_screen, width=None) -> list | None:
-    """Return queued entries, or None when the screen fails the format check."""
+    """Return waiting entries, or None when the screen fails the format check."""
     result = _parse(plain_screen, width)
     return result if isinstance(result, list) else None
 
@@ -107,7 +175,7 @@ def parse(plain_screen, width=None) -> list | None:
 def for_chat(entry, plain_screen):
     """Use the existing live-status frame and log each version/reason once."""
     width = None
-    if TITLE in plain_screen:
+    if VISIBLE_TITLE.search(plain_screen):
         try:
             result = subprocess.run([paths.TMUX, 'display', '-p', '-t', entry['id'], '#{pane_width}'],
                                     check=True, capture_output=True, text=True, timeout=5)

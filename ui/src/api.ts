@@ -1,5 +1,6 @@
 import { fmtDate, fmtTime, sameDay } from './zone'
 import type { StackColor } from './groups'
+import type { QueueEntry } from './queueMatch'
 
 export type Agent = 'claude' | 'codex' | 'antigravity' | 'shell'
 /** Omit browser for the existing test browser. Approved signed tabs use mode: 'agent'. */
@@ -303,8 +304,8 @@ export interface ChatData {
   footer?: Footer
   usage?: { billing?: 'Gemini API key' }
   scheduled?: Record<string, ScheduledRun>
-  // Claude only, while it works: prompts waiting in its input queue, from any sender (this browser, Friday, another device, the terminal).
-  queued?: { id?: number; text: string; time: string | null }[]
+  // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
+  queued?: QueueEntry[]
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
 export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
