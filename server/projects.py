@@ -724,8 +724,8 @@ def _render(pid, settings, home, group=None, backlog_project=None):
     fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
                  'Re-arm it when it expires. Use CronCreate for scheduled work only, never to poll.\n')
     tab_cli = paths.agent_cli('agent_tab_cli.py')
-    fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for searches, research and side work. '
-                 'Give worker tabs a full spec for separate tasks. Use `--worktree` for code, then `wait`. '
+    fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for search, research and side work. '
+                 'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
                  f'Start tabs, sessions and reviewers with `{tab_cli} start ...` instead of tmux. '
                  '`--review-it`: review each new tab turn. `--reviews-me`: let the new tab review you. '
@@ -737,11 +737,11 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  '`escalate --pane %N` sends a helper tab\'s paused review to Mak. '
                  '`link --worker %N --reviewer %N` makes one open tab review another. '
                  'Start your review reply with APPROVED when nothing is wrong. '
-                 '`send --pane %N "text"` (`-` = stdin) steers a tab you started. '
+                 '`send --pane %N "text"` (`-` = stdin) steers your helper. '
+                 'Only Tether sends review requests to a reviewer tab. '
                  '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
                  'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-                 'Save worker and review results in notes/ (work, outcome, findings), '
-                 'then run `close --pane %N`. Busy tabs stay open. '
+                 'Save work, outcomes and findings in notes/. Run `close --pane %N` when the tab is idle. '
                  'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
                  "When this tab's task is done and verified and your reply ends Needs you: no, run "
                  '`done --self`: the tab moves to Done (a new user prompt reopens it). '

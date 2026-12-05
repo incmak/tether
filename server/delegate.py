@@ -320,7 +320,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                              worker_thread=helper_tabs._thread(entry))
         elif review == 'source':
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
-                             name=name, agent=agent)
+                             name=name, agent=agent, source=True)
     except Exception as exc:
         if review:
             try:

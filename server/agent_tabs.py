@@ -268,8 +268,8 @@ def _start_request(body, caller):
     return request
 
 
-def _before_helper_send(helper):
-    review_links.check_agent_send(helper)
+def _before_helper_send(helper, run):
+    review_links.check_agent_send(helper, run)
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
@@ -287,7 +287,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, send, last_reply, lock,
-                    before_send=_before_helper_send)
+                    before_send=lambda helper: _before_helper_send(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})

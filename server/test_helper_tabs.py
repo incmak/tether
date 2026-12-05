@@ -366,6 +366,34 @@ class HelperTests(unittest.TestCase):
         self.assertTrue(review_links.hold('%12', '%13'))
         self.assert_reviewer_send_refused()
 
+    def test_agent_send_delivers_to_a_source_reviewer_without_an_owner_record(self):
+        # New task with Review on (browser) writes no helper record for the new tab: the link's source flag decides.
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex',
+                         source=True)
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once()
+
+    def test_agent_send_refuses_a_plain_link_without_an_owner_record(self):
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_delivers_to_a_helper_that_reviews_its_own_helper(self):
+        self.run.options['%14'] = json.dumps(dict(owner_pane='%13', sent_at=1000))
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+
+        with patch.object(review_links, 'mark_parent_send') as stamp, \
+                patch.object(review_links, 'agent_prompt') as mark:
+            self.assertEqual(self.request('send'), (200, {'sent': True, 'pane': '%13', 'delivery': 'queued'}))
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+        stamp.assert_called_once_with('%13', worker_thread=HELPER)
+        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+
+    def test_agent_send_refuses_a_reviewer_when_its_worker_has_a_different_owner(self):
+        self.run.options['%14'] = json.dumps(dict(owner_pane='%12', sent_at=1000))
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+
+        self.assert_reviewer_send_refused()
+
     def test_agent_send_refuses_reviewer_role_after_link_stops(self):
         self.entries[1]['helper'] = 'reviewer'
         self.link_reviewer()
