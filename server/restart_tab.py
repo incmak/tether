@@ -93,8 +93,7 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
             work = codex_tasks.background_work(entry)
         except codex_tasks.Unchecked as exc:
             version = terminal_input._agent_version(entry) or 'unknown'
-            raise Refused(409, f'Tether could not check this tab for Codex {version} background work, '
-                               'so it did not restart it.') from exc
+            raise Refused(409, f'Tether could not check this tab for Codex {version} background work: {exc}') from exc
         if work['terminals']:
             raise Refused(409, 'Stop its background terminals first: a restart ends them. '
                                'Type /stop in the tab, or /ps to see them.')
@@ -108,11 +107,13 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
             raise Refused(409, f'A Codex subagent{label} is still working: a restart ends it. Wait until it finishes.')
         if cells := work['cells']:
             cell = cells[0]['cell']
-            if cells[0]['thread'] != thread:
-                name = cells[0]['name'] or cells[0]['thread']
-                raise Refused(409, f'Codex subagent {name} has not collected Code Mode cell {cell}: a restart loses it. '
-                                   f'Ask Codex to have {name} wait for cell {cell}, then restart.')
-            raise Refused(409, f'Codex has not collected Code Mode cell {cell}: a restart loses it. '
+            cell_thread = cells[0]['thread']
+            if cell_thread != thread:
+                name = cells[0]['name'] or cell_thread
+                target = f'{name} (thread {cell_thread})' if name != cell_thread else name
+                raise Refused(409, f'Codex subagent {name} has not collected Code Mode cell {cell}. '
+                                   f'Ask Codex to have {target} wait for cell {cell} in a new turn, then restart.')
+            raise Refused(409, f'Codex has not collected Code Mode cell {cell}. '
                                f'Ask Codex to wait for cell {cell}, then restart.')
         if work['hooks']:
             raise Refused(409, 'A Codex hook is still running: a restart ends it. Try again when it finishes.')

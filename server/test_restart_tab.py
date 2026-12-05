@@ -183,10 +183,10 @@ class RestartTests(unittest.TestCase):
              '2 Codex subagents are still working, including Archimedes. '
              'A restart ends them. Wait until they finish.'),
             ({'cells': [{'thread': THREAD, 'name': None, 'cell': '1'}], 'hooks': [{'pid': 42}]},
-             'Codex has not collected Code Mode cell 1: a restart loses it. Ask Codex to wait for cell 1, then restart.'),
+             'Codex has not collected Code Mode cell 1. Ask Codex to wait for cell 1, then restart.'),
             ({'cells': [{'thread': 'child', 'name': 'Archimedes', 'cell': '1'}]},
-             'Codex subagent Archimedes has not collected Code Mode cell 1: a restart loses it. '
-             'Ask Codex to have Archimedes wait for cell 1, then restart.'),
+             'Codex subagent Archimedes has not collected Code Mode cell 1. '
+             'Ask Codex to have Archimedes (thread child) wait for cell 1 in a new turn, then restart.'),
             ({'hooks': [{'pid': 42}]},
              'A Codex hook is still running: a restart ends it. Try again when it finishes.'),
         ]:
@@ -198,12 +198,12 @@ class RestartTests(unittest.TestCase):
 
     def test_unchecked_codex_work_refuses_restart_with_the_chat_version(self):
         self.entry['agent'] = 'codex'
-        self.work.side_effect = restart_tab.codex_tasks.Unchecked
+        reason = 'Codex history has an incomplete record. Try again.'
+        self.work.side_effect = restart_tab.codex_tasks.Unchecked(reason)
         for meta, version in (('{"type":"session_meta","payload":{"cli_version":"0.170.0"}}\n', '0.170.0'), ('', 'unknown')):
             with self.subTest(version=version):
                 Path(self.entry['transcript']).write_text(meta)
-                self.assert_refused(f'Tether could not check this tab for Codex {version} background work, '
-                                    'so it did not restart it.')
+                self.assert_refused(f'Tether could not check this tab for Codex {version} background work: {reason}')
         self.prompt.assert_not_called()
 
     def test_draft_is_preserved(self):
