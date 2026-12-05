@@ -42,7 +42,7 @@ const nextOf = direction => direction === 'undo'
   : [...entries].filter(entry => entry.state === 'undone' && entry.redo).sort((a, b) => b.undone_at - a.undone_at)[0]
 function history() {
   const undo = nextOf('undo'), redo = nextOf('redo')
-  return { entries: [...entries].reverse().map(({ critical, refuse, restart, ...entry }) => ({ ...entry, why: refuse || null })), next_undo: undo?.id ?? null, next_redo: redo?.id ?? null, next_undo_label: undo?.label ?? null, next_redo_label: redo?.label ?? null }
+  return { entries: [...entries].reverse().map(({ critical, refuse, restart, warnings, ...entry }) => ({ ...entry, why: refuse || null })), next_undo: undo?.id ?? null, next_redo: redo?.id ?? null, next_undo_label: undo?.label ?? null, next_redo_label: redo?.label ?? null }
 }
 let effectsVersion = 1  // the server's confirm token changes when the effects change
 const tokenOf = entry => `${entry.id}-v${effectsVersion}`
@@ -54,9 +54,9 @@ function runUndo(body) {
   if (entry.critical && body.confirmed !== tokenOf(entry)) return { status: 200, json: { status: 'confirm', id: entry.id, label: entry.label, direction: body.action, token: tokenOf(entry), effects: ['Closes tab `Helper`. Claude in it stops.', 'It is working now. The running turn stops and its unfinished work is lost.'] } }
   if (body.action === 'undo') Object.assign(entry, { state: 'undone', redo: true, undone_at: now() })
   else Object.assign(entry, { state: 'done', redo: false, undone_at: null })
-  const restart = entry.restart?.[body.action]
+  const restart = entry.restart?.[body.action], warning = entry.warnings?.[body.action]
   return { status: 200, json: { status: 'done', id: entry.id, label: entry.label, direction: body.action,
-    ...(restart && { restart }) } }
+    ...(restart && { restart }), ...(warning && { warnings: [warning] }) } }
 }
 
 async function main() {
@@ -409,7 +409,9 @@ async function main() {
       const thread = '12345678-1234-1234-1234-123456789abc'
       const undoOffer = { pane: '%2', thread, project: 'a1a1a1a1a1a1', name: 'Alpha work', session: 'alpha' }
       const redoOffer = { pane: '%2', thread, project: 'b2b2b2b2b2b2', name: 'Beta work', session: 'beta' }
-      Object.assign(entry, { label: 'Moved `Docs pass` to session `beta`', restart: { undo: undoOffer, redo: redoOffer } })
+      Object.assign(entry, { label: 'Moved `Docs pass` to session `beta`', restart: { undo: undoOffer, redo: redoOffer },
+        // One warning without a final period and one with: the toast adds exactly one period before the offer.
+        warnings: { undo: 'Tether kept an extra shell tab', redo: 'Close it from the sidebar.' } })
       await page.evaluate(() => {
         window.undoAnnouncements = 0
         window.addEventListener('tether-undo-step', () => window.undoAnnouncements++)
@@ -420,7 +422,7 @@ async function main() {
       await undone.waitFor({ state: 'visible' })
       const actions = () => toast.locator('.undo-toast-action').allTextContents()
       check(`${width}px: Undo shows one toast with Restart and Redo`, await toast.count() === 1
-        && await toast.locator('.undo-toast-text').textContent() === `Undid: ${entry.label}. Restart this tab to load project Alpha work.`
+        && await toast.locator('.undo-toast-text').textContent() === `Undid: ${entry.label}. Tether kept an extra shell tab. Restart this tab to load project Alpha work.`
         && (await actions()).join() === 'Restart,Redo', await toast.textContent())
       const bounds = await toast.boundingBox()
       check(`${width}px: the Restart toast fits the screen`, bounds && bounds.x >= 0 && bounds.x + bounds.width <= width)
@@ -433,7 +435,7 @@ async function main() {
       const redone = toast.filter({ hasText: 'Redid:' })
       await redone.waitFor({ state: 'visible' })
       check(`${width}px: Redo shows the destination offer with Undo second`, await toast.count() === 1
-        && await toast.locator('.undo-toast-text').textContent() === `Redid: ${entry.label}. Restart this tab to load project Beta work.`
+        && await toast.locator('.undo-toast-text').textContent() === `Redid: ${entry.label}. Close it from the sidebar. Restart this tab to load project Beta work.`
         && (await actions()).join() === 'Restart,Undo', await toast.textContent())
       check(`${width}px: the Undo and Redo responses emit no step announcement`, await page.evaluate(() => window.undoAnnouncements) === 0)
 
