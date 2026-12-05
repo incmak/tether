@@ -3487,7 +3487,10 @@ class ModelPickerTests(unittest.TestCase):
                 with transcript.open('a') as stream:
                     # A callable record is built now, so Claude's stamp is the time of the write.
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
-                return subprocess.CompletedProcess(argv, 0, stdout=after[min(index, len(after) - 1)])
+                screen = after[min(index, len(after) - 1)]
+                if screen is None:  # a failed capture: tmux prints nothing and exits with an error
+                    return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
+                return subprocess.CompletedProcess(argv, 0, stdout=screen)
 
             with patch.object(model_picker, 'open_picker'):
                 try:
@@ -3593,7 +3596,7 @@ class ModelPickerTests(unittest.TestCase):
                     {receipt_read: [lambda: self.receipt_record('set', message)], cleanup_read: [cleanup]})
                 self.assertEqual(result['message'], message)
                 self.assertEqual(sent, keys)
-                cleanup.assert_called_once_with()  # after two settled frames, apply checks the screen once more
+                cleanup.assert_not_called()  # after a confirmed change, apply reads and presses nothing more
 
     def test_claude_reports_the_confirmed_model_if_the_switch_dialog_stays_open(self):
         import model_picker
@@ -3603,6 +3606,22 @@ class ModelPickerTests(unittest.TestCase):
         self.assertIsInstance(result, model_picker.PickerError)
         self.assertEqual(str(result), f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
         self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_sends_no_key_after_a_receipt_when_the_screen_does_not_settle(self):
+        # B919 review: a picker still drawn after a valid receipt must not get the cleanup Escape, and failed
+        # captures (empty stdout) must not count as a closed picker.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        for name, after, receipt_read, keys in (('stale picker', [picker], 0, ['s']),
+                                                ('failed captures', [dialog, None], 1, ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
         # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record

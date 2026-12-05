@@ -29,6 +29,10 @@ class PickerError(RuntimeError):
     """The picker could not be read or driven; the message is safe to show the user."""
 
 
+class ModelSetUnsettled(PickerError):
+    """Claude confirmed the model change, but the pane still shows its picker or dialog. No key may follow (B919)."""
+
+
 NARROW_MODELS = 'The pane is too narrow to read the model names. Widen it, then try again.'
 
 
@@ -39,8 +43,12 @@ def capture(entry, run=subprocess.run, history=80):
     return result.stdout
 
 
-def visible(entry, run=subprocess.run):
-    return run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5).stdout
+def visible(entry, run=subprocess.run, *, strict=False):
+    """The pane text. strict: a failed capture raises, so an empty read never counts as a closed picker (B919)."""
+    result = run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5)
+    if strict and getattr(result, 'returncode', 0) != 0:
+        raise PickerError('Could not read the terminal. Check the terminal view.')
+    return result.stdout
 
 
 def press(entry, *keys, run=subprocess.run):
@@ -353,21 +361,21 @@ def parse(entry, text, on_screen=None):
 
 # ---- driving -----------------------------------------------------------------------------------------------------
 
-def screen_reads(entry, run, sleep, timeout):
+def screen_reads(entry, run, sleep, timeout, *, strict=False):
     """Read immediately, then poll within the time budget, even with a no-op sleep in tests."""
     deadline = time.monotonic() + timeout
     polls = round(timeout / POLL_INTERVAL)
     for index in range(polls + 1):
-        yield visible(entry, run)
+        yield visible(entry, run, strict=strict)
         remaining = deadline - time.monotonic()
         if index == polls or remaining <= 0:
             return
         sleep(min(POLL_INTERVAL, remaining))
 
 
-def wait_screen(entry, matches, run, sleep, timeout, *, stable=False):
+def wait_screen(entry, matches, run, sleep, timeout, *, stable=False, strict=False):
     previous = None
-    for text in screen_reads(entry, run, sleep, timeout):
+    for text in screen_reads(entry, run, sleep, timeout, strict=strict):
         if (not stable or text == previous) and matches(text):
             return text
         previous = text
@@ -1261,8 +1269,14 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
             # Claude can write the receipt before it clears the dialog or picker from the pane.
-            if agent == 'claude' and wait_screen(entry, settled, run, sleep, COMMAND_TIMEOUT, stable=True) is None:
-                raise PickerError(f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
+            if agent == 'claude':
+                try:
+                    screen = wait_screen(entry, settled, run, sleep, COMMAND_TIMEOUT, stable=True, strict=True)
+                except PickerError:  # a failed capture shows nothing, so it never counts as a settled screen
+                    screen = None
+                if screen is None:
+                    raise ModelSetUnsettled(f'Claude confirmed: {message}. Its model dialog did not close. '
+                                            'Check the terminal view.')
             return {**result, 'message': message}
     message = 'Could not confirm the model change. Check the terminal view.'
     if agent == 'claude':
@@ -1275,10 +1289,18 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
         raise ValueError('Choose a model first.')
     open_picker(entry, run, sleep)
+    confirmed = False
     try:
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return confirm_choice(entry, result, effort, run, sleep, active=active)
+        result = confirm_choice(entry, result, effort, run, sleep, active=active)
+        confirmed = True
+        return result
+    except ModelSetUnsettled:
+        confirmed = True
+        raise
     finally:
-        close(entry, run, sleep)
+        # After Claude confirms the change, an Escape read from a stale picker frame would land on the input box.
+        if not (confirmed and entry['agent'] == 'claude'):
+            close(entry, run, sleep)
