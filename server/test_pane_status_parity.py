@@ -21,6 +21,11 @@ AGENTS = ('claude', 'codex', 'antigravity')
 EXPECTED = FIXTURES / 'b818_pane_status.sha256'
 
 
+B637_CAPTURES = {'after_pull_multiline_60col', 'after_pull_paste', 'after_pull_wrapped', 'queued_paste',
+                 'queued_three', 'queued_three_60col', 'queued_two', 'queued_with_draft',
+                 'working_empty_queue_after_key'}
+
+
 def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
@@ -30,6 +35,10 @@ def fingerprints():
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
+            continue
+        # B637's pull-back captures postdate the baseline (B638's steer captures in the same folder are in it).
+        # test_codex_queue checks them.
+        if path.parent.name == 'codex_0.172.0_queue' and path.stem in B637_CAPTURES:
             continue
         frame = path.read_text(encoding='utf-8')
 

@@ -3456,6 +3456,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @send_timing.timed_post
     def do_POST(self):
+        started = time.monotonic() if self.path == '/mobile/api/unqueue' else None
         if self.path == ask_bridge.HOOK_PATH:
             self.close_connection = True
             authenticated = auth.authenticate_hook(self.client_address[0], self.headers.get('X-Tether-Hook-Mac'),
@@ -4411,7 +4412,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/unqueue':
                 try:
                     with SEND_LOCK, screen_write(config, body):
-                        text = unqueue(config)
+                        if config['agent'] == 'codex':
+                            text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
+                        else:
+                            text = unqueue(config)
+                except codex_queue.ClearIncomplete as exc:
+                    self.respond(200, {'text': exc.text, 'kept': str(exc)})
                 except DraftKept as exc:
                     self.respond(200, {'text': '', 'kept': str(exc)})
                 else:

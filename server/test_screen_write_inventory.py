@@ -6,6 +6,8 @@ import unittest
 
 
 WRITES = {
+    'codex_queue:_logical_line_starts.move': ('A', '/unqueue on a Codex pane, inside pull_back.'),
+    'codex_queue:pull_back': ('A', '/unqueue on a Codex pane. Runs under SEND_LOCK and screen_write.'),
     'auto_resume:launch': ('C', 'Keys target the new shell of a bound tmux server, in a new session or owned window.'),
     'claude_dialog:act.press': ('A', '/dialog'),
     'claude_dialog:act.type_text': ('A', '/dialog'),

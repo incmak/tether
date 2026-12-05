@@ -288,6 +288,8 @@ async function main() {
         await refuse(page, hold, 'message', () => box.press('Control+Enter'),
           { error: 'Claude has a terminal draft.', draft: true }, 503)
         const clear = page.getByRole('button', { name: 'Clear Claude’s input', exact: true })
+        // The button stays disabled until the refused send settles. A key on a disabled button sends nothing.
+        await clear.and(page.locator(':enabled')).waitFor()
         assert.deepEqual(await refuse(page, hold, 'clear-draft', () => clear.press('Enter'),
           { error: staleScreen, hold: true }), { session: pane.id, thread: pane.thread, holdEpoch: chatEpoch })
         await checkRefusal(page, staleScreen, threadChanged)
