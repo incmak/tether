@@ -26,6 +26,7 @@ from agents import claude_consume, claude_snapshot, discover, usage
 from agents import records
 import agents
 import audit
+import caller_pane
 import codex_messages
 import codex_queue
 import continuations
@@ -4545,7 +4546,9 @@ class Handler(BaseHTTPRequestHandler):
             self._post_without_share()
             return
         import share_api
-        actor = audit.actor_from_request(getattr(self, 'headers', {}))
+        actor = checked_actor(self)
+        if actor is None:
+            return
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             if not share_api.dispatch(self):
                 self._post_without_share()
@@ -4553,13 +4556,29 @@ class Handler(BaseHTTPRequestHandler):
     _delete_plain = do_DELETE
 
     def do_DELETE(self):
-        with audit.acting(**audit.actor_from_request(self.headers)), undo_store.acting('user'), undo_store.step():
+        actor = checked_actor(self)
+        if actor is None:
+            return
+        with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             self._delete_plain()
 
     def do_HEAD(self):
         import share_api
         if not share_api.dispatch(self):
             self.send_error(404)
+
+
+def checked_actor(handler):
+    """The audit actor of a write, or None after a refusal. A signed-in request that claims a pane must come from
+    that pane (caller_pane.gate). An unsigned claim is dropped, so the route answers its own sign-in error."""
+    headers = getattr(handler, 'headers', {})
+    actor = audit.actor_from_request(headers)
+    if 'pane' not in actor:
+        return actor
+    if not (auth.signed_in(headers.get('Cookie'))
+            or auth.tailscale_signed_in(headers.get('Tailscale-User-Login'), handler.client_address[0])):
+        return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
+    return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
 
 
 class OfficeOriginHandler(Handler):

@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import sys
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
@@ -98,11 +99,22 @@ def main(args=None):
             raise ValueError('Invalid shared browser response.')
         print('Asked the user. Wait for their reply in chat.')
         return 0
-    except Exception as exc:
-        # Do not expose the endpoint's bearer token in exception messages.
-        reason = f'HTTP {exc.code}' if isinstance(exc, HTTPError) else 'shared browser request failed'
-        print(('off: ' if status else 'Tether browser error: ') + reason)
-        return 1
+    except HTTPError as exc:
+        reason = f'HTTP {exc.code}'
+        if not status:
+            try:
+                with exc:
+                    reply = json.load(exc)
+                if isinstance(reply, dict) and isinstance(reply.get('error'), str):
+                    error = reply['error'].replace(request.full_url, '[redacted]').replace(cdp, '[redacted]')
+                    error = error.replace(cdp.rsplit('/', 1)[-1], '[redacted]')
+                    reason = ' '.join(error.split())[:300]
+            except (OSError, ValueError, HTTPException, RecursionError):
+                pass
+    except Exception:
+        reason = 'shared browser request failed'
+    print(('off: ' if status else 'Tether browser error: ') + reason)
+    return 1
 
 
 def ask_signed(args):
@@ -141,6 +153,15 @@ def ask_signed(args):
             raise ValueError('Invalid signed browser response.')
         print(json.dumps(result, separators=(',', ':')))
         return 0 if result['ok'] else 1
+    except HTTPError as exc:
+        result = {'ok': False, 'reason': 'request failed'}
+        try:
+            with exc:
+                reply = json.load(exc)
+            if isinstance(reply, dict) and isinstance(reply.get('error'), str):
+                result = {'ok': False, 'reason': 'refused', 'error': reply['error']}
+        except (OSError, ValueError, HTTPException, RecursionError):
+            pass
     except TimeoutError:
         result = {'ok': False, 'reason': 'timeout'}
     except Exception:
