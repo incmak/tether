@@ -714,12 +714,8 @@ def send_readback(proposal):
             end = '' if text.endswith(('.', '?', '!')) else '.'
             return (f'{SEND_READBACK_START}Here is version {rev} of the {proposal.topic} prompt. {text}{end} '
                     f'Should I send all of it to {proposal.chat}?{PROMPT_READBACK_END}')
-        skill = f'It starts with {proposal.skill}. ' if proposal.skill else ''
-        summary = f'{proposal.summary} ' if proposal.summary else ''
-        length = f'{len(proposal.payload)} characters'
-        display = f'The full draft is on screen, {length}.' if proposal.draft_shown else f'The draft has {length}.'
-        return (f'{SEND_READBACK_REQUEST}the {proposal.topic} prompt, version {rev}, to {proposal.chat}? '
-                f'{skill}{summary}{display}{PROMPT_READBACK_END}')
+        skill = f' It starts with {proposal.skill}.' if proposal.skill else ''
+        return f'{SEND_READBACK_REQUEST}the {proposal.topic} prompt, version {rev}, to {proposal.chat}?{skill}{PROMPT_READBACK_END}'
     # The whole name: "Release . Staging" and "Release . Production" must sound different.
     chat = ' '.join(proposal.chat.replace(' . ', ', ').split())
     if proposal.name == 'new_chat':
