@@ -30,6 +30,7 @@ import paths
 import signed_access as signed
 from test_browser import FakeHandler
 from test_browser_cdp import Chrome, Capture
+from test_browser_container import FakeContainer
 from test_browser_device import playwright_modules
 from own_time import own_time
 
@@ -566,6 +567,66 @@ class AccessTests(Requests, unittest.TestCase):
         self.assertEqual(len(grant.targets), 2)
         self.assertTrue(client.closed)
         self.assertEqual(client.transport.messages, [])
+
+    def test_signed_foreground_commands_and_popup_report_cover_until_grant_ends(self):
+        self.real.use_container(FakeContainer(self.fake))
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        front = self.real.new_tab()['id']
+        original = grant.row['tab']
+        session = self.command(client, 'Target.attachToTarget', {'targetId': original, 'flatten': True})['result']['sessionId']
+
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        self.assertEqual(self.real.state()['cover'], extra)
+        self.assertIn('result', self.command(client, 'Target.activateTarget', {'targetId': original}))
+        self.assertEqual(self.real.state()['cover'], original)
+        self.assertIn('result', self.command(client, 'Target.activateTarget', {'targetId': extra}))
+        self.assertIn('result', self.command(client, 'Page.bringToFront', session=session))
+        self.assertEqual(self.real.state()['cover'], original)
+        with patch.object(client.conn, 'call', side_effect=browser.BrowserError('Refused')):
+            self.assertIn('error', self.command(client, 'Target.activateTarget', {'targetId': extra}))
+        self.assertEqual(self.real.state()['cover'], original)
+
+        popup = {'targetId': 'popup', 'type': 'page', 'openerId': original}
+        adopted = threading.Event()
+        adopt = self.access.adopt
+
+        def signal_adopt(*args):
+            adopt(*args)
+            adopted.set()
+
+        with patch.object(self.access, 'adopt', side_effect=signal_adopt):
+            self.access.target_event('Target.targetCreated', {'targetInfo': popup})
+            self.assertTrue(adopted.wait(2))
+        state = self.real.state()
+        self.assertEqual((state['front'], state['cover']), (front, 'popup'))
+
+        version = self.real.popup_version
+        self.access.end(grant.row['id'])
+        state = self.real.state()
+        self.assertEqual((state['front'], state['cover']), ('popup', None))
+        self.assertTrue(all(self.real.tab(target).mode == 'saved' for target in grant.targets))
+        self.assertGreater(self.real.popup_version, version)
+
+    def test_signed_close_reads_user_focus_before_falling_back_to_a_grant_tab(self):
+        self.real.use_container(FakeContainer(self.fake))
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        front = self.real.new_tab()['id']
+        original = grant.row['tab']
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        with patch.object(self.real, '_read_front', return_value=None) as read_front:
+            state = self.real.close_tab(extra)
+        read_front.assert_called_once_with()
+        self.assertEqual((state['front'], state['cover']), (front, original))
+
+        other_user = self.real.order[0]
+        self.real._set_front(front)
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        with patch.object(self.real, '_read_front', return_value=other_user) as read_front:
+            state = self.real.close_tab(extra)
+        read_front.assert_called_once_with()
+        self.assertEqual((state['front'], state['cover']), (other_user, None))
 
     def test_popup_close_reaches_all_clients_and_browser_tab_session_is_hidden(self):
         grant, _ = self.grant()

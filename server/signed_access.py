@@ -517,11 +517,13 @@ class Access:
                 self.last_tab[grant.row['pane']] = {
                     'tab': grant.row['tab'], 'key': process_key(grant.row['pane'], grant.identity),
                     'at': self.browser.clock(), 'url': tab.url if tab else None}
-                for target in list(grant.targets):
+                targets = list(grant.targets)
+                for target in targets:
                     tab = self.browser.tabs.get(target)
                     if tab:
                         tab.mode, tab.owner, tab.controller = 'saved', None, 'user'
                         tab.grant = tab.agent_client = None
+                self.browser.agent_released(targets)
                 self.browser._bump()
         return self.state()
 
@@ -582,6 +584,8 @@ class Access:
             with self.lock:
                 if self.valid(grant):
                     self._mark(grant, tab)
+                    if info and info.get('openerId'):
+                        self.browser.agent_front(target)
 
     def stop(self):
         self.stopped = True
@@ -723,6 +727,8 @@ class Client(cdp.AgentClient):
                             self.emulation.setdefault(target, {})['ua'] = ('Emulation.setUserAgentOverride', params)
                 if not emulation:
                     result = self.conn.call(method, params, real)
+                if method == 'Page.bringToFront':
+                    self.proxy.browser.agent_front(target)
                 self.result(message, result)
             else:
                 self.error(message, 'Not allowed through signed browser access.', -32601)
@@ -765,7 +771,10 @@ class Client(cdp.AgentClient):
         elif method in ('Target.closeTarget', 'Target.activateTarget') and not session:
             if self.proxy.browser_id == 'chrome' and self.proxy.browser.tab(params['targetId']).controller == 'user':
                 raise ValueError('The user controls this tab. Give back control first.')
-            self.result(message, self.conn.call(method, {'targetId': params['targetId']}))
+            result = self.conn.call(method, {'targetId': params['targetId']})
+            if method == 'Target.activateTarget':
+                self.proxy.browser.agent_front(params['targetId'])
+            self.result(message, result)
         else:
             self.error(message, 'Not allowed through signed browser access.', -32601)
 
@@ -783,6 +792,7 @@ class Client(cdp.AgentClient):
             with self.proxy.lock:
                 self.grant.targets.add(target)
             self.proxy.adopt(self.grant, target)
+            self.proxy.browser.agent_front(target)
         if url != 'about:blank' and self.proxy.valid(self.grant) and not self.closed:
             self.proxy.browser.navigate(target, url)
         info = self.info(target)

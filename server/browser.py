@@ -413,6 +413,7 @@ class Browser:
         self.order = []
         self.by_session = {}
         self.front = None
+        self.covers = []  # Agent targets brought to the front, oldest first.
         self.hidden_targets = set()
         self.version = 0
         self.user_agent = ''
@@ -501,9 +502,10 @@ class Browser:
 
     def _reset(self):
         self.window_view = self.window_unsure = False
-        self.front = None
         self.hidden_targets = set()
         with self.popup_lock:
+            self.front = None
+            self.covers = []
             for tab in self.by_session.values():
                 if tab.popup_timer:
                     tab.popup_timer.cancel()
@@ -560,9 +562,43 @@ class Browser:
             self.popup_changed.wait_for(lambda: self.popup_version > version, timeout=POPUP_WAIT)
 
     def _set_front(self, target):
-        if self.front != target:
-            self.front = target
-            self._bump_popup()
+        with self.popup_lock:
+            changed = self.front != target
+            if target is not None and self.covers:
+                self.covers.clear()
+                changed = True
+            if changed:
+                self.front = target
+                self._bump_popup()
+
+    def _cover(self):
+        for target in reversed(self.covers):
+            tab = self.tabs.get(target)
+            if tab is not None and tab.mode == 'agent' and target != self.front:
+                return target
+        return None
+
+    def agent_front(self, target):
+        """Record an agent foreground change without blocking the CDP reader on Browser.lock."""
+        if self.container is None:
+            return
+        with self.popup_lock:
+            before = self._cover()
+            if target == self.front:
+                self.covers.clear()
+            else:
+                if target in self.covers:
+                    self.covers.remove(target)
+                self.covers.append(target)
+            if self._cover() != before:
+                self._bump_popup()
+
+    def agent_released(self, targets):
+        with self.popup_lock:
+            if self.covers and self.covers[-1] in targets:
+                self._set_front(self.covers[-1])
+            else:
+                self.covers = [target for target in self.covers if target not in targets]
 
     def _read_front(self, preferred=None):
         """Read Chromium's focused page after it activates another tab. Only panel tabs: agent pages stay untouched."""
@@ -594,9 +630,12 @@ class Browser:
         if info:
             tab.url, tab.title = info.get('url') or tab.url, info.get('title') or ''
             tab.opener = info.get('openerId')
-        self.tabs[target] = tab
         with self.popup_lock:
+            self.tabs[target] = tab
             self.by_session[session] = tab
+            # A create reply can report the foreground before the worker registers the tab.
+            if target in self.covers and self._cover() == target:
+                self._bump_popup()
         self.order.append(target)
         try:
             self.conn.call('Page.enable', session=session)
@@ -724,7 +763,8 @@ class Browser:
             with self.popup_lock:
                 version = self.version
                 rows = [self.tabs[target].row() for target in self.order if target in self.tabs]
-            state = {'running': self.running(), 'version': version, 'front': self.front,
+                cover = self._cover()
+            state = {'running': self.running(), 'version': version, 'front': self.front, 'cover': cover,
                      **({'live': browser_container.LIVE_PREFIX, 'live_port': self.container.live_port, 'live_run': self.container.run_id}
                         if self.container is not None else {}),
                     'tabs': rows,
@@ -769,8 +809,13 @@ class Browser:
             return self.state()
 
     def _forget(self, tab):
-        self.tabs.pop(tab.target, None)
         with self.popup_lock:
+            before = self._cover()
+            self.tabs.pop(tab.target, None)
+            removed_cover = tab.target in self.covers
+            if removed_cover:
+                self.covers.remove(tab.target)
+            covered = bool(self.covers)
             self.by_session.pop(tab.session, None)
             if tab.popup_timer:
                 tab.popup_timer.cancel()
@@ -785,7 +830,7 @@ class Browser:
             opener = self.tabs.get(tab.opener)
             front = None
             if self.running():
-                if opener is not None:
+                if opener is not None and not covered:
                     try:
                         self.conn.call('Page.bringToFront', session=opener.session, timeout=1)
                         front = opener.target
@@ -794,8 +839,34 @@ class Browser:
                 if front is None:
                     front = self._read_front()
             self._set_front(front)
+        elif removed_cover and not covered and self.running():
+            sibling = None
+            if not self.signed and tab.context is not None:
+                sibling = self._cover_sibling(tab)
+            front = None if sibling is not None else self._read_front()
+            if self.signed and front is None:
+                sibling = self._cover_sibling(tab)
+            with self.popup_lock:
+                # A newer agent reply may have recorded a foreground change during the focus read.
+                if not self.covers:
+                    if front is not None:
+                        self._set_front(front)
+                    elif sibling is not None:
+                        self.covers.append(sibling)
+        if removed_cover:
+            with self.popup_lock:
+                if self._cover() != before:
+                    self._bump_popup()
         self._popup_log(tab.target, 'closed')
         self._bump()
+
+    def _cover_sibling(self, closed):
+        for target in reversed(self.order):
+            tab = self.tabs[target]
+            if (tab.mode == 'agent' and tab.agent_client is closed.agent_client
+                    and (self.signed or tab.context == closed.context)):
+                return target
+        return None
 
     def _forget_locked(self, tab):
         with self.lock:
@@ -1358,6 +1429,8 @@ class Browser:
                 try:
                     tab = self._adopt(info['targetId'], info, 'agent', info.get('browserContextId'), {'pane': client.pane})
                     tab.agent_client = client
+                    if info.get('openerId'):
+                        self.agent_front(tab.target)
                 except BrowserError:
                     pass
 

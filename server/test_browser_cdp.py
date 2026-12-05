@@ -21,6 +21,7 @@ import caller_pane
 import mac_browser
 import signed_access
 from test_browser import FakeChrome, FakeHandler
+from test_browser_container import FakeContainer
 
 
 class Chrome(FakeChrome):
@@ -379,6 +380,53 @@ class ProxyTests(unittest.TestCase):
             self.assertIn('error', self.request(method, {'targetId': 'T0'}))
         self.assertEqual(self.request('Target.getTargetInfo')['result']['targetInfo']['type'], 'browser')
         self.assertIn('error', self.request('Target.disposeBrowserContext', {'browserContextId': 'foreign'}))
+
+    def test_foreground_replies_and_popups_report_cover_without_blocking_the_reader(self):
+        front = self.browser.front
+        adopt = self.browser.adopt_agent
+        adopted = threading.Event()
+
+        def signal_adopt(info, client):
+            adopt(info, client)
+            adopted.set()
+
+        with (patch.object(self.browser, 'container', FakeContainer(self.fake)),
+              patch.object(self.browser, 'adopt_agent', side_effect=signal_adopt)):
+            # Both the CDP reply and foreground hook must return before the adoption worker can take Browser.lock.
+            with self.browser.lock:
+                version = self.browser.popup_version
+                first = self.request('Target.createTarget')['result']['targetId']
+                self.assertIsNone(self.browser.state()['cover'])
+            self.assertTrue(adopted.wait(2))
+            self.assertEqual(self.browser.state()['cover'], first)
+            self.assertGreater(self.browser.popup_version, version)
+
+            adopted.clear()
+            second = self.request('Target.createTarget', {'background': True})['result']['targetId']
+            self.assertTrue(adopted.wait(2))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            session = self.request('Target.attachToTarget', {'targetId': first, 'flatten': True})['result']['sessionId']
+            with self.browser.lock:
+                self.assertIn('result', self.request('Target.activateTarget', {'targetId': second}))
+            self.assertEqual(self.browser.state()['cover'], second)
+            self.assertIn('result', self.request('Page.bringToFront', session=session))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            def reject(message):
+                self.fake.emit({'id': message['id'], 'error': {'code': -32000, 'message': 'Refused'}})
+
+            with patch.object(self.fake, 'reply', side_effect=reject):
+                self.assertIn('error', self.request('Target.activateTarget', {'targetId': second}))
+                self.assertIn('error', self.request('Target.createTarget'))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            adopted.clear()
+            popup = {'targetId': 'popup', 'type': 'page', 'openerId': first, 'browserContextId': self.client.default}
+            self.fake.emit({'method': 'Target.targetCreated', 'params': {'targetInfo': popup}})
+            self.assertTrue(adopted.wait(2))
+            state = self.browser.state()
+            self.assertEqual((state['front'], state['cover']), (front, 'popup'))
         self.assertIn('error', self.request('Target.createTarget', {'browserContextId': 'foreign'}))
 
     def test_foreign_attachment_is_resumed_detached_and_not_forwarded(self):

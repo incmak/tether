@@ -17,6 +17,11 @@
 .browser-agent > svg { flex: none; color: var(--accent-ink); }
 .browser-agent > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-agent .browser-text-button { min-height: var(--control-sm); padding: 0 8px; font-size: 12px; }
+/* An agent page covers the live display (B728): the text wraps so the cause stays readable at 320px. */
+.browser-cover { display: flex; align-items: center; gap: 6px; margin: -2px 10px 6px; font-size: 12px; color: var(--attention); }
+.browser-cover > svg { flex: none; }
+.browser-cover > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.browser-cover .browser-text-button { flex: none; min-height: var(--control-sm); padding: 0 8px; font-size: 12px; }
 
 /* Phone: a sheet over the chat. The chat's top stays in view; a tap there or Minimise folds it into .browser-bubble. */
 .browser-sheet[open] { position: fixed; inset: calc(env(safe-area-inset-top) + 40px) 0 0 0; width: 100%; height: auto; max-width: none; max-height: none; margin: 0; border: 0; display: flex; flex-direction: column;
