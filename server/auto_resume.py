@@ -2,6 +2,10 @@
 
 All terminal access is injected. The store lock covers only snapshot access;
 discovery, terminal commands, transcript reads and sleeps run outside it.
+One exception: _keys covers the last ownership check and the resume keys, and a close
+(_forget) takes it too. So a close either runs before that check, and no keys go, or waits
+until the keys are in and then removes the tab. Lock order: _keys, then _lock.
+Every close of a tab runs in the server process, so a thread lock is enough.
 """
 import json
 import math
@@ -41,6 +45,7 @@ _RESTORED = '\t'.join('#{' + field + '}' for field in
                        'pane_synchronized', 'pane_input_off'))
 
 _lock = threading.Lock()
+_keys = threading.Lock()  # held from the last ownership check through the resume keys; _forget waits on it
 _wake = threading.Event()
 _tombstones = {}
 _cache = (None, {})
@@ -254,7 +259,7 @@ def _restored_shell(tab, *, run):
     option writes, the tab ends as failed and Retry opens a new window. Output paused with Ctrl+S does not
     update window_activity, so a draft typed then also gets Enter. A close of the shell right after _claim
     reads as a close of the agent tab and drops its resume record.
-    B614 and B615 track two older launch races that also apply here."""
+    B615 tracks an older launch race that also applies here: a replaced tmux server can reuse a pane id."""
     result = _tmux(run, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', _RESTORED)
     restore = _tmux(run, 'show-options', '-gqv', '@continuum-restore')
     if result.returncode or restore.stdout.strip() != 'on':
@@ -278,14 +283,20 @@ def _restored_shell(tab, *, run):
     return None
 
 
-def _ours(thread, pane, seen, *, run, now):
-    """True when the tab still claims the reused pane and tmux still shows the same idle shell in it.
-    seen is (shell pid, window_activity) from _restored_shell: new output since then means a person typed."""
+def _owns(thread, pane, *, reused, now):
+    """True when the resuming tab still holds pane and no close named the pane, its session or the thread."""
     with _lock:
         _prune(now)
         tab = _read()['tabs'].get(thread)
-        claimed = tab is not None and tab['pane'] == pane and tab.get('reused') and pane not in _tombstones
-    if not claimed:
+        return (tab is not None and tab['state'] == 'resuming' and tab['pane'] == pane
+                and bool(tab.get('reused')) == reused
+                and not any(key in _tombstones for key in (pane, thread, tab['session_id']) if key))
+
+
+def _ours(thread, pane, seen, *, run, now):
+    """True when the tab still claims the reused pane and tmux still shows the same idle shell in it.
+    seen is (shell pid, window_activity) from _restored_shell: new output since then means a person typed."""
+    if not _owns(thread, pane, reused=True, now=now):
         return False
     result = _tmux(run, 'display-message', '-p', '-t', pane,
                    '#{pane_pid}\t#{pane_current_command}\t#{window_activity}'
@@ -304,6 +315,39 @@ def _claim(thread, pane, *, now):
                 or any(other['pane'] == pane for other in saved['tabs'].values())):
             return False
         tab.update(pane=pane, reused=True)
+        return True
+    return _edit(change)
+
+
+def _record(thread, pane, *, now):
+    """Save the new pane on the resuming tab before any keys, so a close of that pane finds the tab.
+    A close that named the pane first means the person closed this tab: drop it like _forget does."""
+    def change(saved):
+        _prune(now)
+        tab = saved['tabs'].get(thread)
+        if tab is None or tab['state'] != 'resuming':
+            return False
+        if pane in _tombstones or thread in _tombstones:
+            del saved['tabs'][thread]
+            _tombstones.update({key: now + 30 for key in (thread, pane)})
+            return False
+        tab.update(pane=pane, reused=False)
+        return True
+    return _edit(change)
+
+
+def _drop_closed(thread, pane, *, now):
+    """True when the tab is gone. A close that named its pane, session or thread during the launch drops it here,
+    so the person sees no failure for a tab they closed."""
+    def change(saved):
+        _prune(now)
+        tab = saved['tabs'].get(thread)
+        if tab is None:
+            return True
+        if not any(key in _tombstones for key in (pane, thread, tab['pane'], tab['session_id']) if key):
+            return False
+        del saved['tabs'][thread]
+        _tombstones.update({key: now + 30 for key in (thread, pane) if key})
         return True
     return _edit(change)
 
@@ -518,29 +562,40 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             elif panes:
                 pane = new_window_after(panes[-1], run, cwd=tab['folder'], group=tab['options'].get('@group', ''))
                 cleanup = True
+                if not _record(thread, pane, now=now()):
+                    _tmux(run, 'kill-pane', '-t', pane)
+                    continue  # Closed while the window opened.
             else:
+                # resume_session sends the keys right after it creates the session, before any tab names its pane.
+                # A close in those milliseconds only leaves a failed tab that Dismiss removes. So does a session
+                # close before the window or session opens: no pane or session id links the tab to it yet (B940).
                 pane = resume_session(tab['session'], tab['folder'], thread, run=run,
                                       agent=tab['agent'], profile=tab['profile'])
-                _update(thread, pane=pane, reused=False)
+                _record(thread, pane, now=now())
             session_id = _tmux(run, 'display-message', '-p', '-t', pane, '#{session_id}', check=True).stdout.strip()
+            # A session close matches tabs by session id, so save it before the options and keys too.
+            _update(thread, session_id=session_id)
             # For a new session resume_session already sent the keys. The shell
             # buffers them during startup; the launcher reads @project afterwards.
             _options(tab, pane, session_id, run=run)
             if panes:
                 # The project launcher needs the options before these shell keys.
-                if shell_pid is not None:
-                    if not _ours(thread, pane, shell_pid, run=run, now=now()):
-                        continue  # Closed or replaced since the claim: leave the pane alone.
-                    # One tmux command list, so no other client command runs between the text and Enter.
-                    _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',
-                          check=True)
-                elif _tab(thread) is None:
-                    if cleanup:
-                        _tmux(run, 'kill-pane', '-t', pane)
-                    continue
-                else:
-                    _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
-                    _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
+                # A close waits on _keys, so the tab stays ours from this check until the keys are in.
+                with _keys:
+                    if shell_pid is not None:
+                        if not _ours(thread, pane, shell_pid, run=run, now=now()):
+                            _drop_closed(thread, pane, now=now())  # A changed shell has no tombstone: it fails later.
+                            continue  # Closed or replaced since the claim: leave the pane alone.
+                        # One tmux command list, so no other client command runs between the text and Enter.
+                        _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',
+                              check=True)
+                    elif not _owns(thread, pane, reused=False, now=now()):
+                        _tmux(run, 'kill-pane', '-t', pane)  # Closed since the window opened.
+                        _drop_closed(thread, pane, now=now())
+                        continue
+                    else:
+                        _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
+                        _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
             transcript = tab['transcript'] or (chat or {}).get('transcript') or ''
             try:
                 offset = os.path.getsize(transcript)
@@ -551,7 +606,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             launched = True
         except Exception as exc:
             try:
-                _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
+                if not _drop_closed(thread, pane, now=now()):  # A close during the launch is not a failure.
+                    _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
             except Exception:
                 pass  # A failed save must not start the command or stop other tabs.
             if cleanup and pane:
@@ -587,7 +643,8 @@ def _forget(*, pane=None, session_id=None, session_name=None, panes=(), now):
                 keys.update((thread, tab['pane']))
                 del saved['tabs'][thread]
         _tombstones.update({key: now + 30 for key in keys})
-    _edit(change)
+    with _keys:  # A launch between its last check and its keys finishes first; one after this sees the change.
+        _edit(change)
 
 
 def forget_pane(pane, *, run=subprocess.run, now=time.time):
