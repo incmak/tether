@@ -1,24 +1,44 @@
-// B331: which entries of Claude's input queue this message box did not send itself.
-export interface QueueEntry { id?: number; text: string; time: string | null }
+export interface QueueEntry {
+  id?: number
+  text: string
+  time: string | null
+  kind?: 'steer' | 'rejected' | 'queued'
+  partial?: boolean
+  // Codex, partial entries only: the start that a local send must have. It ends at the first clipped token.
+  prefix?: string
+}
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
 // Claude stores "!ls" as "! ls". Compare with the "!" marks joined, as Chat.tsx does.
 const normal = (text: string) => squash(text).replace(/^(?:!\s*)+/, '!')
 
-/** True when a local bubble and a queue entry hold the same prompt, by the rule foreignQueued uses. */
-export const sameQueued = (local: string, entry: string) => normal(local) === normal(entry)
-
-/** Each local bubble accounts for one queue entry with the same text (whitespace aside). Only an exact match counts:
- *  two prompts can share a long start, and hiding another sender's prompt is worse than showing one twice. The server's
- *  display text equals the sent text in all 2124 queued prompts in local transcripts (B331 check, 21 Nov 2026).
+/** B331: which queue entries this message box did not send itself. Each local bubble takes at most one entry.
+ *  An exact match (whitespace aside) comes first: two prompts can share a long start, and hiding another sender's prompt
+ *  is worse than showing one twice. Claude's display text equals the sent text (2124 queued prompts, 21 Nov 2026).
+ *  B638: Codex cuts long entries (a "…" row, a clipped URL) and marks them partial. Only those match by prefix: the
+ *  server's prefix, which ends at the first clipped token, as words can follow a clipped URL.
  *  The entries left came from other senders: Friday, another device or the terminal. */
-export function foreignQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): T[] {
+export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): { foreign: T[]; matches: (T | undefined)[] } {
   const texts = entries.map(entry => normal(entry.text))
+  const localTexts = local.map(item => normal(item.text))
   const used = new Set<number>()
-  for (const item of local) {
-    const text = normal(item.text)
-    const at = texts.findIndex((other, index) => !used.has(index) && other === text)
-    if (at >= 0) used.add(at)
-  }
-  return entries.filter((_, index) => !used.has(index))
+  const matches = localTexts.map(text => {
+    const index = texts.findIndex((other, at) => !used.has(at) && other === text)
+    if (index < 0) return undefined
+    used.add(index)
+    return entries[index]
+  })
+  const prefixes = entries.map(entry => entry.partial ? normal(entry.prefix ?? entry.text.trimEnd().replace(/…$/, '')) : '')
+  localTexts.forEach((text, localIndex) => {
+    if (matches[localIndex]) return
+    const index = prefixes.findIndex((prefix, at) => prefix && !used.has(at) && text.startsWith(prefix))
+    if (index < 0) return
+    used.add(index)
+    matches[localIndex] = entries[index]
+  })
+  return { foreign: entries.filter((_, index) => !used.has(index)), matches }
+}
+
+export function foreignQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): T[] {
+  return matchQueued(entries, local).foreign
 }

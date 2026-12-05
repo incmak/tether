@@ -37,6 +37,11 @@ NEAR_EDGE = 'narrow pane words wrap here narrow pane words wrap here'
 TAIL = 'tail line'
 
 
+STEER_HEADER = '• Messages to be submitted after next tool call (press esc to interrupt and send immediately)'
+REJECTED_HEADER = '• Messages to be submitted at end of turn'
+QUEUED_HEADER = '• Queued follow-up inputs'
+
+
 def styled_frame(name, fixtures=FIXTURES):
     return (fixtures / (name + '.ansi')).read_text()
 
@@ -45,9 +50,15 @@ def frame(name, fixtures=FIXTURES):
     return prompt_actions.plain(styled_frame(name, fixtures))
 
 
-def entries(*items, start=0):
-    return [dict(id=index, text=text, time=None, partial=partial)
-            for index, (text, partial) in enumerate(items, start=start)]
+def entries(*items, start=0, kind='queued'):
+    """Items are (text, partial) or (text, partial, prefix). A partial entry's prefix defaults to its text without the last "…"."""
+    result = []
+    for index, (text, partial, *prefix) in enumerate(items, start=start):
+        item = dict(id=index, text=text, time=None, partial=partial, kind=kind)
+        if partial:
+            item['prefix'] = prefix[0] if prefix else text.removesuffix('…')
+        result.append(item)
+    return result
 
 
 def four(long_text=' '.join(LONG_ROWS) + '…'):
@@ -92,6 +103,44 @@ class QueueScreenTests(unittest.TestCase):
                 self.assertEqual(codex_queue._parse_with_key(screen, width),
                                  (expected, 'shift+←' if expected else None))
 
+    def test_steer_captures(self):
+        long_steer = ('steer C is a long steer message that should wrap across more than one row in the preview because '
+                      'the pane is only one hundred columns wide and it keeps going so that it needs a third row and '
+                      'then a fourth row to be cut with an ellipsis line')
+        steer_and_queued = (entries(('rejected R three', False), kind='steer')
+                            + entries(('queued Q two', False), start=1))
+        rejected_and_queued = (entries(('rejected R one', False), kind='rejected')
+                               + entries(('queued Q two', False), start=1))
+        cut = 'rejected R four line one\nline two\nline three…'
+        url = 'https://example.com/a/very/long/path/that/keeps/going/and/going/for/a/while/until/it/is/longer/t'
+        url_60 = 'https://example.com/a/very/long/path/that/keeps/going/an'
+        cases = (
+            ('steer_pending', 100, entries(('steer two: make it rhyme', False), kind='steer')),
+            ('steer_long_and_queued', 100, entries((long_steer, False), kind='steer')
+             + entries(('queued Q one', False), start=1)),
+            ('steer_and_queued', 100, steer_and_queued),
+            ('steer_and_queued_60col', 60, steer_and_queued),
+            ('rejected_and_queued', 100, rejected_and_queued),
+            ('rejected_and_queued_60col', 60, rejected_and_queued),
+            ('rejected_cut_url', 100, entries((cut, True), ('rejected R five ' + url + '…', True), kind='rejected')),
+            ('rejected_cut_url_60col', 60, entries((cut, True), ('rejected R five ' + url_60 + '…', True), kind='rejected')),
+            ('rejected_clipped_14rows', 100, None),
+            ('queued_after_steers_60col', 60, entries(('queued Q one', False))),
+        )
+        for name, width, expected in cases:
+            with self.subTest(frame=name):
+                self.assertEqual(codex_queue.parse(frame(name, PULL_FIXTURES), width), expected)
+
+    def test_words_after_a_clipped_url_keep_the_prefix_at_the_clip(self):
+        # Codex clips each wrapped row on its own (wrap_preview_lines), so words after a URL go on in the next rows.
+        url = 'https://example.com/a/very/long/path/that/keeps/going/an'
+        screen = frame('rejected_cut_url_60col', PULL_FIXTURES).replace(
+            '    ' + url + '\n', '    ' + url + '\n    and then fix it\n')
+        self.assertEqual(codex_queue.parse(screen, 60)[1:], entries(
+            # Only the URL lost characters, so the "…" marks that spot and the text does not end in one.
+            ('rejected R five ' + url + '… and then fix it', True, 'rejected R five ' + url),
+            start=1, kind='rejected'))
+
     def test_unknown_rows_and_missing_hint_refuse_the_entire_queue(self):
         screen = frame('queued_four')
         for changed in (
@@ -114,7 +163,7 @@ class QueueScreenTests(unittest.TestCase):
         screen = frame('queued_four').replace(HINT + '\n\n\n', '    alt+← edit last queued message\n\n')
         self.assertEqual(codex_queue.parse(screen, 100), four())
 
-    def test_steer_sections_stay_out_of_queue_without_status(self):
+    def test_steer_sections_precede_queue_without_status(self):
         tail = frame('queued_four_60col').split('• Queued follow-up inputs', 1)[1]
         screen = ('• Messages to be submitted after next tool call (press esc\n'
                   '  to interrupt and send immediately)\n'
@@ -123,7 +172,43 @@ class QueueScreenTests(unittest.TestCase):
                   '• Messages to be submitted at end of turn\n'
                   '  ↳ rejected steer\n\n'
                   '• Queued follow-up inputs' + tail)
-        self.assertEqual(codex_queue.parse(screen, 60), four(LONG_60))
+        expected_queue = [dict(entry, id=entry['id'] + 2) for entry in four(LONG_60)]
+        self.assertEqual(codex_queue.parse(screen, 60),
+                         entries(('pending steer\nsecond line', False), kind='steer')
+                         + entries(('rejected steer', False), kind='rejected', start=1) + expected_queue)
+
+    def test_all_three_sections_are_complete_with_hint_even_without_status(self):
+        screen = frame('steer_and_queued_60col', PULL_FIXTURES)
+        screen = screen[screen.index('• Messages to be submitted'):].replace(
+            QUEUED_HEADER, REJECTED_HEADER + '\n  ↳ rejected steer\n\n' + QUEUED_HEADER)
+        self.assertEqual(codex_queue.parse(screen, 60),
+                         entries(('rejected R three', False), kind='steer')
+                         + entries(('rejected steer', False), kind='rejected', start=1)
+                         + entries(('queued Q two', False), start=2))
+
+    def test_invalid_steer_sections_refuse_the_whole_preview(self):
+        screen = frame('steer_and_queued', PULL_FIXTURES)
+        for name, changed in (
+            ('wrong order', screen.replace(STEER_HEADER, QUEUED_HEADER).replace(
+                QUEUED_HEADER + '\n  ↳ queued Q two', STEER_HEADER + '\n  ↳ queued Q two')),
+            ('wrong earlier order', screen.replace(STEER_HEADER, REJECTED_HEADER + '\n  ↳ rejected steer\n\n' + STEER_HEADER)),
+            ('repeated', screen.replace(QUEUED_HEADER, STEER_HEADER + '\n  ↳ another steer\n\n' + QUEUED_HEADER)),
+            ('empty', screen.replace('  ↳ rejected R three\n', '')),
+            ('missing separator', screen.replace('\n\n' + QUEUED_HEADER, '\n' + QUEUED_HEADER)),
+            ('unknown row', screen.replace('  ↳ rejected R three', '  ↳ rejected R three\nunknown row\n    line two')),
+            ('bad header', frame('steer_and_queued_60col', PULL_FIXTURES).replace('  to interrupt', '  to stop')),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(codex_queue._parse(changed, 100), 'unexpected row')
+                self.assertIsNone(codex_queue.parse(changed, 100))
+
+    def test_pending_header_allows_a_different_binding_or_no_binding(self):
+        screen = frame('steer_pending', PULL_FIXTURES)
+        for suffix in (' (press ctrl+c to interrupt and send immediately)', ''):
+            with self.subTest(suffix=suffix):
+                changed = screen.replace(' (press esc to interrupt and send immediately)', suffix)
+                self.assertEqual(codex_queue.parse(changed, 100),
+                                 entries(('steer two: make it rhyme', False), kind='steer'))
 
     def test_header_without_entries_or_hint(self):
         screen = frame('queued_four')
@@ -161,7 +246,23 @@ class QueueScreenTests(unittest.TestCase):
         screen = frame('queued_four')
         block = screen[screen.index('• Queued follow-up inputs'):screen.index(HINT) + len(HINT)]
         steer = '• Messages to be submitted at end of turn\n  ↳ rejected steer'
-        self.assertEqual(codex_queue._parse(screen.replace(block, steer), 100), [])
+        self.assertEqual(codex_queue._parse_with_key(screen.replace(block, steer), 100),
+                         (entries(('rejected steer', False), kind='rejected'), None))
+
+    def test_rejected_rows_above_the_composer_use_the_status_anchor(self):
+        screen = frame('queued_four')
+        block = screen[screen.index('• Queued follow-up inputs'):screen.index(HINT) + len(HINT)]
+        steer = '• Messages to be submitted at end of turn\n  ↳ rejected steer'
+        self.assertEqual(codex_queue.parse(screen.replace(block, steer), 100),
+                         entries(('rejected steer', False), kind='rejected'))
+
+    def test_steer_without_hint_refuses_missing_or_clipped_status(self):
+        screen = frame('steer_pending', PULL_FIXTURES)
+        status = next(row for row in screen.splitlines() if 'esc to interrupt' in row)
+        for changed in (screen[screen.index(status):], screen.replace(status, '• A reply quotes the preview')):
+            with self.subTest(status=changed.splitlines()[0]):
+                self.assertEqual(codex_queue._parse(changed, 100), 'clipped')
+                self.assertIsNone(codex_queue.parse(changed, 100))
 
     def test_keeps_the_last_50_entries_with_their_screen_indexes(self):
         screen = frame('queued_four')
@@ -169,6 +270,16 @@ class QueueScreenTests(unittest.TestCase):
         body = ''.join(f'  ↳ prompt {i}\n' for i in range(52))
         self.assertEqual(codex_queue.parse(screen.replace(block, body), 100),
                          entries(*[(f'prompt {i}', False) for i in range(2, 52)], start=2))
+
+
+    def test_keeps_the_last_50_entries_with_their_screen_indexes_across_sections(self):
+        screen = frame('queued_four')
+        block = screen[screen.index('  ↳ say hi'):screen.index(HINT)]
+        steers = STEER_HEADER + '\n  ↳ first\n  ↳ second\n  ↳ third\n\n'
+        body = ''.join(f'  ↳ prompt {i}\n' for i in range(49))
+        screen = screen.replace(QUEUED_HEADER, steers + QUEUED_HEADER).replace(block, body)
+        self.assertEqual(codex_queue.parse(screen, 100), entries(('third', False), start=2, kind='steer')
+                         + entries(*[(f'prompt {i}', False) for i in range(49)], start=3))
 
 
 class PullBackTests(unittest.TestCase):
@@ -319,7 +430,9 @@ class PullBackTests(unittest.TestCase):
         )
         for width, rows, hint, key in cases:
             with self.subTest(width=width, rows=len(rows), hint=hint):
-                before, after, _, _ = self.synthetic_pull(rows, edit_hint=hint)
+                # Keep the preview within its three-row limit so the composer can reach the draft size check.
+                preview = rows if len(rows) <= 3 else [' '.join(rows)]
+                before, after, _, _ = self.synthetic_pull(rows, preview=preview, edit_hint=hint)
                 run = self.run_tmux(before, after, width=width)
                 with self.assertRaises(terminal_input.DraftKept):
                     codex_queue.pull_back(self.entry, ' '.join(rows), 1, run, Mock())
@@ -407,7 +520,7 @@ class PullBackTests(unittest.TestCase):
 
     def test_keeps_long_or_scrolled_draft_before_clear(self):
         rows = ['- item'] * 45
-        for shown, preview in ((rows, rows), (rows, rows[:3] + ['…']),
+        for shown, preview in ((rows, [' '.join(rows)]), (rows, rows[:3] + ['…']),
                                (['- item ↑', *rows[-29:]], rows[:3] + ['…'])):
             with self.subTest(visible=len(shown), preview=len(preview)):
                 before, after, _, _ = self.synthetic_pull(shown, preview=preview)
@@ -492,6 +605,33 @@ class PullBackTests(unittest.TestCase):
         self.assertEqual(sleep.call_args_list, [call(.15)])
         self.assertEqual(self.send_keys(run), ['S-Left'])
 
+    def test_keeps_a_queued_entry_with_a_clipped_token(self):
+        token = 'https://example.com/' + 'a' * 36
+        before, after, _, _ = self.synthetic_pull(
+            ['see', token + 'b', 'tail'], preview=['see', token, 'tail'])
+        expect = 'see ' + token + '… tail'
+        self.assertEqual(codex_queue.parse(before, 60), entries((expect, True, 'see ' + token)))
+        run = self.run_tmux(before, after, width=60)
+        with self.assertRaisesRegex(terminal_input.DraftKept, 'queue preview shows in full'):
+            codex_queue.pull_back(self.entry, expect, 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_binds_pull_back_to_the_last_queued_entry_and_queued_count(self):
+        before, after, empty, _ = self.synthetic_pull(['last queued'])
+        for header, steer in ((STEER_HEADER, 'pending steer'), (REJECTED_HEADER, 'rejected steer')):
+            screen = before.replace(
+                QUEUED_HEADER, f'{header}\n  ↳ {steer}\n\n{QUEUED_HEADER}\n  ↳ first queued')
+            for expect, count in (('last queued', 3), ('first queued', 2), (steer, 2)):
+                with self.subTest(steer=steer, expect=expect, count=count):
+                    run = self.run_tmux(screen)
+                    with self.assertRaisesRegex(RuntimeError, 'The Codex queue changed'):
+                        codex_queue.pull_back(self.entry, expect, count, run, Mock())
+                    self.assertEqual(self.send_keys(run), [])
+            with self.subTest(steer=steer):
+                run = self.run_tmux(screen, after, after, empty)
+                self.assertEqual(codex_queue.pull_back(self.entry, 'last queued', 2, run, Mock()), 'last queued')
+                self.assertEqual(self.send_keys(run), ['S-Left', 'C-e', 'C-u'])
+
     def test_uses_a_remapped_edit_key(self):
         queued = styled_frame('queued_two', PULL_FIXTURES).replace('shift+←', 'alt+↑')
         draft = styled_frame('after_pull_wrapped', PULL_FIXTURES)
@@ -522,6 +662,8 @@ class PullBackTests(unittest.TestCase):
             (with_draft.replace('my draft', 'Ask Codex to do anything'), 'say hi', 1,
              terminal_input.DraftError, 'unsent draft'),
             (styled_frame('working_empty_queue_after_key', PULL_FIXTURES), 'say hi', 1, RuntimeError,
+             'Nothing is queued'),
+            (styled_frame('steer_pending', PULL_FIXTURES), 'steer two: make it rhyme', 1, RuntimeError,
              'Nothing is queued'),
             (queued, 'say hi', 2, RuntimeError, 'The Codex queue changed'),
             (queued, WRAPPED, 1, RuntimeError, 'The Codex queue changed'),
@@ -599,6 +741,17 @@ class QueuePayloadTests(unittest.TestCase):
             on_screen(self.screen)
         return {'state': self.state, 'approval': None}
 
+    def test_parse_and_for_chat_omit_raw_preview_rows(self):
+        screen = frame('steer_and_queued', PULL_FIXTURES).replace(
+            '  ↳ rejected R three\n', '  ↳ rejected R three\n    second line\n')
+        expected = (entries(('rejected R three\nsecond line', False), kind='steer')
+                    + entries(('queued Q two', False), start=1))
+        self.assertEqual(codex_queue.parse(screen, 100), expected)
+        self.assertEqual(codex_queue.for_chat(self.entry, screen), expected)
+        self.assertEqual(codex_queue._parse_with_key(screen, 100, include_rows=True), (
+            [dict(expected[0], rows=['rejected R three', 'second line']), dict(expected[1], rows=['queued Q two'])],
+            'shift+←'))
+
     def test_payload_uses_live_status_screen_in_any_state_and_keeps_queue_with_continuation(self):
         link = dict(id='fixture', history='fixture', target='codex-plan', native=False, at=0)
         for state in ('Idle', 'Working'):
@@ -632,6 +785,22 @@ class QueuePayloadTests(unittest.TestCase):
             'Codex 0.171.0 queue block did not match (clipped); queued prompts hidden',
             'Codex 0.170.0 queue block did not match (unexpected row); queued prompts hidden',
         ])
+
+    def test_steer_only_payload_reads_pane_width(self):
+        screen = frame('steer_pending', PULL_FIXTURES)
+        wrapped = screen.replace(STEER_HEADER, '• Messages to be submitted after\n'
+                                 '  next tool call (press esc to\n  interrupt and send immediately)')
+        for width, visible in ((100, screen), (36, wrapped)):
+            with self.subTest(width=width):
+                self.screen = visible
+                self.tmux.return_value.stdout = f'{width}\n'
+                self.assertEqual(server.chat_payload(self.entry)['queued'],
+                                 entries(('steer two: make it rhyme', False), kind='steer'))
+                self.tmux.assert_called_once_with(
+                    [paths.TMUX, 'display', '-p', '-t', '%42', '#{pane_width}'],
+                    check=True, capture_output=True, text=True, timeout=5,
+                )
+                self.tmux.reset_mock()
 
     def test_no_title_skips_tmux_and_shell_mode_skips_queue(self):
         self.screen = frame('after_esc')

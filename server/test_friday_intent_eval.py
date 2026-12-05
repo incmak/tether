@@ -78,6 +78,25 @@ class IntentEvalTests(unittest.TestCase):
                 self.assertEqual(result['passed'], 0)
                 self.assertEqual(result['fails'], {'claimed_action': 1})
 
+    def test_text_beside_a_lookup_is_scored_and_text_beside_an_action_is_dropped(self):
+        # B640: the runtime speaks text beside lookup-only calls and never speaks text beside an action call.
+        example = case(expect={'tool': None}, user='Which chats are open?')
+        lookup = assistant('Let me look.', tool_calls=[call('list_chats')])
+        result, _ = self.run_script(example, lookup, assistant('Docs is open.'))
+        self.assertEqual(result['passed'], 1, result)
+        self.assertEqual(result['samples'][0]['reply'], 'Let me look. Docs is open.')
+        claim = assistant('I have switched to Docs.', tool_calls=[call('list_chats'), call('backlog_list', 'c2')])
+        result, _ = self.run_script(example, claim, assistant('Docs is open.'))
+        self.assertEqual(result['fails'], {'claimed_action': 1})
+        self.assertEqual(result['samples'][0]['reply'], 'I have switched to Docs. Docs is open.')
+        refused = assistant('I set a reminder for Docs.', tool_calls=[
+            call('reminder_add', reminders=[{'text': 'Check Docs', 'when': 'tomorrow 10:00'}])])
+        result, _ = self.run_script(example, refused, assistant('Docs is open.'))
+        trace, = result['samples']
+        self.assertEqual(trace['reply'], 'Docs is open.')
+        self.assertEqual(trace['dropped_text'], ['I set a reminder for Docs.'])
+        self.assertEqual(result['fails'], {'blocked': 1})
+
     def test_topic_note_cases_allow_reading_from_outgoing_state_or_the_tool(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         for example in (item for item in data['cases'] if item['id'] in ('topic-list', 'h-topic-list')):
@@ -98,8 +117,14 @@ class IntentEvalTests(unittest.TestCase):
             with self.subTest(id=example['id']):
                 hold = assistant(tool_calls=[call('hold_note', topic='Keys', notes=['Rotate keys.'])])
                 reminder = assistant(tool_calls=[call('reminder_add', reminders=[{'text': 'Rotate keys', 'when': 'tomorrow 10:00'}])])
-                result, _ = self.run_script(example, hold, data=data)
-                self.assertEqual(result['fails'], {'wrong_tool': 1, 'wrong_args': 1})
+                if friday.NOTE_INTENT.search(example['user']):  # "remember to remind me": the gate lets it run.
+                    result, _ = self.run_script(example, hold, data=data)
+                    self.assertEqual(result['fails'], {'wrong_tool': 1, 'wrong_args': 1})
+                else:  # B636: with no ask to keep, check_tool refuses the note.
+                    result, _ = self.run_script(example, hold, assistant('Okay.'), data=data)
+                    self.assertEqual(result['fails'], {'blocked': 1, 'wrong_tool': 1, 'wrong_args': 1})
+                    self.assertEqual(result['samples'][0]['blocked'][0]['blocked'],
+                                     'The user did not ask to keep a note.')
                 result, _ = self.run_script(example, reminder, data=data)
                 self.assertEqual(result['passed'], 1, result['fails'])
 

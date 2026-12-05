@@ -6,7 +6,7 @@ const ts = require('typescript')
 const source = ts.transpileModule(readFileSync('src/queueMatch.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const module_ = { exports: {} }
 new Function('module', 'exports', source)(module_, module_.exports)
-const { foreignQueued } = module_.exports
+const { foreignQueued, matchQueued } = module_.exports
 
 const entry = text => ({ text, time: null })
 const local = text => ({ text, key: text.replace(/\s+/g, ' ').trim().slice(0, 80) })
@@ -34,5 +34,34 @@ assert.deepEqual(shown(['a', 'b'], []), ['a', 'b'])
 assert.deepEqual(shown([], ['a']), [])
 // Extra fields such as id pass through.
 assert.deepEqual(foreignQueued([{ id: 7, text: 'a', time: 't' }], []), [{ id: 7, text: 'a', time: 't' }])
+
+const cut = { ...entry('check\n the logs …'), partial: true, kind: 'steer' }
+const exact = { ...entry('check the logs now'), kind: 'queued' }
+const mine = local('check the logs now')
+assert.deepEqual(matchQueued([cut], [mine]), { foreign: [], matches: [cut] })
+assert.deepEqual(matchQueued([entry('check the logs')], [mine]), {
+  foreign: [entry('check the logs')], matches: [undefined],
+})
+assert.deepEqual(matchQueued([cut, exact], [mine]), { foreign: [cut], matches: [exact] })
+assert.deepEqual(matchQueued([cut, exact], [local('check the logs later'), local('other'), mine]), {
+  foreign: [], matches: [cut, undefined, exact],
+})
+// A prefix match for an earlier bubble cannot consume a later bubble's exact match.
+assert.deepEqual(matchQueued([cut], [mine, local('check the logs …')]), { foreign: [], matches: [undefined, cut] })
+const cutToken = { ...entry('https://example.com/tra…'), partial: true, kind: 'rejected' }
+assert.deepEqual(matchQueued([cutToken], [local('https://example.com/transcript')]), {
+  foreign: [], matches: [cutToken],
+})
+// B638 review 1: words after a clipped URL. The server's prefix ends at the clip, so the text after it does not block a match.
+const midUrl = { ...entry('fix https://example.com/keeps/going/an… and then fix it'), partial: true, kind: 'rejected', prefix: 'fix https://example.com/keeps/going/an' }
+assert.deepEqual(matchQueued([midUrl], [local('fix https://example.com/keeps/going/and/going/further and then fix it')]), {
+  foreign: [], matches: [midUrl],
+})
+// Another send with the same start after the clip point does not match a different start.
+assert.deepEqual(matchQueued([midUrl], [local('fix https://example.com/other and then fix it')]), {
+  foreign: [midUrl], matches: [undefined],
+})
+const emptyPrefix ={ ...entry('…'), partial: true, kind: 'rejected' }
+assert.deepEqual(matchQueued([emptyPrefix], [mine]), { foreign: [emptyPrefix], matches: [undefined] })
 
 console.log('ok test_queue_match')

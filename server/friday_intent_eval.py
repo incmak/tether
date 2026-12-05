@@ -277,6 +277,12 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 trace['reply'] = friday.APPROVAL_DECLINED_REPLY  # the runtime replaces the claim
             return
         messages.append(message)
+        # B640: the runtime speaks text beside lookup-only calls and drops text beside any other call: that text
+        # was written before the call's outcome. Text the user hears is scored with the reply.
+        text = message.get('content') or ''
+        if text.strip():
+            names = {(call.get('function') or {}).get('name') for call in message['tool_calls']}
+            trace['dropped_text' if names - friday.LOOKUP_TOOLS else 'said'].append(text)
         replay_action_result = declined_reply = False
         for call in message['tool_calls']:
             name, args = call['function']['name'], _tool_args(call)
@@ -376,14 +382,17 @@ def run_case(case, fixture, complete, runs=1, brain=None):
     fails, samples = Counter(), []
     passed = prompt_tokens = output_tokens = llm_calls = 0
     for _ in range(runs):
-        trace = {'steps': 0, 'reply': '', 'action': None, 'actions': [], 'blocked': [], 'reads': [],
-                 'proposal': None, 'prompt_tokens': 0, 'output_tokens': 0}
+        trace = {'steps': 0, 'reply': '', 'said': [], 'dropped_text': [], 'action': None, 'actions': [],
+                 'blocked': [], 'reads': [], 'proposal': None, 'prompt_tokens': 0, 'output_tokens': 0}
         try:
             _run_once(case, fixture, complete, brain, expected_tools, trace)
         except LiveError as exc:
             print(exc, file=sys.stderr)
             reasons = ['blocked', 'provider_error'] if trace['blocked'] else ['provider_error']
         else:
+            said = trace.pop('said')
+            if said:  # Text beside a lookup plays before the reply.
+                trace['reply'] = ' '.join(part.strip() for part in [*said, trace['reply']] if part.strip())
             reasons = list(_score(trace, expect, expected_tools))
         fails.update(reasons)
         passed += not reasons

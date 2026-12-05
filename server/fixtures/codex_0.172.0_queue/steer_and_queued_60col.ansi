@@ -1,0 +1,40 @@
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mrejected R one[39m
+[49m  “It’s mine,” she told him. “I’m going to buy something in
+  town.”
+
+  “What?”
+
+  “I’ll know when I see it.”
+
+  She walked up the ramp beside him, carrying the empty
+  basket on her arm.
+
+  In late autumn, the replacement map came off the press. By
+  then Sol had a contract through spring. The authority had
+  published
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mrejected R two line one[39m
+[38;5;255m  line two[39m
+[38;5;255m  line three[39m
+[38;5;255m  line four[39m
+[38;5;255m  line five[39m
+[38;5;255m [39m
+[49m
+• [2mWorking[0m [2m(1m 31s • [0;1mesc[0;2m to interrupt)[0m
+
+[2m• [0mMessages to be submitted after next tool call[2m (press [0;1mesc[0m
+[2m  to interrupt and send immediately)[0m
+[2m  ↳ rejected R three[0m
+
+[2m• [0mQueued follow-up inputs
+[2m  ↳ [3mqueued Q two[0m
+    [1mshift+←[0;2m edit last queued message[0m
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Sol low fast[39m · [38;5;151m/tmp/codex-probe/throwaway-0001/[39m
+  [38;5;151mscratchpad/b638/proj[39m · [38;5;183mnever[39m · [38;5;216mContext 4% used[39m · [38;5;175mweekly[39m
+  [38;5;175m95% left[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts  ⚠ [38;5;179m5 warnings[39m · [1mf2[0m to view

@@ -1,4 +1,4 @@
-"""Read and pull back Codex's queued follow-ups through its visible tmux frame."""
+"""Read Codex's pending input preview from a visible tmux frame."""
 from itertools import pairwise
 import re
 import subprocess
@@ -6,16 +6,26 @@ import sys
 import threading
 import time
 
+import detection_rules
 import paths
 import terminal_input
 from terminal_input import _agent_version, _terminal_columns, codex_composer_row
 
-TITLE = 'Queued follow-up inputs'
-HEADER = '• ' + TITLE
+TITLES = (
+    ('steer', 'Messages to be submitted after next tool call'),
+    ('rejected', 'Messages to be submitted at end of turn'),
+    ('queued', 'Queued follow-up inputs'),
+)
+HEADERS = tuple(re.compile(re.escape(title) + (
+    r'(?: \(press .+ to interrupt and send immediately\))?' if kind == 'steer' else ''))
+    for kind, title in TITLES)
+VISIBLE_TITLE = re.compile('|'.join(r'(?: |\n  )'.join(title.split()) for _, title in TITLES))
+HEADER_CONTINUATION = re.compile(r'^  \S')
 ENTRY = '  ↳ '
 INDENT = '    '
 CUT = INDENT + '…'
 HINT = re.compile(r'^    (\S.*) edit last queued message$')
+SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 INTERRUPTED = '■ Conversation interrupted - use /feedback if something went wrong'
 EDIT_MODIFIERS = {'shift': 'S-', 'alt': 'M-', 'ctrl': 'C-'}
 EDIT_ARROWS = {'←': 'Left', '→': 'Right', '↑': 'Up', '↓': 'Down'}
@@ -35,6 +45,7 @@ class ClearIncomplete(RuntimeError):
         super().__init__(message)
         self.text = text
 
+
 _refusals = set()
 _refusal_lock = threading.Lock()
 
@@ -46,6 +57,154 @@ def _restored_draft(lines):
         return False
     above = next((row for row in reversed(lines[:top]) if row and not row.startswith(' ')), None)
     return above == INTERRUPTED and all(not row or row.startswith('  ') for row in lines[top + 1:])
+
+
+def _entry(index, rows, cut, width, kind, *, include_rows):
+    available = width - len(INDENT) if width is not None else None
+    # Codex wraps at spaces, so a full row is normal. It clips only a token too long for one row (a URL).
+    # Each row is clipped on its own, so words after a clipped token go on in the next rows.
+    clipped = [available is not None and bool(row) and ' ' not in row and _terminal_columns(row) >= available
+               for row in rows]
+    parts, prefix = [rows[0]], None
+    for at, row in enumerate(rows):
+        if at:
+            prev = rows[at - 1]
+            words = row.split(maxsplit=1)
+            wrapped = (available is not None and prev and words
+                       and _terminal_columns(prev) + 1 + _terminal_columns(words[0]) > available)
+            parts.extend((' ' if wrapped else '\n', row))
+        if clipped[at]:
+            # The text a local send must start with ends at the first clipped token.
+            prefix = ''.join(parts) if prefix is None else prefix
+            parts.append('…')
+    partial = cut or prefix is not None
+    if cut:
+        prefix = ''.join(parts) if prefix is None else prefix
+        if not parts[-1] == '…':
+            parts.append('…')
+    entry = {'id': index, 'text': ''.join(parts), 'time': None, 'partial': partial, 'kind': kind}
+    if partial:
+        entry['prefix'] = prefix
+    if include_rows:
+        entry['rows'] = rows
+    return entry
+
+
+def _entry_row(row):
+    return row.startswith((ENTRY, INDENT))
+
+
+def _section_start(lines, end):
+    body = end
+    while body > 0 and (not lines[body - 1] or _entry_row(lines[body - 1])):
+        body -= 1
+    header = body - 1
+    while header >= 0 and HEADER_CONTINUATION.match(lines[header]):
+        header -= 1
+    if header >= 0 and lines[header].startswith('• '):
+        title = ' '.join(row[2:] for row in lines[header:body])
+        for order, pattern in enumerate(HEADERS):
+            if pattern.fullmatch(title):
+                return header, body, order
+    return header, body, None
+
+
+def _has_status_above(lines, header):
+    if header < 2 or lines[header - 1]:
+        return False
+    status = header - 2
+    while status > 0 and lines[status].startswith('  └ '):
+        status -= 1
+    # A status at row zero means the bottom pane may have clipped the preview.
+    return status > 0 and SPINNER.search(lines[status]) is not None
+
+
+def _read_entries(body, kind, entries, width, *, include_rows):
+    rows, cut = [], False
+    for row in body:
+        if row.startswith(ENTRY):
+            if rows:
+                if not rows[-1] and not cut:
+                    return 'unexpected blank row'
+                entries.append(_entry(len(entries), rows, cut, width, kind, include_rows=include_rows))
+            rows, cut = [row[len(ENTRY):]], False
+        elif not rows or cut:
+            return 'unexpected row'
+        elif row == CUT:
+            cut = True
+        elif len(rows) == 3:
+            return 'unexpected row'
+        else:
+            rows.append(row[len(INDENT):])
+    if not rows:
+        return 'unexpected row'
+    if not rows[-1] and not cut:
+        return 'unexpected blank row'
+    entries.append(_entry(len(entries), rows, cut, width, kind, include_rows=include_rows))
+    return None
+
+
+def _parse_with_key(plain_screen, width, *, include_rows=False):
+    """Return (entries, key text) or a short refusal reason. Optionally keep the raw preview rows."""
+    lines = plain_screen.splitlines()
+    composer = codex_composer_row(lines)
+    if composer is None:
+        # This layout can establish an empty queue only. All entries require the footer check.
+        return ([], None) if _restored_draft(lines) else 'unverified composer'
+
+    bottom = composer - 1
+    # Codex can leave a composer padding row in addition to the preview separator.
+    for _ in range(2):
+        if bottom < 0 or lines[bottom]:
+            break
+        bottom -= 1
+    if bottom < 0:
+        return [], None
+    hint = HINT.fullmatch(lines[bottom])
+    if not hint and not _entry_row(lines[bottom]):
+        return [], None
+
+    end = bottom if hint else bottom + 1
+    header, body, order = _section_start(lines, end)
+    if order is None:
+        return 'unexpected row'
+    kind = TITLES[order][0]
+    if not hint and kind == 'queued':
+        return 'clipped'
+    if hint and kind != 'queued':
+        return 'unexpected row'
+
+    # Read preceding sections in reverse order, across exactly one separator row.
+    sections = [(kind, body, end)]
+    while header > 0:
+        end = header
+        while end > 0 and not lines[end - 1]:
+            end -= 1
+        if end == 0:
+            break
+        earlier, body, previous = _section_start(lines, end)
+        if previous is None and not _entry_row(lines[end - 1]):
+            break
+        if previous is None or previous >= order or header - end != 1:
+            return 'unexpected row'
+        order, header = previous, earlier
+        sections.append((TITLES[order][0], body, end))
+
+    if not hint and not _has_status_above(lines, header):
+        return 'clipped'
+
+    entries = []
+    for kind, body, end in reversed(sections):
+        reason = _read_entries(lines[body:end], kind, entries, width, include_rows=include_rows)
+        if reason is not None:
+            return reason
+    return entries[-50:], hint[1] if hint else None
+
+
+def _parse(plain_screen, width):
+    """Return entries or a short refusal reason."""
+    result = _parse_with_key(plain_screen, width)
+    return result if isinstance(result, str) else result[0]
 
 
 def _wrap_rows(rows, available):
@@ -62,78 +221,6 @@ def _wrap_rows(rows, available):
 def _join_rows(rows, wraps):
     return rows[0] + ''.join((' ' if index in wraps else '\n') + row
                              for index, row in enumerate(rows[1:], start=1))
-
-
-def _entry(index, rows, cut, width, *, include_rows):
-    available = width - len(INDENT) if width is not None else None
-    # A full row can be an ordinary wrap. An unbroken token can also be clipped at the edge (a URL).
-    partial = cut or (available is not None and any(
-        ' ' not in row and _terminal_columns(row) >= available for row in rows if row))
-    text = _join_rows(rows, _wrap_rows(rows, available)) + ('…' if partial else '')
-    entry = {'id': index, 'text': text, 'time': None, 'partial': partial}
-    if include_rows:
-        entry['rows'] = rows
-    return entry
-
-
-def _parse_with_key(plain_screen, width, *, include_rows=False):
-    """Return (entries, key text), or a short refusal reason. Optionally keep each entry's unjoined preview rows."""
-    lines = plain_screen.splitlines()
-    composer = codex_composer_row(lines)
-    if composer is None:
-        # This layout can establish an empty queue only. All entries require the footer check.
-        return ([], None) if _restored_draft(lines) else 'unverified composer'
-
-    bottom = composer - 1
-    # Codex can leave a composer padding row in addition to the preview separator.
-    for _ in range(2):
-        if bottom < 0 or lines[bottom]:
-            break
-        bottom -= 1
-    if bottom < 0:
-        return [], None
-    hint = HINT.fullmatch(lines[bottom])
-    if hint is None:
-        # A clipped preview ends on an entry or continuation row, with the queued header above those rows.
-        # Rows under a steer header only are not a queue.
-        if not lines[bottom].startswith((ENTRY, INDENT)):
-            return [], None
-        while bottom >= 0 and (not lines[bottom] or lines[bottom].startswith((ENTRY, INDENT))):
-            bottom -= 1
-        return 'clipped' if bottom >= 0 and lines[bottom] == HEADER else ([], None)
-
-    top = bottom - 1
-    while top >= 0 and (not lines[top] or lines[top].startswith((ENTRY, INDENT))):
-        top -= 1
-    if top < 0 or lines[top] != HEADER:
-        return 'unexpected row'
-
-    # Only the rows below this header belong to the queue. Steer sections, including
-    # any wrapped headers and separators, stay above it.
-    entries, rows, cut = [], [], False
-    for row in lines[top + 1:bottom]:
-        if row.startswith(ENTRY):
-            if rows:
-                if not rows[-1] and not cut:
-                    return 'unexpected blank row'
-                entries.append(_entry(len(entries), rows, cut, width, include_rows=include_rows))
-            rows, cut = [row[len(ENTRY):]], False
-        elif not rows or cut:
-            return 'unexpected row'
-        elif row == CUT:
-            cut = True
-        else:
-            rows.append(row[len(INDENT):])
-    if not rows or (not rows[-1] and not cut):
-        return 'unexpected blank row'
-    entries.append(_entry(len(entries), rows, cut, width, include_rows=include_rows))
-    return entries[-50:], hint[1]
-
-
-def _parse(plain_screen, width):
-    """Return entries or a short refusal reason."""
-    result = _parse_with_key(plain_screen, width)
-    return result if isinstance(result, str) else result[0]
 
 
 def edit_key(key_text) -> str | None:
@@ -288,14 +375,17 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
         raise RuntimeError(f'Codex {version} shows its queue in a layout Tether does not know ({result}). '
                            'Pull it back in the terminal.')
     entries, key_text = result
-    if not entries:
+    # Codex 0.166 chatwidget/input_restore.rs (pop_latest_queued_composer_state) pops queued_user_messages first.
+    # bottom_pane/pending_input_preview.rs shows the edit hint only when that queue is nonempty.
+    queued = [item for item in entries if item['kind'] == 'queued']
+    if key_text is None or not queued:
         raise RuntimeError('Nothing is queued. Codex may already have sent the message.')
     key = edit_key(key_text)
     if key is None:
         version = _agent_version(entry) or 'unknown version'
         raise RuntimeError(f'Codex {version} names a key Tether does not know for editing queued messages ({key_text}).')
-    last = entries[-1]
-    if last['text'] != expect or len(entries) != count:
+    last = queued[-1]
+    if last['text'] != expect or len(queued) != count:
         raise RuntimeError('The Codex queue changed. Check the queued messages, then try again.')
 
     run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
@@ -359,7 +449,7 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
 
 
 def parse(plain_screen, width=None) -> list | None:
-    """Return queued entries, or None when the screen fails the format check."""
+    """Return waiting entries, or None when the screen fails the format check."""
     result = _parse(plain_screen, width)
     return result if isinstance(result, list) else None
 
@@ -367,9 +457,11 @@ def parse(plain_screen, width=None) -> list | None:
 def for_chat(entry, plain_screen):
     """Use the existing live-status frame and log each version/reason once."""
     width = None
-    if TITLE in plain_screen:
+    if VISIBLE_TITLE.search(plain_screen):
         try:
-            columns = _pane_number(entry, '#{pane_width}', subprocess.run)
+            result = subprocess.run([paths.TMUX, 'display', '-p', '-t', entry['id'], '#{pane_width}'],
+                                    check=True, capture_output=True, text=True, timeout=5)
+            columns = int(result.stdout)
             if columns > 0:
                 width = columns
         except (OSError, ValueError, subprocess.SubprocessError):
