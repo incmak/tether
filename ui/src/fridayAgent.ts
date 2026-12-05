@@ -1,4 +1,5 @@
 import type { PipecatClient } from '@pipecat-ai/client-js'
+import { audioLevel } from './audioLevel'
 import { DeviceVoice, type VoiceKind } from './deviceVoice'
 
 const fridayPeerConnections = new Set<RTCPeerConnection>()
@@ -22,6 +23,7 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
+export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
 export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
@@ -33,7 +35,7 @@ export interface AgentChats {
   approvals: { chat: string; pane: string; ticket: string }[]
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
-export interface AgentShowDraft { id: string; rev: number }
+export interface AgentShowDraft { id: string; rev: number; request?: string }
 type PeerChannel = { pc_id?: string | null; dc?: RTCDataChannel | null }
 
 export interface AgentEvents {
@@ -43,19 +45,23 @@ export interface AgentEvents {
   onBotText: (text: string, fresh: boolean) => void
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
-  onShowDraft?: (draft: AgentShowDraft) => void
+  onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
   tools: Record<string, ToolHandler>
 }
 
-/** True when the worker answers its health check. */
-export async function agentReady() {
+/** Whether Friday can start, with the server's explanation when available. */
+export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
   try {
     const response = await fetch('/mobile/api/live/agent', { credentials: 'same-origin', signal: AbortSignal.timeout(2500) })
-    const data = await response.json() as { ok?: boolean; llm?: boolean }
-    return response.ok && data.ok === true
-  } catch { return false }
+    // Only the Friday check itself (a 200 answer) explains why Friday is off. A sign-in or server error stays silent.
+    if (!response.ok) return { ok: false }
+    const data = await response.json() as { ok?: boolean; error?: unknown } | null
+    if (data?.ok === true) return { ok: true }
+    const error = data?.error
+    return typeof error === 'string' && error ? { ok: false, error } : { ok: false }
+  } catch { return { ok: false } }
 }
 
 export class FridayAgent {
@@ -117,7 +123,7 @@ export class FridayAgent {
   level() {
     if (this.isMuted && this.turn !== 'speaking') return 0
     const bot = this.voice.kind ? this.voice.level() : this.botLevel
-    return Math.min(1, (this.turn === 'speaking' ? bot : this.micLevel) * 3)
+    return audioLevel((this.turn === 'speaking' ? bot : this.micLevel) * 3)
   }
 
   /** Connect the call. Mic denial stays a DOMException. */
@@ -152,8 +158,8 @@ export class FridayAgent {
           this.audio.srcObject = new MediaStream([track])
           void this.audio.play().catch(() => {})
         },
-        onLocalAudioLevel: level => { this.micLevel = level },
-        onRemoteAudioLevel: level => { this.botLevel = level },
+        onLocalAudioLevel: level => { this.micLevel = audioLevel(level) },
+        onRemoteAudioLevel: level => { this.botLevel = audioLevel(level) },
         onUserStartedSpeaking: () => this.setTurn('listening'),
         onUserStoppedSpeaking: () => this.setTurn('thinking'),
         // Messages sent before the data channel opens are dropped, so tell the server the voice mode again here.
@@ -171,7 +177,17 @@ export class FridayAgent {
         },
         onServerMessage: (message: { t?: string; d?: unknown }) => {
           if (message?.t === 'metrics') this.events.onMetrics?.(message.d as AgentMetrics)
-          else if (message?.t === 'show_draft') this.events.onShowDraft?.(message.d as AgentShowDraft)
+          else if (message?.t === 'show_draft' && !this.closed) {
+            const draft = message.d as AgentShowDraft | null
+            if (!draft || typeof draft.id !== 'string' || !Number.isSafeInteger(draft.rev)) return
+            const channel = transport.dc
+            this.events.onShowDraft?.(draft, typeof draft.request === 'string' && draft.request ? () => {
+              // A delayed render belongs to the call and channel that asked for it.
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('draft_shown', draft)
+              }
+            } : undefined)
+          }
           else if (message?.t === 'approval_binding') {
             const peer = (message.d as { peer?: unknown } | null)?.peer
             const channel = transport.dc
@@ -286,7 +302,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {
@@ -296,7 +312,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string) { this.send('say', { text }) }

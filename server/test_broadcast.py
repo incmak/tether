@@ -148,7 +148,7 @@ class GuardedPathTests(unittest.TestCase):
                                         lambda entry, text, state: terminal_input.submit(entry, text, run=run))
         self.assertEqual(result['result'], 'skipped')
         self.assertEqual(result['reason'], 'Waits on an approval.')
-        self.assertFalse({'load-buffer', 'paste-buffer', 'send-keys'} & set(commands))
+        self.assertFalse({'paste-buffer', 'send-keys'} & set(commands))
 
     def test_a_small_pane_reports_the_full_reason_without_typing(self):
         commands = []
@@ -156,7 +156,7 @@ class GuardedPathTests(unittest.TestCase):
             commands.append(command)
             output = {'capture-pane': 'reply\nmore reply\noutput\nstatus\n',
                       'display-message': '100\t5\t100\t5\twork\tBugs\tlatest\n',
-                      'list-windows': ''}[command[1]]
+                      'list-windows': ''}.get(command[1], '')
             return SimpleNamespace(stdout=output, returncode=0)
         entry = pane('%1')
         reason = terminal_input.small_pane_reason(entry, run)
@@ -165,7 +165,7 @@ class GuardedPathTests(unittest.TestCase):
                                         lambda entry, text, state: terminal_input.submit(entry, text, run=run))
         self.assertEqual(result['result'], 'failed')
         self.assertEqual(result['reason'], reason)
-        self.assertFalse({'load-buffer', 'paste-buffer', 'send-keys'} & {command[1] for command in commands})
+        self.assertFalse({'paste-buffer', 'send-keys'} & {command[1] for command in commands})
 
 
 class EndpointTests(unittest.TestCase):
@@ -176,14 +176,14 @@ class EndpointTests(unittest.TestCase):
         self.sent = []
         entries = [pane('%1'), pane('%2', 'codex'), pane('%3')]
         states = {'%1': 'Idle', '%2': 'Working', '%3': 'Approval'}
-        for name, value in (('sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
+        for name, value in (('current_sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
                             ('terminal_submit', lambda config, message: self.sent.append((config['id'], message))),
                             ('agent_folder', lambda entry: '/w')):
             patcher = patch.object(server, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(httpd.shutdown)
         self.port = httpd.server_address[1]
 

@@ -1,0 +1,101 @@
+"""Compare the screen readers with their outputs from origin/main before B818."""
+import unittest_isolated  # noqa: F401
+
+from contextlib import ExitStack
+from functools import partial
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import choice_state
+import claude_dialog
+import prompt_actions
+import side_question
+import terminal_input
+
+FIXTURES = Path(__file__).with_name('fixtures')
+AGENTS = ('claude', 'codex', 'antigravity')
+EXPECTED = FIXTURES / 'b818_pane_status.sha256'
+
+
+B637_CAPTURES = {'after_pull_multiline_60col', 'after_pull_paste', 'after_pull_wrapped', 'queued_paste',
+                 'queued_three', 'queued_three_60col', 'queued_two', 'queued_with_draft',
+                 'working_empty_queue_after_key'}
+
+
+def fingerprints():
+    """Hash complete JSON results, including None (the parsers refused the frame)."""
+    # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
+    # test_agy_working checks them.
+    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
+                      and path.parent.name not in ('antigravity_1.5.22_working',
+                                                   # B679's live captures: test_approval_identity checks them.
+                                                   'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust'))
+    for path in fixtures:
+        # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
+        if path.parent.name == 'codex_0.172.0_command_center':
+            continue
+        # B637's pull-back captures postdate the baseline (B638's steer captures in the same folder are in it).
+        # test_codex_queue checks them.
+        if path.parent.name == 'codex_0.172.0_queue' and path.stem in B637_CAPTURES:
+            continue
+        frame = path.read_text(encoding='utf-8')
+
+        def capture(command, **_):
+            assert command[1] == 'capture-pane', command[1]
+            return SimpleNamespace(stdout=frame)
+
+        now = 10.0
+
+        def clock():
+            return now
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(terminal_input, '_attention_seen', {}))
+            stack.enter_context(patch.object(terminal_input, '_login_progress', {}))
+            stack.enter_context(patch.object(terminal_input, 'time', SimpleNamespace(monotonic=clock, time=clock)))
+            stack.enter_context(patch.object(side_question, '_seen', {}))
+            stack.enter_context(patch.object(side_question, 'observe',
+                                             partial(side_question.observe, start=lambda _: None, now=now)))
+            stack.enter_context(patch.object(prompt_actions, 'uuid', SimpleNamespace(
+                uuid4=lambda: SimpleNamespace(hex='fixture'))))
+            stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
+            entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
+            observed = {
+                'choice': {agent: [choice_state.parse(frame, agent), choice_state.numbered_prompt(frame, agent),
+                                   choice_state.cursor_picker(frame, agent)] for agent in AGENTS},
+                'ask': choice_state.ask_current(frame),
+                'review': choice_state.ask_review(frame),
+                'codex_menu': choice_state.codex_numbered_menu(frame),
+                'dialog': [claude_dialog.parse(frame), claude_dialog.tall(frame), claude_dialog.read(entry, frame, capture)],
+                'status': {},
+            }
+            for agent in AGENTS:
+                now = 10.0
+                pane = dict(entry, id=f'%818{AGENTS.index(agent)}', agent=agent)
+                first = terminal_input.live_status(pane, capture)
+                now += terminal_input.ATTENTION_DELAY + 1
+                statuses = [first, terminal_input.live_status(pane, capture)]
+                for status in statuses:
+                    # B679: the approval id names one request instance, and its text part ignores trailing spaces.
+                    # The baseline masks it and compares the rest of the parser output with origin/main.
+                    if (card := status.get('approval')) and card.pop('text_id', None):
+                        card['id'] = 'masked'
+                observed['status'][agent] = statuses
+        canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
+        yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()
+
+
+class PaneStatusParityTests(unittest.TestCase):
+    def test_every_captured_frame_matches_origin_main(self):
+        lines = EXPECTED.read_text().splitlines()
+        # The first line records the exact source revision. Every other line names a frame.
+        self.assertTrue(lines[0].startswith('# origin/main '))
+        expected = dict(line.split(' ', 1) for line in lines[1:])
+        for frame, digest in fingerprints():
+            with self.subTest(frame=frame):
+                self.assertEqual(digest, expected.pop(frame, None))
+        self.assertEqual(expected, {}, 'Expected results for missing frames')

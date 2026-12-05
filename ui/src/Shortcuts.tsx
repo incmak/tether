@@ -10,7 +10,7 @@ export function ShortcutRows({ group }: { group: ShortcutGroup }) {
   return <dl className="shortcuts-rows">{group.items.map(([label, key]) => <div key={label}><dt>{label}</dt><dd><kbd>{keyLabel(key)}</kbd></dd></div>)}</dl>
 }
 
-/** The keyboard shortcuts sheet. ⌘/ opens it from anywhere; ? opens it when no text box has focus. */
+/** The keyboard shortcuts sheet. Open it with ⌘/ or Ctrl+/. */
 export function Shortcuts({ onClose }: { onClose: () => void }) {
   const modal = useModal(true, onClose)
   // The control that had focus before the sheet opened. Read during the first render, before the sheet takes focus.

@@ -86,6 +86,38 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
   }, [open, closing])
   useBackStep(open, close)
 
+  useLayoutEffect(() => {
+    const trigger = button.current, menu = pop.current
+    const header = trigger?.closest(':is(.with-rail, .tablet-shell) .chat-header')
+    if (!anchored || !open || !trigger || !menu || !header) return
+    const topLayer = header.matches('.tablet-shell .workspace-slot-tools') && typeof menu.showPopover === 'function'
+    if (topLayer) {
+      menu.popover = 'manual'
+      menu.showPopover()
+    }
+    const fit = () => {
+      const box = trigger.getBoundingClientRect()
+      if (topLayer) {
+        menu.style.left = `${Math.max(EDGE, box.right - menu.offsetWidth)}px`
+        menu.style.top = `${box.bottom + 6}px`
+      } else menu.style.right = `${Math.min(0, box.right - menu.offsetWidth - EDGE)}px`
+      menu.style.maxHeight = `${Math.max(0, window.innerHeight - box.bottom - 6 - EDGE)}px`
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(header)
+    window.addEventListener('resize', fit)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', fit)
+      if (topLayer) {
+        if (menu.matches(':popover-open')) menu.hidePopover()
+        menu.removeAttribute('popover')
+        menu.removeAttribute('style')
+      }
+    }
+  }, [anchored, open])
+
   useEffect(() => {
     if (!open) return
     pop.current?.focus()

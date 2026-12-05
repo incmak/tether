@@ -5,10 +5,13 @@ index into items, not an input-focus claim. A bare overflow arrow has count -1
 (present, count unknown). No transcript or title supplies missing screen state.
 """
 import re
+from types import MappingProxyType
+import unicodedata
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+INVALID_ROW = re.compile(r'[\x00-\x08\x0a-\x1f]')
 RULE = re.compile(r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$')
 ROW = re.compile(r'^(?P<indent>\s*)(?:(?P<cursor>[>❯›])\s+)?'
                  r'(?:(?P<number>\d+)[.)]\s+)?'
@@ -19,6 +22,8 @@ KEY_START = re.compile(r'^\s*(?:Enter|Space|Esc|Tab|left/right|Keyboard:|ctrl\+[
 HINT_END = re.compile(r'\besc(?:ape)?(?:\s+to)?\s+(?:cancel|back|close|interrupt|clear)\s*$', re.I)
 ACCEPT = re.compile(r'\benter(?:\s+to)?\s+(?:select|confirm|continue|save|submit answer|edit|open|default)\b', re.I)
 CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
+CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
+CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
 def _number(match):
@@ -29,20 +34,22 @@ def _rows(frame):
     """Keep character attributes; SGR state persists across physical rows."""
     state = {'bold': False, 'dim': False, 'reverse': False, 'underline': False,
              'fg': None, 'bg': None}
+    attrs = MappingProxyType(state)
     rows = []
     for raw in OSC.sub('', frame).splitlines():
         text, styles, pos = '', [], 0
         for match in SGR.finditer(raw):
             part = raw[pos:match.start()]
             text += part
-            styles.extend([state.copy() for _ in part])
+            styles.extend([attrs] * len(part))
+            # The previous run still refers to its state, including across rows.
+            state = state.copy()
             codes = [int(c or 0) for c in match[1].replace(':', ';').split(';')]
             i = 0
             while i < len(codes):
                 code = codes[i]
                 if code == 0:
-                    state = dict.fromkeys(state, False)
-                    state.update(fg=None, bg=None)
+                    state.update(bold=False, dim=False, reverse=False, underline=False, fg=None, bg=None)
                 elif code in (1, 2, 4, 7):
                     state[{1: 'bold', 2: 'dim', 4: 'underline', 7: 'reverse'}[code]] = True
                 elif code in (22, 24, 27):
@@ -60,11 +67,12 @@ def _rows(frame):
                 elif 40 <= code <= 47 or 100 <= code <= 107:
                     state['bg'] = code
                 i += 1
+            attrs = MappingProxyType(state)
             pos = match.end()
         part = raw[pos:]
         text += part
-        styles.extend([state.copy() for _ in part])
-        if '\x1b' in text or any(ord(c) < 32 and c != '\t' for c in text):
+        styles.extend([attrs] * len(part))
+        if INVALID_ROW.search(text):
             return []  # not a capture-pane SGR frame
         rows.append((text.rstrip(), styles))
     return rows
@@ -283,6 +291,7 @@ def _read(frame, agent):
               'filter': filter_text, 'tabs': tabs, 'more_above': counts['↑'],
               'more_below': counts['↓'], 'hints': hints}
     return {'choice': choice, 'numbered': numbered,
+            'header': header,
             'text': '\n'.join(text for text, _ in rows[header_start + 1:end]).strip(),
             'hint': ' '.join(text.strip() for text, _ in rows[stop:end])}
 
@@ -291,6 +300,213 @@ def parse(frame, agent):
     """Return the active visible choice record, or None for uncertain frames."""
     found = _read(frame, agent)
     return found['choice'] if found is not None else None
+
+
+def _cell_width(char):
+    if unicodedata.combining(char) or unicodedata.category(char) in ('Cf', 'Mn', 'Me'):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+
+
+def terminal_columns(text):
+    return sum(_cell_width(char) for char in text)
+
+
+def _preview_ask_options(rows, item_row):
+    """Read the option column without using the contents of the preview box.
+
+    Claude 2.1.334 draws two columns side by side. The left column holds the options. The right column, from the
+    first option's row, holds the preview box, one blank row, then "Notes: press n to add notes" (wrapped when
+    narrow). Either column can be the taller one (live captures tall4-*, wrap3-*), so each column is checked on
+    its own down to the full-width rule above "Chat about this".
+    """
+    top = re.search(r'┌(─+)┐$', rows[0][0])
+    if not top or not item_row.fullmatch(rows[0][0][:top.start()].rstrip()):
+        return None
+    column = terminal_columns(rows[0][0][:top.start()])
+    bottom = '└' + top[1] + '┘'
+    box_width = terminal_columns(top[0])
+    rule = next((i for i, (text, _) in enumerate(rows) if re.fullmatch(r'─{3,}', text)), None)
+    if rule is None:
+        return None
+    tail = [text for text, _ in rows[rule + 1:] if text]
+    chat = re.fullmatch(r'(  |❯ )Chat about this', tail[0]) if len(tail) == 1 else None
+    if not chat:
+        return None
+    options = []
+    # Right column states: box (walls until the bottom edge), gap (the one blank row), notes, done.
+    state, walls, clipped, hidden, notes, left_done = 'box', 0, None, 0, [], False
+    for index, (text, _) in enumerate(rows[:rule]):
+        width = 0
+        for cut, char in enumerate(text):
+            if width >= column:
+                break
+            width += _cell_width(char)
+        else:
+            cut = len(text)
+        if width > column or '\t' in text[:cut]:
+            return None
+        left, right = text[:cut].rstrip(), text[cut:]
+        if state == 'box':
+            # Claude 2.1.334 marks a preview cut by two or more lines with one "├─── ✂ ─── N lines hidden ───┤" row
+            # (exactly three dashes each side of ✂; live captures long-120, q1-44, q1-47) just above the bottom edge. When that row is wider than the box it wraps: "├─── ✂ ─── N lines", then "hidden ┤".
+            # A marker anywhere else, a wrap that was not needed, or a count under two is refused.
+            if index == 0:
+                pass  # the top edge, matched above
+            elif clipped == 'wrapped':
+                if right != 'hidden ┤':
+                    return None
+                clipped = 'done'
+            elif clipped == 'done':
+                if right != bottom:
+                    return None
+                state = 'gap'
+            elif walls and (clip := re.fullmatch(r'├─── ✂ ─── ([1-9][0-9]{0,5}) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
+                    terminal_columns(right) == box_width if clip[2]
+                    # Wrapped only when the one-row marker cannot fit the box.
+                    else terminal_columns(right + ' hidden ┤') > box_width):
+                clipped = 'done' if clip[2] else 'wrapped'
+                hidden = int(clip[1])
+            elif right == bottom:
+                if not walls:
+                    return None  # Claude always draws at least one content row (live "No preview available")
+                state = 'gap'
+            elif right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width:
+                walls += 1  # every row down to the bottom edge has both side walls, aligned with the corners
+            else:
+                return None
+        elif state == 'gap':
+            if right:
+                return None
+            state = 'notes'
+        elif state == 'notes':
+            if not notes and not right.startswith('Notes:'):
+                return None
+            if right:
+                notes.append(right)
+            elif notes:
+                state = 'done'
+        elif right:
+            return None
+        if left_done:
+            if left:
+                return None
+        elif match := item_row.fullmatch(left):
+            if match['box'] or match['id'] != str(len(options) + 1):
+                return None
+            label = ' '.join(match['label'].split())
+            options.append({'id': len(options) + 1, 'label': label, 'text': label, 'description': '',
+                            'selected': bool(match['cursor']), 'kind': 'option'})
+        elif options and re.fullmatch(r' {4}\S.*', left):
+            label = options[-1]['label'] + ' ' + ' '.join(left.split())
+            options[-1].update(label=label, text=label)
+        elif left:
+            return None
+        else:
+            left_done = True  # the option column has ended; nothing may follow it on the left
+    if (state not in ('notes', 'done') or not notes
+            or ' '.join(word for text in notes for word in text.split()) != 'Notes: press n to add notes'):
+        return None
+    if len(options) < 2:
+        return None
+    marked = [option for option in options if option['selected']]
+    if len(marked) != 1:
+        return None
+    if chat[1] == '❯ ':
+        # Claude 2.1.334 keeps the mark on the option whose preview the box still shows while the cursor is on
+        # "Chat about this" (live capture q1-chat-120). That mark is the preview, not the cursor.
+        marked[0].update(selected=False, previewed=True)
+    if hidden:
+        # The box shows this option's preview. Only the transcript can tell whether the count is possible.
+        marked[0]['hidden'] = hidden
+    options.append({'id': len(options) + 1, 'label': 'Chat about this', 'text': 'Chat about this', 'description': '',
+                    'selected': chat[1] == '❯ ', 'kind': 'chat'})
+    return options
+
+
+def claude_confirm_menu(frame):
+    """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
+    if CLAUDE_CONFIRM_FOOTER not in SGR.sub('', frame):
+        return None
+    styled = _rows(frame)
+    rows = [text for text, _ in styled]
+    while rows and not rows[-1]:
+        rows.pop()
+    if not rows or rows.pop() != CLAUDE_CONFIRM_FOOTER:
+        return None
+    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
+    if top is None:
+        return None
+    block = [row for row in rows[top + 1:] if row]
+    # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
+    # row that wraps keeps its paragraph's colour. The card keeps those paragraphs apart.
+    colours = [styles[2].get('fg') if len(styles) > 2 else None for text, styles in styled[top + 1:len(rows)] if text]
+    first = next((i for i, row in enumerate(block) if CLAUDE_CONFIRM_ROW.fullmatch(row)), 0)
+    if first == 0 or len(block) - first < 2:
+        return None
+    header = block[:first]
+    if any(not re.fullmatch(r'  \S.*', row) or CHAT.match(row) or KEY_START.match(row)
+           or row[2] in '❯›>↑↓☐☒' or re.match(r'\d+[.)]', row[2:]) for row in header):
+        return None
+    options = []
+    for index, row in enumerate(block[first:], 1):
+        match = CLAUDE_CONFIRM_ROW.fullmatch(row)
+        if not match or match[2] != str(index) or '…' in match[3] or '...' in match[3]:
+            return None
+        options.append({'id': index, 'text': match[3], 'selected': match[1] == '  ❯ ', 'kind': 'option'})
+    if sum(option['selected'] for option in options) != 1 or any('…' in row or '...' in row for row in header):
+        return None
+    title, *body = [row[2:] for row in header]
+    paragraphs = []
+    for row, colour in zip(header, colours):
+        if paragraphs and paragraphs[-1][0] == colour:
+            paragraphs[-1][1].append(row[2:])
+        else:
+            paragraphs.append((colour, [row[2:]]))
+    return {'title': title, 'body': ' '.join(body), 'question': '\n'.join(' '.join(rows) for _, rows in paragraphs),
+            'options': options, 'menu_identity': ['claude confirm']}
+
+
+def numbered_prompt(frame, agent):
+    """Read complete prompt content for alerts, independently of the authority to answer."""
+    if agent == 'claude':
+        if menu := claude_confirm_menu(frame):
+            return menu
+        current = ask_current(frame)
+        if current is None or current['ellipsis']:
+            return None
+        options = [
+            {'id': item['id'], 'text': item['label'], 'detail': item['description'], 'free': item['kind'] == 'free'}
+            for item in current['options']
+        ]
+        return {'question': current['question'], 'options': options,
+                'menu_identity': [current['index'], current['total'], current['header']]}
+    if agent != 'codex':
+        return None
+
+    # Codex 0.172 app sign-in has its own title, description, URL, instructions, and footer.
+    # A bold line in the preceding chat cannot substitute for those rows.
+    found = _read(frame, agent)
+    if found is None or not found['numbered']:
+        return None
+    choice = found['choice']
+    if choice['more_above'] or choice['more_below']:
+        return None
+    if choice['hints'] != ['tab / ↑ ↓ move', 'enter select', 'esc close']:
+        return None
+    header = [row for row in found['header'] if row[0]]
+    if len(header) != 5 or not _heading(header[0]) or any(not re.match(r'^  \S', text) for text, _ in header):
+        return None
+    app, description, url_label, url, instruction = (text.strip() for text, _ in header)
+    if (description != f'Sign in to {app} on ChatGPT to use it in Codex.'
+            or url_label != 'URL' or not re.fullmatch(r'https://\S+', url)
+            or instruction != 'Sign in to this app in your browser, then return here.'
+            or [(item['id'], item['text']) for item in choice['items']] != [(1, 'Open sign-in URL'), (2, 'Back')]):
+        return None
+    question = ' '.join(text.strip() for text, _ in header)
+    if '…' in question or '...' in question or any(item.get('detail') for item in choice['items']):
+        return None
+    return {'question': question, 'options': choice['items']}
 
 
 def ask_current(frame):
@@ -304,17 +520,25 @@ def ask_current(frame):
     footer = _footer(rows)
     if footer is None:
         return None
-    stop, _, hints = footer
+    stop, end, hints = footer
     hint = ' '.join(hints)
-    legacy = hint == 'Enter to select ↑/↓ to navigate Esc to cancel'
-    if not legacy and hint not in ('Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
-                                   'Enter to select Tab/Arrow keys to navigate Esc to cancel',
-                                   # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
-                                   'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
+    # Claude 2.1.335 adds the Vim hint when the cursor sits on the own-answer row of a one-question ask.
+    single_hint = hint in {
+        'Enter to select ↑/↓ to navigate Esc to cancel',
+        'Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
+    }
+    preview_hint = ' '.join(text.strip() for text, _ in rows[stop:end])
+    preview_start = 'Enter to select · ↑/↓ to navigate · n to add notes · '
+    preview_single = preview_hint == preview_start + 'Esc to cancel'
+    preview = preview_single or preview_hint == preview_start + 'Tab to switch questions · Esc to cancel'
+    if not (single_hint or preview) and hint not in (
+            'Enter to select Tab/Arrow keys to navigate Esc to cancel',
+            # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
+            'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
         return None
     pattern = r'\s*←\s+(.+?)\s+✔ Submit\s+→\s*'
     chips = [(i, re.fullmatch(pattern, text) or
-              (legacy and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
+              ((single_hint or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
              for i, (text, _) in enumerate(rows[:stop])]
     chips = [(i, match) for i, match in chips if match]
     if len(chips) != 1:
@@ -334,29 +558,59 @@ def ask_current(frame):
         tabs.append({'label': label, 'active': bare_tab or _emphasis(styles[start:end]),
                      'answered': match[1] == '☒'})
     active = [i for i, tab in enumerate(tabs) if tab['active']]
-    if not 1 <= len(tabs) <= 4 or len(active) != 1:
+    if (not 1 <= len(tabs) <= 4 or len(active) != 1
+            or preview and (preview_single != bare_tab or preview_single != (len(tabs) == 1))):
         return None
     # Require the whole chip row, not a partial label before the first chip.
     if not re.fullmatch(r'(?:[☐☒]\s+[^☐☒]+\s*)+', chip[1]):
         return None
-    item_row = re.compile(r'^\s*(?P<cursor>❯\s+)?(?P<id>\d+)\.\s+'
+    item_start = r'(?:  |(?P<cursor>❯ ))' if preview else r'\s*(?P<cursor>❯\s+)?'
+    item_row = re.compile(item_start + r'(?P<id>\d+)\.\s+'
                           r'(?P<text>(?:(?P<box>\[[ ✔]\])\s+)?(?P<label>\S.*))$')
     first = next((i for i in range(top + 1, stop) if item_row.fullmatch(rows[i][0])), None)
     if first is None:
         return None
     block = [(text, styles) for text, styles in rows[top + 1:first] if text.strip()]
     lines = [text.strip() for text, _ in block]
-    # Claude 2.1.330 draws a dim "│" gutter in column 0 of each row of a question that wraps. It is not question
-    # text. A bold or indented "│", or a single row, is the question's own text and stays.
-    if len(block) > 1 and all(re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
-                                   for text, styles in block):
+    # Claude draws a dim "│" gutter in column 0 of each question row: 2.1.330 on a question that wraps, 2.1.334 on a
+    # preview question, and 2.1.335 on a long question that fits on one row. It is not question text, at any row count.
+    if all(
+            re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
+            for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]
     question = ' '.join(line for line in lines if line)
     if not question or any(RULE.fullmatch(text) or CHAT.match(text)
                            for text, _ in rows[top + 1:first] if text.strip()):
         return None
+    if preview:
+        options = _preview_ask_options(rows[first:stop], item_row)
+        if options is None:
+            return None
+        control, multi = None, False
+    else:
+        plain = _plain_ask_options(rows[first:stop], item_row)
+        if plain is None:
+            return None
+        options, control, multi = plain
+    index = active[0]
+    if control and (not multi or bare_tab or control['kind'] != ('next' if index + 1 < len(tabs) else 'submit')):
+        return None
+    if any(tab['label'] == '…' for tab in tabs) and not (len(tabs) == 1 and control):
+        return None  # Claude 2.1.330 at 22 columns clips the sole chip. Writes still require the full question.
+    # Only the transcript can distinguish a literal ellipsis from clipped text.
+    numbered = options[:-1] if preview else options[:-2]
+    visible_text = [o['label'] for o in numbered] if preview else [
+        question, *(tab['label'] for tab in tabs), *(o[field] for o in numbered for field in ('label', 'description'))]
+    return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
+            'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            **({'preview': True} if preview else {}),
+            'ellipsis': any('…' in value or '...' in value for value in visible_text),
+            'keys': [str(o['id']) for o in numbered] + ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
+
+
+def _plain_ask_options(rows, item_row):
     options, divider, control = [], False, None
-    for text, styles in rows[first:stop]:
+    for text, styles in rows:
         if not text.strip():
             continue
         if re.fullmatch(r'\s*─{3,}\s*', text):
@@ -392,19 +646,7 @@ def ask_current(frame):
     if any(('checked' in o) != multi for o in options[:-1]):
         return None
     options[-2]['kind'], options[-1]['kind'] = 'free', 'chat'
-    index = active[0]
-    if control and (not multi or bare_tab or control['kind'] != ('next' if index + 1 < len(tabs) else 'submit')):
-        return None
-    if any(tab['label'] == '…' for tab in tabs) and not (len(tabs) == 1 and control):
-        return None  # Claude 2.1.330 at 22 columns clips the sole chip. Writes still require the full question.
-    # Only the transcript can distinguish a literal ellipsis from clipped text.
-    visible_text = [question, *(tab['label'] for tab in tabs)]
-    visible_text.extend(option[field] for option in options[:-2] for field in ('label', 'description'))
-    return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
-            'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
-            'ellipsis': any('…' in value or '...' in value for value in visible_text),
-            'keys': [str(o['id']) for o in options[:-2]] +
-                    ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
+    return options, control, multi
 
 
 def ask_review(frame):
@@ -423,15 +665,18 @@ def ask_review(frame):
     selected = buttons == ('❯ 1. Submit answers', '  2. Cancel')
     if not selected and buttons != ('  1. Submit answers', '❯ 2. Cancel'):
         return None
-    blocks = []
+    blocks, gutter = [], False
     for text, _ in rows[rule + 3:-2]:
-        if text.startswith(' ● '):
-            blocks.append([[text[3:]], []])
+        if text.startswith((' ● ', ' │ ● ')):
+            gutter = text.startswith(' │ ● ')
+            blocks.append([[text[5:] if gutter else text[3:]], []])
+        elif gutter and not blocks[-1][1] and re.fullmatch(r' │   \S.*', text):
+            blocks[-1][0].append(text[5:])
         elif text.startswith('   → '):
             if not blocks or blocks[-1][1]:
                 return {'selected': selected, 'blocks': []}
             blocks[-1][1].append(text[5:])
-        elif re.fullmatch(r'   \S.*', text) and blocks:
+        elif re.fullmatch(r'   \S.*', text) and blocks and (not gutter or blocks[-1][1]):
             (blocks[-1][1] or blocks[-1][0]).append(text[3:])
         else:
             return {'selected': selected, 'blocks': []}

@@ -2,16 +2,17 @@ import { Loading } from './Skeleton'
 import { VoiceField } from './VoiceField'
 import { PermissionsPanel } from './Permissions'
 import { DialogCard } from './DialogCard'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { CommandCenterCard } from './CommandCenterCard'
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
-import { cronTime, errorText, goalStatusLabel } from './api'
-import type { Api, Approval, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel } from './api'
+import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
 import { Elapsed } from './Notices'
 import { LoginLink } from './LoginLink'
-import { AskForm, Box, ChoiceList, ChoiceMeta, PickList } from './ChoiceExtras'
+import { AskForm, Box, ChoiceList, ChoiceMeta, OptionPreview, PickList } from './ChoiceExtras'
 import { pickRowKey } from './pickKeys'
 import { rovingRows, useRovingStop } from './rovingRows'
 import type { PickKey } from './ChoiceExtras'
@@ -53,8 +54,113 @@ function InfoPanel({ info, disabled, onAction }: { info: Attention; disabled: bo
   </div>
 }
 
-export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAction, onDialog, onAsk, onAskEngage, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: { onDialog?: (action: DialogAction) => Promise<string | null>; plan?: ChatData['plan']; approval: Approval | null; attention: Attention | null; agent: string; disabled: boolean; permissionsTab?: string | null; onOpenTerminal?: () => void
-  onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>; onKey: (key: string) => unknown; onAction?: (action: PromptAction) => Promise<string | null>; onAsk?: (ask: AskBridge, answers: Record<string, string | string[]> | null) => Promise<string | null>; onAskEngage?: (ask: AskBridge) => Promise<number | null>; onType?: (text: string, loginUrl?: string) => Promise<boolean>; onFocusReply?: () => void; onPick?: (row: number | undefined, labels: string[] | undefined, then: PickKey, revision?: string, ticked?: boolean) => Promise<unknown> }) {
+type AnswerBridge = (ask: AskBridge, answer: AskAnswer) => Promise<string | null>
+
+interface ChoiceDockProps {
+  approval: Approval | null; attention: Attention | null; plan?: ChatData['plan']; agent: string; disabled: boolean
+  permissionsTab?: string | null; onOpenTerminal?: () => void; onFocusReply?: () => void; onAsk?: AnswerBridge
+  onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>
+  onKey: (key: string) => unknown
+  onAction?: (action: PromptAction) => Promise<string | null>
+  onDialog?: (action: DialogAction) => Promise<string | null>
+  onType?: (text: string, loginUrl?: string) => Promise<boolean>
+  onPick?: (row: number | undefined, labels: string[] | undefined, then: PickKey, revision?: string, ticked?: boolean) => Promise<unknown>
+}
+
+function BridgeDock({ ask, agent, disabled, onAsk, onFocusReply }: {
+  ask: AskBridge; agent: string; disabled: boolean; onAsk?: AnswerBridge; onFocusReply?: () => void
+}) {
+  const root = useRef<HTMLElement>(null)
+  const title = ask.kind === 'plan' ? 'Review plan' : ask.kind === 'ask' ? `${agent} asks`
+    : `${agent}${ask.agent?.type ? ` · ${ask.agent.type} agent` : ''} needs your permission`
+  return <section ref={root} tabIndex={-1} className="choice-dock bridge-dock open" aria-label={title} data-bridge-kind={ask.kind}>
+    <div className="choice-head bridge-head">
+      <span className="choice-mark" aria-hidden="true" />
+      <span>{title}</span>
+      {(ask.waiting ?? 0) > 1 && <small>1 of {ask.waiting} requests</small>}
+    </div>
+    <BridgeResponse key={`${ask.id}:${ask.nonce}`} ask={ask} disabled={disabled || !onAsk} onAnswer={async answer => {
+      const panel = root.current?.closest('.chat-panel')
+      root.current?.focus({ preventScroll: true })
+      if (!onAsk) return 'This request is read-only.'
+      const failure = await onAsk(ask, answer)
+      if (!failure && ask.kind === 'ask' && answer.choice === 'deny') {
+        requestAnimationFrame(() => {
+          if (onFocusReply) onFocusReply()
+          else panel?.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus()
+        })
+      }
+      return failure
+    }} />
+  </section>
+}
+
+function BridgeResponse({ ask, disabled, onAnswer }: {
+  ask: AskBridge; disabled: boolean; onAnswer: (answer: AskAnswer) => Promise<string | null>
+}) {
+  const [busy, setBusy] = useState('')
+  const [failed, setFailed] = useState('')
+  const [resolved, setResolved] = useState(false)
+  const [message, setMessage] = useState('')
+  const writing = useRef(false)
+  const fieldId = useId()
+  const off = disabled || !!busy || resolved || failed === ASK_NO_LONGER_WAITING
+  const subagent = ask.kind === 'permission' && !!ask.agent
+  const feedback = subagent ? message.trim() : ''
+
+  async function send(answer: AskAnswer) {
+    if (off || writing.current) return
+    writing.current = true
+    setBusy(answer.choice)
+    setFailed('')
+    try {
+      const failure = await onAnswer(answer)
+      if (failure) setFailed(failure)
+      else setResolved(true)
+    } finally {
+      writing.current = false
+      setBusy('')
+    }
+  }
+
+  function button(choice: AskBridge['choices'][number]) {
+    const sendsMessage = choice.id === 'deny' && !!feedback
+    return <button key={choice.id} type="button" className={choice.tone} disabled={off}
+      onClick={() => void send({ choice: choice.id, ...(sendsMessage ? { message: feedback } : {}) })}>
+      {busy === choice.id ? 'Sending…' : choice.id === 'deny' && feedback ? 'Deny and send' : choice.label}
+    </button>
+  }
+
+  return <>
+    {ask.kind === 'ask' ? <AskForm ask={ask} disabled={off} busy={busy} onAnswer={answer => void send(answer)} />
+      : ask.kind === 'plan' ? <div className="plan-text assistant-message" tabIndex={0} aria-label="Plan">
+          <TextMessagePartProvider text={ask.plan}><Markdown /></TextMessagePartProvider>
+        </div>
+      : <>
+          <p className="bridge-tool">{ask.detail.title}</p>
+          {ask.detail.description && <p className="bridge-description">{ask.detail.description}</p>}
+          {ask.detail.path && <p className="bridge-path"><code>{ask.detail.path}</code></p>}
+          {ask.detail.flags?.length ? <ul className="bridge-flags">
+            {ask.detail.flags.map((flag, index) => <li key={index} className={flag.tone === 'danger' ? 'danger-text' : undefined}>{flag.text}</li>)}
+          </ul> : null}
+          {(ask.detail.command ?? ask.detail.preview) && <pre className="panel-pre bridge-preview" tabIndex={0}
+            aria-label={ask.detail.command !== undefined ? 'Command' : 'Preview'}>{ask.detail.command ?? ask.detail.preview}</pre>}
+          {ask.detail.truncated && <p className="bridge-note">Shortened</p>}
+        </>}
+    {ask.kind !== 'ask' && <div className="ask-form-actions bridge-actions">
+      {ask.choices.map(button)}
+    </div>}
+    {subagent && <div className="bridge-feedback">
+      <label htmlFor={fieldId}>Tell the agent why (optional)</label>
+      <input id={fieldId} type="text" maxLength={2000} value={message} disabled={off} onChange={event => setMessage(event.target.value)} />
+    </div>}
+    {failed && <p className="info-error bridge-note" role="alert">{failed}</p>}
+    <p className="bridge-note">Also open in the terminal. The first answer wins.</p>
+  </>
+}
+
+export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAsk,
+  onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: ChoiceDockProps) {
   const [feedback, setFeedback] = useState('')
   const [feedbackVoiceBusy, setFeedbackVoiceBusy] = useState(false)
   const feedbackId = useId()
@@ -63,19 +169,17 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const [codeSent, setCodeSent] = useState(false)
   const [picked, setPicked] = useState<number | null>(null)
   const kind = approval ? 'approval' : 'menu'
-  // Claude's question held by the ask bridge: the phone answers it as data. The terminal shows nothing until it goes back.
-  const bridge = !approval && onAsk ? attention?.askBridge : undefined
   // What the server proved about the list on screen: ticked boxes, tabs, filter, hidden rows, footer hints.
-  const choice = !approval && !bridge ? attention?.choice : undefined
+  const choice = !approval ? attention?.choice : undefined
   // Claude's native question, read from the screen: which question is active and which boxes are ticked.
-  const current = !approval && !bridge ? attention?.ask_current : undefined
+  const current = !approval ? attention?.ask_current : undefined
   const checkedById = new Map([...(choice?.items ?? []).filter(item => item.checked !== undefined).map(item => [item.id, item.checked!] as const),
     ...(current?.options ?? []).filter(item => item.checked !== undefined).map(item => [item.id, item.checked!] as const)])
   const multiBox = current ? current.multi : choice?.selection === 'multi'
   const spaceKey = choice?.selection === 'multi' && choice.hints.some(hint => /\bspace\b/i.test(hint))
   const multiPick = choice?.selection === 'multi'
   // A numbered list binds both ticking and submitting to the question shown.
-  const numberedMulti = !approval && !bridge && attention?.reason === 'menu' && multiBox
+  const numberedMulti = !approval && attention?.reason === 'menu' && multiBox
   const pickRevision = numberedMulti ? attention.menu_verified || undefined : undefined
   const tickPick = !!pickRevision && !!onPick
   const tick = async (at: number) => { if (onPick && picked === null) await onPick(at, options.map(pickRowKey), 'Space', pickRevision, pickRevision ? !!checkedById.get(options[at]?.id) : undefined) }
@@ -104,13 +208,13 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   // A sign-in screen: its URL wraps over several lines, so the terminal can't open or copy it in one piece.
   const login = !approval && !options.length && !panel && !perms && !info && !picker ? attention?.login : undefined
   const keys = ask ? [...Array.from({ length: Math.min(9, Math.max(...ask.map(item => item.options.length)) + 2) }, (_, at) => String(at + 1)), ...(ask.length > 1 ? ['Left', 'Tab'] : [])] : ['1', '2', '3']
-  const title = plan ? 'Review plan' : bridge ? `${agent} asks` : info ? `${agent} · ${info.title || 'panel'}` : login ? `${agent} sign-in` : approval ? `${agent} needs your permission` : perms ? `${agent} · Permissions` : panel ? `${agent} panel` : picker ? `${agent} · ${picker.title || 'Choose an item'}` : options.length || ask ? `${agent} asks` : `${agent} is waiting for you`
+  const title = plan ? 'Review plan' : info ? `${agent} · ${info.title || 'panel'}` : login ? `${agent} sign-in` : approval ? `${agent} needs your permission` : perms ? `${agent} · Permissions` : panel ? `${agent} panel` : picker ? `${agent} · ${picker.title || 'Choose an item'}` : options.length || ask ? `${agent} asks` : `${agent} is waiting for you`
   const text = approval ? approval.text : attention?.question || attention?.text || ''
   const root = useRef<HTMLElement>(null)
   // The message box of this pane: the desktop workspace can show several.
   const focusBox = () => { if (onFocusReply) onFocusReply(); else root.current?.closest('.chat-panel')?.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus() }
   // "Chat about this" closes the question so the user can talk it through: put them in the message box after it.
-  const chat = (option: Choice) => !approval && option.text === 'Chat about this'
+  const chat = (option: Choice) => !approval && (option.kind ? option.kind === 'chat' : option.text === 'Chat about this')
   const optionRows = options.map((option, at) => ({ option, at, key: `row-${at}` }))
     .filter(({ option }) => !numberedMulti || (!option.free && !chat(option)))
   const pick = async (option: Choice) => {
@@ -120,7 +224,16 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
     if (chat(option)) focusBox() }
   // A Claude slash-command dialog (/mcp, /config, /resume ...): its rows, tabs and keys as controls.
   const dialog = !approval && !plan && attention?.reason === 'dialog' ? attention.dialog : undefined
-  if (!approval && !plan && !bridge && attention && (attention.menu_verified === false || numberedMulti && !tickPick)) {
+  if (attention?.bridgeMismatch) {
+    const title = `${agent} is waiting`
+    return <section className="choice-dock open" aria-label={title}>
+      <div className="choice-head"><span className="choice-mark" aria-hidden="true" />{title}</div>
+      <p className="choice-text" role="status">{BRIDGE_UPDATE_TEXT}</p>
+    </section>
+  }
+  const bridge = bridgeOf(attention)
+  if (bridge) return <BridgeDock ask={bridge} agent={agent} disabled={disabled} onAsk={onAsk} onFocusReply={onFocusReply} />
+  if (!approval && !plan && attention && (attention.menu_verified === false || numberedMulti && !tickPick)) {
     const questions = attention.question ? [attention.question] : attention.ask?.questions.map(item => item.question) ?? [attention.text]
     return <section className="choice-dock open" aria-label={`${agent} asks`}>
       <div className="choice-head"><span className="choice-mark" />{agent} asks</div>
@@ -129,6 +242,20 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
     </section>
   }
+  // Codex's full-screen task list (/agents or ←): its filters, tasks and details, each a button to the terminal view. It does not ask for an answer.
+  const center = !approval && !plan && attention?.reason === 'command-center' ? attention.center : undefined
+  const blocked = attention?.unread?.kind === 'blocked'  // a 🔒 card: a lock or a provider error, cause not read
+  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onOpenTerminal)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${blocked ? 'Codex is blocked here' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {blocked ? 'Codex is blocked here' : 'Agent command center'}</div>
+    {/* The server could not read this layout (a new Codex version, a narrow pane, a remapped key). It offers no keys: none would be checked. */}
+    <p className="choice-text">{attention.unread?.message ?? 'Tether cannot read this command center.'} {blocked ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.'}</p>
+    <pre className="panel-pre info-body" tabIndex={0} aria-label="Command center text">{attention.text.replace(/\s+$/, '')}</pre>
+    {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
+  </section>
+  if (center && onOpenTerminal) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}</div>
+    <CommandCenterCard center={center} onTerminal={onOpenTerminal} />
+  </section>
   if (dialog) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${dialog.title}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>
     <DialogCard dialog={dialog} disabled={disabled} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />
@@ -149,7 +276,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   return <section ref={root} className={`choice-dock ${plan ? 'plan-review' : ''} open`} aria-label={title}>
     <div className="choice-head"><span className="choice-mark" />{title}</div>
     <>
-      {bridge ? <AskForm ask={bridge} disabled={disabled} onAnswer={answers => onAsk!(bridge, answers)} onEngage={onAskEngage && (() => onAskEngage(bridge))} /> : plan ? <div className="plan-text assistant-message" tabIndex={0} aria-label="Plan"><TextMessagePartProvider text={plan.text}><Markdown /></TextMessagePartProvider></div> : info ? <InfoPanel info={info} disabled={disabled} onAction={onAction} /> : perms ? <PermissionsPanel dialog={perms} disabled={disabled} want={permissionsTab} onKey={async key => { await onKey(key) }} /> : panel ? <PanelPre text={text} /> : picker ? <div className="picker-card">
+      {plan ? <div className="plan-text assistant-message" tabIndex={0} aria-label="Plan"><TextMessagePartProvider text={plan.text}><Markdown /></TextMessagePartProvider></div> : info ? <InfoPanel info={info} disabled={disabled} onAction={onAction} /> : perms ? <PermissionsPanel dialog={perms} disabled={disabled} want={permissionsTab} onKey={async key => { await onKey(key) }} /> : panel ? <PanelPre text={text} /> : picker ? <div className="picker-card">
         {picker.subtitle && <p className="picker-subtitle">{picker.subtitle}</p>}
         {choice && <ChoiceMeta choice={choice} />}
         {choice ? <ChoiceList choice={choice} label={picker.title || 'Items'} labels={picker.items!.map(pickRowKey)} disabled={disabled} onPick={onPick} />
@@ -176,16 +303,17 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       </div>}
       {current && current.total > 1 && options.length > 0 && <p className="ask-progress">Question {current.index + 1} of {current.total} · {current.header}{current.multi ? ' · choose one or more' : ''}</p>}
       {!picker && choice && options.length > 0 && <ChoiceMeta choice={choice} />}
-      {optionRows.length > 0 && <div className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <button key={option.id} type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy} onClick={() => void (tickPick ? tick(at) : pick(option))}>
+      {optionRows.length > 0 && <div className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={option.id}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy} onClick={() => void (tickPick ? tick(at) : pick(option))}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
           ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
-          : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>)}</div>}
+          : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
+        {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
         ? <div className="choice-more">{([['Up', choice.more_above, 0], ['Down', choice.more_below, options.length - 1]] as const).filter(([, count]) => count !== 0).map(([key, count, row]) =>
           <button key={key} type="button" disabled={disabled || picked !== null} onClick={() => void onPick(row, options.map(pickRowKey), key)}>
             {key === 'Up' ? '↑' : '↓'} {count === -1 ? 'Show more' : `Show ${count} more`} {key === 'Up' ? 'above' : 'below'}</button>)}</div>
         : <p className="choice-hints">{[choice.more_above !== 0 && (choice.more_above === -1 ? 'More options above.' : `${choice.more_above} more above.`), choice.more_below !== 0 && (choice.more_below === -1 ? 'More options below.' : `${choice.more_below} more below.`)].filter(Boolean).join(' ')} Use ↑ and ↓ to reach them.</p>)}
-      {bridge || perms ? null : info ? <div className="choice-keys">{(info.body ?? text) && <CopyButton text={info.body ?? text} label="Copy panel text" className="copy-chip" />}</div> : <div className="choice-keys">
+      {perms ? null : info ? <div className="choice-keys">{(info.body ?? text) && <CopyButton text={info.body ?? text} label="Copy panel text" className="copy-chip" />}</div> : <div className="choice-keys">
         {!options.length && !panel && !login && (picker && onPick ? multiPick ? ['Enter'] : [] : [...(picker ? [] : keys), ...(ask ? [] : ['Up', 'Down']), ...(spaceKey ? ['Space'] : []), ...(ask ? [] : ['Enter'])]).map(key => <button key={key} type="button" disabled={disabled} onClick={() => void (key === 'Enter' && picker && onPick ? done() : onKey(key))} aria-label={ask?.length === 1 && /^\d$/.test(key) ? `Choose ${key}: ${ask[0].options[Number(key) - 1]?.label ?? (Number(key) === ask[0].options.length + 1 ? 'Type something' : 'Chat about this')}` : undefined}>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Left' ? '← Question' : key === 'Tab' ? 'Question →' : key === 'Enter' && picker && onPick ? 'Done (Enter)' : key}</button>)}
         {!!options.length && current && current.total > 1 && ['Left', 'Tab'].map(key => <button key={key} type="button" disabled={disabled} onClick={() => onKey(key)}>{key === 'Left' ? '← Previous question' : 'Next question →'}</button>)}
         {!!options.length && tickPick && <button type="button" disabled={disabled} onClick={() => void done()}>Done (Enter)</button>}
@@ -270,7 +398,7 @@ export function LiveSheet({ api, pane, show, taskDetails, crons, scheduled, onCl
   const stop = async (task: string) => {
     if (!window.confirm('Stop this shell?')) return
     setStopping(task); setStopError('')
-    try { await api('stop-task', { session: pane.id, task }); await refresh() }
+    try { await api('stop-task', { session: pane.id, thread: state?.thread, holdEpoch: state?.holdEpoch, task }); await refresh() }
     catch (error) { setStopError(error instanceof Error ? error.message : 'Could not stop this shell.') }
     finally { setStopping(null) }
   }

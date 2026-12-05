@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, prefsStore } = require('../browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore, emptyApiFixtures } = require('../browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.resolve(__dirname, '../dist'))
 const SHOTS = shotsDir('responsive/tools')
@@ -33,6 +33,7 @@ const detail = id => ({ ...agents.find(item => item.id === id), prompt: 'Find th
 const messages = Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'assistant' : 'user', text: `Message ${i + 1}.`, time: '2026-11-11T08:00:00Z' }))
 const pane = { id: '%1', tmux_session: '$1', label: 'Agent map test', agent: 'claude', dir: '/srv/project', state: 'Working', writable: true, thread: 'map-thread', approval: null }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages, busy: true, thread: pane.thread, agent: 'claude', writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Working', approval: null },
@@ -143,7 +144,10 @@ async function main() {
    await page.getByRole('button',{name:'Codex read-only'}).click();await page.locator('.codex-trust').waitFor()
    await shot(`codex-trust-${width}`);await fit('.codex-trust',`${width} codex trust fits`);await page.getByRole('button',{name:'Trust folder',exact:true}).click();await page.locator('.codex-trust-error').waitFor();await shot(`codex-trust-error-${width}`);await fit('.codex-trust',`${width} codex trust error fits`)
    fixture.sessions.sessions[0].approval={id:'approval1',text:long,options:[{text:'Yes',value:'yes'},{text:'No',value:'no'}]};await page.goto(`${origin}/chat/?session=%251`);await page.locator('.chat-panel').waitFor();if(await page.locator('dialog.action-deck[open]').count())await page.keyboard.press('Escape')
-   if(width>=900)await page.getByRole('button',{name:'Friday Live mode',exact:true}).click()
+   if(width>=900){
+    await page.locator('.app-rail').getByRole('button',{name:'More',exact:true}).click()
+    await page.getByRole('dialog',{name:'More',exact:true}).getByRole('button',{name:'Friday Live mode',exact:true}).click()
+   }
    else {await page.getByRole('button',{name:'More',exact:true}).click();await page.getByRole('menuitem',{name:/Friday/}).click()}
    await page.locator('.live').waitFor();await page.locator('.live-approval').waitFor();await page.locator('.live[data-phase=idle]').waitFor();await page.waitForTimeout(250);await shot(`live-window-${width}`);await fit('.live',`${width} Live window fits`);await audit('.live',`${width} Live window controls fit`);await voiceFits(`${width} voice stays between header and approval`)
    if(width===740){await page.setViewportSize({width:740,height:640});await page.waitForTimeout(100);await page.setViewportSize({width:740,height:360});await page.waitForTimeout(100);await page.getByRole('button',{name:'Resize Friday window. Use the arrow keys.'}).press('ArrowDown');await fit('.live','Live tall to landscape then keyboard resize fits');check('Live stored geometry fits landscape',await page.locator('.live').evaluate(el=>parseFloat(el.style.height)<=344))}

@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('ui-usage')
@@ -14,6 +14,9 @@ const paneA = { id: '%1', tmux_session: '$1', label: 'acme-site:0.0', pane_name:
 const paneB = { id: '%2', tmux_session: '$1', label: 'acme-site:0.1', pane_name: 'Docs pass', agent: 'codex', dir: '/srv/docs', state: 'Idle', writable: true, thread: 't2', approval: null }
 const nameLeaks = events => events.filter(event => /Fix login|Docs pass|acme-site|\/srv\//.test(JSON.stringify(event)))
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [paneA, paneB], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -26,7 +29,6 @@ const fixture = {
   'work/board': { projects: [], items: [] },
 }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
-let prefs = {}, version = 1
 const row = (label, region, depth, clicks, seen, rate, steps = null) => ({ region, label, kind: 'button', depth, clicks, seen, rate, steps })
 const report = {
   enabled: true, days: 30, device: '', visits: 42, clicks: 610, controls: 133, ready: true,
@@ -71,6 +73,7 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error') pageErrors.push(message.text()) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
@@ -78,10 +81,7 @@ async function main() {
         const endpoint = url.pathname.split('/api/')[1]
         if (request.method() !== 'GET') {
           const body = request.postDataJSON(), doc = request.headers()['x-usage-doc']; posts.push({ endpoint, body, doc })
-          if (endpoint === 'prefs') {
-            prefs = { ...prefs, ...body.changes }; version++
-            return route.fulfill({ json: { prefs, version } })
-          }
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
           if (endpoint === 'ui-usage') {
             await route.fulfill({ json: { kept: body.events.length, enabled: true, gen: '1' } })
             usageAnswered.set(doc, (usageAnswered.get(doc) ?? 0) + 1)
@@ -91,7 +91,7 @@ async function main() {
           if (endpoint === 'ui-usage/clear') return route.fulfill({ json: { cleared: true, gen: '2' } })
           return route.fulfill({ json: { ok: true } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs, version } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint.startsWith('ui-usage')) return route.fulfill({ json: report })
         if (endpoint === 'activity') return route.fulfill({ json: { enabled: false, agents: false, zone: 'UTC', since: null, store: '', days: [], projects: [], publish: { folder: '', file: '', busy: false, pending: false, published: null, last: null } } })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
@@ -173,7 +173,7 @@ async function main() {
     }
     for (const [width, height] of sizes) {
       const at = `${width}px`
-      prefs = { selected: '%1' }; version++
+      prefs = prefsStore({ prefs: { selected: '%1' }, version: prefs.get().version + 1 })
       if (doc) oldDocs.add(doc)
       await page.setViewportSize({ width, height })
       // The new page's first (empty) ui-usage POST; an earlier document's late POST does not match.

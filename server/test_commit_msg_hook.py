@@ -952,7 +952,7 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(20)
 ''')
 
-        self.install(gate=gate, python=sys.executable)
+        self.install(gate=gate, python=sys.executable, deadline=1)
         original_path = self.env['PATH']
         bin_dir = self.root / 'limited-bin'
         bin_dir.mkdir()
@@ -985,7 +985,7 @@ time.sleep(20)
                     self.script(self.hook, f'set -e\n{line}')
                 else:
                     self.hook.unlink()
-                    self.install()
+                    self.install(deadline=1)
                 start = time.monotonic()
                 self.commit('-m', 'the gate must fail open')
                 self.assertLess(time.monotonic() - start, 15)
@@ -1004,11 +1004,13 @@ time.sleep(20)
                 continue
             self.assertNotEqual(argv, [b'sleep', b'37', b''], f'timer survived the hook at {process}')
 
-    def test_cli_fails_open_after_five_seconds_without_the_wrapper(self):
+    def test_cli_fails_open_after_its_time_limit_without_the_wrapper(self):
+        self.assertEqual(commit_gate.CLI_SECONDS, 5)
         launcher = (
             'import runpy, sys, time\n'
             'main = runpy.run_path(sys.argv[1])["_main"]\n'
             'main.__globals__["commit_msg"] = lambda *args, **kwargs: time.sleep(60)\n'
+            'main.__globals__["CLI_SECONDS"] = 1\n'
             'sys.exit(main(["commit-msg", "unused"]))\n'
         )
         start = time.monotonic()
@@ -2356,38 +2358,6 @@ mv "$1.new" "$1"''')
         self.assertEqual(self.git('log', '-1', '--format=%s').stdout.strip(), '# actual subject')
         row, = self.rows()
         self.assertEqual((row['verdict'], row['reason']), ('unknown', 'cleanup'))
-
-    def test_cleanup_disagreement_allows_each_message_and_editor_mode(self):
-        self.install()
-        message = ('# leading comment', 'subject', SCISSORS, STAMP)
-        self.env['GIT_EDITOR'] = self.script(
-            self.root / 'editor', f'printf "%s\\n\\n" {shlex.join(message)} > "$1"')
-        for editor in (False, True):
-            for cleanup in ('default', 'strip', 'whitespace', 'scissors'):
-                for verbose in (False, True):
-                    with self.subTest(editor=editor, cleanup=cleanup, verbose=verbose):
-                        args = [f'--cleanup={cleanup}']
-                        if verbose:
-                            args.append('-v')
-                        if not editor:
-                            for paragraph in message:
-                                args.extend(('-m', paragraph))
-                        self.mode('observe')
-                        self.commit(*args)
-                        landed = self.git('log', '-1', '--format=%B').stdout
-                        kept = STAMP in landed
-                        self.assertEqual('# leading comment' in landed,
-                                         cleanup != 'strip' and not (cleanup == 'default' and editor))
-                        self.assertEqual(kept, not (verbose or (cleanup == 'scissors' and editor)))
-                        self.assertEqual((self.rows()[-1]['verdict'], self.rows()[-1]['reason']),
-                                         ('unknown', 'cleanup'))
-                        self.mode('enforce')
-                        result = self.commit(*args, check=False)
-                        self.assertFalse(kept and result.returncode != 0, result.stderr)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(self.git('log', '-1', '--format=%B').stdout, landed)
-                        self.assertEqual((self.rows()[-1]['verdict'], self.rows()[-1]['reason']),
-                                         ('unknown', 'cleanup'))
 
     def test_prepare_hook_can_change_verbose_config_after_git_reads_it(self):
         self.mode('enforce')

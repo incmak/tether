@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const thread = 'terminal-note-fixture'
@@ -35,6 +35,7 @@ async function main() {
       }
     })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let prefs
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
@@ -43,6 +44,7 @@ async function main() {
       if (url.pathname === '/terminal/live/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Fixture terminal</title>' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (['message', 'key', 'unqueue'].includes(endpoint)) {
           writes.push([endpoint, request.postDataJSON()])
@@ -53,8 +55,10 @@ async function main() {
           return route.fulfill({ json: chat })
         }
         const responses = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
           sessions: { sessions: [{ ...pane, agent: chat.agent, thread: chat.thread, state: chat.state }], default_thread: chat.thread },
-          prefs: { prefs: {}, version: 1 }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
+          'work/board': { revision: 1, projects: [], items: [], stages: [] },
           'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
           update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test fixture', office: false },
@@ -82,10 +86,12 @@ async function main() {
       chat = { version: 'fixture', messages: [], busy: false, thread, agent: pane.agent, writable: true,
         session: pane.id, earlier: 0, limit: 40, state: pane.state, approval: null, ...data }
       await page.goto(origin)
+      prefs = prefsStore()
       await page.evaluate(({ id, text, thread, item, age }) => {
         localStorage.setItem('tether.pending', JSON.stringify({ [id]: [{ id: 1, text, key: text, seen: 0, thread, at: Date.now() - age, ...item }] }))
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: id, voiceOff: true, voiceSound: false }))
+        localStorage.removeItem('tmux-chat.prefs.pending')
       }, { id: pane.id, text, thread, item, age })
       await page.goto(`${origin}/chat/?session=%2545${idleStream ? '&idle-stream' : ''}`)
       await composer.waitFor()

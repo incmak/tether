@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ExternalLink, GripHorizontal, PanelRightOpen, X } from 'lucide-react'
+import { WATCH_EVENT } from './AgentBrowser'
 import { ATTACH_REFUSED, BrowserPanel } from './BrowserPanel'
 import type { Api, BrowserId, Pane } from './api'
 import { sendToComposer } from './chatDrop'
@@ -14,19 +15,25 @@ export const BROWSER_WINDOW = 'tether-browser-window'
 const WINDOW_NAME = 'tether-browser'
 const BLOCKED = 'Your browser blocked the new window. Allow pop-ups for this site to open the browser in its own window.'
 const DID_NOT_OPEN = 'The browser window did not open.'
+const CANNOT_RAISE = 'This tab cannot bring the browser window forward. Switch to the “Browser · Tether” window, or put the browser back here.'
+const GRACE_MS = 1500
 const MIN = { width: 360, height: 320 }
 type Rect = { x: number; y: number; width: number; height: number }
 type Placement = 'dock' | 'float' | 'window'
 type Theme = 'light' | 'dark' | 'system'
 type Labels = { id: string; label: string }[]
-export type BrowserWatch = { tab: string; pane: string; browser?: BrowserId }
+export type BrowserWatch = { tab: string; pane: string; browser?: BrowserId; replay?: boolean }
+type FocusWhere = 'panel' | 'app'
+type FocusRequest = { req: string; from: string }
 type Target = { id: string; pane: string | null; label: string; focusedAt: number; theme: Theme }
 export type BrowserWindowMessage =
-  | { type: 'hello' | 'focus' }
+  | { type: 'hello' | 'gone' | 'returning' }
+  | ({ type: 'focus' } & FocusRequest)
+  | { type: 'focused'; req: string; to: string; ok: boolean }
   | { type: 'dock'; to?: string }
   | ({ type: 'target' } & Target)
   | { type: 'labels'; labels: Labels }
-  | ({ type: 'watch' } & BrowserWatch)
+  | ({ type: 'watch' } & BrowserWatch & FocusRequest)
   | { type: 'attach'; req: string; to: string; pane: string; files: File[] }
   | { type: 'attached'; req: string; ok: boolean; error?: string }
 
@@ -59,8 +66,8 @@ function placeHere(placement: 'dock' | 'float', status = '') {
 }
 const usePlacement = () => useSyncExternalStore(listener => { listeners.add(listener); return () => { listeners.delete(listener) } }, () => state)
 
-type MainWindow = { pane: string | null; label: string; labels: Labels; theme: Theme; onDock: () => void }
-let controls: { open: (size: DOMRect) => void; focus: () => void; dock: () => void; watch: (detail: BrowserWatch) => void } | null = null
+type MainWindow = { pane: string | null; label: string; labels: Labels; theme: Theme; onDock: () => void; onNotice: (notice: string) => void }
+let controls: { open: (size: DOMRect) => void; focus: (where: FocusWhere) => void; dock: () => void; watch: (detail: BrowserWatch, where: FocusWhere) => void } | null = null
 
 function connectMainWindow(current: () => MainWindow) {
   const id = crypto.randomUUID()
@@ -70,9 +77,12 @@ function connectMainWindow(current: () => MainWindow) {
   const focusTime = () => performance.timeOrigin + performance.now()
   let focusedAt = document.hasFocus() ? focusTime() : 0
   let popup: Window | null = null
-  let opening: number | undefined
+  let handshake: { phase: 'opening' | 'returning'; timer: number } | undefined
   let waiting = false
-  let pendingWatch: BrowserWatch | undefined
+  let closing = false
+  let peerRelease: 'gone' | 'returning' | undefined
+  let pendingWatch: { detail: BrowserWatch; where: FocusWhere } | undefined
+  const focusRequests = new Map<string, FocusWhere>()
   const target = () => {
     const { pane, label, theme } = current()
     post({ type: 'target', id, pane, label, focusedAt, theme })
@@ -80,53 +90,153 @@ function connectMainWindow(current: () => MainWindow) {
   const labels = () => post({ type: 'labels', labels: current().labels })
   const onFocus = () => { focusedAt = focusTime(); target() }
   const forgetTarget = () => post({ type: 'target', id, pane: null, label: '', focusedAt: -1, theme: current().theme })
+  const lockHeld = async () => (await navigator.locks.query()).held?.some(lock => lock.name === BROWSER_WINDOW)
 
+  function clearHandshake() {
+    window.clearTimeout(handshake?.timer)
+    handshake = undefined
+  }
+  function startHandshake(phase: 'opening' | 'returning', ms: number, expire: () => void) {
+    clearHandshake()
+    handshake = { phase, timer: window.setTimeout(expire, ms) }
+  }
+  function clearWindow() {
+    clearHandshake()
+    popup = null
+    closing = false
+    peerRelease = undefined
+    pendingWatch = undefined
+    focusRequests.clear()
+  }
+  // Leave window placement. A Watch that waited for the window goes to the browser that shows now.
+  // replay: no BrowserPanel is mounted yet to take it, so App shows the tab itself.
+  function settle(place: () => void) {
+    const watch = pendingWatch
+    clearWindow()
+    place()
+    if (watch) window.dispatchEvent(new CustomEvent<BrowserWatch>(WATCH_EVENT, { detail: { ...watch.detail, replay: true } }))
+  }
+  function restore() {
+    settle(() => show(storedPlacement()))
+  }
+  function expectHello(phase: 'opening' | 'returning') {
+    startHandshake(phase, 10_000, () => {
+      popup?.close()
+      settle(() => placeHere('dock', DID_NOT_OPEN))
+    })
+  }
+  function waitThroughGrace() {
+    startHandshake('returning', GRACE_MS, () => {
+      const grace = handshake
+      void lockHeld().then(held => {
+        if (handshake !== grace) return
+        if (held) {
+          clearHandshake()
+          waitForClose()
+        } else restore()
+      }, error => {
+        if (handshake !== grace) return
+        console.error('Cannot check the browser window:', error)
+        restore()
+      })
+    })
+  }
   function waitForClose() {
     if (waiting) return
     waiting = true
     void navigator.locks.request(BROWSER_WINDOW, { signal: lifetime.signal }, () => {
+      if (lifetime.signal.aborted) return
       waiting = false
-      popup = null
-      show(storedPlacement())
+      if (closing) restore()
+      else if (popup?.closed) {
+        post({ type: 'gone' })
+        restore()
+      } else if (popup) {
+        post({ type: 'returning' })
+        expectHello('returning')
+      } else if (peerRelease === 'gone') restore()
+      else if (peerRelease === 'returning') expectHello('returning')
+      else waitThroughGrace()
+      peerRelease = undefined
     }).catch(error => {
       if (!lifetime.signal.aborted) {
         console.error('Cannot watch the browser window:', error)
         waiting = false
-        show(storedPlacement())
+        restore()
       }
     })
   }
-  function dock(to?: string) {
+  function dock(to?: string, local = false) {
     save(FLOAT_KEY, false)
+    closing = state.placement === 'window'
+    if (local) post({ type: 'dock', to })
     // Keep the main view unmounted until the pop-out releases its lock.
-    if (state.placement !== 'window') show('dock')
+    if (handshake?.phase === 'returning') {
+      // The reloading pop-out has no channel yet, so the window that holds it closes it, whoever asked.
+      popup?.close()
+      settle(() => show('dock'))
+    } else if (!closing) show('dock')
     if (to === id) current().onDock()
+  }
+  function requestFocus(where: FocusWhere) {
+    const req = crypto.randomUUID()
+    focusRequests.set(req, where)
+    return { req, from: id }
+  }
+  function sendWatch(detail: BrowserWatch, where: FocusWhere) {
+    post({ type: 'watch', ...detail, ...requestFocus(where) })
   }
   channel.onmessage = (event: MessageEvent<BrowserWindowMessage>) => {
     const message = event.data
     if (message.type === 'hello') {
-      window.clearTimeout(opening)
-      opening = undefined
+      clearHandshake()
+      // A window that came back after a Put back is a new window: its next release is not a requested close.
+      closing = false
+      peerRelease = undefined
       show('window')
       waitForClose()
       target()
       labels()
-      if (pendingWatch) { post({ type: 'watch', ...pendingWatch }); pendingWatch = undefined }
+      if (pendingWatch) {
+        sendWatch(pendingWatch.detail, pendingWatch.where)
+        pendingWatch = undefined
+      }
     } else if (message.type === 'dock') {
       dock(message.to)
+    } else if ((message.type === 'gone' || message.type === 'returning') && !popup) {
+      // The opener's message can arrive before this tab's queued lock request runs.
+      if (waiting) peerRelease = message.type
+      else if (handshake?.phase === 'returning') {
+        if (message.type === 'gone') restore()
+        else expectHello('returning')
+      }
+    } else if (message.type === 'focused' && message.to === id) {
+      const where = focusRequests.get(message.req)
+      focusRequests.delete(message.req)
+      if (!message.ok && state.placement === 'window') {
+        if (where === 'panel') show('window', CANNOT_RAISE)
+        else if (where === 'app') current().onNotice(CANNOT_RAISE)
+      }
     } else if (message.type === 'attach' && message.to === id) {
       const ok = message.pane === current().pane && sendToComposer(message.pane, message.files)
       post({ type: 'attached', req: message.req, ok, error: ok ? undefined : ATTACH_REFUSED })
     }
   }
   window.addEventListener('focus', onFocus, { signal: lifetime.signal })
+  window.addEventListener('message', event => {
+    const source = event.source
+    if (event.origin !== location.origin || event.data?.type !== 'tether-browser-popout'
+      || !source || source === window || !('window' in source) || source.window !== source || source.name !== WINDOW_NAME) return
+    popup = source
+    if (event.data.raise) popup.focus()
+  }, { signal: lifetime.signal })
   window.addEventListener('pagehide', forgetTarget, { signal: lifetime.signal })
   window.addEventListener('pageshow', target, { signal: lifetime.signal })
   target()
   labels()
-  void navigator.locks.query().then(({ held }) => {
-    if (lifetime.signal.aborted || opening !== undefined || waiting) return
-    if (held?.some(lock => lock.name === BROWSER_WINDOW)) {
+  void lockHeld().then(held => {
+    if (lifetime.signal.aborted || handshake || waiting) return
+    if (held) {
       show('window')
       waitForClose()
     } else show(storedPlacement())
@@ -134,32 +244,25 @@ function connectMainWindow(current: () => MainWindow) {
 
   controls = {
     open(size) {
-      if (state.placement === 'window') { controls?.focus(); return }
+      if (state.placement === 'window') { controls?.focus('panel'); return }
       focusedAt = focusTime()
       const width = Math.max(480, Math.round(size.width)), height = Math.max(600, Math.round(size.height))
       popup = window.open('/chat/?browser=window', WINDOW_NAME, `popup,width=${width},height=${height}`)
       if (!popup) { placeHere('float', BLOCKED); return }
       show('window')
-      opening = window.setTimeout(() => {
-        opening = undefined
-        popup?.close()
-        popup = null
-        pendingWatch = undefined
-        placeHere('dock', DID_NOT_OPEN)
-      }, 10_000)
+      expectHello('opening')
     },
-    focus() {
+    focus(where) {
       if (popup && !popup.closed) popup.focus()
       // A separate Chrome tab can create an empty window when it looks up a name it did not open.
-      else post({ type: 'focus' })
+      else post({ type: 'focus', ...requestFocus(where) })
     },
     dock() {
-      post({ type: 'dock', to: id })
-      dock(id)
+      dock(id, true)
     },
-    watch(detail) {
-      if (opening !== undefined) pendingWatch = detail
-      else post({ type: 'watch', ...detail })
+    watch(detail, where) {
+      if (handshake) pendingWatch = { detail, where }
+      else sendWatch(detail, where)
       if (popup && !popup.closed) popup.focus()
     },
   }
@@ -167,7 +270,7 @@ function connectMainWindow(current: () => MainWindow) {
     target, labels,
     close() {
       lifetime.abort()
-      window.clearTimeout(opening)
+      clearHandshake()
       channel.close()
       controls = null
     },
@@ -191,9 +294,16 @@ export function useBrowserWindow(main: MainWindow) {
 }
 
 // eslint-disable-next-line react-refresh/only-export-components -- App forwards its Watch event to the same channel.
-export function forwardBrowserWatch(detail: BrowserWatch) {
+export function forwardBrowserWatch(detail: BrowserWatch, where: FocusWhere) {
   if (state.placement !== 'window' || !controls) return false
-  controls.watch(detail)
+  controls.watch(detail, where)
+  return true
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- App focuses the same pop-out as BrowserDock.
+export function focusBrowserWindow(where: FocusWhere) {
+  if (state.placement !== 'window') return false
+  controls?.focus(where)
   return true
 }
 function popOut(element: Element | null | undefined) {
@@ -210,11 +320,13 @@ export function BrowserDock(props: PanelBodyProps) {
   if (!ready) return null
   if (placement === 'dock') return <>
     <WindowStatus status={status} />
-    <BrowserPanel {...props} onPopOut={event => popOut(event.currentTarget.closest('.browser-panel'))} />
+    <BrowserPanel {...props} docked onPopOut={event => popOut(event.currentTarget.closest('.browser-panel'))} />
   </>
+  // The status goes above the buttons: when it appears, a second click on Show window lands on its text, not on Put it back here.
   if (placement === 'window') return <div className="panel-empty browser-away">
     <p>The browser is open in its own window.</p>
-    <button type="button" className="browser-text-button" onClick={() => controls?.focus()}>Show window</button>
+    <WindowStatus status={status} />
+    <button type="button" className="browser-text-button" onClick={() => controls?.focus('panel')}>Show window</button>
     <button type="button" className="browser-text-button" onClick={() => controls?.dock()}>Put it back here</button>
   </div>
   return <div className="panel-empty browser-away">

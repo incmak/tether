@@ -3,17 +3,20 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
 const SHOTS = process.env.SHOTS
 const pane = { id: '%1', tmux_session: '$1', label: 'Zoom test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 'zoom-thread', approval: null }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages: Array.from({ length: 30 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? 'assistant' : 'user', text: `History item ${i + 1}. A fixture conversation with enough text to scroll.`, time: '2026-11-11T08:00:00Z' })), busy: false, thread: pane.thread, agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '%1', running: 0, runs: [] },
@@ -24,10 +27,12 @@ const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/htm
 
 async function open(browser, viewport, theme) {
   const context = await browser.newContext({ viewport, colorScheme: theme, isMobile: true, hasTouch: true, deviceScaleFactor: 3, serviceWorkers: 'block' })
+  const prefs = prefsStore()
   await context.route(`${ORIGIN}/**`, route => {
     const url = new URL(route.request().url())
     if (url.pathname.startsWith('/mobile/api/')) {
       const name = url.pathname.slice('/mobile/api/'.length)
+      if (name === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
       return name === 'stream' ? route.fulfill({ status: 204 }) : route.fulfill({ json: fixtures[name] ?? {} })
     }
     if (!url.pathname.startsWith('/chat/')) return route.fulfill({ status: 404 })

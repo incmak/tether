@@ -7,7 +7,8 @@ import { RetryButton } from './Retry'
 import { Spinner } from './Skeleton'
 import { DevServerList, DevServerManager } from './DevServers'
 import type { DevServerRow } from './DevServers'
-import type { PreviewTarget } from './preview'
+import { previewGallery, type PreviewTarget } from './preview'
+import { ImageViewer, type Media } from './ImageViewer'
 import './PreviewDrawer.css'
 
 // The page runs scripts in an opaque origin: it cannot read Tether's cookies, storage or API (server/previews.py).
@@ -42,7 +43,7 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
   const key = target ? `${session}\n${target.path}\n${devPort ?? ''}` : ''
   const [link, setLink] = useState<Link | null>(null)
   const [round, setRound] = useState(0)
-  const [loaded, setLoaded] = useState('')
+  const [loaded, setLoaded] = useState<{ frame: string; target: PreviewTarget } | null>(null)
   const [full, setFull] = useState(false)
   const [narrow, setNarrow] = useState(false)
   const [hint, setHint] = useState<{ key: string; next: boolean; worker: boolean } | null>(null)
@@ -70,6 +71,47 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
   }, [api, session, target, manager, key, round, devPort, devPath])
   const current = link?.key === key ? link : null
   const frame = !current?.url ? '' : dev ? current.url : `${current.url}#${round}`
+  const [gallery, setGallery] = useState<{ frame: string; target: PreviewTarget; items: Media[]; image: Media } | null>(null)
+  // Reopening the same path may reuse the server's token. A load belongs to this particular open.
+  const shown = !!frame && loaded?.frame === frame && loaded.target === target
+  const staticFrame = !dev && shown ? frame : ''
+  useEffect(() => {
+    if (!staticFrame || !target) return
+    const onMessage = (event: MessageEvent) => {
+      const source = frameRef.current?.contentWindow
+      if (!source || event.source !== source || event.origin !== 'null') return
+      switch (event.data?.tetherPreview) {
+        case 'request-gallery':
+          source.postMessage({ tetherPreview: 'gallery-ready' }, '*')
+          break
+        case 'open-gallery': {
+          const selection = previewGallery(event.data, staticFrame)
+          if (selection) setGallery({ frame: staticFrame, target, items: selection.items, image: selection.items[selection.index] })
+        }
+      }
+    }
+    window.addEventListener('message', onMessage)
+    frameRef.current?.contentWindow?.postMessage({ tetherPreview: 'gallery-ready' }, '*')
+    return () => window.removeEventListener('message', onMessage)
+  }, [staticFrame, target])
+  const selectedGallery = gallery?.frame === staticFrame && gallery.target === target ? gallery : null
+  const returnFocus = useRef<{ frame: string; source: Window } | null>(null)
+  const closeGallery = () => {
+    const source = frameRef.current?.contentWindow
+    returnFocus.current = source ? { frame: staticFrame, source } : null
+    setGallery(null)
+  }
+  useEffect(() => {
+    const restore = returnFocus.current
+    if (!restore || selectedGallery) return
+    returnFocus.current = null
+    // The frame is inert until ImageViewer closes its modal. Let it restore the thumbnail afterward.
+    if (restore.frame !== staticFrame) return
+    const paint = requestAnimationFrame(() => {
+      if (frameRef.current?.contentWindow === restore.source) restore.source.postMessage({ tetherPreview: 'gallery-closed' }, '*')
+    })
+    return () => cancelAnimationFrame(paint)
+  }, [selectedGallery, staticFrame])
   const pool = current?.pool, issued = current?.at ?? 0
   useEffect(() => {
     if (!pool || !frame) return
@@ -83,7 +125,6 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
   }, [pool, frame, key, issued])
-  const shown = !!frame && loaded === frame
   useEffect(() => {
     if (!pool || !shown) return
     // Next.js may refuse dev requests from an origin it does not know, and the proxy refuses service workers
@@ -100,16 +141,16 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
   const remote = target?.remote
   const outside = remote ?? (current?.outside || (current?.url ? new URL(current.url, location.href).href : ''))
   const name = target?.path.split('/').pop() || target?.path || ''
-  const reload = () => { setLoaded(''); setRound(value => value + 1) }
+  const reload = () => { setLoaded(null); setRound(value => value + 1) }
   const retry = () => { setLink(null); setRound(value => value + 1) }
-  const pick = (port: number) => { if (target) { setLink(null); setLoaded(''); setHint(null); setPicked({ target, port }) } }
-  const back = () => { setLink(null); setLoaded(''); setHint(null); setPicked(null); requestAnimationFrame(() => document.getElementById('preview-title')?.focus()) }
+  const pick = (port: number) => { if (target) { setLink(null); setLoaded(null); setHint(null); setPicked({ target, port }) } }
+  const back = () => { setLink(null); setLoaded(null); setHint(null); setPicked(null); requestAnimationFrame(() => document.getElementById('preview-title')?.focus()) }
   const [releasing, setReleasing] = useState(0)
   const release = (port: number) => {
     setReleasing(port)
     api('dev-preview/release', { port }).then(retry, failure => setLink(old => old?.key === key ? { ...old, error: errorText(failure) } : old)).finally(() => setReleasing(0))
   }
-  return <dialog {...modal} className={['sheet', 'preview-drawer', full && 'full'].filter(Boolean).join(' ')} aria-labelledby="preview-title">{target && <>
+  return <><dialog {...modal} className={['sheet', 'preview-drawer', full && 'full'].filter(Boolean).join(' ')} aria-labelledby="preview-title">{target && <>
     <div className="preview-grip" aria-hidden="true" />
     <div className="preview-head">
       {target.manage && dev && <button type="button" className="icon-button preview-back" aria-label="Back to dev servers" title="Back to dev servers" onClick={back}><ArrowLeft size={20} /></button>}
@@ -150,9 +191,15 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
           <DevServerList api={api} rows={current.servers} onPick={pick} onChanged={() => { /* the list hides the servers that stopped */ }} titleId="preview-servers-title" title="Dev servers that run now" />
         </div>}
       </div> : <>
-        {frame && <iframe ref={frameRef} key={frame} src={frame} title={dev ? `localhost:${dev.port}` : target.title} sandbox={dev ? DEV_SANDBOX : SANDBOX} referrerPolicy="no-referrer" onLoad={() => setLoaded(frame)} />}
-        {(!frame || loaded !== frame) && <div className="preview-loading" role="status"><Spinner />{dev ? 'Connecting to the dev server…' : 'Loading the page…'}</div>}
+        {frame && <iframe ref={frameRef} key={frame} src={frame} title={dev ? `localhost:${dev.port}` : target.title} sandbox={dev ? DEV_SANDBOX : SANDBOX} referrerPolicy="no-referrer" onLoad={() => {
+          setLoaded({ frame, target })
+          setGallery(null)
+        }} />}
+        {!shown && <div className="preview-loading" role="status"><Spinner />{dev ? 'Connecting to the dev server…' : 'Loading the page…'}</div>}
       </>}
     </div>}
   </>}</dialog>
+    <ImageViewer image={selectedGallery?.image ?? null} items={selectedGallery?.items} close={closeGallery}
+      onSelect={image => setGallery(old => old ? { ...old, image } : old)} />
+  </>
 }

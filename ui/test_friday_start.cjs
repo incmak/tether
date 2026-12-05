@@ -3,10 +3,15 @@ const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
+const audioLevel = {}
+runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText, { exports: audioLevel })
+
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
-function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve() } = {}) {
+function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve(), onShowDraft } = {}) {
   const exports = {}
   const timeouts = new Map()
   const intervals = new Map()
@@ -16,6 +21,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   let now = 0
   let nextId = 0
   let disconnects = 0
+  let clientOptions
   class PeerConnection {}
   const window = {
     RTCPeerConnection: PeerConnection,
@@ -23,6 +29,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     removeEventListener: (name, listener) => { if (listeners.get(name) === listener) listeners.delete(name) },
   }
   class PipecatClient {
+    constructor(options) { clientOptions = options }
     async initDevices() { return init }
     async connect() { assert.notEqual(window.RTCPeerConnection, PeerConnection); return connect }
     disconnect() { disconnects++; return disconnect }
@@ -43,6 +50,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   }).outputText, {
     exports, window, Headers, TypeError, Audio: class {},
     require: name => {
+      if (name === './audioLevel') return audioLevel
       if (name === './deviceVoice') return { DeviceVoice }
       if (name === '@pipecat-ai/client-js') return importWork ?? { PipecatClient }
       if (name === '@pipecat-ai/small-webrtc-transport') return transportImportWork ?? { SmallWebRTCTransport: class {} }
@@ -54,10 +62,12 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     clearInterval: id => intervals.delete(id),
     console,
   })
-  const agent = new exports.FridayAgent({ tools: {}, onClosed() {} })
+  const agent = new exports.FridayAgent({ tools: {}, onClosed() {}, onShowDraft })
   return {
     agent, window, PeerConnection, timeouts, intervals, stopped, sent, listeners,
     disconnects: () => disconnects,
+    channel: dc => { clientOptions.transport.dc = dc },
+    showDraft: d => clientOptions.callbacks.onServerMessage({ t: 'show_draft', d }),
     advance: async ms => {
       await settle()
       const end = now + ms
@@ -140,6 +150,27 @@ async function main() {
   const unopened = setup()
   unopened.agent.close()
   assert.deepEqual(unopened.sent, [])
+  await settle()
+
+  let shown
+  const draft = setup({ onShowDraft: (data, onShown) => { shown = onShown } })
+  await draft.agent.open()
+  const request = { id: 'T1', rev: 2, request: 'offer-1' }
+  draft.channel({ readyState: 'open' })
+  draft.showDraft(request)
+  assert.deepEqual(draft.sent, [], 'Receiving a request cannot acknowledge it')
+  shown()
+  assert.deepEqual(draft.sent, [{ t: 'draft_shown', d: request }])
+  draft.showDraft({ ...request, request: 'offer-2' })
+  draft.channel({ readyState: 'open' })
+  shown()
+  assert.equal(draft.sent.length, 1, 'A replacement channel cannot acknowledge the old request')
+  draft.showDraft({ id: 'T1', rev: 2 })
+  assert.equal(shown, undefined, 'An older worker can ask to show a draft without a receipt')
+  draft.showDraft({ ...request, request: 'offer-3' })
+  draft.agent.close()
+  shown()
+  assert.equal(draft.sent.filter(({ t }) => t === 'draft_shown').length, 1)
   await settle()
 
   const denied = new DOMException('Permission denied', 'NotAllowedError')

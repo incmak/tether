@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
@@ -21,6 +21,8 @@ function fixtures(state) {
     { id: 'm2', role: 'assistant', text: 'Work started.', time: '2026-11-14T08:00:05Z' },
     ...(state === 'saved' ? [{ id: 'terminal:side:abc', role: 'assistant', kind: 'side', title: QUESTION, text: ANSWER, time: '2026-11-14T08:01:00Z' }] : [])]
   return {
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
       state: ['stale', 'fresh', 'other'].includes(state) ? 'Working' : 'Idle', approval: null, attention },

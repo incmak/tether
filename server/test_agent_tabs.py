@@ -214,7 +214,7 @@ class AgentTabsTests(unittest.TestCase):
 
     def test_every_action_checks_the_caller_before_effects(self):
         requests = [dict(action=action) for action in
-                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'escalate', 'close', 'list')]
+                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list')]
         requests.append(dict(action='start', worktree='feature/other'))
         with contextlib.ExitStack() as stack:
             effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
@@ -256,6 +256,19 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.request({'action': 'start', 'message': '', 'review': 'new',
                                            'thread': 'ignored', 'name': 'New tab', 'cwd': str(self.root)}),
                              (201, {'pane': '%15', 'name': 'New tab'}))
+
+    def test_agent_tab_start_refuses_antigravity_with_or_without_worktree(self):
+        with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
+                patch.object(delegate.antigravity_provider, 'launch', return_value=None), \
+                patch.object(agent_tabs.worktrees, 'from_body') as make, patch.object(delegate, 'start') as start:
+            for placement in ({}, {'worktree': 'feature/tab'}):
+                with self.subTest(placement=placement):
+                    request = dict(action='start', agent='antigravity', message='Task', **placement)
+                    self.assertEqual(self.request(request), (400, {'error': 'Choose Claude or Codex for the new task.'}))
+            make.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(self.stack_calls, [])
+        self.run.assert_not_called()
 
     def mock_placement(self):
         for entry in self.entries:
@@ -614,6 +627,43 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request({'action': 'stop', 'worker': '%12'}), (200, {'stopped': False}))
         self.assertEqual(review_links.reviewed_by(), {})
 
+    def test_hold_and_resume_apply_to_all_worker_links_or_only_the_calling_reviewer(self):
+        self.link()
+        self.link(reviewer='%14')
+        self.assertEqual(self.request(dict(action='hold', worker='%12')), (200, {'held': True}))
+        self.assertEqual(review_links.held(), {'%12': ['%13', '%14']})
+        self.assertEqual(self.request(dict(action='resume', worker='%12', session='%13')),
+                         (200, {'resumed': True}))
+        self.assertEqual(review_links.held(), {'%12': ['%14']})
+        self.assertEqual(self.request(dict(action='hold', worker='%12', session='%13')),
+                         (200, {'held': True}))
+        self.assertEqual(review_links.held(), {'%12': ['%13', '%14']})
+        self.assertEqual(self.request(dict(action='resume', worker='%12')), (200, {'resumed': True}))
+        self.assertEqual(review_links.held(), {})
+        self.assertEqual(self.request(dict(action='hold', worker='%12', reviewer='%13')),
+                         (200, {'held': True}))
+        self.assertEqual(review_links.held(), {'%12': ['%13']})
+
+    def test_hold_and_resume_reject_foreign_or_missing_links(self):
+        self.link()
+        for action in ('hold', 'resume'):
+            for worker, session, selection in (('%12', '%14', {}), ('%12', '%14', {'reviewer': '%13'}),
+                                                ('%12', '%12', {'reviewer': '%14'}),
+                                                ('%12', '%14', {'reviewer': '%14'}), ('%14', '%14', {})):
+                with self.subTest(action=action, worker=worker, session=session, selection=selection):
+                    self.assertEqual(self.request(dict(action=action, worker=worker, session=session, **selection)),
+                                     (400, {'error': 'That review link is not on this tab.'}))
+
+    def test_link_on_hold_reports_resume_and_stop_ends_it(self):
+        self.link()
+        pair = dict(worker='%12', reviewer='%13')
+        self.assertEqual(self.request(dict(action='hold', **pair)), (200, {'held': True}))
+        error = 'That review link is on hold. The worker or reviewer tab can resume it, or you can stop it.'
+        self.assertEqual(self.request(dict(action='link', **pair)), (400, {'error': error}))
+        self.assertEqual(self.request(pair, path='/mobile/api/review-link'), (400, {'error': error}))
+        self.assertEqual(self.request(dict(action='stop', **pair)), (200, {'stopped': True}))
+        self.assertEqual(review_links.reviewed_by(), {})
+
     def stop_review_at(self, rounds, **state):
         self.link()
         link, = (row for row in json.loads(review_links.FILE.read_text()) if 'reviewer' in row)
@@ -769,12 +819,23 @@ class AgentTabsTests(unittest.TestCase):
         self.link(reviewer='%14')
         self.link(worker='%13', reviewer='%12')
         self.assertEqual(self.request({'action': 'list'}), (200, {
-            'reviewing': [{'pane': '%13', 'name': 'Reviewer'}],
-            'reviewers': [{'pane': '%13', 'name': 'Reviewer'}, {'pane': '%14', 'name': 'Second reviewer'}]}))
+            'reviewing': [{'pane': '%13', 'name': 'Reviewer', 'held': False}],
+            'reviewers': [{'pane': '%13', 'name': 'Reviewer', 'held': False},
+                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}]}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
-            'reviewing': [{'pane': '%12', 'name': 'Source'}],
-            'reviewers': [{'pane': '%12', 'name': 'Source'}]}))
+            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': False}],
+            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}]}))
         self.run.assert_not_called()
+
+    def test_list_shows_hold_to_both_participants(self):
+        self.link()
+        self.link(reviewer='%14')
+        self.assertEqual(self.request(dict(action='hold', worker='%12', reviewer='%13')), (200, {'held': True}))
+        self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [
+            {'pane': '%13', 'name': 'Reviewer', 'held': True},
+            {'pane': '%14', 'name': 'Second reviewer', 'held': False}]}))
+        self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
+            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': []}))
 
     def close(self, target='%13', record=None, exists=True, state='Idle', **extra):
         self.status_shared.return_value = {'state': state}
@@ -866,6 +927,17 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_hold_and_resume_require_worker_and_pass_optional_reviewer(self):
+        for action in ('hold', 'resume'):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(ValueError, r'arguments are required: --worker'):
+                    cli.arguments([action, '--reviewer', '%13'])
+                self.assertEqual(cli.arguments([action, '--worker', '%12']),
+                                 {'action': action, 'worker': '%12'})
+                self.assertEqual(cli.main([action, '--worker', '%12', '--reviewer', '%13']), 0)
+                self.assertEqual(self.payload(), {'action': action, 'worker': '%12', 'reviewer': '%13',
+                                                  'session': '%12'})
+
     def test_done_requires_self_and_uses_the_default_timeout(self):
         self.assertEqual(cli.arguments(['done', '--self']), {'action': 'done', 'self': True})
         with self.assertRaisesRegex(ValueError, r'arguments are required: --self'):

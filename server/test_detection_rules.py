@@ -37,11 +37,15 @@ ORIGINALS = [
     ('terminal_input', ('claude', 'PANEL_CLOSE'), 'PANEL_CLOSE', (r'Esc to (?:cancel|close|exit|go back)|esc (?:Close|to close)'), re.I),
     ('terminal_input', ('antigravity', 'AGY_MODE_HINT'), 'AGY_MODE_HINT', (r'\bmode\b.*(?:\(shift\+tab to cycle\)|\.\.\.|…)\s*$'), re.I),
     ('terminal_input', ('antigravity', 'AGY_PANEL'), 'AGY_PANEL', (r'esc Close|↑/↓ Scroll|\(\d+–\d+ of \d+ lines\)|general\s+commands\s+shortcuts'), re.I),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {2}\S', 0),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_TIP'), 'AGY_STATUS_TIP', r'^└ Tip: ', 0),
+    ('terminal_input', ('antigravity', 'AGY_QUEUED_LAST'), 'AGY_QUEUED_LAST', r'^▸ .*\(alt\+m to send immediately\)$', 0),
+    ('terminal_input', ('antigravity', 'AGY_TASK_ROW'), 'AGY_TASK_ROW', r'^  ● \[\d{2}:\d{2}:\d{2}\] \S', 0),
+    ('terminal_input', ('antigravity', 'AGY_FOOTER'), 'AGY_FOOTER', r'^(?:\? for shortcuts|esc to cancel|  Press up to edit queued messages)?(?: {2,}\S.*)?$', 0),
     ('terminal_input', ('common', 'PICKER_HINT_START'), 'PICKER_HINT_START', (r'^\s*Enter\b'), re.I),
     ('terminal_input', ('common', 'MENU_HINT_START'), 'MENU_HINT_START', (r'^\s*enter\b'), re.I),
     ('terminal_input', ('common', 'PARTIAL_PICKER_HINT'), 'PARTIAL_PICKER_HINT', (r'\bEnter\s+to\b'), re.I),
     ('terminal_input', ('claude', 'PLAN_MENU_OPTION'), 'PLAN_MENU_OPTION', (r'\bkeep planning\b|tell Claude what to change'), re.I),
-    ('terminal_input', ('antigravity', 'AGY_BUSY'), 'AGY_BUSY', (r'esc to cancel|Loading\.\.\.|Working'), 0),
     ('needs', ('common', 'GENERIC'), 'GENERIC', (r'^(?:Do you want to proceed\?|Would you like to proceed\?|Permission rule .*|Requesting permission for:?)$'), re.I),
     ('model_picker', ('common', 'MODEL_NUMBERED'), 'NUMBERED', (r'^\s*(?P<mark>[❯›>↓↑]?)\s*(?P<number>\d+)[.)]\s+(?P<body>\S.*)$'), 0),
     ('model_picker', ('common', 'MODEL_LEVEL_IN_NAME'), 'LEVEL_IN_NAME', (r'\((?:minimal|low|medium|high|xhigh)\)\s*$'), re.I),
@@ -62,6 +66,14 @@ ORIGINALS = [
     ('terminal_replies', ('codex', 'REPLIES_CONTEXT'), 'CONTEXT_LINE', (r'.*·\s*Context\b'), 0),
     ('terminal_replies', ('antigravity', 'BANNER_END'), 'AGY_BANNER_END', (r'^\s*─{3,}'), 0),
     ('prompt_actions', ('codex', 'REPORT_RULE'), 'RULE', (r'^\s*[─━═-]{3,}\s*$'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TITLE'), 'TITLE_ROW', (r'  Agent command center  Group: (Project|Directory|Status|Model)  g'), 0),
+    ('codex_command_center', ('codex', 'CENTER_FILTER'), 'FILTER', (r'(All|Needs you|Working|Ready|Inactive) ([0-9]+)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_HEADER'), 'HEADER', (r'  ([ ↑↓])   Tasks(?: +(Status) +(Updated))?(?: +(│)( Task details)?)?'), 0),
+    ('codex_command_center', ('codex', 'CENTER_FOOTER'), 'FOOTER', (r'  \? help  (esc back  )?↑/↓ move  enter open  n new'), 0),
+    ('codex_command_center', ('codex', 'CENTER_SECTION'), 'SECTION', (r'  (\S(?:.*?\S)?)  ([0-9]+)(?: of ([0-9]+))?'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TASK'), 'TASK', (r'  ([ ›]) ([○●]) (\S.*)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TASK_COLUMNS'), 'TASK_COLUMNS', (r'(Needs you|Working|Ready|Inactive) {2,}(\S(?:.*\S)?)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_LOCK'), 'LOCK', (r'  🔒  (This conversation is open in another app)(?: {2,}r to retry)?'), 0),
     ('side_question', ('claude', 'SIDE_RULE'), 'RULE', (r'^(?:▔{20,}.*|.*\s▔)\s*$'), 0),
     ('side_question', ('claude', 'SIDE_QUESTION'), 'QUESTION', (r'^\s*/btw\s+(\S.*)$'), 0),
     ('side_question', ('claude', 'SIDE_FOOTER'), 'FOOTER', (r'(?:^|· )Esc to close$'), 0),
@@ -118,8 +130,6 @@ class ShippedRulesTests(unittest.TestCase):
                               (terminal_replies.SPINNER, 'esc to interrupt')]:
             with self.subTest(pattern=pattern.pattern):
                 self.assertIsNotNone(pattern.search(text))
-        self.assertIsNone(terminal.AGY_BUSY.search('working'))
-        self.assertIsNotNone(terminal.AGY_BUSY.search('Working'))
 
     def test_numbered_and_trust_approvals(self):
         for screen in ('Do you want to proceed?\n❯ 1. Yes\n  2. No',
@@ -473,7 +483,12 @@ class InputGuardTests(unittest.TestCase):
                         patch.object(terminal, 'capture_notices'), patch.object(terminal, 'capture_quota_notices'):
                     result = terminal.live_status(self.entry(agent), run)
                 self.assertEqual(result['state'], 'Approval')
-                self.assertEqual(result['approval']['id'], expected['id'])
+                self.assertRegex(result['approval']['id'], r'^[0-9a-f]{64}$')
+                self.assertNotEqual(result['approval']['id'], expected['id'])
+                card = dict(result['approval'])
+                card['id'] = card.pop('text_id')
+                self.assertEqual(card,
+                                 {key: value for key, value in expected.items() if not key.startswith('_')})
                 run.assert_called_once()
                 self.assertIn('capture-pane', run.call_args.args[0])
 

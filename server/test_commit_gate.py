@@ -1,6 +1,6 @@
 """B204: the commit gate. Real git in temp folders; the mode files, the log and the session state are isolated."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-import fcntl
+import file_lock
 import io
 import json
 import os
@@ -16,6 +16,7 @@ from unittest import mock
 import commit_gate
 import stamp
 import paths
+from own_time import own_time
 
 PID = 'abcdef012345'
 STAMP = 'Verified: tests(server 412 ok) review(codex APPROVED)'
@@ -453,6 +454,71 @@ class Evaluate(unittest.TestCase):
             with self.subTest(operator=operator):
                 command = f'git commit --allow-empty -F draft.txt {operator}draft.txt'
                 self.assertEqual(self.verdict(command), ('unknown', 'parse'))
+
+    def test_output_redirects_that_can_write_the_message_file_are_unknown(self):
+        draft = self.cwd / 'draft.txt'
+        draft.write_text(f'Title\n\n{STAMP}\n')
+        (self.cwd / 'sub/draft.txt').write_text(draft.read_text())
+        (self.cwd / 'link.txt').symlink_to(draft)
+        os.link(draft, self.cwd / 'hardlink.txt')
+        commands = (
+            'git commit --allow-empty -F draft.txt >draft.txt',
+            'git commit --allow-empty -F draft.txt 2>./draft.txt',
+            '>draft.txt git commit --file=draft.txt >/dev/null',
+            'git commit -Fdraft.txt >&link.txt',
+            'git commit -F draft.txt 3>>hardlink.txt',
+            'git -C sub commit -F ../draft.txt >draft.txt',
+            'git -C sub commit -F draft.txt >sub/draft.txt',
+            'cd sub && git commit -F ../draft.txt 2>../draft.txt',
+            '>draft.txt; git commit -F draft.txt',
+            'git commit -F draft.txt | : >draft.txt',
+            'git commit -F draft.txt && true & : >draft.txt',
+            "git commit -F draft.txt >\"$(cat <<'EOF'\ndraft.txt\nEOF\n)\"",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), ('unknown', 'file'))
+
+    def test_disjoint_redirects_keep_a_message_file_readable(self):
+        for draft in (self.cwd / 'draft.txt', self.cwd / 'sub/draft.txt', self.cwd / '2'):
+            draft.write_text(f'Title\n\n{STAMP}\n')
+        for command in ('git commit -F draft.txt', 'git commit -F draft.txt <draft.txt',
+                        'git commit -F 2 1>&2', 'git commit -F draft.txt >new.log',
+                        'git -C sub commit -F draft.txt >draft.txt', 'git commit -F draft.txt; : >draft.txt',
+                        'git commit -F draft.txt; true & : >draft.txt',
+                        'git commit -F draft.txt\ntrue & : >draft.txt'):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), ('pass', ''))
+
+    def test_ordinary_links_keep_disjoint_redirects_readable(self):
+        (self.cwd / 'linked').symlink_to('sub', target_is_directory=True)
+        (self.cwd / 'out.log').symlink_to('sub/new.log')
+        (self.cwd / 'sub/out.log').touch()
+        for name, message, expected in (('draft.txt', f'Title\n\n{STAMP}\n', ('pass', '')),
+                                        ('nostamp.txt', 'Title\n', ('missing', 'no-line'))):
+            (self.cwd / 'sub' / name).write_text(message)
+            for command in (f'git commit -F linked/{name} 2>/dev/null',
+                            f'git commit -F sub/{name} >linked/out.log 2>&1',
+                            f'git commit -F sub/{name} >out.log'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.verdict(command), expected)
+
+    def test_process_relative_paths_make_message_redirects_uncertain(self):
+        for name in ('draft.txt', 'other.txt'):
+            (self.cwd / name).write_text(f'Title\n\n{STAMP}\n')
+        (self.cwd / 'root').symlink_to('/', target_is_directory=True)
+        (self.cwd / 'shell-output').symlink_to('root/proc/self/cwd/draft.txt')
+        # Reserve a descriptor on a separate file so the preview cannot reuse it for its draft read.
+        with (self.cwd / 'other.txt').open() as other:
+            fd = other.fileno()
+            for command in (f'git commit -F draft.txt {fd}<draft.txt >/dev/fd/{fd}',
+                            f'git commit -F draft.txt {fd}<draft.txt >/proc/self/fd/{fd}',
+                            f'git commit -F /dev/fd/{fd} {fd}>draft.txt',
+                            'git commit -F draft.txt 2>/dev/stderr',
+                            'git commit -F draft.txt >/dev/../proc/self/cwd/draft.txt',
+                            'git commit -F draft.txt >shell-output'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.verdict(command), ('unknown', 'file'))
 
     def test_an_earlier_command_stops_the_message_file_read(self):
         (self.cwd / 'msg.txt').write_text('Old draft\n')
@@ -1187,8 +1253,7 @@ class Check(Base):
         commit_gate.set_global('enforce')
         folder = paths.CACHE / 'commit-gate'
         folder.mkdir(parents=True)
-        with (folder / '.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(folder / '.writer.lock', legacy=False, blocking=False):
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 self.pre('git commit -m x')
@@ -1202,13 +1267,63 @@ class Check(Base):
         state = json.loads(commit_gate._session_path('s1').read_text())
         self.assertEqual(list(state['pending']), tools[2:])
 
-    def test_big_log_is_rotated(self):
-        paths.COMMIT_GATE_LOG.parent.mkdir(parents=True)
-        paths.COMMIT_GATE_LOG.write_text('x' * (commit_gate.LOG_BYTES + 1))
-        self.pre('git commit -m x')
-        self.pre('git commit -m x')
-        self.assertEqual(len(self.rows()), 2)
-        self.assertTrue(paths.COMMIT_GATE_LOG.with_name('commit-gate.log.1').exists())
+    def test_big_log_is_rotated_with_a_marker_before_the_first_record(self):
+        current = paths.COMMIT_GATE_LOG
+        rotated = current.with_name(current.name + '.1')
+        current.parent.mkdir(parents=True)
+        current.write_text('x' * (commit_gate.LOG_BYTES + 1))
+        record = {'at': 1000, 'event': 'check', 'via': 'commit-msg', 'verdict': 'pass'}
+        write = os.write
+
+        def write_while_locked(descriptor, data):
+            with self.assertRaises(BlockingIOError):
+                with file_lock.exclusive(commit_gate._state_folder() / '.writer.lock', legacy=False, blocking=False):
+                    pass
+            return write(descriptor, data)
+
+        with (own_time(commit_gate, time=lambda: 1001.0 if rotated.exists() else 999.0),
+              mock.patch.object(os, 'write', side_effect=write_while_locked)):
+            commit_gate._log(record)
+            commit_gate._log(record)
+
+        self.assertEqual(rotated.stat().st_size, commit_gate.LOG_BYTES + 1)
+        self.assertEqual(current.read_bytes().splitlines()[0], b'{"at":1001.0,"event":"rotated","horizon":0}')
+        self.assertEqual(list(commit_gate._rows()), [record, record])
+        self.assertEqual(commit_gate.stats(now=1002)['commits'], 2)
+
+
+    def test_rotation_marker_records_the_horizon_of_the_new_log_pair(self):
+        # B553: the server may fall back to the startup folder only when no row after its threshold was discarded.
+        current = paths.COMMIT_GATE_LOG
+        rotated = current.with_name(current.name + '.1')
+        current.parent.mkdir(parents=True)
+        record = {'at': 1000, 'event': 'check'}
+        filler = b'x' * (commit_gate.LOG_BYTES + 1) + b'\n'
+        cases = (
+            ('never rotated', None, filler, {'horizon': 0}),
+            ('rotated with a marker', b'old\n', b'{"at":500.5,"event":"rotated","horizon":0}\n' + filler,
+             {'horizon': 500.5}),
+            ('rotated before markers', b'old\n', filler, {}),
+        )
+        for name, older, data, expected in cases:
+            with self.subTest(name):
+                rotated.unlink(missing_ok=True)
+                if older is not None:
+                    rotated.write_bytes(older)
+                current.write_bytes(data)
+                with own_time(commit_gate, time=lambda: 2000.0):
+                    commit_gate._log(record)
+                self.assertEqual(commit_gate.log_marker(current.read_bytes()), {'at': 2000.0, **expected})
+                self.assertEqual(rotated.read_bytes(), data)
+        for data in (b'{"at":5,"event":"rotated","horizon":6}', b'{"at":0,"event":"rotated"}',
+                     b'{"at":5,"event":"check"}', b'{"at":NaN,"event":"rotated"}', b'[]', b'{'):
+            with self.subTest(data=data):
+                marker = commit_gate.log_marker(data)
+                self.assertNotIn('horizon', marker or {})
+                if data.startswith(b'{"at":5,"event":"rotated"'):
+                    self.assertEqual(marker, {'at': 5})
+                else:
+                    self.assertIsNone(marker)
 
 
 class ProjectLookup(Base):
@@ -1585,10 +1700,9 @@ class HookProcess(Base):
         config = self.root / 'home/.config/mobile-tmux'
         config.mkdir(parents=True)
         (config / 'commit-gate').write_text('enforce\n')
-        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.lock'
+        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.writer.lock'
         lock_path.parent.mkdir(parents=True)
-        with lock_path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(lock_path, legacy=False, blocking=False):
             ran = self.hook(self.data('git commit -m x'))
         self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, '', ''))
         self.assertEqual(self.log(), [])

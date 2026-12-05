@@ -5,6 +5,7 @@ import { history, loadHistory, remember } from './history'
 import { chatTitle } from './Sidebar'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { placeAttachLayer } from './attachLayer'
+import { isAndroidBrowser } from './androidBrowser'
 import { useComposerMorph } from './composerMorph'
 import { ArrowUp, Blocks, Camera, ChevronRight, CornerDownLeft, FolderOpen, Smartphone, ImagePlus, Mic, Paperclip, Plus, Square, X, AtSign, Slash } from 'lucide-react'
 import { errorText } from './api'
@@ -21,6 +22,8 @@ import { PasteChip } from './Pasted'
 import { inlinePaste, joinPastes, longPaste, pasteOf } from './pasteText'
 import type { Paste } from './pasteText'
 import { wheelSideways } from './wheelSideways'
+import type { DraftEdit } from './chatDrafts'
+import type { Draft } from './prefs'
 
 
 
@@ -51,9 +54,9 @@ async function prepareFile(file: File): Promise<{ blob: Blob; name: string }> {
     return { blob, name: `${(file.name || 'photo').replace(/\.[^.]*$/, '') || 'photo'}${isPng ? '.png' : '.jpg'}` }
   } catch { return { blob: file, name: file.name || 'file' } }
 }
-export async function uploadFile(file: File, session: string, thread: string | null): Promise<{ path: string; name: string }> {
+export async function uploadFile(file: File, session: string, thread: string | null, signal?: AbortSignal): Promise<{ path: string; name: string }> {
   const { blob, name } = await prepareFile(file)
-  const response = await fetch('/mobile/api/upload', { method: 'POST', body: blob, credentials: 'same-origin', headers: {
+  const response = await fetch('/mobile/api/upload', { method: 'POST', body: blob, credentials: 'same-origin', signal, headers: {
     'X-Codex-Mobile': '1', 'X-Session': session, 'X-Thread': thread ?? '', 'X-Filename': encodeURIComponent(name), 'Content-Type': blob.type || 'application/octet-stream' } })
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Sign in again before you attach files.')
   const data = await response.json() as { path?: string; name?: string; error?: string }
@@ -61,14 +64,19 @@ export async function uploadFile(file: File, session: string, thread: string | n
   return { path: data.path, name: name }
 }
 
-interface ComposerProps { onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (text: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
+interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (edit: DraftEdit) => void; recoverable: [string, Draft][]; onRecover: (key: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[]; keepInputFocus: (input: HTMLTextAreaElement) => () => void }
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
-const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+const ANDROID = typeof navigator !== 'undefined' && isAndroidBrowser(navigator)
 const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
+
+function attachmentItems(menu: HTMLElement) {
+  return [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')]
+    .filter(item => item.getClientRects().length > 0)
+}
 
 function sizeMessageInput(input: HTMLTextAreaElement) {
   input.style.height = 'auto'
@@ -129,10 +137,13 @@ function showMessageCaret(input: HTMLTextAreaElement) {
   else if (top < input.scrollTop) input.scrollTop = top - paddingTop
 }
 
-export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
+export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, recoverable, onRecover, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [], keepInputFocus }: ComposerProps) {
   const host = useHost()
-  const [menu, setMenu] = useState(false)
-  useBackStep(menu, () => setMenu(false))
+  const [menu, setMenu] = useState<'first' | 'last' | false>(false)
+  const menuId = useId()
+  const attachButton = useRef<HTMLButtonElement>(null)
+  const closeMenu = () => { setMenu(false); attachButton.current?.focus({ preventScroll: true }) }
+  useBackStep(!!menu, closeMenu)
   const hintId = useId()
   const camera = useRef<HTMLInputElement>(null)
   const photos = useRef<HTMLInputElement>(null)
@@ -151,9 +162,28 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     if (!menu || !box || !anchor) return
     const place = () => placeAttachLayer(box, anchor, innerHeight)
     place()
+    const items = attachmentItems(box)
+    items[menu === 'last' ? items.length - 1 : 0]?.focus()
     window.addEventListener('resize', place)
     return () => window.removeEventListener('resize', place)
   }, [menu])
+  function menuKey(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation() }
+      // Tab continues in either direction from the trigger.
+      closeMenu()
+      return
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = attachmentItems(event.currentTarget)
+    const at = items.indexOf(event.target as HTMLButtonElement)
+    if (at < 0) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+    items[next].focus()
+  }
   // Start a "/" or "@" suggestion from the menu: "/" only works at the start, "@" goes after the text.
   function insertTrigger(mark: '@' | '/') {
     setMenu(false)
@@ -174,79 +204,110 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
   // Long pastes wait as badges above the box. Tap one to read it in place.
   const [pastes, setPastes] = useState<Paste[]>([])
   const [openPaste, setOpenPaste] = useState<number | null>(null)
-  const [attachmentContext, setAttachmentContext] = useState({ pane: pane.id, thread })
-  if (attachmentContext.pane !== pane.id || attachmentContext.thread !== thread) {
-    setAttachmentContext({ pane: pane.id, thread }); setFiles([]); setPastes([]); setOpenPaste(null)
-  }
+  // Chat mounts a new composer for each conversation. Cancel work and release previews when this one leaves.
+  const lifetime = useRef<AbortController | null>(null)
+  const uploadThread = useRef(thread)
+  useLayoutEffect(() => { uploadThread.current = thread }, [thread])
+  const previewUrls = useRef(new Set<string>())
+  const displayedUrls = useRef(new Set<string>())
+  useLayoutEffect(() => {
+    const saveFocus = textarea.current ? keepInputFocus(textarea.current) : undefined
+    const scope = new AbortController()
+    const urls = previewUrls.current
+    lifetime.current = scope
+    return () => {
+      saveFocus?.()
+      scope.abort()
+      for (const url of urls) URL.revokeObjectURL(url)
+      urls.clear()
+    }
+  }, [keepInputFocus])
+  useLayoutEffect(() => {
+    const shown = new Set(files.flatMap(file => file.url ? [file.url] : []))
+    if (viewing) shown.add(viewing.url)
+    for (const url of displayedUrls.current) {
+      if (!shown.has(url) && previewUrls.current.delete(url)) URL.revokeObjectURL(url)
+    }
+    displayedUrls.current = shown
+  }, [files, viewing])
   const [sending, setSending] = useState(false)
   const form = useRef<HTMLFormElement>(null)
-  const dictation = useDictation({ text: draft, setText: setDraft, chime, handsFree,
+  const dictation = useDictation({ text: draft, setText: text => { if (lifetime.current?.signal.aborted === false) setDraft(text) }, chime, handsFree,
     onHandsFreeDone: () => form.current?.requestSubmit(), onFinished: () => textarea.current?.focus() })
   const { listening, transcribing, seconds, error: speechError, setError: setSpeechError, canRecord, toggle: toggleMic } = dictation
   // A phone shows an idle, empty box as one pill row (+, the text field, the mic), as the Claude app does.
   // A tap opens the full box with the model and mode pills. Focus that moves into a sheet the box opened keeps it open.
   const [focused, setFocused] = useState(false)
-  // Close and Escape return focus to +, as a menu button does. Any other close (a tap outside, an action) can leave focus
-  // on <body>: a removed element fires no blur, so check focus after the sheet goes and collapse the idle box.
-  const attachButton = useRef<HTMLButtonElement>(null)
-  const closeMenu = () => { setMenu(false); attachButton.current?.focus({ preventScroll: true }) }
+  // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.
   useEffect(() => {
     if (menu) return
     const frame = requestAnimationFrame(() => { if (!form.current?.contains(document.activeElement)) setFocused(false) })
     return () => cancelAnimationFrame(frame)
   }, [menu])
   const compact = !focused && !menu && !draft && !files.length && !pastes.length && !listening && !transcribing && !uploading && pane.agent !== 'shell'
-  useComposerMorph(form, compact)
+  useComposerMorph(form, !desktopCompact && compact)
   // Upload files in order and return how many worked. onSaved runs after each good upload.
   // A second batch (another drop during an upload) waits for the first, so Send stays off until all files are in.
   const uploadQueue = useRef<Promise<unknown>>(Promise.resolve())
   function attach(list: FileList | File[], onSaved?: (index: number) => void): Promise<number> {
+    const signal = lifetime.current?.signal
     const chosen = Array.from(list)
-    if (chosen.length) setUploading(current => current || `Uploading ${chosen[0].name || 'file'}…`)
-    const run = uploadQueue.current.then(() => attachNow(chosen, onSaved))
-    uploadQueue.current = run.catch(() => undefined)
+    if (!signal || signal.aborted || !chosen.length) return Promise.resolve(0)
+    setUploading(current => current || `Uploading ${chosen[0].name || 'file'}…`)
+    const run = uploadQueue.current.then(() => attachNow(chosen, signal, onSaved)).finally(() => {
+      if (!signal.aborted && uploadQueue.current === run) {
+        setUploading('')
+        textarea.current?.focus()
+      }
+    })
+    uploadQueue.current = run
     return run
   }
-  async function attachNow(chosen: File[], onSaved?: (index: number) => void): Promise<number> {
-    if (!chosen.length) return 0
+  async function attachNow(chosen: File[], signal: AbortSignal, onSaved?: (index: number) => void): Promise<number> {
+    if (signal.aborted) return 0
     setSpeechError('')
     let count = 0
     try {
       for (const [index, file] of chosen.entries()) {
+        if (signal.aborted) break
         setUploading(`Uploading ${chosen.length > 1 ? `${index + 1}/${chosen.length} ` : ''}${file.name || 'file'}…`)
-        const saved = await uploadFile(file, pane.id, thread)
-        setFiles(current => [...current, { ...saved, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined }])
+        const saved = await uploadFile(file, pane.id, uploadThread.current, signal)
+        if (signal.aborted) break
+        const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined
+        if (url) previewUrls.current.add(url)
+        setFiles(current => [...current, { ...saved, url }])
         onSaved?.(index); count++
       }
-    } catch (failure) { setSpeechError(errorText(failure)) } finally { setUploading('') }
-    textarea.current?.focus()
+    } catch (failure) { if (!signal.aborted) setSpeechError(errorText(failure)) }
     return count
   }
   async function attachLatest() {
-    setMenu(false)
+    closeMenu()
     if (!canPickFolder()) { photos.current?.click(); return }
     try {
       const file = await latestScreenshot()
-      if (!file) return
+      if (!file || lifetime.current?.signal.aborted) return
       try { localStorage.setItem('tether-screenshot-folder', '1') } catch { /* private mode */ }
       setHasFolder(true)
       await attach([file])
-    } catch (failure) { setSpeechError(errorText(failure)) }
+    } catch (failure) { if (!lifetime.current?.signal.aborted) setSpeechError(errorText(failure)) }
   }
   const filesFallback = useRef(false)
   async function pickFiles() {
-    setMenu(false)
+    closeMenu()
     const open = openPicker()
     if (!open || filesFallback.current) { picker.current?.click(); return }
     // Step names show where it stops: the phone gives no other trace, and nothing reaches the server.
     let step = 'open the Files app'
     try {
       const handles = await open.call(window, { multiple: true })
+      if (lifetime.current?.signal.aborted) return
       step = `read ${handles.length} file(s)`
       const chosen = await Promise.all(handles.map(handle => handle.getFile()))
       if (!chosen.length) throw new Error('No file came back')
       await attach(chosen)
     } catch (failure) {
+      if (lifetime.current?.signal.aborted) return
       const name = (failure as Error)?.name || 'Error'
       // Cancel and failure both look like AbortError on some phones, so say it and use the plain picker next time.
       filesFallback.current = true
@@ -255,16 +316,24 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
   }
   async function changeFolder() {
     await forgetFolder()
+    if (lifetime.current?.signal.aborted) return
     try { localStorage.removeItem('tether-screenshot-folder') } catch { /* private mode */ }
     setHasFolder(false)
     await attachLatest()
   }
   // Attach files shared from another app (Gallery → Share → Tether) once a session that takes files is open.
   // Wait until the chat has loaded (disabled is false), so the upload carries the current thread.
-  useEffect(() => { if (canAttach && !disabled) void takeShared().then(async shared => { if (!shared.length) return; const saved = await attach(shared.map(item => item.file), index => void doneShared(shared[index])); releaseShared(shared.slice(saved)) }) }, [canAttach, disabled, pane.id, thread]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const signal = lifetime.current?.signal
+    if (!canAttach || disabled || !signal) return
+    void takeShared().then(async shared => {
+      const saved = signal.aborted ? 0 : await attach(shared.map(item => item.file), index => void doneShared(shared[index]))
+      releaseShared(shared.slice(saved))
+    })
+  }, [canAttach, disabled, pane.id, thread]) // eslint-disable-line react-hooks/exhaustive-deps
   // Images from a side panel (the browser panel's "Send to chat") arrive as a 'tether-attach' event for this pane.
   // Cancel the event so the panel knows a composer took the files.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const take = (event: Event) => { const detail = (event as CustomEvent<{ pane: string; files: File[] }>).detail; if (detail?.pane !== pane.id || !canAttach || disabled) return; event.preventDefault(); void attach(detail.files) }
     window.addEventListener('tether-attach', take)
     return () => window.removeEventListener('tether-attach', take)
@@ -292,10 +361,17 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
   // Hands-free: a read-aloud reply asks for the mic (listenRequest). A pause after speech stops it and sends.
   const dictationRef = useRef(dictation)
   useLayoutEffect(() => { dictationRef.current = dictation })
-  useEffect(() => { if (listenRequest && !dictationRef.current.active() && micOk) void dictationRef.current.toggle() }, [listenRequest, micOk])
+  const heardRequest = useRef(listenRequest)
+  useEffect(() => {
+    if (heardRequest.current === listenRequest) return
+    heardRequest.current = listenRequest
+    if (!dictationRef.current.active() && micOk) void dictationRef.current.toggle()
+  }, [listenRequest, micOk])
   // own: text to send instead of the box (a command picked with Enter). force: skip the unknown-command check.
   async function submit(event?: React.FormEvent, own?: string, force = false) {
     event?.preventDefault()
+    const signal = lifetime.current?.signal
+    if (!signal || signal.aborted) return
     const waiting = own === undefined ? dictation.finalText() : null
     const typed = own ?? draft
     if (disabled || sending || uploading || (!typed.trim() && !files.length && !pastes.length && !waiting) || (shellMode && !typed.slice(1).trim())) return
@@ -304,10 +380,26 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     const typing = document.activeElement === textarea.current
     setSending(true)
     try {
-      const body = waiting ? (await waiting).trim() : typed.trim()
+      const submitted = waiting ? await waiting : typed
+      if (signal.aborted) return
+      const body = submitted.trim()
       const text = [...files.map(file => file.path), joinPastes(body, pastes)].filter(Boolean).join(' ')
-      if (text && await onSend(text)) { if (body) remember(historyKind, body); browse.current = null; setDraft(''); setFiles([]); setPastes([]); setOpenPaste(null); if (coarse?.matches) navigator.vibrate?.(10) }
-    } finally { setSending(false); if (typing) requestAnimationFrame(() => textarea.current?.focus()) }
+      if (text && await onSend(text)) {
+        if (body) remember(historyKind, body)
+        setDraft(current => current === submitted ? '' : current)
+        if (signal.aborted) return
+        browse.current = null
+        setFiles(current => current.filter(file => !files.includes(file)))
+        setPastes(current => current.filter(paste => !pastes.includes(paste)))
+        setOpenPaste(current => pastes.some(paste => paste.id === current) ? null : current)
+        if (coarse?.matches) navigator.vibrate?.(10)
+      }
+    } finally {
+      if (!signal.aborted) {
+        setSending(false)
+        if (typing) requestAnimationFrame(() => textarea.current?.focus())
+      }
+    }
   }
   // Up on the first line goes to the previous sent prompt; Down on the last line goes forward, then back to the draft.
   // The list: this session's own prompts from the chat (any device, older ones too), then recent sends from this browser
@@ -360,10 +452,23 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
       box.setSelectionRange(at, at)
     }
   }
-  return <div className="composer-area">{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
+  return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
+    <summary>Recover drafts</summary>
+    <ul>{recoverable.map(([key, saved], index) => {
+      const id = `${hintId}-draft-${index}`
+      const preview = saved.text.trim()
+      return <li key={key}>
+        <span id={id} dir="auto">{preview.length > 120 ? `${preview.slice(0, 120)}…` : preview || 'Whitespace draft'}</span>
+        <button type="button" aria-describedby={id} onClick={() => { onRecover(key); textarea.current?.focus() }}>Restore draft</button>
+      </li>
+    })}</ul>
+  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
     {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
   </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
-    onFocus={() => setFocused(true)} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
+    onFocus={event => {
+      // Keep an idle desktop control in place between pointer down and click.
+      if (!desktopCompact || event.target.matches('.composer-input > textarea')) setFocused(true)
+    }} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
     {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
     <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
     <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}
@@ -381,23 +486,29 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
       <input ref={picker} type="file" multiple accept={FILES_ACCEPT} hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
       <input ref={photos} type="file" multiple accept="image/*,video/*" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
       <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <button ref={attachButton} type="button" className="icon-button attach" aria-label="Add photos and files" aria-expanded={menu} disabled={disabled || sending || !!uploading} onClick={() => setMenu(!menu)}><Plus size={21} /></button>
-      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeMenu() } }}>
+      <button ref={attachButton} type="button" className="icon-button attach" aria-label="Add photos and files" aria-haspopup="menu" aria-expanded={!!menu} aria-controls={menu ? menuId : undefined} disabled={disabled || sending || !!uploading}
+        onClick={() => { if (menu) closeMenu(); else setMenu('first') }}
+        onKeyDown={event => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+          event.preventDefault()
+          setMenu(event.key === 'ArrowDown' ? 'first' : 'last')
+        }}><Plus size={21} /></button>
+      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
         <span className="attach-grip" aria-hidden="true" />
-        <div className="attach-head" role="none"><button role="menuitem" type="button" className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
-        <div className="attach-tiles">
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>
-          <button role="menuitem" type="button" onClick={() => void pickFiles()}><span><Paperclip size={24} /></span>Files</button>
+        <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
+        <div className="attach-tiles" role="group" aria-label="Photos and files">
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void pickFiles()}><span><Paperclip size={24} /></span>Files</button>
         </div>
         <div className="attach-group" role="group" aria-label="Screenshots">
-          <button role="menuitem" type="button" onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
-          {hasFolder && <button role="menuitem" type="button" onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
+          {hasFolder && <button role="menuitem" type="button" tabIndex={-1} onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
         </div>
         {pane.agent !== 'shell' && <div className="attach-group" role="group" aria-label="Context">
-          <button role="menuitem" type="button" onClick={() => insertTrigger('@')}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>
-          <button role="menuitem" type="button" onClick={() => insertTrigger('/')}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('@')}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('/')}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
         </div>}
       </div></div>}
     </div>}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (listening ? `Recording ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>

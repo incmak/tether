@@ -1,16 +1,13 @@
 const assert = require('node:assert/strict')
-const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { runInNewContext } = require('node:vm')
-const ts = require('typescript')
+const { buildSync } = require('esbuild')
 
-const source = readFileSync(path.join(__dirname, 'src/terminalIme.ts'), 'utf8')
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+const { outputFiles } = buildSync({
+  entryPoints: [path.join(__dirname, 'src/terminalIme.ts')],
+  bundle: true, format: 'iife', globalName: 'terminalIme', write: false,
 })
-const exportsFromModule = {}
-runInNewContext(outputText, { exports: exportsFromModule })
-const { imeDiff } = exportsFromModule
+const { imeDiff } = runInNewContext(`${outputFiles[0].text}\nterminalIme`)
 
 assert.equal(imeDiff('the ', 'the '), '')
 assert.equal(imeDiff('teh ', 'the '), '\x7f\x7f\x7fhe ')

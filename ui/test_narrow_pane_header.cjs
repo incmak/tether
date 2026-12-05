@@ -1,7 +1,7 @@
 // B378 workspace header interactions against an existing build. All requests use fixtures.
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -12,7 +12,6 @@ const panes = ['Alpha', 'Beta', 'Gamma', 'Delta'].map((name, index) => ({
 }))
 const selected = panes[0]
 const chatFailure = 'Fixture conversation unavailable'
-const savedPrefs = { prefs: {}, version: 1 }
 
 async function main() {
   const browser = await getBrowser({ local: true })
@@ -24,6 +23,7 @@ async function main() {
       'The browser must match the real desktop workspace media query at 1280×800')
 
     const errors = [], writes = []
+    let storedPrefs
     let failChat = false
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
@@ -36,8 +36,9 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (request.method() !== 'GET') {
           writes.push({ endpoint, method: request.method(), body: request.postData() })
-          return route.fulfill({ json: endpoint === 'prefs' ? savedPrefs : { ok: true } })
+          return route.fulfill({ json: endpoint === 'prefs' ? storedPrefs.post(request.postDataJSON()) : { ok: true } })
         }
+        if (endpoint === 'prefs') return route.fulfill({ json: storedPrefs.get() })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? selected
         if (endpoint === 'chat') {
@@ -46,7 +47,9 @@ async function main() {
             thread: pane.thread, agent: pane.agent, state: pane.state, writable: pane.writable, earlier: 0, limit: 40, approval: null } })
         }
         const responses = {
-          sessions: { sessions: panes, default_thread: selected.thread }, prefs: savedPrefs,
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
+          sessions: { sessions: panes, default_thread: selected.thread },
           footer: { observed: true }, host: { name: 'Fixture' }, 'projects/marks': {}, 'projects/backlog': { text: '' },
           'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
@@ -83,9 +86,11 @@ async function main() {
           desks: { [session]: { count, cols, row, panes: panes.slice(0, count).map(pane => pane.id), focus: 0 } } },
       }
       await page.goto(origin)
+      storedPrefs = prefsStore({ prefs })
       await page.evaluate(prefs => {
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
+        localStorage.removeItem('tmux-chat.prefs.pending')
       }, prefs)
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(selected.id)}`)
       await panel.waitFor()
@@ -182,7 +187,8 @@ async function main() {
     assert.ok(await focused(keys), 'Returning to chat must restore focus to the … button')
     console.log(`ok terminal opens with focus on the pressed header toggle and closes with focus on the … button (${narrow}px slot)`)
 
-    await widthIn('Keyboard activation', 393, 395)
+    // Search and terminal fold at 420px. The slot picker stays in the header above 320px.
+    await widthIn('Keyboard activation', 320, 420)
     const [pinResponse] = await Promise.all([
       page.waitForResponse(response => {
         const request = response.request()
@@ -193,8 +199,10 @@ async function main() {
     ])
     await menu.waitFor({ state: 'hidden' })
     const focusAfterPin = await focused(keys)
-    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, [{ pane: selected.id }],
+    const sidePins = [{ pane: selected.id }]
+    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, sidePins,
       'Pin to side tab must save the selected pane in the mocked prefs request')
+    assert.deepEqual((await pinResponse.json()).prefs.sidePins, sidePins, 'The response must include the saved side pin')
 
     await activateMenuItem('Open terminal')
     await liveTerminal.waitFor()
@@ -319,7 +327,8 @@ async function main() {
     // Four slots form a 2×2 grid. Set an unequal column split to reach the smallest tier at the same viewport.
     await open(4, { cols: { 4: [0.25] } })
     const smallest = await widthIn('Slot actions from the menu', 0, 320)
-    await show('Smallest slot', { badge: false, swap: false, zoom: false })
+    await show('Smallest slot', { badge: true, swap: false, zoom: false })
+    assert.equal(await tools.badge.textContent(), '1', 'The slot number stays visible when its picker and Zoom fold')
     await activateMenuItem('Show another pane here')
     await closePickerWithEscape()
     console.log(`ok Enter opens the slot picker and Escape closes it (${smallest}px slot)`)
@@ -338,12 +347,12 @@ async function main() {
 
     await open(3, { error: true })
     const failed = await widthIn('Failed chat request', 320, 420)
-    await show('Failed chat request', { search: true, terminal: true })
-    assert.ok(await keys.isDisabled(), 'The … button must be disabled when chat data is unavailable')
-    assert.ok(await tools.search.isDisabled(), 'Search needs chat data')
-    await tools.terminal.click()
+    await show('Failed chat request', { search: false, terminal: false })
+    await keys.click()
+    assert.ok(await menuItem('Search this chat').isDisabled(), 'Search needs chat data')
+    await menuItem('Open terminal').click()
     await liveTerminal.waitFor()
-    console.log(`ok HTTP 500 keeps the search and terminal controls visible and the terminal opens (${failed}px slot)`)
+    console.log(`ok HTTP 500 leaves terminal available in the menu and search disabled (${failed}px slot)`)
 
     await open(2)
     const wide = await widthIn('Wide slot', 420)
@@ -351,7 +360,7 @@ async function main() {
     await keys.click()
     await menu.waitFor()
     assert.deepEqual(await menu.locator('.keys-fold, .keys-fold-slot').evaluateAll(items => items.map(item => getComputedStyle(item).display)),
-      ['none', 'none', 'none', 'none'], 'The wide menu hides all four folded items')
+      ['none', 'none', 'none', 'none', 'none'], 'The wide menu hides the folded actions and shortcut hint')
     console.log(`ok a wide slot shows its header controls and hides the fold items (${wide}px slot)`)
 
     await open(2)
@@ -364,6 +373,11 @@ async function main() {
     }
     await assertWideSlots()
     await tools.terminal.focus()
+    const panelShortcuts = header.getByRole('group', { name: 'Panel shortcuts' })
+    for (const name of [/^Terminal panel/, 'Changes', 'Browser', 'Files']) {
+      await page.keyboard.press('Tab')
+      assert.ok(await focused(panelShortcuts.getByRole('button', { name })), `Tab must reach the ${name} panel shortcut`)
+    }
     await page.keyboard.press('Tab')
     assert.ok(await focused(keys), 'Tab must focus the … button in slot 1')
     assert.equal(await selectedSlot.getAttribute('data-slot'), '0', 'Slot 1 starts selected')

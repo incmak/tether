@@ -220,6 +220,8 @@ class StopTests(unittest.TestCase):
         self.enterContext(patch.object(subagents.task_process, 'LEDGER', root / 'task-stops.json'))
         # No task process is found unless a test supplies one, so the /tasks path runs.
         self.children = self.enterContext(patch.object(stop.task_process, 'children', return_value=[]))
+        subagents._ended_shells.clear()
+        self.addCleanup(subagents._ended_shells.clear)
         subagents._tasks_cache.clear()
         self.addCleanup(subagents._tasks_cache.clear)
         subagents._cache.clear()
@@ -512,6 +514,8 @@ class ProcessStopTests(unittest.TestCase):
                 self.setUp()
                 self.make_tasks(bind_shell=bind_shell)
                 self.pane.on_stop = lambda: self.terminal_stop(exited=False)
+                # The shell still holds its output, so Claude's footer is not an exit yet.
+                self.enterContext(patch.object(subagents.task_process, 'holds', return_value=True))
                 with self.assertRaisesRegex(stop.StopError, 'The task did not stop'):
                     self.stop('shell02')
                 task, = subagents.listing(self.entry)['tasks']
@@ -804,7 +808,7 @@ class ProcessStopTests(unittest.TestCase):
             path.with_suffix('.meta.json').write_text(meta)
             # After /clear Claude can repoint the link before the old agent writes again.
             (self.tasks / f'{identifier}.output').symlink_to(current_folder / path.name)
-        (self.tasks / 'shell01.output').write_text('ordinary output\n[exited with code 0]\n')
+        (self.tasks / 'shell01.output').write_text('ordinary output\n')
         main = project / f'{new}.jsonl'
         main.write_text('')
         self.entry.update(transcript=str(main), thread=new)
@@ -855,7 +859,7 @@ class StopRouteTests(unittest.TestCase):
         with patch.object(server, 'choose', return_value=self.config) as choose, \
                 patch.object(stop, 'stop', side_effect=apply):
             handler.do_POST()
-        choose.assert_called_once_with('%fake')
+        choose.assert_called_once_with('%fake', allow_stale=False)
         handler.respond.assert_called_once_with(200, {'ok': True, 'state': 'stopped'})
 
     def test_auth_origin_and_write_header_required_before_stop(self):

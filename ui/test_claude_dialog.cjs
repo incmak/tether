@@ -5,7 +5,7 @@ const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
@@ -39,6 +39,8 @@ function fixtures(name) {
     { id: 'm4', role: 'assistant', kind: 'terminal', text: 'Set model to `Fable 5.2` and saved as your default for new sessions', time: '2026-11-15T08:01:01Z' },
     { id: 'm5', role: 'assistant', kind: 'terminal', text: 'Context Usage\n  38.2k/1m tokens (4%)\n  Free space: 928.8k', time: '2026-11-15T08:01:02Z' }]
   return {
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
       state: 'Idle', approval: null, attention },

@@ -11,7 +11,7 @@ import { useHost } from './host'
 type Delivery = 'sound' | 'silent' | 'off'
 type Priority = 'urgent' | 'important' | 'low'
 interface PushConfig { supported: boolean; publicKey: string; delivery?: Record<Priority, Delivery> }
-const PRIORITIES: [Priority, string][] = [['urgent', 'Urgent — approvals, questions, errors'], ['important', 'Important — tasks you started'], ['low', 'Low — background updates']]
+const PRIORITIES: [Priority, string][] = [['urgent', 'Urgent — approvals, questions, errors'], ['important', 'Important — tasks you started'], ['low', 'Low — background updates and tabs opened by other tabs']]
 
 export function Choice<T extends string>({ legend, name, value, options, onChange }: { legend: string; name: string; value: T; options: [T, string][]; onChange: (value: T) => void }) {
   return <fieldset className="choice"><legend>{legend}</legend><div className="segmented">

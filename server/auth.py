@@ -11,11 +11,14 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
+import re
 import secrets
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 
 import paths
 
@@ -31,6 +34,12 @@ TRUST_FORWARDED = os.environ.get('MOBILE_TMUX_TRUST_FORWARDED') == '1'  # off by
 _failures = {}
 _token = [None, '']
 _lock = threading.Lock()
+HOOK_WINDOW = 30
+HOOK_CHALLENGE = re.compile(r'[a-zA-Z0-9_-]{32}')
+# 32 held hooks at two polls per second use about 3,840 entries across the window and clock skew.
+MAX_HOOK_CHALLENGES = 8192
+_hook_challenges = OrderedDict()
+_hook_lock = threading.Lock()
 
 
 def is_loopback(host):
@@ -91,6 +100,53 @@ def session_value(secret=None):
     return hmac.new((secret or token()).encode(), b'mobile-tmux-session', hashlib.sha256).hexdigest()
 
 
+def hook_keys(secret):
+    return tuple(hmac.digest(secret.encode(), purpose, 'sha256')
+                 for purpose in (b'tether-hook-request', b'tether-hook-reply'))
+
+
+def mac_matches(actual, expected):
+    return (isinstance(actual, str) and re.fullmatch(r'[0-9a-f]{64}', actual) is not None
+            and hmac.compare_digest(actual, expected))
+
+
+def authenticate_hook(peer, mac, stream, length, limit):
+    """Authenticate the exact request bytes before using the JSON."""
+    if not is_loopback(peer) or not isinstance(mac, str) or not re.fullmatch(r'[0-9a-f]{64}', mac):
+        return None
+    try:
+        size = int(length)
+        if not 0 < size <= limit:
+            return None
+        secret = TOKEN_FILE.read_text().strip()
+        if not secret:
+            return None
+        request_key, reply_key = hook_keys(secret)
+        raw = stream.read(size)
+        if len(raw) != size or not mac_matches(mac, hmac.digest(request_key, raw, 'sha256').hex()):
+            return None
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return None
+        stamp, challenge = body.get('ts'), body.get('challenge')
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or not isinstance(challenge, str) or not HOOK_CHALLENGE.fullmatch(challenge)):
+            return None
+        with _hook_lock:
+            now = time.monotonic()
+            if abs(time.time() - stamp) > HOOK_WINDOW:
+                return None
+            while _hook_challenges and next(iter(_hook_challenges.values())) < now:
+                _hook_challenges.popitem(last=False)
+            if challenge in _hook_challenges or len(_hook_challenges) >= MAX_HOOK_CHALLENGES:
+                return None
+            _hook_challenges[challenge] = now + 2 * HOOK_WINDOW
+        return body, reply_key
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
+
+
 def cookie_header(secure):
     return '%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Strict%s' % (COOKIE, session_value(), MAX_AGE, '; Secure' if secure else '')
 
@@ -136,13 +192,15 @@ def same_origin(origin, host):
 
 
 LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Mobile Tmux</title><style>
-:root{color-scheme:dark light}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d1117;color:#e6edf3;font:16px system-ui,sans-serif}
-form{width:min(340px,86vw);display:grid;gap:12px}h1{font-size:1.2rem;margin:0}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #30363d}
-input{background:#161b22;color:inherit}button{background:#2f81f7;color:#fff;border:0}p{margin:0;color:#f85149;min-height:1.2em;font-size:.9rem}
-@media(prefers-color-scheme:light){body{background:#fff;color:#1f2328}input{background:#f6f8fa}}
-</style></head><body><form method="post" action="/mobile/login"><h1>Mobile Tmux</h1>
-<input name="token" type="password" placeholder="Access token" autocomplete="current-password" autofocus required>
-<button>Sign in</button><p>__ERROR__</p></form>
+<title>Tether</title><style>
+:root{color-scheme:dark light;--focus:#58a6ff}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d1117;color:#e6edf3;font:16px system-ui,sans-serif}
+form{width:min(340px,86vw);display:grid;gap:12px}h1{font-size:1.2rem;margin:0}label{display:grid;gap:6px}
+input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #30363d}
+input{min-width:0;background:#161b22;color:inherit}button{background:#0969da;color:#fff;border:0}p{margin:0;color:#f85149;min-height:1.2em;font-size:.9rem}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(prefers-color-scheme:light){:root{--focus:#0969da}body{background:#fff;color:#1f2328}input{background:#f6f8fa}p{color:#cf222e}}
+</style></head><body><main><form method="post" action="/mobile/login"><h1>Tether</h1>
+<label for="access-token">Access token<input id="access-token" name="token" type="password" autocomplete="current-password" aria-describedby="login-error" autofocus required></label>
+<button>Sign in</button><p id="login-error">__ERROR__</p></form></main>
 <script>var t=location.hash.slice(1);if(t){history.replaceState(null,'',location.pathname);document.querySelector('input').value=decodeURIComponent(t);document.querySelector('form').submit()}</script>
 </body></html>"""

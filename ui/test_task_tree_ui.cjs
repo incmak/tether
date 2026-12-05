@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const taskName = 'B446 Task tree'
 const reviewName = 'B446 review'
@@ -21,6 +21,10 @@ function fixture(id = '%1', thread = 'root-thread') {
   })
   const child = { task: id, task_depth: 1 }
   return {
+    'autonomy/review': emptyApiFixtures['autonomy/review'],
+    catalog: { commands: [], plugins: [], mcp: [], note: '' },
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: [
       make(id, taskName, { thread, state: 'Working' }),
       make('%81', separateName, { helper: true, owner: id, from: { pane: id, name: taskName, live: true } }),
@@ -70,7 +74,7 @@ async function main() {
   const listing = fixture()
   const writes = []
   const errors = []
-  let setting = false
+  const prefs = prefsStore({ prefs: { task_auto_close: false, uiUsage: false } })
   let staleAnswer = true
   let staleClose = true
   const dist = path.resolve(process.env.DIST || 'dist')
@@ -89,17 +93,18 @@ async function main() {
           const body = req.postDataJSON()
           writes.push({ endpoint, body })
           if (endpoint === 'task-tree/answer' && staleAnswer) return route.fulfill({ status: 409, json: { error: 'The helper’s question changed.' } })
+          if (endpoint === 'ask-answer') return route.fulfill({ json: { status: 'submitted' } })
           if (endpoint === 'task-tree/close' && staleClose) {
             staleClose = false
             listing.sessions.find(pane => pane.id === '%84').state = 'Working'
             return route.fulfill({ status: 409, json: { error: 'The helpers changed. Review the list again.' } })
           }
-          if (endpoint === 'prefs' && typeof body.changes.task_auto_close === 'boolean') setting = body.changes.task_auto_close
-          if (endpoint !== 'prefs') return route.fulfill({ json: { ok: true, accepted: true } })
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
+          return route.fulfill({ json: { ok: true, accepted: true } })
         }
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint === 'sessions') return route.fulfill({ json: listing })
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: { task_auto_close: setting, uiUsage: false }, version: setting ? 2 : 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint === 'task-tree/close-plan') return route.fulfill({ json: plan(listing) })
         if (endpoint === 'chat') return route.fulfill({ json: { messages: [], busy: false, thread: pane.thread,
           agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null } })
@@ -129,7 +134,7 @@ async function main() {
   const side = () => page.locator('.sidebar')
   const write = (endpoint) => writes.filter(item => item.endpoint === endpoint).at(-1)?.body
   const assertFocus = async (locator) => assert(await locator.evaluate(node => document.activeElement === node))
-  const assertHelperLayout = async (sidebar) => {
+  const assertHelperLayout = async (sidebar, compact = false) => {
     const group = sidebar.locator('.task-fold.open .task-kids')
     const needs = group.getByRole('button', { name: /B446 review, Review, needs you/ })
     await needs.waitFor()
@@ -138,14 +143,16 @@ async function main() {
     assert.deepEqual(await group.evaluate(node => {
       const style = getComputedStyle(node)
       return [style.backgroundColor, style.borderLeftWidth]
-    }), ['rgba(0, 0, 0, 0)', '1px'])
+    }), ['rgba(0, 0, 0, 0)', compact ? '0px' : '1px'])
     for (const helper of ['B446 second advisor', 'B446 server review']) {
       const row = group.getByRole('button', { name: new RegExp(`^${helper},`) })
-      assert(await row.evaluate(button => {
+      assert(await row.evaluate((button, compact) => {
         const name = button.querySelector('.pane-child-name')
         const role = button.querySelector('.task-role')
+        if (compact) return name.nextElementSibling === role && name.parentElement.matches('.compact-helper-name')
+          && getComputedStyle(name).textOverflow === 'ellipsis'
         return name.clientWidth > role.clientWidth && getComputedStyle(role).textOverflow === 'ellipsis'
-      }), `${helper}: the name has more room than the role`)
+      }, compact), `${helper}: the name and role fit their row`)
     }
   }
   const assertCloseLayout = async (dialog, count) => {
@@ -267,7 +274,72 @@ async function main() {
     console.log(`Task tree at ${width}px touch: Active only, no-Undo opt-in and auto-close setting pass (${tablet ? 'tablet shell' : 'phone layout'})`)
   }
   const waitWrite = endpoint => waitWriteOn(page, endpoint)
+  async function checkHelperBridgeMismatch() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const saved = { ...worker }
+    const askBridge = { id: 'old-ask', nonce: 'old-nonce', expires: 2000000000, idle: 60,
+      questions: [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }] }
+    Object.assign(worker, { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', askBridge },
+      answer_digest: replyDigest })
+    try {
+      for (const width of [320, 1280]) {
+        await open('%1', width)
+        const helper = page.getByRole('region', { name: `${workerName} needs you` })
+        const status = helper.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), 'Tether is updating. Wait a minute, then reload this page to answer.')
+        assert.equal(await helper.locator('button:not(.task-answer-open), input, textarea').count(), 0)
+        assert(await helper.evaluate(node => node.scrollWidth <= node.clientWidth))
+        assert.deepEqual(errors, [])
+      }
+      console.log('Helper bridge mismatch at 320 and 1280 px: the status replaces answer controls.')
+    } finally {
+      Object.assign(worker, saved, { attention: undefined, answer_digest: undefined })
+    }
+  }
+  async function checkHelperAsk() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const question = 'Which layout should I use?'
+    const saved = { ...worker }
+    for (const width of [320, 1280]) {
+      const previewText = width === 320 ? 'A   | B\n' + '-'.repeat(240) : '設定  | Name\n' + '項目 | '.repeat(90)
+      const askBridge = { id: 'helper-ask', nonce: `ask-${width}`, kind: 'ask', waiting: 1, agent: null, choices: [],
+        questions: [{ question, options: [{ label: 'Columns', preview: previewText }, { label: 'List' }] }] }
+      Object.assign(worker, { state: 'Input needed', attention: { reason: 'prompt', askBridge }, answer_digest: undefined })
+      await open('%1', width)
+      const helper = page.getByRole('region', { name: `${workerName} needs you` })
+      const preview = helper.getByRole('region', { name: 'Preview: Columns' })
+      assert.equal(await preview.textContent(), previewText)
+      await preview.focus()
+      const dimensions = await preview.evaluate(el => ({
+        focused: document.activeElement === el, content: el.scrollWidth, box: el.clientWidth,
+        row: el.parentElement.clientWidth, card: el.closest('.task-answer').clientWidth,
+      }))
+      assert(dimensions.focused && dimensions.content > dimensions.box && dimensions.box <= dimensions.card && dimensions.row <= dimensions.card,
+        `Helper preview at ${width}px: ${JSON.stringify(dimensions)}`)
+      assert(await helper.getByRole('button', { name: `Open ${workerName}` }).isVisible())
+      if (process.env.SHOTS) {
+        await fs.mkdir(process.env.SHOTS, { recursive: true })
+        await helper.screenshot({ path: path.join(process.env.SHOTS, `helper-ask-${width}.png`) })
+      }
+      const option = helper.getByRole('button', { name: 'Columns' })
+      assert(await option.evaluate(el => !!document.getElementById(el.getAttribute('aria-describedby'))))
+      await option.focus()
+      await Promise.all([waitWrite('ask-answer'), page.keyboard.press('Enter')])
+      const { requestId, ...posted } = write('ask-answer')
+      assert(requestId)
+      assert.deepEqual(posted, { session: worker.id, thread: worker.thread, id: askBridge.id, nonce: askBridge.nonce,
+        choice: 'answer', answers: { [question]: 'Columns' } })
+      await helper.getByText(`Sent to ${workerName}.`).waitFor()
+    }
+    Object.assign(worker, saved, { attention: undefined })
+    console.log('Helper ask at 320 and 1280 px: preview fits and keyboard answer posts the option label.')
+  }
   try {
+    await checkHelperBridgeMismatch()
+    if (process.env.PART === 'bridge-mismatch') return
+    await checkHelperAsk()
+    if (process.env.PART === 'helper-ask') return
     await open()
     assert.equal(await tasks().getByRole('tab').count(), 3, 'Only the three roots in this stack')
     const parent = tasks().getByRole('tab', { name: /B446 Task tree, Task, needs you, 5 helpers/ })
@@ -305,7 +377,7 @@ async function main() {
     const childFold = side().locator(`[id="${foldId}"]`)
     assert.equal(await childFold.evaluate(node => getComputedStyle(node).transitionDuration), '0s')
     assert.equal(await childFold.getByRole('button', { name: /B446 server review, Worker's review, idle/ }).count(), 1)
-    await assertHelperLayout(side())
+    await assertHelperLayout(side(), true)
     await fold.click()
     assert.equal(await childFold.getAttribute('inert'), '')
     assert.equal(await side().getByRole('img', { name: 'B446 advisor, Advisor, idle' }).getAttribute('title'), 'B446 advisor, Advisor, idle')
@@ -452,7 +524,7 @@ async function main() {
     assert.equal(writes.filter(item => item.endpoint === 'session').length, 0, 'A parent close never takes the legacy DELETE route')
     await close.waitFor({ state: 'hidden' })
 
-    await side().getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('searchbox', { name: 'Search settings' }).fill(settingsLabel)
     const toggle = page.getByRole('switch', { name: new RegExp(settingsLabel) })
     assert.equal(await toggle.isChecked(), false)
@@ -461,7 +533,8 @@ async function main() {
     assert.deepEqual(write('prefs'), { changes: { task_auto_close: true } })
 
     await page.getByRole('button', { name: 'Close settings' }).click()
-    await page.getByRole('button', { name: /^Tether bugs, 1 tab/ }).click()
+    await panel.getByRole('button', { name: /^Stack: / }).click()
+    await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).click()
     await tasks().getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).waitFor()
     assert.equal(await tasks().getByRole('tab').count(), 1, 'A single-task stack has a task row')
 

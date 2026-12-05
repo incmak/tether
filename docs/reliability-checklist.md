@@ -95,5 +95,17 @@ diff is ignored.
 ## R14: Tests stop their private tmux servers
 - Paths: `^server/test_.*\.py$`
 - Text: `new-session`
-- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process.
-- Incident: B465; note test-tmux-leak.md
+- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process. It also stops processes that leave the pane tree, such as the Codex app-server daemon: the server is their subreaper on Linux, and the `TMUX_TMPDIR` tag finds them after the server exits.
+- Incident: B465; note test-tmux-leak.md. B632, 2026-11-28: live probes left 28 Codex app-server daemons running.
+
+## R15: Files claims the final name without replacing it
+- Paths: `^server/files\.py$`
+- Text: `\bos\.(rename|replace)\(|\b(rename_noreplace|copy_item|copy_tree)\(`
+- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. Copy works across filesystems and a cross-filesystem Move preserves the source.
+- Incident: B710
+
+## R16: Runtime theme styles win by specificity, not by their place in the page
+- Paths: `^ui/(vite\.config\.ts|index\.html|src/.*\.tsx?)$`
+- Text: `createElement\(['"]style['"]\)|rel="stylesheet"|body-stylesheet|:root:root`
+- Check: Run `ui/test_colour_scheme_ui.cjs` against a build, not the dev server: only the build moves the app stylesheet to the end of `<body>`. App CSS < scheme (`schemes.ts`) < layout theme (`layouts.ts`) in light, forced dark and system dark. A runtime `<style>` that must beat the app CSS needs a more specific selector; a later place in `<head>` does not win.
+- Incident: 2026-12-03, branch appearance-colours commit 42e737c0. ce075fee moved the stylesheet into `<body>` on 2026-11-11, and every colour scheme except Claude stopped showing in the built app.

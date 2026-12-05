@@ -40,5 +40,13 @@ const { fullLabel } = require(path.resolve(__dirname, 'src/reminders.ts'))
   ] }))
   assert.strictEqual(list.count, 2)
   assert.deepStrictEqual(list.items, [`R7 Now, ${fullLabel(200)} (due now)`, `R9 Later, ${fullLabel(300)}`])
+
+  const havana = { id: 'R10', text: 'Havana reminder', state: 'scheduled',
+    due: Date.parse('2026-12-02T14:00:00Z') / 1000, due_local: { zone: 'America/Havana', offset: -14400 } }
+  const when = 'Wed 2 Dec 2026, 10:00 UTC-04:00'
+  const spoken = await addReminders(async () => ({ reminder: havana }), [{ text: havana.text, when: 'tomorrow 10:00' }])
+  assert.strictEqual(spoken.set[0].when, when)
+  assert.deepStrictEqual((await listReminders(async () => ({ now: 0, reminders: [havana] }))).items,
+    [`R10 Havana reminder, ${when}`])
   console.log('fridayReminders ok')
 })().catch(error => { console.error(error); process.exit(1) })

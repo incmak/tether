@@ -6,7 +6,7 @@ const os = require('node:os')
 const net = require('node:net')
 const { spawn } = require('node:child_process')
 const { gzipSync } = require('node:zlib')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const median = values => { const sorted = [...values].sort((a, b) => a - b), mid = sorted.length >> 1; return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2 }
 const number = (name, fallback) => {
@@ -15,6 +15,9 @@ const number = (name, fallback) => {
   return value
 }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [{ id: '%1', tmux_session: '$1', label: 'Cold load test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 'fixture-thread', approval: null }], default_thread: 'fixture-thread' },
   chat: { messages: Array.from({ length: 60 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? 'assistant' : 'user', text: `History item ${i + 1}. A fixture conversation with enough text to scroll.\n\nReview the interface and record the result.`, time: '2026-11-11T08:00:00Z' })), busy: false, thread: 'fixture-thread', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', suggestion: 'Review the next step', heads_up: { text: 'Heads up · Overlay review', state: 'explained', detail: Array.from({ length: 18 }, (_, i) => `- Check ${i + 1}: Review the overlay text and each available option before the next step. Keep this card readable while its long details scroll beneath the pinned chip row.`), options: [{ key: '1', label: 'Understood' }, { key: '0', label: 'Dismiss' }] }, notices: [] },
@@ -37,20 +40,36 @@ sys.addaudithook(guard)
 import server
 with open(sys.argv[1]) as source:
     fixtures = json.load(source)
+server.prefs_sync.FILE.write_text(json.dumps(fixtures.pop('prefs')))
 class Handler(server.Handler):
     keep_sessions = True
     def log_message(self, *args): pass
+    def respond_prefs(self, saved):
+        saved['zone'] = saved['prefs'].get('timeZone', 'UTC')
+        saved['prefs'].setdefault('task_auto_close', False)
+        self.respond(200, saved)
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path.startswith('/chat/'):
             self.serve_chat_ui(path)
+        elif path == '/mobile/api/prefs':
+            self.respond_prefs(server.prefs_sync.load())
         elif path.startswith('/mobile/api/'):
             endpoint = path[len('/mobile/api/'):]
             self.respond(204, b'') if endpoint == 'stream' else self.respond(200, fixtures.get(endpoint, {}))
         else:
             self.respond(404, {})
-    def do_POST(self): self.respond(200, {'ok': True})
-    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_POST
+    def acknowledge(self): self.respond(200, {'ok': True})
+    def do_POST(self):
+        if self.path != '/mobile/api/prefs':
+            return self.acknowledge()
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+            saved = server.prefs_sync.save(body.get('changes') if isinstance(body, dict) else None)
+        except ValueError as exc:
+            return self.respond(400, {'error': str(exc)})
+        self.respond_prefs(saved)
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = acknowledge
 http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 print(http.server_port, flush=True)
 http.serve_forever()

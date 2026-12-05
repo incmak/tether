@@ -8,9 +8,9 @@ the mutex before taking the pane lock. Readers and the sort CLI can start
 later in the order, but they must never take an earlier lock while holding
 a later one. Delivery calls the send implementation with SEND_LOCK held.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-import fcntl
+import file_lock
 import hashlib
 import json
 import re
@@ -42,21 +42,15 @@ _record_depth = 0
 def record_lock():
     """Serialize helper record transactions across threads and processes."""
     global _record_depth
-    with _RECORD_THREADS:
-        handle = None
+    with _RECORD_THREADS, ExitStack() as stack:
+        if _record_depth == 0:
+            paths.TETHER.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stack.enter_context(file_lock.exclusive(paths.TETHER / 'helper-record.lock'))
+        _record_depth += 1
         try:
-            if _record_depth == 0:
-                paths.TETHER.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = (paths.TETHER / 'helper-record.lock').open('a')
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            _record_depth += 1
-            try:
-                yield
-            finally:
-                _record_depth -= 1
+            yield
         finally:
-            if handle is not None:
-                handle.close()
+            _record_depth -= 1
 
 
 class Stale(RuntimeError):

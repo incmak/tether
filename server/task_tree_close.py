@@ -3,6 +3,7 @@ import subprocess
 import sys
 import time
 
+import backlog_release
 import groups
 import helper_tabs
 import injected_prompts
@@ -70,7 +71,7 @@ class Closer:
             if now - since < task_tree.CLOSE_AFTER or not lock.acquire(timeout=2):
                 continue
             try:
-                with groups.LOCK(), helper_tabs.record_lock():
+                with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
                     live = fresh()
                     if pane not in live.entries or pane in live.fields:
                         continue

@@ -296,11 +296,15 @@ class Access:
             self.browser._bump()
         return True
 
-    def ask(self, reason, pane, duration=15, url=None):
+    def _queue_prompt(self, reason, pane, duration, url):
         slot = self._request_slot(reason, pane, duration, url)
-        if not self._queue_request(slot):
+        return slot, self._queue_request(slot)
+
+    def _wait_for_approval(self, slot, queued):
+        if not queued:
             return slot['result']
         row = slot['row']
+        pane = row['pane']
         payload = {'title': 'Agent wants signed-in browser access',
                    'body': f"{row['agent']} wants to use your signed-in browser: {row['reason']}",
                    'tag': 'browser-ask-' + pane, 'session': pane, 'priority': 'urgent',
@@ -313,6 +317,10 @@ class Access:
                 if not slot['event'].is_set():
                     self._answer(slot, {'ok': False, 'reason': 'timeout'})
         return slot['result']
+
+    def ask(self, reason, pane, duration=15, url=None):
+        slot, queued = self._queue_prompt(reason, pane, duration, url)
+        return self._wait_for_approval(slot, queued)
 
     def _identity(self, pane):
         try:
@@ -386,6 +394,7 @@ class Access:
                 if len(self.grants) + len(self.reserved) >= 2:
                     raise GrantLimit('End a grant first (the limit is 2).')
                 self.reserved.add(ident)
+            created_target = None
             try:
                 self._listen()
                 pane, url = slot['row']['pane'], slot['row']['url']
@@ -394,42 +403,66 @@ class Access:
                     if url is not None:
                         self.browser.navigate(tab.target, url)
                 else:
-                    row = self.browser.new_tab(url or 'about:blank', 'saved')
-                    tab = self.browser.tab(row['id'])
+                    # Open blank, then navigate: a navigate failure must still close the new tab.
+                    row = self.browser.new_tab('about:blank', 'saved')
+                    created_target = row['id']
+                    tab = self.browser.tab(created_target)
+                    if url is not None:
+                        self.browser.navigate(created_target, url)
                 grant = Grant(slot['row'], tab.target, duration, self.clock(), auto=slot['auto'])
                 with self.lock, self.history.lock:
                     if slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped:
                         raise ValueError('That request is no longer pending.')
                     self._check_hold(slot)
+                    try:
+                        self._mark(grant, tab)
+                        grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end,
+                                                      args=(ident, 'expired'))
+                        grant.timer.daemon = True
+                        grant.timer.start()
+                        self._grant_answer(slot, grant)
+                    except BaseException:
+                        if grant.timer:
+                            grant.timer.cancel()
+                        if grant.watch:
+                            grant.watch.cancel()
+                        if tab.agent_client is grant:
+                            tab.mode, tab.owner, tab.controller = 'saved', None, 'user'
+                            tab.grant = tab.agent_client = None
+                        raise
                     self.grants[ident] = grant
-                    self._mark(grant, tab)
-                    grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end, args=(ident, 'expired'))
-                    grant.timer.daemon = True
-                    grant.timer.start()
-                    self._grant_answer(slot, grant)
+                    created_target = None
             finally:
                 with self.lock:
                     self.reserved.discard(ident)
+                if created_target is not None:
+                    try:
+                        self.browser.close_tab(created_target)
+                    except (browser.BrowserError, ValueError):
+                        pass  # Preserve the original failure if the tab or browser already closed.
         return self.state()
 
     def _reusable_tab(self, slot):
         # Only the tab this agent process had, untouched since its grant ended: Mak's panel has not
         # shown it since shortly before the end, nobody typed in it, and it still shows the same page.
         # The live view sends keys straight to the display, so its 2 s poll (watched) is the only sign.
+        # The whole-window view can show any tab from Chromium's tab strip, so its stamp covers all tabs.
         last = self.last_tab.get(slot['row']['pane'])
         if not last or last['key'] is None or last['key'] != process_key(slot['row']['pane'], slot['identity']):
             return None
         tab = self.browser.tabs.get(last['tab'])
         if (not tab or tab.mode != 'saved' or tab.grant is not None or tab.agent_client is not None
                 or tab.viewers > 0 or tab.last_input > last['at'] or tab.url != last['url']
-                or tab.watched > last['at'] - WATCH_GRACE_SECONDS):
+                or tab.watched > last['at'] - WATCH_GRACE_SECONDS
+                or getattr(self.browser, 'window_watched', 0.0) > last['at'] - WATCH_GRACE_SECONDS):
             return None
         return tab
 
     def _check_hold(self, slot):
         # Recheck under the history lock at grant creation: End can run while the browser opens a tab.
         if slot['auto'] and self.history.is_held(process_key(slot['row']['pane'], slot['identity'])):
-            raise ValueError('This chat needs phone approval.')
+            raise ValueError("Mak ended this chat's signed-in access. Do not ask again unless Mak says so. "
+                             "The next ask waits for Mak's Allow on the phone.")
 
     def _grant_answer(self, slot, grant):
         self._watch(grant, slot['identity'])
@@ -490,7 +523,9 @@ class Access:
                 if grant.watch:
                     grant.watch.cancel()
             for slot in list(self.pending.values()):
-                self._answer(slot, {'ok': False, 'reason': 'denied'})
+                # An automatic open is not Mak's refusal: tell the agent why it failed.
+                self._answer(slot, {'ok': False, 'reason': 'failed', 'error': 'The signed-in browser stopped. Ask again.'}
+                             if slot['auto'] else {'ok': False, 'reason': 'denied'})
             clients = list(self.clients)
         for client in clients:
             client.revoke()

@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import backlog
+import backlog_release
 import server
 import undo_store
 
@@ -24,6 +26,7 @@ class CloseTabTest(unittest.TestCase):
         self.on_kill = lambda _: None
         self.snapshot = self.session_snapshot = None
         directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(server.paths, 'TETHER', Path(directory) / 'tether'))
         self.review_file = Path(directory) / 'review-links.json'
         self.enterContext(patch.object(server.review_links, 'FILE', self.review_file))
 
@@ -55,7 +58,7 @@ class CloseTabTest(unittest.TestCase):
         handler.deny = Mock(return_value=False)
         handler.respond = Mock()
         with patch.object(server.subprocess, 'run', self.run_tmux), \
-                patch.object(server, 'sessions', lambda: self.listed), \
+                patch.object(server, 'current_sessions', lambda: self.listed), \
                 patch.object(server, 'forget_sessions') as forget, \
                 patch.object(server.undo, 'capture_safe', return_value=self.snapshot), \
                 patch.object(server.undo, 'capture_session_safe', return_value=self.session_snapshot), \
@@ -89,6 +92,40 @@ class CloseTabTest(unittest.TestCase):
                 self.assertEqual(reply['undo'], step['id'])
                 self.assertEqual(step['actions'][0]['kind'], kind)
                 self.assertNotIn('pending', step['actions'][0])
+
+    def test_single_tab_close_preserves_claim_until_kill_is_confirmed(self):
+        who = 'codex · tmux $1 · pane %1 · chat chat-a'
+        backlog.save(f'- [ ] Close test #B1\n  - Doing: {who}\n', backlog.read()['version'])
+        self.snapshot = {'pane': '%1', 'name': 'Audit Log', 'server': '10:20', 'options': {}, 'session_options': {},
+                         'claims': backlog_release.capture('%1', 'chat-a')}
+
+        def timeout(_):
+            raise subprocess.TimeoutExpired('kill', 5)
+
+        self.on_kill = timeout
+        with patch.object(undo_store, '_ENABLED', True), patch.object(server.undo, 'kill_outcome', return_value=None):
+            (status, reply), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+            self.assertEqual((status, reply['closed'], reply['unknown']), (503, [], ['Audit Log']))
+        self.assertIn(who, backlog.read()['text'])
+
+        self.killed.clear()
+        self.on_kill = lambda _: self.assertIn(who, backlog.read()['text'])
+        (status, _), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+        self.assertEqual(status, 200)
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+
+    def test_session_close_releases_only_the_claims_of_panes_that_end(self):
+        backlog.save(''.join(f'- [ ] Tab {n} #B{n}\n  - Doing: codex · tmux $1 · pane %{n} · chat tab-{n}\n'
+                             for n in (1, 2, 3)), backlog.read()['version'])
+        tabs = [dict(pane=f'%{n}', server='10:20', claims=backlog_release.capture(f'%{n}', f'tab-{n}'))
+                for n in (1, 2, 3)]
+        self.session_snapshot = {'session_id': '$1', 'name': 'Fixture', 'tabs': tabs}
+        (status, _), _ = self.close({'session': '$1'}, '/mobile/api/tmux-sessions')
+        self.assertEqual(status, 200)
+        text = backlog.read()['text']
+        self.assertNotIn('chat tab-1', text)
+        self.assertNotIn('chat tab-2', text)
+        self.assertIn('chat tab-3', text)
 
     def test_audit_records_one_close_with_device_and_skips_failed_kill(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server.paths, 'CONFIG', Path(folder)):
@@ -130,6 +167,60 @@ class CloseTabTest(unittest.TestCase):
         self.assertEqual(status, 200)
         forget.assert_not_called()
         self.assertEqual(self.killed, ['%1'])
+
+    def close_if_idle(self, status, *, ask=None, browser_asks=(), body=None, escalated=()):
+        proxy = Mock()
+        proxy.state.return_value = {'asks': list(browser_asks)}
+        with patch.object(server, 'fresh_status', return_value=status) as fresh, \
+                patch.object(server.attention.STORE, 'ask', return_value=ask), \
+                patch.object(server.review_links, 'escalated', return_value=set(escalated)), \
+                patch.object(server.browser_cdp, 'PROXY', proxy):
+            result = self.close(body or {'pane': '%1', 'thread': 'chat-a', 'if_idle': True})[0]
+        return result, fresh
+
+    def test_friday_close_closes_an_idle_chat_that_needs_nothing(self):
+        (status, body), fresh = self.close_if_idle({'state': 'Idle'})
+        self.assertEqual((status, body), (200, {'closed': '%1'}))
+        self.assertEqual(self.killed, ['%1'])
+        fresh.assert_called_once()
+
+    def test_friday_close_keeps_a_chat_that_works_or_needs_the_user(self):
+        for status, ask, browser, reason in (
+                ({'state': 'Working'}, None, (), 'Audit Log is working, so it stays open.'),
+                ({'state': 'Approval'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Input needed'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, {'id': 'a1', 'snoozed_until': 99}, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, None, ({'pane': '%1', 'text': 'Sign in'},), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Stopped'}, None, (), 'Audit Log is not idle, so it stays open.'),
+                ({}, None, (), 'Audit Log is not idle, so it stays open.')):
+            with self.subTest(status=status, ask=ask, browser=browser):
+                self.killed.clear()
+                (code, body), _ = self.close_if_idle(status, ask=ask, browser_asks=browser)
+                self.assertEqual((code, body), (409, {'error': reason}))
+                self.assertEqual(self.killed, [])
+        # A review escalated to Mak waits on him, as in a group close.
+        (code, body), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%1'})
+        self.assertEqual((code, body), (409, {'error': 'Audit Log needs you, so it stays open.'}))
+        self.assertEqual(self.killed, [])
+        # Another pane's browser ask or escalated review does not hold this one.
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%2'})
+        self.assertEqual(code, 200)
+        self.killed.clear()
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, browser_asks=({'pane': '%2'},))
+        self.assertEqual(code, 200)
+
+    def test_friday_close_needs_the_chat_it_names(self):
+        for body in ({'pane': '%1', 'if_idle': True}, {'pane': '%1', 'thread': None, 'if_idle': True},
+                     {'pane': '%1', 'thread': ' ', 'if_idle': True}, {'pane': '%1', 'thread': 'chat-a', 'if_idle': 1},
+                     {'pane': '%1', 'thread': 'chat-a', 'if_idle': 'yes'}):
+            with self.subTest(body=body):
+                (code, reply), fresh = self.close_if_idle({'state': 'Idle'}, body=body)
+                self.assertEqual((code, reply), (400, {'error': 'Name the chat to close.'}))
+                fresh.assert_not_called()
+        (code, _), fresh = self.close_if_idle({'state': 'Idle'}, body={'pane': '%1', 'thread': 'chat-old', 'if_idle': True})
+        self.assertEqual(code, 409)
+        fresh.assert_not_called()
+        self.assertEqual(self.killed, [])
 
     def test_only_successfully_closed_panes_lose_review_records(self):
         for path, payload, closed in (('/mobile/api/session', {'pane': '%1'}, {'%1'}),

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Check } from 'lucide-react'
-import type { AskBridge, ChoiceState } from './api'
+import { ASK_NO_LONGER_WAITING, bridgePromptText } from './api'
+import type { AskAnswer, AskBridge, ChoiceState } from './api'
 import { rovingRows, useRovingStop } from './rovingRows'
 import { pickRowKey } from './pickKeys'
 import './ChoiceExtras.css'
@@ -69,44 +70,26 @@ export function ChoiceList({ choice, label, labels, disabled, onPick }: { choice
 }
 
 // decorative: the form's real input already tells assistive tech its state.
+// The mockup Claude attached to an option (AskUserQuestion "preview"). Wide text scrolls sideways; it never wraps, so columns stay aligned.
+export function OptionPreview({ text, label }: { text?: string; label: string }) {
+  if (!text?.trim()) return null
+  return <pre className="option-preview" tabIndex={0} role="region" aria-label={`Preview: ${label}`}>{text}</pre>
+}
+
 export function Box({ checked, multi, decorative }: { checked: boolean; multi: boolean; decorative?: boolean }) {
   return <span className={`choice-box ${multi ? 'multi' : 'single'} ${checked ? 'on' : ''}`} {...decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': checked ? 'Selected' : 'Not selected' }}>{checked && <Check size={12} strokeWidth={3} />}</span>
 }
 
-type Answers = Record<string, string | string[]>
-
-function secondsLeft(expires: number) { return Math.max(0, Math.round(expires - Date.now() / 1000)) }
-
-// Claude's question, sent to the phone by the ask bridge before the terminal draws it. Answers go back as data, not keys.
-// "Answer in the terminal" gives the question back at once. The question stays here while the person uses the form:
-// each tap or keystroke renews the server's deadline. Showing the form does not: only use proves a person is answering.
-export function AskForm({ ask, disabled, onAnswer, onEngage }: { ask: AskBridge; disabled: boolean; onAnswer: (answers: Answers | null) => Promise<string | null>; onEngage?: () => Promise<number | null> }) {
+// The form sends complete answers for the hook invocation shown by the card.
+export function AskForm({ ask, disabled, busy, onAnswer }: {
+  ask: Extract<AskBridge, { kind: 'ask' }>; disabled: boolean; busy: string; onAnswer: (answer: AskAnswer) => void
+}) {
   const [picked, setPicked] = useState<Record<number, string[]>>({})
   const [other, setOther] = useState<Record<number, string>>({})
-  const [busy, setBusy] = useState<'send' | 'back' | ''>('')
-  const [failed, setFailed] = useState('')
-  // The newest deadline: from the attention record, or sooner from an engage reply. Never moves back.
-  const [renewed, setRenewed] = useState(0)
-  const expires = Math.max(ask.expires, renewed)
-  const [left, setLeft] = useState(() => secondsLeft(expires))
-  const lastEngage = useRef(0)
-  const [identity, setIdentity] = useState({ id: ask.id, nonce: ask.nonce })
-  if (identity.id !== ask.id || identity.nonce !== ask.nonce) {
-    setIdentity({ id: ask.id, nonce: ask.nonce }); setPicked({}); setOther({}); setFailed(''); setRenewed(0)
-  }
-  useEffect(() => { lastEngage.current = 0 }, [ask.id, ask.nonce])
-  // eslint-disable-next-line react-hooks/set-state-in-effect -- Resync the clock immediately when the deadline changes instead of waiting up to one second for the interval.
-  useEffect(() => { const timer = setInterval(() => setLeft(secondsLeft(expires)), 1000); setLeft(secondsLeft(expires)); return () => clearInterval(timer) }, [expires])
-  // At most one call per 5 s. A hidden page never renews: a phone left on a desk must not hold the question.
-  const engage = useCallback(() => {  // at most one call per 5 s
-    if (!onEngage || document.visibilityState !== 'visible' || Date.now() - lastEngage.current < 5000) return
-    lastEngage.current = Date.now()
-    void onEngage().then(next => { if (next) setRenewed(old => Math.max(old, next)) })
-  }, [onEngage])
   const answerOf = (at: number) => {
     const typed = other[at]?.trim()
     const labels = picked[at] ?? []
-    if (ask.questions[at].multiSelect) return typed ? [...labels, typed] : labels
+    if (ask.questions[at].multiSelect) return typed ? [...labels, typed].join(', ') : labels
     return typed || labels[0] || ''
   }
   const missing = ask.questions.findIndex((_, at) => { const value = answerOf(at); return Array.isArray(value) ? !value.length : !value })
@@ -114,14 +97,13 @@ export function AskForm({ ask, disabled, onAnswer, onEngage }: { ask: AskBridge;
     setPicked(old => { const now = old[at] ?? []; return { ...old, [at]: multi ? now.includes(label) ? now.filter(item => item !== label) : [...now, label] : [label] } })
     if (!multi) setOther(old => ({ ...old, [at]: '' }))
   }
-  const send = async (answers: Answers | null) => {
-    if (busy) return
-    setBusy(answers ? 'send' : 'back'); setFailed('')
-    try { setFailed(await onAnswer(answers) ?? '') } finally { setBusy('') }
-  }
-  const submit = () => { if (missing === -1) void send(Object.fromEntries(ask.questions.map((item, at) => [item.question, answerOf(at)]))) }
-  const off = disabled || !!busy || left === 0
-  return <form className="ask-form" onSubmit={event => { event.preventDefault(); submit() }} onPointerDown={engage} onKeyDown={engage} onInput={engage}>
+  const off = disabled || !!busy
+  return <form className="ask-form" onSubmit={event => {
+    event.preventDefault()
+    if (!off && missing === -1) onAnswer({
+      choice: 'answer', answers: Object.fromEntries(ask.questions.map((item, at) => [item.question, answerOf(at)])),
+    })
+  }}>
     {ask.questions.map((item, at) => {
       const multi = !!item.multiSelect
       const name = `ask-${ask.id}-${at}`
@@ -132,35 +114,39 @@ export function AskForm({ ask, disabled, onAnswer, onEngage }: { ask: AskBridge;
           {multi && <span className="ask-form-hint">Choose one or more.</span>}</legend>
         {item.options.map(option => {
           const on = (picked[at] ?? []).includes(option.label)
-          return <label key={option.label} className={`ask-form-option ${on ? 'on' : ''}`}>
+          return <Fragment key={option.label}><label className={`ask-form-option ${on ? 'on' : ''}`}>
             <input type={multi ? 'checkbox' : 'radio'} name={name} checked={on} disabled={off} onChange={() => toggle(at, option.label, multi)} />
             <Box checked={on} multi={multi} decorative />
             <span><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</span></label>
+            <OptionPreview text={option.preview} label={option.label} /></Fragment>
         })}
         <label className="ask-form-other"><span>{multi ? 'Add your own answer' : 'Or write your own answer'}</span>
           <input type="text" value={other[at] ?? ''} disabled={off} maxLength={2000} onChange={event => { const value = event.target.value; setOther(old => ({ ...old, [at]: value })); if (!multi && value.trim()) setPicked(old => ({ ...old, [at]: [] })) }} /></label>
       </fieldset>
     })}
-    <p className="ask-form-time" role="timer" aria-live="off">{left === 0 ? 'The question is back in the terminal.' : onEngage ? renewed ? `Stays here while you answer. Back to the terminal after ${ask.idle ?? 60} s without a tap (${left} s left).` : `Back to the terminal in ${left} s unless you tap here. Each tap keeps it here ${ask.idle ?? 60} s more.` : `The question goes back to the terminal in ${left} s.`}</p>
-    {failed && <p className="info-error" role="alert">{failed}</p>}
     <div className="ask-form-actions">
-      <button type="submit" className="primary" disabled={off || missing !== -1}>{busy === 'send' ? 'Sending…' : ask.questions.length > 1 ? 'Send answers' : 'Send answer'}</button>
-      <button type="button" disabled={off} onClick={() => void send(null)}>{busy === 'back' ? 'Sending…' : 'Answer in the terminal'}</button>
+      <button type="submit" className="primary" disabled={off || missing !== -1}>{busy === 'answer' ? 'Sending…' : ask.questions.length > 1 ? 'Send answers' : 'Send answer'}</button>
+      <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'deny' })}>{busy === 'deny' ? 'Sending…' : 'Chat about this'}</button>
+      <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'handoff' })}>{busy === 'handoff' ? 'Sending…' : 'Answer in the terminal'}</button>
     </div>
     {missing !== -1 && ask.questions.length > 1 && <p className="ask-form-hint">Answer question {missing + 1} to send.</p>}
   </form>
 }
 
-// Tether's terminal view hides the form, but the terminal itself shows only a spinner while the bridge waits.
-// This bar says where the question is and gives it back to the terminal in one tap.
-export function AskBar({ agent, disabled, onOpen, onTerminal }: { agent: string; disabled: boolean; onOpen: () => void; onTerminal: () => Promise<string | null> }) {
+// The native prompt stays open in the terminal while Tether offers the same request in chat.
+export function AskBar({ ask, disabled, onOpen, onTerminal }: {
+  ask: AskBridge; disabled: boolean; onOpen: () => void; onTerminal: () => Promise<string | null>
+}) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState('')
-  return <div className="ask-bar" role="status">
-    <p>{agent} asks a question. It is waiting in the chat view, not in the terminal.</p>
+  return <div className="ask-bar">
+    <p role="status">{bridgePromptText(ask)}</p>
     <div className="ask-form-actions">
-      <button type="button" className="primary" onClick={onOpen}>Answer in chat</button>
-      <button type="button" disabled={disabled || busy} onClick={() => { setBusy(true); setFailed(''); void onTerminal().then(error => setFailed(error ?? '')).finally(() => setBusy(false)) }}>{busy ? 'Sending…' : 'Show in terminal'}</button>
+      <button type="button" className="primary" disabled={busy} onClick={onOpen}>{ask.kind === 'ask' ? 'Answer in chat' : 'Review in chat'}</button>
+      <button type="button" disabled={disabled || busy || failed === ASK_NO_LONGER_WAITING} onClick={() => {
+        setBusy(true); setFailed('')
+        void onTerminal().then(error => setFailed(error ?? '')).finally(() => setBusy(false))
+      }}>{busy ? 'Sending…' : 'Answer in the terminal'}</button>
     </div>
     {failed && <p className="info-error" role="alert">{failed}</p>}
   </div>

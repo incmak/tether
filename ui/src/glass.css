@@ -61,8 +61,8 @@
 .app-shell[data-surface="glass"] :is(.slots.multi .slot, .swipe-row > .session-row, .home) { background: transparent; }
 
 /* Inside the panels. */
-.app-shell[data-surface="glass"] :is(.chat-header, .pane-tabs, .workspace-bar, .recent-tabs) { border-bottom-color: var(--g-line); }
-.app-shell[data-surface="glass"] :is(.pane-tab-pill, .pane-tabs button.active) { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset, 0 0 0 1px var(--g-line); }
+.app-shell[data-surface="glass"] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: var(--g-line); }
+.app-shell[data-surface="glass"] :where(.chat-panel) :is(.pane-tab-pill, .pane-tabs button.active) { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset, 0 0 0 1px var(--g-line); }
 .app-shell[data-surface="glass"] :is(.sidebar-search, .composer) { background: var(--g-fill-strong); border-color: var(--g-edge); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: 0 1px 0 var(--g-edge) inset; }
 .app-shell[data-surface="glass"] .composer { box-shadow: 0 1px 0 var(--g-edge) inset, 0 8px 24px rgb(0 0 0 / .12); }
 .app-shell[data-surface="glass"] .user-message { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset; }
@@ -104,7 +104,7 @@
    scheme's solid colours, so text behind them never shows through. */
 .app-shell[data-surface="glass"] :is(dialog, [popover], .drawer, .sheet) { --surface: var(--g-solid); --sidebar: var(--g-sidebar); --bubble: var(--g-bubble); }
 .app-shell[data-surface="glass"] .drawer { background: var(--g-sidebar); }
-.app-shell[data-surface="glass"] :is(.view-switch, .layout-switch) button[aria-pressed="true"], .app-shell[data-surface="glass"] .app-rail-button[aria-current="page"] { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset, 0 0 0 1px var(--g-line); }
+.app-shell[data-surface="glass"] :is(.view-switch, .layout-switch) button[aria-pressed="true"], .app-shell[data-surface="glass"]:where(:not([data-activity])) .app-rail-button[aria-current="page"] { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset, 0 0 0 1px var(--g-line); }
 .app-shell[data-surface="glass"] .sidebar-search { background: color-mix(in srgb, var(--text) 5%, transparent); border-color: var(--g-line); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .app-shell[data-surface="glass"] .sidebar-search:focus-within { background: var(--g-fill-strong); border-color: var(--g-edge); }
 /* Controls round to suit the glass panels, in every layout (this wins over the layout radius in layouts.css). */
@@ -133,11 +133,11 @@
 .app-shell[data-surface="glass"] { --g-wco: color-mix(in srgb, var(--surface) 82%, var(--bg)); }
 /* The backdrop fades to the same colour along the top edge, under the panels, so the gaps around the boxes match. */
 .app-shell[data-surface="glass"]:has([data-wco]) { box-shadow: inset 0 calc(env(titlebar-area-height, 38px) + 28px) 40px -28px var(--g-wco); }
-.app-shell[data-surface="glass"] [data-wco]:not(.panel-handles) { isolation: isolate; }
-.app-shell[data-surface="glass"] [data-wco]:not(.panel-handles) { position: relative; }
-.app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles)::before, .app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles)::after {
+.app-shell[data-surface="glass"] [data-wco]:not(.panel-handles, .slot, .panel-column, .desktop-top-lead, .desktop-top-tabs) { isolation: isolate; position: relative; }
+.app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles, .slot, .panel-column)::before,
+.app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles, .slot, .panel-column)::after {
   content: ""; position: absolute; top: 0; z-index: -1; height: var(--wco-h); pointer-events: none;
   background: var(--g-wco); box-shadow: 0 0 26px 16px var(--g-wco); border-radius: 0 0 14px 14px;
 }
-.app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles)::before { left: 0; width: var(--wco-l); }
-.app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles)::after { right: 0; width: var(--wco-r); }
+.app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles, .slot, .panel-column)::before { left: 0; width: var(--wco-l); }
+.app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles, .slot, .panel-column)::after { right: 0; width: var(--wco-r); }

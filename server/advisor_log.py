@@ -7,7 +7,7 @@ Two files in the project folder, one entry per ask, the last KEEP entries each:
 Asks from before the JSONL file exist only as Markdown lines. The sheet shows them as cut entries.
 Each append holds an flock on .advisor-log.lock, so asks from two tabs at once both stay in both files."""
 import contextlib
-import fcntl
+import file_lock
 import json
 import os
 import re
@@ -48,7 +48,7 @@ def _cut(text, field, cut):
 
 def line(entry, *, stamp=None):
     """The Markdown line of an entry, the same for the writer and for the reader that matches lines to entries."""
-    stamp = stamp or entry.get('stamp') or tether_zone.stamp(entry['time'])
+    stamp = stamp or entry.get('stamp') or tether_zone.stamp_exact(entry['time'])
     return (f'- {stamp} [{entry["status"]}] '
             f'Q: {_flat(entry["question"], LINE_QUESTION)} -> A: {_flat(entry["answer"], LINE_ANSWER)} '
             f'({entry["agent"]} {entry["model"]})')
@@ -67,7 +67,7 @@ def make(question, result, agent, model, now=None):
                           for item in result.get('advisors', [])]}
     entry['cut'] = cut
     # Keep the Markdown stamp with its full record so the reader can still match them after a zone change.
-    entry['stamp'] = tether_zone.stamp(entry['time'])
+    entry['stamp'] = tether_zone.stamp_exact(entry['time'])
     return entry
 
 
@@ -123,16 +123,14 @@ def _entries(folder):
 def _locked(folder):
     """One writer at a time, across processes: each ask runs in its own agent_advisor_cli.py."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.advisor-log.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with file_lock.exclusive(folder / '.advisor-log.lock'):
         yield
-    finally:
-        os.close(handle)  # also releases the lock
 
 
 def append(folder, entry):
     """Add the entry to both files under one lock. Each file keeps its last KEEP entries."""
+    if not entry.get('stamp'):
+        entry = dict(entry, stamp=tether_zone.stamp_exact(entry['time']))
     with _locked(folder):
         lines = _lines(folder / 'advisor-log.md') + [line(entry)]
         advisor._write(folder / 'advisor-log.md', '\n'.join(lines[-KEEP:]) + '\n')

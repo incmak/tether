@@ -1,6 +1,10 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
+from collections import OrderedDict
+from copy import deepcopy
 import hashlib
+from io import BytesIO
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,14 +15,16 @@ import stat
 import subprocess
 import threading
 import time
-import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
+import antigravity
 import antigravity_provider
+import approval_identity
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
 import detection_rules
+import fallback_recorder
 import groups
 import login_flow
 import paths
@@ -26,6 +32,7 @@ import procinfo
 import window_size
 import prompt_actions
 import choice_state
+from choice_state import terminal_columns as _terminal_columns
 import claude_hooks
 import permissions_dialog
 import uploads
@@ -96,11 +103,13 @@ def fork_name(entry, entries):
     return f'{base} {number}'
 
 
-def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=False, on_create=None):
+def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=False, on_create=None, detached=False):
     """Open after the source window, preserving its directory and manual size. The new pane joins the source pane's
     group (@group, groups.py), unless group is given: "" puts it in Unstacked, a group id in that group.
     by_user marks the placement before launch and tries to remove the new pane if marking fails.
-    A caller with on_create receives the new pane before placement and owns cleanup on failure."""
+    A caller with on_create receives the new pane before placement and owns cleanup on failure.
+    detached keeps the current window of each attached client: a launch that no person started must not move a
+    person's keys into the new pane before its own keys go in."""
     source = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{window_id}\t#{pane_current_path}\t#{@group}'],
                  capture_output=True, text=True, timeout=5)
     fields = source.stdout.rstrip('\n').split('\t', 1)
@@ -119,7 +128,7 @@ def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=
     if (size.returncode or len(dimensions) != 3
             or any(not re.fullmatch(r'[1-9][0-9]*', value) for value in dimensions[1:])):
         raise RuntimeError(size.stderr.strip() or 'Could not split the pane.')
-    result = run([paths.TMUX, 'new-window', '-a', '-t', window, '-c', folder if cwd is None else cwd,
+    result = run([paths.TMUX, 'new-window', '-a', *(['-d'] if detached else []), '-t', window, '-c', folder if cwd is None else cwd,
                   '-P', '-F', '#{pane_id}'], capture_output=True, text=True, timeout=5)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or 'Could not split the pane.')
@@ -273,7 +282,8 @@ def approval(screen):
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
     once = next((i for i, option in enumerate(options) if re.fullmatch(
         r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', option['text'], re.I)), None)
-    full_text = '\n'.join(lines[begin:last]).strip()
+    # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
+    full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
     if trust:
         canonical = re.sub(r'(?m)^[ \t]*[>❯›]?[ \t]*((?:Yes|No|Trust|Don.t trust|Do not trust|Exit)\b[^?\n]*)$', r'\1', full_text)
@@ -284,7 +294,12 @@ def approval(screen):
             'actionable': sum(c[1] for c in choices) == 1 and numbers == list(range(1, len(numbers) + 1)), 'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': next(i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2]))}
+            '_reject': next(i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])),
+            # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
+            # trust option. The question names files the agent chose, so its words alone never decide this.
+            '_trust': trust and not any(
+                NUMBERED_ITEM.match(lines[c[0]]) for c in choices) and any(
+                re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')
@@ -448,29 +463,65 @@ def cursor_picker(screen):
             'text': '\n'.join(lines[top + 1:end]).strip()}
 
 
+def menu_window(lines, limit=80):
+    """Extend the tail only when contiguous option rows connect it to a numbered cursor above it."""
+    tail = lines[-30:]
+    if any(CURSOR_ITEM.match(line) for line in tail):
+        return tail
+    tail_start = len(lines) - len(tail)
+    cursor = next((i for i in range(tail_start - 1, max(0, len(lines) - limit) - 1, -1)
+                   if CURSOR_ITEM.match(lines[i])), None)
+    if cursor is None:
+        return tail
+
+    label = re.compile(r'^\s*[>❯›]?\s*\d+[.)]\s+')
+
+    def continuation(line, column):
+        # A wrapped option row can start with "·" (as in cursor_in_menu): at the label column it is option text.
+        return (line.strip() and len(line) - len(line.lstrip()) >= column
+                and not (RULE_LINE.match(line) or DIALOG_FRAME.match(line)
+                         or line.lstrip().startswith(('>', '❯', '›', '»'))))
+
+    cursor_column = column = label.match(lines[cursor]).end()
+    for line in lines[cursor + 1:tail_start]:
+        if NUMBERED_ITEM.match(line):
+            column = label.match(line).end()
+        elif not continuation(line, column):
+            return tail
+
+    start = cursor
+    for index in range(cursor - 1, -1, -1):
+        line = lines[index]
+        if NUMBERED_ITEM.match(line):
+            start = index
+        elif not continuation(line, cursor_column):
+            break
+    return lines[start:]
+
+
 def menu_lines(lines, limit=80):
-    """The lines of the menu at the bottom of the screen. Long options in a narrow pane push the question above
-    the last 30 lines, so start at the rule line Claude draws above the question (at most `limit` lines up)."""
+    """Include the question above the numbered menu, within the last `limit` rows."""
     lines = lines[-limit:]
     cursor = next((i for i in range(len(lines) - 1, -1, -1) if CURSOR_ITEM.match(lines[i])), None)
-    if cursor is None:
-        return lines[-30:]
-    # Skip the rule between options ("Type something." / "Chat about this"): the top rule has the question below it.
-    after = lambda i: next((line for line in lines[i + 1:] if line.strip()), '')
-    top = next((i for i in range(cursor - 1, -1, -1) if lines[i].strip() and RULE_LINE.match(lines[i]) and not NUMBERED_ITEM.match(after(i))), None)
-    return lines[top + 1:] if top is not None else lines[-30:]
+    if cursor is not None:
+        # Skip the rule between options ("Type something." / "Chat about this"): the top rule has the question below it.
+        after = lambda i: next((line for line in lines[i + 1:] if line.strip()), '')
+        top = next((i for i in range(cursor - 1, -1, -1) if lines[i].strip() and RULE_LINE.match(lines[i]) and not NUMBERED_ITEM.match(after(i))), None)
+        if top is not None:
+            return lines[top + 1:]
+
+    window = menu_window(lines, limit)
+    if len(window) <= 30:
+        return window
+    index = len(lines) - len(window) - 1
+    while index >= 0 and not lines[index].strip():
+        index -= 1
+    while index >= 0 and lines[index].strip() and not RULE_LINE.match(lines[index]):
+        index -= 1
+    return lines[index + 1:]
 
 
 MENU_HINT_START = detection_rules.pattern('common', 'MENU_HINT_START')
-
-
-def _terminal_columns(text):
-    columns = 0
-    for char in text:
-        if unicodedata.combining(char) or unicodedata.category(char) in ('Cf', 'Mn', 'Me'):
-            continue
-        columns += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
-    return columns
 
 
 def claude_input_box(lines, row):
@@ -512,10 +563,20 @@ def menu_question(lines, agent=None):
         above.insert(0, clean(lines[index]))
         index -= 1
     question = re.sub(r'^Question \d+/\d+:\s*', '', ' '.join(above))
-    options, ruled = [], False
+    options, ruled, label, blank = [], False, 0, False
     for index, line in enumerate(lines[first:], first):
         match = re.match(r'^\s*([>❯›]?)\s*(\d+)[.)]\s+(.*\S)', line)
+        if (options and blank and clean(line) and not match and not RULE_LINE.match(line)
+                and clean(line) not in ('↓', '↑', '▼', '▲') and len(line) - len(line.lstrip()) < label
+                and all(row.strip() and not NUMBERED_ITEM.match(row)
+                        for row in '\n'.join(lines[index:]).rstrip().splitlines())):
+            # After a blank row, the last paragraph left of the option labels, with no numbered row, is the footer,
+            # even clipped ("Esc to canc…"). Text with more paragraphs or numbered rows below is not: a numbered line
+            # of chat prose ("1. Send the task ...") runs on into the real menu or draft, as before.
+            break
+        blank = not line.strip()
         if match:
+            label = match.start(3)
             text = match[3].strip()
             # Codex lays its lists out in columns: "GPT-6.2-Sol (current)  Latest workhorse model ...". The gap of two
             # or more spaces splits the name from its description. Only Codex: Claude's own-answer row holds the user's
@@ -548,6 +609,9 @@ class MenuChanged(RuntimeError):
 def _agent_version(entry):
     version = entry.get('agent_version')
     if entry['agent'] == 'codex' and not version:
+        # The running binary drew the screen. Codex keeps the first version's session_meta on resume (review 19).
+        version = _codex_package_version(entry)
+    if entry['agent'] == 'codex' and not version:
         try:
             with open(entry['transcript'], 'rb') as stream:
                 first = json.loads(stream.readline(65536))
@@ -560,10 +624,38 @@ def _agent_version(entry):
     return None
 
 
+_package_versions = {}
+
+
+def _codex_package_version(entry):
+    """The version in the package.json of the running Codex binary (npm ships it as @openai/codex, with a platform
+    suffix such as 0.172.0-linux-x64). None when the binary on disk was replaced since the process started."""
+    key = (entry.get('owner_pid'), entry.get('process_start'))
+    if key in _package_versions:
+        return _package_versions[key]
+    version = None
+    try:
+        exe = os.readlink(os.path.join(procinfo.ROOT, str(entry['owner_pid']), 'exe'))
+        if not exe.endswith(' (deleted)'):
+            for folder in list(Path(exe).parents)[:6]:
+                package = folder / 'package.json'
+                if package.is_file():
+                    data = json.loads(package.read_text())
+                    if data.get('name') == '@openai/codex' and isinstance(data.get('version'), str):
+                        version = re.sub(r'-(?:linux|darwin|win32)-[\w-]+$', '', data['version'])
+                    break
+    except (KeyError, OSError, TypeError, ValueError):
+        version = None
+    if len(_package_versions) > 64:
+        _package_versions.clear()
+    _package_versions[key] = version
+    return version
+
+
 def menu_refusal(entry, *, helper=False, check=False):
     agent = entry['agent']
     version = _agent_version(entry)
-    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329 and 2.1.330'),
+    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329, 2.1.330 and 2.1.334'),
                       'codex': ('Codex', '0.169.0 and 0.170.0')}.get(agent, (agent, ''))
     if version:
         detail = f' {name} {version} may have changed the screen.'
@@ -586,11 +678,16 @@ def _open_claude_ask(entry):
         return None
 
 
-def verified_numbered_menu(entry, frame):
+def verified_numbered_menu(entry, frame, *, parse_screen=None):
     """Keep numbered display parsing separate from the evidence required to write."""
+    parse_screen = parse_screen or _parse_screen
     if entry['agent'] == 'codex':
-        return choice_state.codex_numbered_menu(frame)
-    if entry['agent'] != 'claude' or not (current := choice_state.ask_current(frame)):
+        return parse_screen(choice_state.codex_numbered_menu, frame)
+    if entry['agent'] != 'claude':
+        return None
+    if confirm := parse_screen(choice_state.claude_confirm_menu, frame):
+        return confirm
+    if not (current := parse_screen(choice_state.ask_current, frame)):
         return None
     ask = _open_claude_ask(entry)
     if ask is None or len(ask['questions']) != current['total']:
@@ -607,12 +704,28 @@ def verified_numbered_menu(entry, frame):
     # At 22 columns a single chip can be clipped to …, while the question and all options are still visible.
     if (expected['multi'] != current['multi']
             or (headers != visible_headers and visible_headers != ['…'])
-            or normalize(expected['question']) != current['question']
-            or [(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
-            != [(item['text'], item['detail']) for item in options[:-2]]):
+            or normalize(expected['question']) != current['question']):
+        return None
+    preview = current.get('preview')
+    if preview:
+        labels = [normalize(item['label']) for item in expected['options']]
+        # A cut preview hides at most as many rows as its text can wrap into: one per character, plus one per line.
+        for item, source in zip(current['options'], expected['options']):
+            text = source.get('preview') or ''
+            if item.get('hidden') and item['hidden'] > len(text) + text.count('\n') + 1:
+                return None
+        # The screen shows labels only (no descriptions), so two labels that read the same cannot be told apart.
+        if (not any(item.get('preview') for item in expected['options']) or len(set(labels)) != len(labels)
+                or labels
+                != [normalize(item['text']) for item in options[:-1]]):
+            return None
+    elif ([(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
+          != [(item['text'], item['detail']) for item in options[:-2]]):
         return None
     for item, source in zip(options, expected['options']):
         item.update(text=source['label'], detail=source['description'])
+        if preview:
+            item['preview'] = source.get('preview', '')
     return {'question': expected['question'], 'options': options, 'multi': current['multi'],
             'menu_identity': [current['index'], current['total'], headers[current['index']], ask['id']],
             'control': current['control'], 'ask': ask}
@@ -695,8 +808,12 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         old = options[target]['text'] + (' ' + options[target]['detail'] if options[target]['detail'] else '')
         if old != 'Type something.':
             press('End', *['BSpace'] * (len(old) + 2))
-            sleep(.2)
-            if look()[0][target]['text'] != 'Type something.':
+            for _ in range(30):  # up to 3 s: Claude redraws a long draft's backspaces over several frames
+                sleep(.1)
+                row = look()[0][target]
+                if row['text'] == 'Type something.' and not row['detail']:
+                    break
+            else:
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
         buffer = 'tmux-mobile-' + uuid.uuid4().hex
         typed = ' '.join(answer.split())
@@ -720,7 +837,7 @@ def menu_open(agent, lines):
     """A numbered menu waits at the bottom of the screen: two numbered rows, the cursor in the menu, and for Claude
     not a ruled draft that only looks like one. read_picker() uses the same test. attention() also accepts a Claude question that choice_state.ask_current
     reads whole."""
-    tail = lines[-30:]
+    tail = menu_window(lines)
     marker = PROMPT_MARKERS.get(agent)
     cursor_row = next((i for i in reversed(range(len(lines))) if CURSOR_ITEM.match(lines[i])), -1)
     return (sum(1 for line in tail if NUMBERED_ITEM.match(line)) >= 2 and cursor_in_menu(tail, marker)
@@ -1007,9 +1124,14 @@ def login_link(lines, agent=None):
     return None
 
 
-def login_capture(entry, screen, run=subprocess.run):
+def _login_needs_history(agent, screen):
+    return agent in login_flow.HOSTS and re.search(
+        r'Pastecodehereifprompted>|one-timecode', re.sub(r'\s+', '', screen), re.I) is not None
+
+
+def login_capture(entry, screen, run=subprocess.run, *, parse_screen=None):
     """A resized pane can push the start of its URL into history. Only a live login field permits recovery."""
-    if entry['agent'] not in login_flow.HOSTS or not re.search(r'Pastecodehereifprompted>|one-timecode', re.sub(r'\s+', '', screen), re.I):
+    if not (parse_screen or _parse_screen)(_login_needs_history, entry['agent'], screen):
         return screen
     return run([paths.TMUX, 'capture-pane', '-p', '-J', '-S', '-200', '-t', entry['id']],
                check=True, capture_output=True, text=True, timeout=5).stdout
@@ -1018,10 +1140,14 @@ def login_capture(entry, screen, run=subprocess.run):
 _login_progress = {}
 
 
-def login_progress(entry, screen, now=None):
+def _screen_login_link(screen, agent):
+    return login_link(screen.splitlines(), agent)
+
+
+def login_progress(entry, screen, now=None, *, parse_screen=None):
     """Short-lived native login feedback. Store no URL, code, transcript, or credential."""
     key = (entry['id'], entry.get('owner_pid'), entry.get('process_start'), entry.get('thread'))
-    link = login_link(screen.splitlines(), entry['agent'])
+    link = (parse_screen or _parse_screen)(_screen_login_link, screen, entry['agent'])
     if not link and key not in _login_progress:
         return None
     now = time.monotonic() if now is None else now
@@ -1060,23 +1186,43 @@ def hint_rows(lines, agent):
     return lines[-8:]
 
 
-def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None):
+def _attention_lines(screen):
+    return screen.rstrip().splitlines()
+
+
+def _settings_row(lines):
+    return next((index for index, line in enumerate(lines) if SETTINGS_TABS.match(line)), None)
+
+
+def _has_input_hint(lines, agent):
+    return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
+
+
+def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
+              center_unread=None, parse_screen=None):
     """Catch-all for any screen that waits on the user but is not a recognized approval.
 
     Returns the visible screen once the same situation has lasted ATTENTION_DELAY seconds, so redraws and
     transient states never flash a panel.
     """
+    parse_screen = parse_screen or _parse_screen
     now = time.monotonic() if now is None else now
-    lines = screen.rstrip().splitlines()
+    lines = parse_screen(_attention_lines, screen)
     tail = lines[-30:]
     marker = PROMPT_MARKERS.get(entry['agent'])
     reason = None
     picker = None
     current = None
-    link = login_link(login_screen.splitlines() if login_screen is not None else lines, entry['agent'])
-    tabs = next((index for index, line in enumerate(lines) if SETTINGS_TABS.match(line)), None) if entry['agent'] == 'claude' else None
-    permissions = permissions_dialog.parse(screen, styled_screen) if entry['agent'] == 'claude' else None
-    if link:
+    menu = revision = None
+    menu_fingerprint = None
+    link = None
+    tabs = parse_screen(_settings_row, lines) if entry['agent'] == 'claude' else None
+    permissions = parse_screen(permissions_dialog.parse, screen, styled_screen) if entry['agent'] == 'claude' else None
+    if center is not None or center_unread:
+        # A layout the reader refused still belongs to navigation. Show its screen without controls.
+        reason, tail = 'command-center', lines
+    elif (link := (parse_screen(_screen_login_link, login_screen, entry['agent']) if login_screen is not None
+                   else parse_screen(login_link, lines, entry['agent']))):
         reason = 'prompt'
     elif permissions is not None:
         tab_row = max(index for index, line in enumerate(lines) if permissions_dialog.TAB_ROW.match(line))
@@ -1086,18 +1232,27 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif tabs is not None:
         # Claude's Settings dialog (/usage, /status ...) that claude_dialog could not read: show its text from the tab row.
         reason, tail = 'panel', lines[tabs:]
-    elif (menu_open(entry['agent'], lines)
+    elif (parse_screen(menu_open, entry['agent'], lines)
           # Claude's own question, read whole by the strict parser. menu_open misses it with the cursor on the
           # Submit or Next row, and in a narrow pane whose key hint wraps to a row that starts with "· ".
-          or entry['agent'] == 'claude' and (current := choice_state.ask_current(styled_screen or screen))):
+          or entry['agent'] == 'claude' and (
+              (current := parse_screen(choice_state.ask_current, styled_screen or screen))
+              or parse_screen(choice_state.claude_confirm_menu, styled_screen or screen))):
         reason = 'menu'
-    elif ((entry['agent'] == 'claude' and (picker := claude_picker(screen, styled_screen)))
-          or (entry['agent'] == 'codex' and (picker := choice_state.cursor_picker(styled_screen or screen, 'codex')))):
+        tail = menu_window(lines)
+        frame = styled_screen or screen
+        menu = verified_numbered_menu(entry, frame, parse_screen=parse_screen)
+        revision = menu_digest(menu) if menu else None
+        # A Claude question's alert identity stays the same if its transcript becomes readable.
+        menu_fingerprint = revision if entry['agent'] == 'codex' and revision else (
+            menu_digest(parse_screen(choice_state.numbered_prompt, frame, entry['agent']) or {}))
+    elif ((entry['agent'] == 'claude' and (picker := parse_screen(claude_picker, screen, styled_screen)))
+          or (entry['agent'] == 'codex' and (picker := parse_screen(choice_state.cursor_picker, styled_screen or screen, 'codex')))):
         reason, tail = 'picker', picker['text'].splitlines()
     elif dialog is not None:
         # A slash-command dialog (/mcp, /resume, /config ...), read as data: see claude_dialog.
         reason, tail = 'dialog', dialog['text'].splitlines()
-    elif INPUT_HINT.search(joined_lines(hint_rows(lines, entry['agent']))):
+    elif parse_screen(_has_input_hint, lines, entry['agent']):
         reason = 'prompt'
     elif marker and not working and lines and not any(line.startswith(marker) for line in lines[-15:]):
         reason = 'no-input-box'
@@ -1110,27 +1265,30 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         return None
     # The cursor moves while the user answers; it must not restart the delay.
     text = '\n'.join(tail).strip('\n')
-    fingerprint = hashlib.sha256(('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
-                                  reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    fingerprint = menu_fingerprint or hashlib.sha256(
+        ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         'command-center\0' + (center['state'] if center is not None else 'unread' if center_unread['kind'] == 'list'
+                               else 'unread\0' + center_unread['kind']) if reason == 'command-center' else
+         reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
+    immediate = reason in ('dialog', 'command-center') or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
-    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint and (not seen['shown'] or reason == 'dialog')):
+    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint
+            and (not seen['shown'] or reason in ('dialog', 'command-center'))):
         seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason, 'shown': False, 'id': fingerprint}
-        if reason != 'dialog':
+        if not immediate:
             return None
-    # A dialog shows at once: only an open dialog has its rule row and its indented rows, so a redraw cannot look like one.
-    if reason != 'dialog' and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
+    if not immediate and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
         return None
     # Once shown, a panel that redraws (a /usage panel fills in, a clock ticks) stays up and keeps its id.
     # A menu takes the new id, because a new question needs a fresh card.
     seen.update(fingerprint=fingerprint, last=now, shown=True, id=fingerprint if reason in ('menu', 'picker') else seen['id'])
     found = {'id': seen['id'], 'text': text, 'reason': reason}
     if reason == 'menu':
-        menu = verified_numbered_menu(entry, styled_screen or screen)
-        revision = menu_digest(menu) if menu else None
         found['menu_verified'] = revision or False
         if revision:
             found.update(question=menu['question'], options=menu['options'])
-        elif parsed := menu_question(menu_lines(lines), entry['agent']):
+        elif parsed := parse_screen(menu_question, parse_screen(menu_lines, lines), entry['agent']):
             found['question'] = parsed['question']
     elif reason == 'picker':
         found.update(picker)
@@ -1139,16 +1297,22 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif reason == 'dialog':
         found['requiresResponse'] = False
         found['dialog'] = dialog
+    elif reason == 'command-center':
+        found['requiresResponse'] = False
+        if center is not None:
+            found['center'] = center
+        else:
+            found['unread'] = center_unread  # {kind, message}: the refusal names the Codex version
     elif reason == 'permissions':
         found['requiresResponse'] = False
         found['permissions'] = permissions
     elif link:
         found['login'] = link
     if reason == 'picker' or found.get('menu_verified'):
-        choice = choice_state.parse(styled_screen or screen, entry['agent'])
+        choice = parse_screen(choice_state.parse, styled_screen or screen, entry['agent'])
         if choice is not None:
             found['choice'] = choice
-    if (entry['agent'] == 'claude' and (current := current or choice_state.ask_current(styled_screen or screen))
+    if (entry['agent'] == 'claude' and (current := current or parse_screen(choice_state.ask_current, styled_screen or screen))
             and (not current['ellipsis'] or found.get('menu_verified'))):
         found['ask_current'] = current
     return found
@@ -1201,46 +1365,50 @@ def codex_rollout_state(path, window=262144):
     """Return the last turn event and token usage info without parsing chat messages."""
     window = max(1, window)
     try:
-        with _busy_lock:
-            cached = _rollout_cache.get(path)
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None, None
-            identity = (info.st_dev, info.st_ino)
-            # The cached offset ends at the last newline. The saved tail has already been read.
-            offset = cached['offset'] + len(cached['partial']) if cached else 0
-            if cached and identity == cached['identity'] and info.st_size == offset and info.st_mtime_ns == cached['modified']:
-                return cached['last'], cached['usage_info']
-            if cached and identity == cached['identity'] and info.st_size > offset:
-                last, usage_info = cached['last'], cached['usage_info']
-                stream.seek(offset)
-                partial, remaining = cached['partial'], info.st_size - offset
-                while remaining:  # bounded blocks: a large append must not be loaded at once
-                    block = _rollout_read(stream, min(window, remaining))
-                    remaining -= len(block)
-                    lines = (partial + block).split(b'\n')
-                    partial = lines.pop()
-                    for line in lines:
-                        kind, usage = _rollout_event(line)
-                        if kind in _TURN_EVENTS:
-                            last = kind
-                        elif kind == 'token_count' and usage is not None:
-                            usage_info = usage
-            else:
-                backward = _rollout_lines_backward(stream, info.st_size, window)
-                partial = next(backward)
-                last = usage_info = None
-                for line in backward:
-                    kind, usage = _rollout_event(line)
-                    if last is None and kind in _TURN_EVENTS:
-                        last = kind
-                    elif usage_info is None and kind == 'token_count':
-                        usage_info = usage
-                    if last is not None and usage_info is not None:
-                        break
+        return _codex_rollout_state(path, window)
     except (OSError, TypeError, ValueError):
         return None, None
+
+
+def _codex_rollout_state(path, window):
+    with _busy_lock:
+        cached = _rollout_cache.get(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('Codex rollout is not a regular file')
+        identity = (info.st_dev, info.st_ino)
+        # The cached offset ends at the last newline. The saved tail has already been read.
+        offset = cached['offset'] + len(cached['partial']) if cached else 0
+        if cached and identity == cached['identity'] and info.st_size == offset and info.st_mtime_ns == cached['modified']:
+            return cached['last'], cached['usage_info']
+        if cached and identity == cached['identity'] and info.st_size > offset:
+            last, usage_info = cached['last'], cached['usage_info']
+            stream.seek(offset)
+            partial, remaining = cached['partial'], info.st_size - offset
+            while remaining:  # bounded blocks: a large append must not be loaded at once
+                block = _rollout_read(stream, min(window, remaining))
+                remaining -= len(block)
+                lines = (partial + block).split(b'\n')
+                partial = lines.pop()
+                for line in lines:
+                    kind, usage = _rollout_event(line)
+                    if kind in _TURN_EVENTS:
+                        last = kind
+                    elif kind == 'token_count' and usage is not None:
+                        usage_info = usage
+        else:
+            backward = _rollout_lines_backward(stream, info.st_size, window)
+            partial = next(backward)
+            last = usage_info = None
+            for line in backward:
+                kind, usage = _rollout_event(line)
+                if last is None and kind in _TURN_EVENTS:
+                    last = kind
+                elif usage_info is None and kind == 'token_count':
+                    usage_info = usage
+                if last is not None and usage_info is not None:
+                    break
     with _busy_lock:
         # Another poll may have updated this path while the file was being read.
         if _rollout_cache.get(path) is cached:
@@ -1249,6 +1417,63 @@ def codex_rollout_state(path, window=262144):
             _rollout_cache[path] = dict(identity=identity, modified=info.st_mtime_ns, offset=info.st_size - len(partial),
                                         last=last, usage_info=usage_info, partial=partial)
     return last, usage_info
+
+
+def codex_rollout_mark(path):
+    """Mark the bound rollout's last complete line boundary and lifecycle state."""
+    if not path:
+        return None
+    window = 262144
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError('Codex rollout is not a regular file')
+            offset = 0
+            if info.st_size:
+                start = max(0, info.st_size - window)
+                stream.seek(start)
+                newline = _rollout_read(stream, info.st_size - start).rfind(b'\n')
+                if newline == -1:
+                    raise OSError('No complete Codex rollout line in the mark window')
+                offset = start + newline + 1
+            last, _ = _codex_rollout_state(path, window)
+        return {'file': (info.st_dev, info.st_ino, offset), 'last': last}
+    except (OSError, TypeError, ValueError):
+        return {'file': None, 'last': None, 'error': True}
+
+
+def codex_turn_since(path, mark, window=262144):
+    """Veto a terminal reply on lifecycle evidence or a failed read of the marked rollout."""
+    if mark is None:
+        return False
+    if mark.get('error') or mark['last'] == 'task_started':
+        return True
+    try:
+        dev, ino, offset = mark['file']
+        window = max(1, window)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, ino)
+                    or info.st_size < offset):
+                return True
+            stream.seek(offset)
+            partial, remaining = b'', info.st_size - offset
+            while remaining:
+                block = _rollout_read(stream, min(window, remaining))
+                remaining -= len(block)
+                lines = (partial + block).split(b'\n')
+                partial = lines.pop()
+                for line in lines:
+                    if _rollout_event(line)[0] in _TURN_EVENTS:
+                        return True
+        return b'"event_msg"' in partial
+    except (OSError, TypeError, ValueError):
+        return True
 
 
 def transcript_busy(path, window=262144):
@@ -1298,30 +1523,102 @@ def fresh_codex_screen(screen):
     return not any(line.startswith('•') for line in lines) and sum(line.startswith('›') for line in lines) <= 1
 
 
+def _parse_screen(parser, *inputs):
+    return parser(*inputs)
+
+
+class _StatusScreen:
+    """Last captured frame and last inputs/result for each pure status parser."""
+
+    def __init__(self, identity, frame):
+        self.identity = identity
+        self.frame = frame
+        self.results = {}
+        self.lock = threading.Lock()
+
+    def parse(self, parser, *inputs):
+        with self.lock:
+            previous = self.results.get(parser)
+            if previous is not None and previous[0] == inputs:
+                return previous[1]
+            result = parser(*inputs)
+            self.results[parser] = (inputs, result)
+            return result
+
+
+_STATUS_SCREENS = OrderedDict()
+_STATUS_SCREENS_LOCK = threading.Lock()
+_STATUS_SCREEN_LIMIT = 256
+
+
+def _status_screen(entry, frame):
+    pane = entry['id']
+    identity = prompt_actions.identity(entry)
+    with _STATUS_SCREENS_LOCK:
+        memo = _STATUS_SCREENS.get(pane)
+        if memo is None or memo.identity != identity or memo.frame != frame:
+            memo = _STATUS_SCREENS[pane] = _StatusScreen(identity, frame)
+        _STATUS_SCREENS.move_to_end(pane)
+        if len(_STATUS_SCREENS) > _STATUS_SCREEN_LIMIT:
+            _STATUS_SCREENS.popitem(last=False)
+        return memo
+
+
+def _screen_tasks(screen):
+    import footer  # footer imports this module
+    return footer.parse(screen)['tasks']
+
+
 def live_status(entry, run=subprocess.run, *, on_screen=None):
-    if not entry.get('owner_pid') or not entry.get('writable'):
-        return {'state': 'Unavailable', 'approval': None}
-    if not detection_rules.available(entry['agent']):
-        return {'state': 'Unknown', 'approval': None}
-    styled_screen = capture(entry, run, styled=True)
-    screen = prompt_actions.plain(styled_screen)
-    if on_screen is not None:
-        on_screen(screen)
-    login_screen = login_capture(entry, screen, run)
-    status = _live_status(entry, run, screen, login_screen=login_screen, styled_screen=styled_screen)
+    styled_screen = None
+    text_id = None
+    trust = False
+    try:
+        if not entry.get('owner_pid') or not entry.get('writable'):
+            status = {'state': 'Unavailable', 'approval': None}
+        elif not detection_rules.available(entry['agent']):
+            status = {'state': 'Unknown', 'approval': None}
+        else:
+            styled_screen = capture(entry, run, styled=True)
+            # Memoize pure parsers. Live reads, side effects, and clock checks must run
+            # on every sample, even while the visible frame holds still.
+            parse_screen = _status_screen(entry, styled_screen).parse
+            screen = parse_screen(prompt_actions.plain, styled_screen)
+            if on_screen is not None:
+                on_screen(screen)
+            login_screen = login_capture(entry, screen, run, parse_screen=parse_screen)
+            status = _live_status(entry, run, screen, login_screen=login_screen, styled_screen=styled_screen, parse_screen=parse_screen)
+            if entry['agent'] == 'claude':
+                import ask_bridge
+                status = ask_bridge.overlay(entry, status)
+        text_id = (status.get('approval') or {}).get('id')
+        if text_id and styled_screen is not None:
+            trust = bool((parse_screen(approval, screen) or {}).get('_trust'))
+    finally:
+        identifier = approval_identity.observe(entry, text_id or None, anchored=not trust)
+    if styled_screen is None:
+        return status
+    # Callers can edit cards. Keep the memo's nested parser results private.
+    if status.get('approval'):
+        status['approval'] = deepcopy(status['approval'])
+    if text_id:
+        status['approval']['id'] = identifier
+        status['approval']['text_id'] = text_id
+    if status.get('attention'):
+        status['attention'] = deepcopy(status['attention'])
+    if (status.get('attention') or {}).get('reason') != 'command-center':
+        if progress := login_progress(entry, login_screen, parse_screen=parse_screen):
+            status['login_result'] = progress
     if entry['agent'] == 'claude':
-        import ask_bridge
-        status = ask_bridge.overlay(entry, status)
-    progress = login_progress(entry, login_screen)
-    if progress:
-        status['login_result'] = progress
-    if entry['agent'] == 'claude':
-        import footer  # footer imports this module
         # Background work from Claude's footer line ("1 shell", "2 local agents"), so the session list can show it.
-        status['tasks'] = footer.parse(screen)['tasks']
+        status['tasks'] = list(parse_screen(_screen_tasks, screen))
         import claude_hooks
         # Scheduled jobs (CronCreate), so the tab list can mark a tab that wakes itself up.
         status['crons'] = [{key: job[key] for key in ('id', 'label', 'every', 'next') if key in job} for job in claude_hooks.crons(entry)]
+    try:
+        fallback_recorder.observe(entry, status, styled_screen)
+    except Exception:
+        logging.getLogger(__name__).exception('Could not observe terminal fallback.')
     return status
 
 
@@ -1359,12 +1656,16 @@ CODEX_QUEUE_HINT = re.compile(r'^  tab to queue message(?=\s{2,}⚠|$)')
 CODEX_PLAN_MODE = re.compile(r'^  Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)| · Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)')
 
 
+def _codex_composer_end(lines, start):
+    return next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+
+
 def codex_composer_row(lines):
     """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it."""
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
     if start is None:  # a menu ("› 1. Yes") has its own footer, so codex_input_box refuses it
         return None
-    end = next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+    end = _codex_composer_end(lines, start)
     last = next((i for i in range(len(lines) - 1, end, -1) if lines[i].strip()), None)
     if last is not None:
         # Map the queue hint and the Plan mode label to the usual hint, then check the footer as usual.
@@ -1391,51 +1692,65 @@ def claude_registry(entry):
     return {}
 
 
-def _live_status(entry, run, screen, login_screen=None, styled_screen=None):
+def _report_chrome(agent, styled_screen):
+    return bool(prompt_actions.panel({'agent': agent}, styled_screen, ('', '', '', '1', '0', '0', '', '')))
+
+
+def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, parse_screen=_parse_screen):
     if styled_screen is None:  # callers that pass one frame may pass it styled
         styled_screen, screen = screen, prompt_actions.plain(screen)
     if entry['agent'] == 'antigravity':
-        capture_notices(entry, screen)
+        capture_notices(entry, screen, parse_screen=parse_screen)
     else:
-        capture_quota_notices(entry, screen)
+        capture_quota_notices(entry, screen, parse_screen=parse_screen)
     if entry['agent'] == 'claude':
         import side_question
         # The /btw overlay covers the prompt area. Its answer is free text, so no other screen rule may read it.
-        side = side_question.observe(entry, screen, styled_screen)
+        side = side_question.observe(entry, screen, styled_screen, parse_screen=parse_screen)
         if side:
             prompt_actions.ledger.forget(entry['id'])
             registry = claude_registry(entry)
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
-    pending = approval(screen)
+    pending = parse_screen(approval, screen)
     if pending:
         prompt_actions.ledger.forget(entry['id'])
         if entry['agent'] == 'antigravity':
-            pending['text'] = reflow_prompt(pending['text'])
+            pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         return {'state': 'Approval', 'approval': {k: v for k, v in pending.items() if not k.startswith('_')}}
-    live = claude_hooks.codex_live(entry) if entry['agent'] == 'codex' else None
-    if live is not None and live['waiting'] and codex_composer_ready(screen):
-        # The composer replaces the approval card, so the card is closed. Busy only while the rollout still
-        # has an open turn: a recorded abort or completion wins over a stale hook report (B559).
-        live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
-    if live is not None and live['waiting']:
-        prompt_actions.ledger.forget(entry['id'])
-        detail = live.get('approval') or {}
-        text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
-                          detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
-        return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+    center = None
+    center_unread = None
+    if entry['agent'] == 'codex':
+        import codex_command_center
+        center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
+        center_unread = codex_command_center.unread(entry, styled_screen) if center is None else None
+    in_center = center is not None or bool(center_unread)
+    live = claude_hooks.codex_live(entry, parse_screen=parse_screen) if entry['agent'] == 'codex' else None
+    if live is not None and live['waiting'] and not in_center:
+        if parse_screen(codex_composer_ready, screen):
+            # The composer replaces the approval card. A recorded abort or completion also ends the turn (B559).
+            live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
+        else:
+            prompt_actions.ledger.forget(entry['id'])
+            detail = live.get('approval') or {}
+            text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
+                              detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     registry = {}
     if entry['agent'] == 'claude':
         registry = claude_registry(entry)
-        working = claude_screen_working(screen) is True or registry.get('status') == 'busy'
+        working = parse_screen(claude_screen_working, screen) is True or registry.get('status') == 'busy'
     elif live is not None:
         working = live['busy'] and not live['waiting']
     elif entry['agent'] == 'codex':
         working = transcript_busy(entry.get('transcript'))
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
-        working = report.get('agent_state') in BUSY_STATES
+        # The hook report and agy's own status row on the composer (B579). Reply text can quote the row, so the
+        # reader refuses unknown screens and only an unindented spinner row on the top rule counts.
+        working = (report.get('agent_state') in BUSY_STATES
+                   or parse_screen(antigravity_screen_working, screen) is True)
         if report.get('tool_confirmation_pending'):
             return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
     else:
@@ -1443,15 +1758,16 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None):
     info = None
     # Check chrome before any extra tmux call. The action route brackets its
     # single fresh styled capture with metadata reads under SEND_LOCK.
-    if prompt_actions.panel(entry, styled_screen, ('', '', '', '1', '0', '0', '', '')):
+    if not in_center and parse_screen(_report_chrome, entry['agent'], styled_screen):
         info = prompt_actions.ledger.observe(entry, styled_screen, prompt_actions.metadata(entry, run))
     else:
         prompt_actions.ledger.forget(entry['id'])
     dialog = None
     if entry['agent'] == 'claude' and not info:
         import claude_dialog
-        dialog = claude_dialog.read(entry, styled_screen, run)
-    needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen, dialog=dialog)
+        dialog = claude_dialog.read(entry, styled_screen, run, parse_screen=parse_screen)
+    needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
+                               dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen)
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
         return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': needed}
     if needed:
@@ -1463,7 +1779,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None):
         text = reason + '\n\n' + '\n'.join(screen.rstrip().splitlines()[-20:])
         return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     status = {'state': 'Working' if working else 'Idle', 'approval': None}
-    if entry['agent'] == 'claude' and not working and (reply := suggestion(entry, run)):
+    if entry['agent'] == 'claude' and not working and (reply := suggestion(entry, run, parse_screen=parse_screen)):
         status['suggestion'] = reply
     return status
 
@@ -1472,33 +1788,55 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run):
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
     if not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
     proc = Path(procinfo.ROOT)
     valid_comm = {'claude': ('claude',), 'codex': ('codex',), 'antigravity': ('agy', 'exe')}[entry['agent']]
-    process_comm = procinfo.comm(pid, proc)
-    if process_start(pid) != entry['process_start'] or process_comm not in valid_comm:
+    try:
+        process_comm = procinfo.comm(pid, proc)
+        started = process_start(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        raise ConversationChanged('The agent restarted. Reload its tab before sending.') from None
+    if started != entry['process_start'] or process_comm not in valid_comm:
         raise ConversationChanged('The agent restarted. Reload its tab before sending.')
-    result = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'],
-                  '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}'],
+    template = '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}'
+    if leave_copy_mode:
+        template += '\t#{pane_mode}'
+    result = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], template],
                  check=True, capture_output=True, text=True, timeout=5)
-    root, command, mode = result.stdout.strip().split('\t')
+    root, command, in_mode, *modes = result.stdout.strip().split('\t')
+    scrollback = leave_copy_mode and in_mode == '1' and modes in (['copy-mode'], ['view-mode'])
     valid_command = command in {'claude': ('claude',), 'codex': ('node', 'codex'), 'antigravity': ('agy', 'exe')}[entry['agent']]
     if procinfo.DARWIN and entry['agent'] == 'claude' and re.fullmatch(r'\d+\.\d+\.\d+', command):
         valid_command = True
-    if mode != '0' or not valid_command:
+    if (in_mode != '0' and not scrollback) or not valid_command:
         raise RuntimeError('Return to the agent prompt in Termius before sending.')
     ancestor = pid
-    while ancestor != int(root) and ancestor > 1:
-        ancestor = procinfo.parent(ancestor, proc)
+    try:
+        while ancestor != int(root) and ancestor > 1:
+            ancestor = procinfo.parent(ancestor, proc)
+    except (FileNotFoundError, ProcessLookupError):
+        raise ConversationChanged('The agent no longer belongs to this tmux pane.') from None
     if ancestor != int(root):
         raise ConversationChanged('The agent no longer belongs to this tmux pane.')
     if entry['agent'] == 'claude':
-        if not entry.get('pending_conversation'):
-            registry = json.loads(Path(entry['registry']).read_text())
-            if registry.get('sessionId') != entry['thread'] or registry.get('pid') != pid:
+        pending = entry.get('pending_conversation')
+        path = paths.HOME / '.claude/sessions' / f'{pid}.json' if pending else Path(entry['registry'])
+        try:
+            registry = json.loads(path.read_text())
+        except FileNotFoundError:
+            if not pending:
+                raise ConversationChanged('The Claude conversation changed. Reload its tab.') from None
+        except ValueError:
+            raise RuntimeError('Tether could not read the Claude conversation. Try again.') from None
+        else:
+            if pending:
+                # Discovery binds only an interactive registry of this process (agents.claude_registries).
+                if isinstance(registry, dict) and registry.get('kind') == 'interactive' and registry.get('pid') == pid:
+                    raise ConversationChanged('The Claude conversation changed. Reload its tab.')
+            elif not isinstance(registry, dict) or registry.get('sessionId') != entry['thread'] or registry.get('pid') != pid:
                 raise ConversationChanged('The Claude conversation changed. Reload its tab.')
     elif entry['agent'] == 'antigravity':
         if not entry.get('pending_conversation'):
@@ -1517,21 +1855,30 @@ def verify(entry, run=subprocess.run):
                         pass
     elif entry['agent'] == 'codex':
         verify_codex(entry, run)
+    if scrollback:
+        leave_scrollback(entry, run, mode='\t'.join((in_mode, modes[0])))
 
 
 def verify_codex(entry, run):
-    """Send only when the pane still shows the conversation of its tab, by the same binding as discovery. A new session
-    has no conversation until its first message: it must still have none."""
+    """An open rollout binds the process directly. Daemon clients need discovery's live title check."""
     from agents import codex_database, codex_recheck, open_rollout
+
+    def held_rollout():
+        db = codex_database()
+        try:
+            return open_rollout(db, entry['owner_pid'])
+        finally:
+            db.close()
+
+    if entry.get('codex_binding') == 'open' and (held := held_rollout()):
+        if entry.get('pending_conversation') or held[0] != entry['thread']:
+            raise ConversationChanged('The Codex conversation changed. Reload its tab.')
+        return
     try:
         fresh = codex_recheck(entry, run)
     except (OSError, subprocess.SubprocessError, ValueError):
         # Without the process table only an in-process rollout still proves the conversation.
-        db = codex_database()
-        try:
-            held = open_rollout(db, entry['owner_pid'])
-        finally:
-            db.close()
+        held = held_rollout()
         if held and not entry.get('pending_conversation') and held[0] == entry['thread']:
             return
         raise RuntimeError('Tether could not check the Codex conversation. Try again.') from None
@@ -1703,6 +2050,49 @@ def antigravity_input_box(lines):
     return start, end
 
 
+AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
+AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
+AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
+AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
+AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+
+
+def antigravity_screen_working(plain_screen):
+    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    while rows and not rows[-1]:
+        rows.pop()
+    if not rows:
+        return None
+    if not re.fullmatch(r'─{3,}', rows[-1]):
+        if not AGY_FOOTER.fullmatch(rows[-1]):
+            return None
+        rows.pop()
+    if not rows or not re.fullmatch(r'─{3,}', rows[-1]):
+        return None
+    rule = rows[-1]
+    index = len(rows) - 2
+    if index >= 0 and AGY_TASK_ROW.match(rows[index]):
+        while index >= 0 and AGY_TASK_ROW.match(rows[index]):
+            index -= 1
+        if index < 0 or rows[index] != rule:
+            return None
+        index -= 1
+    while index >= 0 and (not rows[index] or rows[index].startswith('  ')):
+        index -= 1
+    if index < 1 or not re.match(r'^>(?: |$)', rows[index]) or rows[index - 1] != rule:
+        return None
+
+    # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
+    index -= 2
+    if index >= 0 and AGY_QUEUED_LAST.match(rows[index]):
+        while index >= 0 and rows[index].startswith('▸ '):
+            index -= 1
+    while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
+        index -= 1
+    return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+
+
 def _unverified_restart_prompt(entry):
     name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
     version = _agent_version(entry)
@@ -1711,7 +2101,11 @@ def _unverified_restart_prompt(entry):
                         f'Open the tab to check. {changed} may have changed its screen.')
 
 
-def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True):
+class UnverifiedBox(RuntimeError):
+    """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
+
+
+def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
     styled = capture(entry, run, styled=True)
     screen = ANSI_SGR.sub('', styled)
@@ -1733,7 +2127,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
             # Tether owns agent window sizes (window_size.py); a small client may have shrunk this one.
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
-            return prompt_draft(entry, run, _size_retry=False)
+            return prompt_draft(entry, run, verified_box=verified_box, raw_codex=raw_codex, _size_retry=False)
         name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
@@ -1745,7 +2139,6 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
             raise RuntimeError('Cannot verify the Antigravity input box on screen. '
                                'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
         start, end = box
-    marker = lines[start][0]
     claude_box = agent == 'claude' and claude_input_box(lines, start)
     if (agent != 'antigravity' and not claude_box
             and (re.match(r'\s*\d+[.)]\s', lines[start][1:]) and menu_question(lines[start:])
@@ -1755,25 +2148,183 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
         raise RuntimeError(f'{name} is asking you to pick an option. Answer it above, then send again.')
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
-    if agent != 'antigravity':
+    if verified_box and agent == 'claude' and not claude_box:
+        # A draft row that starts with a box character would otherwise end the draft early (B572).
+        raise UnverifiedBox('Cannot verify the Claude input box on screen. '
+                            'Open the pane in Terminals to see what it shows.')
+    if (verified_box or raw_codex) and agent == 'codex':
+        if codex_composer_row(lines) != start:
+            raise _unverified_restart_prompt(entry)
+        if raw_codex:
+            return codex_draft_rows(entry, styled, lines, start, raw=True)
+        end = _codex_composer_end(lines, start)
+    elif agent != 'antigravity':
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
+    if read_only and agent == 'codex' and not codex_input_box(lines, start, end):
+        raise _unverified_restart_prompt(entry)
+    return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+
+
+def codex_draft_rows(entry, styled, lines, start, *, raw=False):
+    """Read a verified composer. Raw rows retain indentation, or are None if the view is clipped or malformed."""
+    end = _codex_composer_end(lines, start)
+    draft = _prompt_draft_rows(entry, styled, lines, start, end)
+    if not raw or not any(draft):
+        return draft
+    rows = lines[start:end]
+    if (rows[0][1:2] != ' ' or rows[0].endswith('↑')
+            or any(not row.startswith('  ') for row in rows[1:])
+            or any(row.endswith('↓') for row in rows)):
+        return None
+    return [row[2:].rstrip() for row in rows]
+
+
+def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
+    agent = entry['agent']
     draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
     colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
-    if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, start, end):
-        raise _unverified_restart_prompt(entry)
-    if has_text and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None:
+    if has_text and placeholder_text(styled, lines[start][0], start=start, end=end, colour=colour) is not None:
         return []
-    if read_only and entry['agent'] != 'claude':
+    if read_only and agent != 'claude':
         if not has_text:
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
-    if not ANSI_SGR.search(styled) and ((entry['agent'] == 'codex' and draft == ['Ask Codex to do anything'])
-                                      or (entry['agent'] == 'claude' and draft == ['Press up to edit queued messages'])):
+    if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
+                                      or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
         return []
     return draft
+
+
+CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
+
+
+def _claude_transcript_mark(entry):
+    """Where the transcript ends now, and which file that is: (device, inode, size). None when it cannot be read."""
+    try:
+        info = os.stat(path) if (path := entry.get('transcript')) else None
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size) if info else None
+
+
+def _claude_draft_records(path, thread, markers, *, offset):
+    """Records written after `offset`: a byte offset, or a (device, inode, size) mark that must name this same file.
+    A replaced or shortened file yields nothing, so an old record at the old offset cannot count."""
+    try:
+        with open(path, 'rb') as stream:
+            if isinstance(offset, tuple):
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != offset[:2] or info.st_size < offset[2]:
+                    return
+                offset = offset[2]
+            end = stream.seek(0, os.SEEK_END)
+            if offset >= end:
+                return
+            stream.seek(max(0, offset - 1))
+            at_line_start = not offset or stream.read(1) == b'\n'
+            tail = BytesIO(stream.read(end - offset))
+    except OSError:
+        return
+    if not at_line_start:
+        tail.readline()
+    for line in tail:
+        if not any(marker in line for marker in markers):
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict) and record.get('sessionId', thread) == thread:
+            yield record
+
+
+def _claude_draft_prompt(path, thread, prompt_after):
+    prompt = None
+    for record in _claude_draft_records(path, thread, (b'"user"', b'"assistant"', b'"turn_duration"'),
+                                        offset=prompt_after):
+        kind = record.get('type')
+        if ((kind == 'assistant' and not record.get('isSidechain'))
+                or (kind == 'system' and record.get('subtype') == 'turn_duration')):
+            prompt = None
+        if kind != 'user' or record.get('isSidechain') or record.get('isMeta'):
+            continue
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        if isinstance(content, list):
+            part = content[0] if len(content) == 1 else None
+            content = part.get('text') if isinstance(part, dict) and part.get('type') == 'text' else None
+        # Any other user record (a tool result, a command, an image prompt, an interrupt) ends the candidate:
+        # an older prompt must never stand in for one Tether cannot read.
+        typed = (isinstance(content, str) and not record.get('isCompactSummary') and 'toolUseResult' not in record
+                 and record.get('turnOrigin') != 'scheduled'
+                 and not content.startswith(('[Request interrupted', '<command-name>', '<local-command-',
+                                             '<task-notification>', '<bash-input>', '<bash-stdout>', '<bash-stderr>')))
+        prompt = content if typed else None
+    return prompt
+
+
+def _claude_draft_queue(path, thread, popped_after):
+    return '\n'.join(
+        record['content']
+        for record in _claude_draft_records(path, thread, (b'"popAll"',), offset=popped_after)
+        if record.get('type') == 'queue-operation' and record.get('operation') == 'popAll'
+        and not record.get('isSidechain') and isinstance(record.get('content'), str)
+    )
+
+
+def _claude_draft_matches(text, rows):
+    pos = blank_rows = 0
+    for row in rows:
+        if not row:
+            blank_rows += 1
+            continue
+        end = CLAUDE_DRAFT_WHITESPACE.match(text, pos).end()
+        newlines = text.count('\n', pos, end)
+        if pos == 0:
+            if newlines != blank_rows:
+                return False
+        else:
+            min_newlines = blank_rows + 1 if blank_rows else 0
+            if not min_newlines <= newlines <= blank_rows + 1:
+                return False
+        if not text.startswith(row, end):
+            return False
+        pos = end + len(row)
+        blank_rows = 0
+    return (CLAUDE_DRAFT_WHITESPACE.fullmatch(text, pos) is not None
+            and text.count('\n', pos) == blank_rows)
+
+
+def claude_draft_text(entry, rows, *, prompt_after=None, popped_after=None, sleep=None):
+    """Match a wrapped draft against its action's records (claude_2.1.336_wrapped_draft).
+
+    Claude writes the in-flight user prompt about 0.7 s after Enter. Stop uses a prompt
+    recorded after Tether's Escape, which binds it to the stopped turn. An earlier
+    record can come from a previous Stop. No reply or turn end may follow the prompt.
+    Cancel queued uses the complete popAll text recorded after Tether's Up press.
+    """
+    if not rows:
+        return ''
+    if not any(rows):
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    thread = entry.get('thread')
+    path = entry.get('transcript')
+    offset = prompt_after if popped_after is None else popped_after
+    if offset is None or not path or not isinstance(thread, str) or not UUID.fullmatch(thread):
+        return None
+    read_text = _claude_draft_prompt if popped_after is None else _claude_draft_queue
+    for attempt in range(6 if sleep is not None else 1):
+        if attempt:
+            sleep(.2)
+        text = read_text(path, thread, offset)
+        if text and _claude_draft_matches(text, rows):
+            return text
+    return None
 
 
 ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
@@ -1810,22 +2361,26 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
                     foreground = None
                 at += 1
         else:
-            for char in part:
-                if char == '\n':
+            hint = dim or colour is not None and foreground == colour
+            for index, line in enumerate(part.split('\n')):
+                if index:
                     rows.append([])
-                else:
-                    rows[-1].append((char, dim or colour is not None and foreground == colour))
+                if line:
+                    rows[-1].append((line, hint))
     if start is None:
-        candidates = [i for i, row in enumerate(rows) if row and row[0][0] == marker]
+        candidates = [i for i, row in enumerate(rows) if row and row[0][0][0] == marker]
         if not candidates:
             return None
         start = candidates[-1]
     result = []
     for i in range(start, end if end is not None else start + 1):
-        row = rows[i][1:] if i == start else rows[i]
-        if any(not char.isspace() and not hint for char, hint in row):
+        row = rows[i]
+        if i == start and row:
+            first, hint = row[0]
+            row = [(first[1:], hint), *row[1:]]
+        if any(text.strip() and not hint for text, hint in row):
             return None
-        result.append(''.join(char for char, _ in row).strip())
+        result.append(''.join(text for text, _ in row).strip())
     return '\n'.join(result)
 
 
@@ -1838,9 +2393,9 @@ def dim_prompt_text(styled):
     return placeholder_text(styled, '❯') or ''
 
 
-def suggestion(entry, run=subprocess.run):
+def suggestion(entry, run=subprocess.run, *, parse_screen=_parse_screen):
     """A reply Claude has prepared for the user, shown dimmed in the input box."""
-    text = dim_prompt_text(capture(entry, run, styled=True))
+    text = parse_screen(dim_prompt_text, capture(entry, run, styled=True))
     return '' if text == 'Press up to edit queued messages' or text.startswith('Try ') else text
 
 
@@ -1858,7 +2413,9 @@ def close_agy_panel(entry, run=subprocess.run):
             return
         # Panel hints quoted in chat history must not send Esc into a live draft
         # or a chooser. The real information panels replace the input box.
-        if approval(screen) or any(CURSOR_ITEM.match(line) for line in lines[-30:]):
+        # A numbered cursor row anywhere on screen may be an open menu: a tall one wraps above any fixed tail, and
+        # its rows can look like chat. Refuse rather than guess; the send then fails with the panel still open.
+        if approval(screen) or any(CURSOR_ITEM.match(line) for line in lines):
             return
         if any(line.startswith('>') and i and lines[i - 1].lstrip().startswith('─')
                and any(row.lstrip().startswith('─') for row in lines[i + 1:]) for i, line in enumerate(lines)):
@@ -1885,7 +2442,9 @@ def close_info_panel(entry, run=subprocess.run):
     footer = joined_lines(lines[-8:])
     panel = PANEL_CLOSE.search(footer) or any(SETTINGS_TABS.match(line) for line in lines)
     partial_picker = PARTIAL_PICKER_HINT.search(footer) and any(PICKER_CURSOR.match(line) for line in lines[-30:])
-    if approval(screen) or cursor_picker(screen) or partial_picker or not panel or any(CURSOR_ITEM.match(line) for line in lines[-30:]):
+    # A numbered cursor row anywhere on screen may be an open menu (see close_agy_panel): never press Esc into it.
+    if (approval(screen) or cursor_picker(screen) or partial_picker or not panel
+            or any(CURSOR_ITEM.match(line) for line in lines)):
         return False
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
     time.sleep(.4)
@@ -1911,6 +2470,18 @@ def drop_double_escape(entry, run=subprocess.run, now=None):
         return False  # a picker, approval or hidden input box must still receive Esc
 
 
+KEPT_STOP = ('Draft kept in Claude. Stopped; Tether could not tell where the draft’s lines break, '
+             'so it stays in Claude’s input box. Open the tab in Terminals to edit or send it.')
+KEPT_UNQUEUE = ('Draft kept in Claude. The queued text is back in Claude’s input box; '
+                'Tether could not tell where its lines break. Open the tab in Terminals to edit or send it.')
+
+
+def _draft_kept_message(entry, message):
+    if version := _agent_version(entry):
+        message += f' Tether checks this against Claude’s transcript; Claude {version} may have changed it.'
+    return message
+
+
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
     """Interrupt Claude and return text it restores into a previously empty input."""
     if entry.get('agent') != 'claude':
@@ -1920,25 +2491,39 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
         before = [line for line in prompt_draft(entry, run) if line]
     except RuntimeError:
         before = None
+    prompt_after = None
     if not drop_double_escape(entry, run):
+        prompt_after = _claude_transcript_mark(entry)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
             check=True, capture_output=True, timeout=5)
     if before != []:
         return {'restored': ''}
+    unverified = False
     for attempt in range(10):
         sleep(.2)
         try:
-            draft = [line for line in prompt_draft(entry, run) if line]
-            if draft:
+            draft = prompt_draft(entry, run, verified_box=True)
+            if any(draft):
                 sleep(.2)
-                draft = [line for line in prompt_draft(entry, run) if line]
-        except RuntimeError:
+                draft = prompt_draft(entry, run, verified_box=True)
+        except RuntimeError as exc:
+            # A later redraw must not hide an unverified draft seen earlier: only a verified read clears this.
+            unverified = unverified or isinstance(exc, UnverifiedBox)
             continue  # Claude may temporarily hide its input while it redraws.
-        if draft:
-            clear_draft(entry, run)
-            return {'restored': '\n'.join(draft)}
+        unverified = False
+        if any(draft):
+            text = claude_draft_text(entry, draft, prompt_after=prompt_after, sleep=sleep)
+            try:
+                if text is None:
+                    raise DraftChanged
+                clear_draft(entry, run, expect=draft)
+            except DraftChanged:
+                return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
+            return {'restored': text}
         if attempt >= 4 and claude_screen_working(capture(entry, run)) is False:
             break
+    if unverified:
+        return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
     return {'restored': ''}
 
 
@@ -1967,13 +2552,15 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         raise ValueError('Enter up to 500 characters of text.')
     verify(entry, run)
     if login_url is not None:
+        if entry['agent'] != 'claude':
+            raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         screen = capture(entry, run)
         if login_code_draft(screen):
             raise DraftError('The sign-in field has text. Check the terminal before sending.')
         screen = login_capture(entry, screen, run)
         lines = screen.splitlines()
         link = login_link(lines, entry['agent'])
-        if entry['agent'] != 'claude' or not link or not link['code'] or link['url'] != login_url:
+        if not link or not link['code'] or link['url'] != login_url:
             raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         if login_code_draft(screen) != '':
             raise DraftError('The sign-in field has text or is not visible. Check the terminal before sending.')
@@ -2010,11 +2597,26 @@ def card_key(entry, key, run=subprocess.run, sleep=time.sleep):
         raise RuntimeError('Claude did not take the key, so the card is not active now. Open the terminal to answer it.')
 
 
-def clear_draft(entry, run=subprocess.run):
+class DraftChanged(DraftError):
+    """The input box no longer holds the rows that were checked, so clearing it could erase someone's edit."""
+
+
+def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None):
+    """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
-    if not any(prompt_draft(entry, run)):
+    try:
+        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex)
+    except RuntimeError as exc:
+        if expect is None:
+            raise
+        raise DraftChanged from exc
+    if expect is not None and draft != expect:
+        raise DraftChanged
+    if not draft or not any(draft):
         return
     keys = lambda *k: run([paths.TMUX, 'send-keys', '-t', entry['id'], *k], check=True, capture_output=True, timeout=5)
+    if before_clear is not None:
+        before_clear()
     keys('C-e')
     # Ctrl+U clears to the start of the line; Backspace joins the previous line of a multi-line draft.
     for _ in range(40):
@@ -2031,9 +2633,13 @@ def clear_draft(entry, run=subprocess.run):
 QUEUE_HINT = 'Press up to edit queued messages'
 
 
+class DraftKept(RuntimeError):
+    pass
+
+
 def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     """Take back what waits in Claude's queue: Up pulls every queued message into its input (Claude's own "edit queued"),
-    then the input is cleared. Returns the text so the page can put it back in its own message box."""
+    then the input is cleared if the text can be restored to the page's message box."""
     if entry.get('agent') != 'claude':
         raise ValueError('Only Claude queues can be cancelled from here.')
     verify(entry, run)
@@ -2052,42 +2658,84 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
         raise RuntimeError('Nothing is queued. Claude may already have taken the message.')
     if ANSI_SGR.search(styled) and placeholder_text(styled, '❯') != prompts[-1][1:].strip():
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    popped_after = _claude_transcript_mark(entry)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Up'], check=True, capture_output=True, timeout=5)
+    unverified, error = False, None
     for _ in range(10):
         sleep(.15)
-        draft = [line for line in prompt_draft(entry, run) if line]
-        if draft:
+        try:
+            draft = prompt_draft(entry, run, verified_box=True)
+        except RuntimeError as exc:
+            # Claude may still be redrawing. Only a verified read clears an unverified draft seen earlier.
+            unverified, error = unverified or isinstance(exc, UnverifiedBox), exc
+            continue
+        unverified, error = False, None
+        if any(draft):
             break
     else:
+        if unverified:
+            raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
+        if error is not None:
+            raise error
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
-    text = '\n'.join(draft)
-    clear_draft(entry, run)
+    text = claude_draft_text(entry, draft, popped_after=popped_after, sleep=sleep)
+    try:
+        if text is None:
+            raise DraftChanged
+        clear_draft(entry, run, expect=draft)
+    except DraftChanged:
+        raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE)) from None
     return text
 
 
-AGY_BUSY = detection_rules.pattern('antigravity', 'AGY_BUSY')
+class DeliveryUnknown(RuntimeError):
+    def __init__(self, evidence):
+        super().__init__('Delivery unknown. Check the Antigravity terminal before sending again.')
+        self.evidence = evidence
 
 
-def confirm_delivery(entry, sent, run):
-    """Antigravity sometimes drops a message right after it starts or refreshes, with an empty box and no error. Its screen
-    then never shows the text, so a message missing from the screen after a moment is reported instead of silently lost."""
-    if entry.get('agent') != 'antigravity' or sent.startswith('/') or len(sent) < 3:
-        return
-    for _ in range(8):
-        time.sleep(.5)
-        screen = capture_screen(entry, 200, run)
-        # Taken if the text is on screen (the pane can cut or rewrap it, so only its start is compared), or if the agent is
-        # visibly busy: a message sent while it works may be queued out of sight.
-        if sent[:15] in ''.join(screen.split()) or AGY_BUSY.search(joined_lines(screen.splitlines()[-8:])):
-            return
-    raise RuntimeError('Antigravity did not take the message. Send it again.')
+def antigravity_submit(entry, message, run):
+    """Send Enter once. A fresh native user step in the selected conversation confirms delivery."""
+    time.sleep(.2)  # Let the bracketed paste finish before Enter.
+    verify(entry, run)
+    pid = entry['owner_pid']
+    thread = entry['thread']
+    pending = entry.get('pending_conversation')
+    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    same_process = live.get('process_start') == entry['process_start']
+    if same_process and not live.get('pending_conversation') and live['thread'] != thread:
+        raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
+    stamp, after = None, None
+    if same_process and live['thread'] == thread:
+        stamp, after, _ = antigravity.delivery_log(live['transcript'])
+    evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
+    try:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+        if after is not None:
+            for _ in range(8):
+                time.sleep(.5)
+                live = antigravity.live_entry([pid])
+                if live.get('process_start') != entry['process_start']:
+                    break
+                if live.get('pending_conversation'):
+                    continue
+                if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
+                    break
+                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                if confirmed:
+                    verify({**entry, **live, 'pending_conversation': False}, run)
+                    return 'submitted'
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise DeliveryUnknown(evidence) from exc
+    raise DeliveryUnknown(evidence)
 
 
-def leave_scrollback(entry, run=subprocess.run):
+def leave_scrollback(entry, run=subprocess.run, *, mode=None):
     """With tmux mouse mode on, a wheel scroll in the terminal puts the pane in copy mode, and every send was then refused.
     Sending a message means the person is done reading back, so leave copy mode (or view mode) first. Other modes stay."""
-    mode = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode}\t#{pane_mode}'],
-               check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+    if mode is None:
+        mode = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode}\t#{pane_mode}'],
+                   check=True, capture_output=True, text=True, timeout=5).stdout.strip()
     if mode in ('1\tcopy-mode', '1\tview-mode'):
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-X', 'cancel'], check=True, capture_output=True, timeout=5)
 
@@ -2095,14 +2743,39 @@ def leave_scrollback(entry, run=subprocess.run):
 CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
 
 
+def wait_for_draft(entry, run, *, present, budget):
+    """Wait for bracketed paste to appear, or for Enter to clear it."""
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            draft = prompt_draft(entry, run)
+        except PaneTooSmall:
+            raise
+        except RuntimeError as exc:
+            if 'approval' in str(exc):
+                raise
+            draft = None  # Wait through a redraw: the input box may be missing for a frame.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or draft is not None and bool(any(draft)) == present:
+            return draft or []
+        time.sleep(min(.05, remaining))
+
+
+# Seconds between the checks after the paste and Enter. Claude keeps the old 0.2 s pause: on the first sends to a new tab,
+# 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
+# The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
+ENTER_SETTLE = {'codex': 0}
+# Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
+# keep the old fixed waits and one read.
+ENTER_POLL = ('claude', 'codex')
+
+
 def submit(entry, message, run=subprocess.run):
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
-    leave_scrollback(entry, run)
-    verify(entry, run)
-    empty_prompt(entry, run)
     parts = [message]
     codex_drafts = ()
+    agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if entry['agent'] == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+\.(?i:png|jpe?g|gif|webp))(?=\s|$)'
@@ -2112,45 +2785,47 @@ def submit(entry, message, run=subprocess.run):
             visible = ''.join(f'[Image #{index // 2 + 1}]' if index % 2 else part for index, part in enumerate(separated))
             codex_drafts = (' '.join(message.split()), ' '.join(visible.split()))
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
+    buffer_pending = False
     try:
         for index, part in enumerate(parts):
+            buffer_pending = True
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=part.encode(), check=True, capture_output=True, timeout=5)
-            verify(entry, run)
+            verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty_prompt(entry, run)
             elif approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+            buffer_pending = False
         verify(entry, run)
-        if approval(capture(entry, run)):
-            raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        if agy_prompt:
+            if approval(capture(entry, run)):
+                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+            return antigravity_submit(entry, message, run)
+        # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
+        poll = entry['agent'] in ENTER_POLL
+        if poll:
+            seen = any(wait_for_draft(entry, run, present=True, budget=.2))
+        else:
+            seen = False
+            if approval(capture(entry, run)):
+                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        # The pause runs after the checks, as in the old code (verify, approval read, then sleep).
+        if settle := ENTER_SETTLE.get(entry['agent'], .2) if poll else .2:
+            time.sleep(settle)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
-        # message sitting in the input box; confirm the box emptied and press Enter again if not.
+        # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         sent = ''.join(message.split())
         for attempt in range(4):
-            time.sleep(.2)
-            if attempt and codex_drafts:
-                # The terminal may have accepted Enter after the previous capture. Recheck the pane and draft
-                # while excluding any unrelated prompt that has since appeared.
-                verify(entry, run)
-                current = prompt_draft(entry, run)
-                if not any(current):
-                    return
-                if ' '.join(' '.join(current).split()) not in codex_drafts:
-                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            time.sleep(.3)
-            try:
-                draft = prompt_draft(entry, run)
-            except PaneTooSmall:
-                raise
-            except RuntimeError as exc:
-                if 'approval' in str(exc):
-                    raise
-                return  # no input box on screen any more: a menu or picker took the Enter
+            if seen and poll:
+                draft = wait_for_draft(entry, run, present=False, budget=.3)
+            else:
+                time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
+                draft = wait_for_draft(entry, run, present=False, budget=0)
             if not any(draft):
-                confirm_delivery(entry, sent, run)
                 return
+            seen = True
             # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
             # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
             draft_text = ' '.join(draft)
@@ -2158,9 +2833,23 @@ def submit(entry, message, run=subprocess.run):
                     and not ''.join(draft_text.split()).startswith(sent[:30])
                     and not (entry['agent'] == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(draft_text))):
                 return
+            if attempt < 3 and not poll:
+                time.sleep(.2)
+            elif attempt < 3:
+                verify(entry, run)
+                current = wait_for_draft(entry, run, present=False, budget=.2)
+                if not any(current):
+                    return
+                if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
+                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     finally:
-        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
+            try:
+                run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                if not agy_prompt:
+                    raise
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}
@@ -2182,10 +2871,20 @@ def rename_agent(entry, name, run=subprocess.run):
 
 
 def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
+    def capture_approval():
+        pending = None
+        try:
+            screen = capture(entry, run)
+            pending = approval(screen)
+        finally:
+            instance = approval_identity.observe(entry, pending['id'] if pending else None,
+                                                 anchored=not (pending or {}).get('_trust'))
+        return screen, dict(pending, id=instance) if pending else None
+
     if choice is None and action not in ('approve', 'reject'):
         raise ValueError('Invalid approval action.')
     verify(entry, run)
-    pending = approval(capture(entry, run))
+    _, pending = capture_approval()
     if not pending or pending['id'] != identifier or not pending['actionable']:
         raise RuntimeError('The approval changed. Reload and review it again.')
     if choice is not None:
@@ -2206,14 +2905,14 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     expected = pending['_selected']
     for _ in range(abs(delta)):
         verify(entry, run)
-        current = approval(capture(entry, run))
+        _, current = capture_approval()
         if not current or current['id'] != identifier:
             raise RuntimeError('The approval changed. Review it again.')
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Down' if delta > 0 else 'Up'], check=True, capture_output=True, timeout=5)
         expected += 1 if delta > 0 else -1
         deadline = time.monotonic() + .5
         while True:
-            current = approval(capture(entry, run))
+            _, current = capture_approval()
             if not current or current['id'] != identifier:
                 raise RuntimeError('The approval changed. Review it again.')
             if current['_selected'] == expected:
@@ -2222,10 +2921,13 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 raise RuntimeError('Could not confirm the approval selection. Check Termius.')
             time.sleep(.03)
     verify(entry, run)
-    current = approval(capture(entry, run))
+    _, current = capture_approval()
     if not current or current['id'] != identifier or current['_selected'] != target:
         raise RuntimeError('Could not confirm the selected approval choice. Review it in Termius.')
-    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+    try:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+    finally:
+        approval_identity.answered(entry)  # The key may reach the pane even if the send times out.
     if on_answer is not None:
         label = pending['options'][target]['text']
         if APPROVAL_REJECT.match(label) or (plan_menu(pending) and PLAN_MENU_OPTION.search(label)):
@@ -2236,8 +2938,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         deadline = time.monotonic() + 2
         while True:
             verify(entry, run)
-            screen = capture(entry, run)
-            if not approval(screen) and not menu_question(screen.splitlines()[-30:]):
+            screen, current = capture_approval()
+            if not current and not menu_question(screen.splitlines()[-30:]):
                 try:
                     empty_prompt(entry, run)
                     break
@@ -2288,6 +2990,15 @@ def idle_shell_prompt(entry, run=subprocess.run):
     return prompt if re.search(r'[$#>%❯➜]$', prompt) else None
 
 
+def antigravity_command(credential):
+    if credential is None:
+        return LAUNCHERS['antigravity']
+    if credential != antigravity_provider.GEMINI_KEY:
+        raise ValueError('Choose a supported Antigravity credential.')
+    script = Path(__file__).with_name('agy_gemini.sh')
+    return f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}'
+
+
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
     """Type the agent's launch command at the pane's idle shell prompt. profile: a Codex profile (`codex -p foundry`); None = the plan."""
     command = LAUNCHERS.get(agent)
@@ -2298,10 +3009,9 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
     if credential is not None:
-        if agent != 'antigravity' or credential != antigravity_provider.GEMINI_KEY:
+        if agent != 'antigravity':
             raise ValueError('Choose a supported Antigravity credential.')
-        script = Path(__file__).with_name('agy_gemini.sh')
-        command = f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}'
+        command = antigravity_command(credential)
     if arguments:
         command += ' ' + shlex.join(arguments)
     prompt = idle_shell_prompt(entry, run)

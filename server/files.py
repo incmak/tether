@@ -11,7 +11,10 @@ and every change uses those folder descriptors (openat-style). A symlink as the 
 to the freedesktop trash (~/.local/share/Trash) with a .trashinfo file; nothing is deleted for good.
 """
 import codecs
+import ctypes
 import datetime
+import errno
+import fcntl
 import hashlib
 import json
 import mimetypes
@@ -21,6 +24,7 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import threading
 import time
 import weakref
@@ -54,6 +58,10 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # O_NONBLOCK: opening a named pipe (FIFO) to read would otherwise wait for a writer forever. It changes nothing for regular files.
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 NEW_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+COPY_STAGE_PREFIX = '.tether-copy-'
+COPY_LEASE_SUFFIX = '.lease'
+COPY_STAGE = re.compile(re.escape(COPY_STAGE_PREFIX) + r'[0-9a-f]{32}(?:\.lease)?', re.I)
+COPY_LEASE = re.compile(rb'tether-copy-v1 (\d+) (\d+)\n')
 # Folders search does not go into (their own names can still match).
 SEARCH_SKIP = repo_panel.SKIP | {'.git'}
 
@@ -141,6 +149,10 @@ def parts_of(path, root):
     return () if path == root else Path(path).relative_to(root).parts
 
 
+def in_copy_stage(path, root):
+    return any(COPY_STAGE.fullmatch(part) for part in parts_of(path, root))
+
+
 def inside(path, root):
     return path == root or root in path.parents
 
@@ -170,6 +182,8 @@ def lexical(text, root):
     path = Path(os.path.normpath(text))
     if not inside(path, root):
         raise outside()
+    if in_copy_stage(path, root):
+        raise gone()
     return path
 
 
@@ -182,6 +196,8 @@ def locate(text, root, allow_secret=False):
         raise gone() from exc
     if not inside(real, root):
         raise outside()
+    if in_copy_stage(real, root):
+        raise gone()
     is_dir = real.is_dir()
     secret = is_secret(lex, root, is_dir) or is_secret(real, root, is_dir)
     if secret and not (allow_secret and window_open()):
@@ -223,6 +239,8 @@ def open_read(root, real):
 def check_name(name):
     if not isinstance(name, str) or name in ('', '.', '..') or '/' in name or '\0' in name or len(name.encode()) > 255:
         raise invalid('Use a name without "/" (at most 255 bytes).')
+    if COPY_STAGE.fullmatch(name):
+        raise invalid('Choose another name. Tether reserves this name for temporary copies.')
     return name
 
 
@@ -255,13 +273,6 @@ def claim(name, is_dir, create):
             return candidate, create(candidate)
         except FileExistsError:
             continue
-    raise FilesError(409, 'exists', 'Too many items with that name.')
-
-
-def free_name(folder, name, is_dir):
-    for candidate in numbered(name, is_dir):
-        if len(candidate.encode()) <= 255 and not exists_at(folder, candidate):
-            return candidate
     raise FilesError(409, 'exists', 'Too many items with that name.')
 
 
@@ -298,13 +309,13 @@ def entry_row(name, path_text, is_dir, link, st, secret):
 def scan_entry(dirent, folder_lex, root, show_hidden, window):
     """One list/search row for a scandir entry, or None when it is left out."""
     name = dirent.name
-    if name.startswith('.') and not show_hidden:
+    if COPY_STAGE.fullmatch(name) or (name.startswith('.') and not show_hidden):
         return None
     try:
         link = dirent.is_symlink()
         if link:
             target = Path(dirent.path).resolve(strict=True)
-            if not inside(target, root):
+            if not inside(target, root) or in_copy_stage(target, root):
                 return None
             st = target.stat()
         else:
@@ -333,7 +344,7 @@ def git_info(folder, root):
     branch, changes = repo_panel.parse_status(out)
     states, top_parts = {}, parts_of(top, root)
     for path, item in changes.items():
-        if secret_parts(top_parts + Path(path).parts, path.endswith('/')):
+        if in_copy_stage(top / path, root) or secret_parts(top_parts + Path(path).parts, path.endswith('/')):
             continue  # a badge must not reveal a hidden file
         if rel:
             if not path.startswith(rel + '/'):
@@ -371,18 +382,23 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
     if not is_dir:
         raise invalid('That is not a folder.')
     window = window_open()
-    entries, truncated = [], False
+    entries, leases, truncated = [], [], False
     try:
         with os.scandir(real) as items:
             for count, dirent in enumerate(items):
                 if count >= SCAN_LIMIT:
                     truncated = True
                     break
+                if dirent.name.endswith(COPY_LEASE_SUFFIX) and COPY_STAGE.fullmatch(dirent.name):
+                    leases.append(dirent.name)
+                    continue
                 row = scan_entry(dirent, lex, root, hidden, window)
                 if row:
                     entries.append(row)
     except OSError as exc:
         raise FilesError(403, 'unreadable', 'Tether cannot read that folder.') from exc
+    if leases and not secret:
+        recover_copy_stages(root, real, leases)
     info = None if secret else git_info(real, root)
     if info:
         for row in entries:
@@ -402,7 +418,9 @@ def stat_path(text, root=None):
         items = 0
         try:
             with os.scandir(real) as children:
-                for _ in children:
+                for child in children:
+                    if COPY_STAGE.fullmatch(child.name):
+                        continue
                     items += 1
                     if items >= ITEMS_LIMIT:
                         break
@@ -554,6 +572,8 @@ def walk_tree(real, root, counts, deadline=None):
         base = Path(dirpath)
         keep = []
         for name in sorted(dirnames) + sorted(filenames):
+            if COPY_STAGE.fullmatch(name):
+                continue
             if deadline and time.monotonic() > deadline:
                 counts['partial'] = True
                 dirnames[:] = []
@@ -779,6 +799,8 @@ def write_item(text, root):
         raise gone() from exc
     if not inside(parent, root):
         raise outside()
+    if in_copy_stage(parent, root):
+        raise gone()
     refuse_share_write(parent / lex.name, ancestors=True)
     folder = open_dir(root, parent)
     try:
@@ -890,9 +912,9 @@ def save_text(path, text, base, root=None):
 
 
 def disk_error(exc):
-    if getattr(exc, 'errno', None) == 28:
+    if exc.errno == errno.ENOSPC:
         return FilesError(507, 'failed', 'The disk is full.')
-    if getattr(exc, 'errno', None) == 18:
+    if exc.errno == errno.EXDEV:
         return FilesError(500, 'failed', 'Tether cannot move items between disks.')
     if isinstance(exc, PermissionError):
         return FilesError(403, 'failed', 'You do not have permission to change that.')
@@ -959,6 +981,35 @@ def make_folder(text, name, root=None):
     return {'path': shown(lex / final, root), 'name': final}
 
 
+def _load_exclusive_rename():
+    flags = {'linux': ('renameat2', 1),        # RENAME_NOREPLACE
+             'darwin': ('renameatx_np', 4)}   # RENAME_EXCL
+    if sys.platform not in flags:
+        return None, 0
+    symbol, flag = flags[sys.platform]
+    call = getattr(ctypes.CDLL(None, use_errno=True), symbol, None)
+    if call is not None:
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        call.restype = ctypes.c_int
+    return call, flag
+
+
+_rename_exclusive, _RENAME_EXCLUSIVE = _load_exclusive_rename()
+
+
+def rename_noreplace(source, target, *, src_dir_fd, dst_dir_fd):
+    """Atomically rename one directory entry, with the destination's existence checked by the filesystem."""
+    if _rename_exclusive is None:
+        error = errno.ENOSYS
+    elif _rename_exclusive(src_dir_fd, os.fsencode(source), dst_dir_fd, os.fsencode(target), _RENAME_EXCLUSIVE) == 0:
+        return
+    else:
+        error = ctypes.get_errno()
+    if error in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        raise FilesError(500, 'failed', 'Tether could not rename safely on this filesystem.')
+    raise OSError(error, os.strerror(error))
+
+
 def rename(text, name, root=None):
     root = files_root(root)
     check_name(name)
@@ -966,9 +1017,9 @@ def rename(text, name, root=None):
     try:
         if name != item.name:
             refuse_secret_target(item.lex.parent, item.parent, name, item.is_dir, root)
-            if exists_at(item.folder, name):
-                raise FilesError(409, 'exists', 'An item with that name is already here.')
-            os.rename(item.name, name, src_dir_fd=item.folder, dst_dir_fd=item.folder)
+            rename_noreplace(item.name, name, src_dir_fd=item.folder, dst_dir_fd=item.folder)
+    except FileExistsError as exc:
+        raise FilesError(409, 'exists', 'An item with that name is already here.') from exc
     except OSError as exc:
         raise disk_error(exc) from exc
     finally:
@@ -976,58 +1027,164 @@ def rename(text, name, root=None):
     return {'from': shown(item.lex, root), 'path': shown(item.lex.parent / name, root), 'name': name}
 
 
-def copy_file(source_folder, name, st, target_folder, wanted):
-    if not stat.S_ISREG(st.st_mode):
-        raise invalid('Tether copies files and folders only.')
+def open_copy_destination(folder, name, st):
+    if stat.S_ISDIR(st.st_mode):
+        os.mkdir(name, 0o700, dir_fd=folder)
+        try:
+            return os.open(name, DIR_FLAGS, dir_fd=folder)
+        except OSError:
+            try:
+                os.rmdir(name, dir_fd=folder)
+            except OSError:
+                pass
+            raise
+    if stat.S_ISREG(st.st_mode):
+        return os.open(name, NEW_FILE_FLAGS, st.st_mode & 0o777, dir_fd=folder)
+    raise invalid('Tether copies files and folders only.')
+
+
+def copy_file(source_folder, name, st, target):
     source = os.open(name, READ_FLAGS, dir_fd=source_folder)
     try:
         if not stat.S_ISREG(os.fstat(source).st_mode):
             raise invalid('That is not a file.')
-        final, target = claim(wanted, False, lambda candidate: os.open(candidate, NEW_FILE_FLAGS, st.st_mode & 0o777, dir_fd=target_folder))
-        try:
-            while chunk := os.read(source, CHUNK):
-                write_all(target, chunk)
-            os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-        finally:
-            os.close(target)
+        while chunk := os.read(source, CHUNK):
+            write_all(target, chunk)
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
     finally:
         os.close(source)
-    return final
 
 
-def copy_tree(source_folder, name, st, target_folder, wanted, source_parts, counts):
-    """Copy one item (file or folder) without following symlinks. Symlinks inside folders are copied as links;
-    secret items inside folders are skipped. Returns the new name."""
+def copy_tree(source_folder, name, st, target, source_parts, counts):
+    """Fill an opened copy destination. Copy symlinks as links and leave out secret items."""
     if not stat.S_ISDIR(st.st_mode):
-        return copy_file(source_folder, name, st, target_folder, wanted)
-    final, _ = claim(wanted, True, lambda candidate: os.mkdir(candidate, 0o700, dir_fd=target_folder))
+        copy_file(source_folder, name, st, target)
+        return
     source = os.open(name, DIR_FLAGS, dir_fd=source_folder)
     try:
-        target = os.open(final, DIR_FLAGS, dir_fd=target_folder)
-        try:
-            for child in sorted(os.listdir(source)):
-                child_st = os.stat(child, dir_fd=source, follow_symlinks=False)
-                parts = source_parts + (child,)
-                if stat.S_ISLNK(child_st.st_mode):
-                    os.symlink(os.readlink(child, dir_fd=source), child, dir_fd=target)
-                elif secret_parts(parts, stat.S_ISDIR(child_st.st_mode)):
-                    counts['secret'] += 1
-                elif stat.S_ISDIR(child_st.st_mode) or stat.S_ISREG(child_st.st_mode):
-                    copy_tree(source, child, child_st, target, child, parts, counts)
-            os.chmod(target, st.st_mode & 0o777)
-        finally:
-            os.close(target)
+        for child in sorted(os.listdir(source)):
+            if COPY_STAGE.fullmatch(child):
+                continue
+            child_st = os.stat(child, dir_fd=source, follow_symlinks=False)
+            parts = source_parts + (child,)
+            if stat.S_ISLNK(child_st.st_mode):
+                os.symlink(os.readlink(child, dir_fd=source), child, dir_fd=target)
+            elif secret_parts(parts, stat.S_ISDIR(child_st.st_mode)):
+                counts['secret'] += 1
+            elif stat.S_ISDIR(child_st.st_mode) or stat.S_ISREG(child_st.st_mode):
+                child_target = open_copy_destination(target, child, child_st)
+                try:
+                    copy_tree(source, child, child_st, child_target, parts, counts)
+                finally:
+                    os.close(child_target)
+        os.fchmod(target, st.st_mode & 0o777)
     finally:
         os.close(source)
-    return final
+
+
+def discard_copy(target, stage, identity):
+    try:
+        entry = os.stat(stage, dir_fd=target, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if (entry.st_dev, entry.st_ino) != identity or entry.st_uid != os.geteuid():
+        return
+    if stat.S_ISREG(entry.st_mode):
+        os.unlink(stage, dir_fd=target)
+        return
+    if not stat.S_ISDIR(entry.st_mode):
+        return
+    # Restore access to read-only directories copied before the failure. Stay inside the stage and do not follow links.
+    if (entry.st_mode & 0o700) != 0o700:
+        os.chmod(stage, 0o700, dir_fd=target, follow_symlinks=False)
+    for _, dirs, _, folder in os.fwalk(stage, dir_fd=target, follow_symlinks=False):
+        for name in dirs:
+            st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode) and (st.st_mode & 0o700) != 0o700:
+                os.chmod(name, 0o700, dir_fd=folder, follow_symlinks=False)
+    shutil.rmtree(stage, dir_fd=target)
+
+
+def recover_copy_stages(root, real, leases):
+    """Reclaim abandoned staging entries when their destination folder is opened."""
+    try:
+        refuse_share_write(real)
+        target = open_dir(root, real)
+    except FilesError:
+        return
+    try:
+        for lease in leases:
+            try:
+                fd = os.open(lease, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                        continue
+                    # Every writer holds this lease before writing the record or filling the stage.
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    marker = COPY_LEASE.fullmatch(os.read(fd, 128))
+                    if not marker or not os.path.samestat(st, os.stat(lease, dir_fd=target, follow_symlinks=False)):
+                        continue
+                    identity = (int(marker[1]), int(marker[2]))
+                    discard_copy(target, lease.removesuffix(COPY_LEASE_SUFFIX), identity)
+                    os.unlink(lease, dir_fd=target)
+                finally:
+                    os.close(fd)
+            except (OSError, NotImplementedError, ValueError):
+                continue  # a live lease or a filesystem that refuses cleanup leaves the stage private
+    finally:
+        os.close(target)
+
+
+def copy_item(item, target, root):
+    """Stage beside the final name so a read-only directory can keep its mode at publication."""
+    stage = COPY_STAGE_PREFIX + secrets.token_hex(16)
+    lease = stage + COPY_LEASE_SUFFIX
+    lease_fd = os.open(lease, NEW_FILE_FLAGS, 0o600, dir_fd=target)
+    counts = {'secret': 0}
+    identity = None
+    try:
+        try:
+            # Never wait: a reader of this folder (a sandboxed agent) can lock the new lease before us (B605).
+            fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FilesError(409, 'busy', 'Another program held the copy. Try again.') from None
+        staging = open_copy_destination(target, stage, item.st)
+        try:
+            staged = os.fstat(staging)
+            identity = (staged.st_dev, staged.st_ino)
+            # Record ownership before copying bytes so a restart can find the exact entry to discard.
+            with os.fdopen(lease_fd, 'wb', closefd=False) as record:
+                record.write(('tether-copy-v1 %d %d\n' % identity).encode('ascii'))
+            mode = staged.st_mode & 0o777
+            if not item.is_dir and mode & 0o077:
+                os.fchmod(staging, mode & 0o700)
+            copy_tree(item.folder, item.name, item.st, staging, parts_of(item.real, root), counts)
+            if not item.is_dir:
+                if mode & 0o077:
+                    os.fchmod(staging, mode)
+                os.fsync(staging)
+        finally:
+            os.close(staging)
+        final, _ = claim(item.name, item.is_dir, lambda name: rename_noreplace(
+            stage, name, src_dir_fd=target, dst_dir_fd=target))
+        return final, counts
+    finally:
+        try:
+            if identity is not None:
+                discard_copy(target, stage, identity)
+            os.unlink(lease, dir_fd=target)
+        except (OSError, NotImplementedError, ValueError):
+            pass  # keep the recovery record if the filesystem refuses cleanup
+        finally:
+            os.close(lease_fd)
 
 
 def duplicate(text, root=None):
     root = files_root(root)
     item = write_item(text, root)
-    counts = {'secret': 0}
     try:
-        final = copy_tree(item.folder, item.name, item.st, item.folder, item.name, parts_of(item.real, root), counts)
+        final, counts = copy_item(item, item.folder, root)
     except OSError as exc:
         raise disk_error(exc) from exc
     finally:
@@ -1065,10 +1222,11 @@ def transfer(texts, to, move, root=None):
                 if move and item.parent == to_real:
                     final = item.name
                 elif move:
-                    final = free_name(target, item.name, item.is_dir)
-                    os.rename(item.name, final, src_dir_fd=item.folder, dst_dir_fd=target)
+                    final, _ = claim(item.name, item.is_dir, lambda name: rename_noreplace(
+                        item.name, name, src_dir_fd=item.folder, dst_dir_fd=target))
                 else:
-                    final = copy_tree(item.folder, item.name, item.st, target, item.name, parts_of(item.real, root), counts)
+                    final, skipped = copy_item(item, target, root)
+                    counts['secret'] += skipped['secret']
                 done.append({'from': shown(item.lex, root), 'path': shown(to_lex / final, root)})
             except (OSError, FilesError) as exc:
                 failed.append({'path': shown(item.lex, root), 'error': str(disk_error(exc) if isinstance(exc, OSError) else exc)})

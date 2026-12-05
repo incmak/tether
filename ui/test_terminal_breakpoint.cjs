@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -36,21 +36,22 @@ const tallImageReply = messages.map(message => message.id === 'message-25' ? {
   text: `![Tall fixture image](${tallImagePath})\n\nThis caption follows the image. It starts below the visible chat. The image keeps its place when the chat changes width.`,
 } : message)
 
-async function layoutAt(page, width) {
-  const wide = width >= 900
+async function layoutAt(page, width, touch = false) {
+  const wide = !touch && width >= 900
   await page.waitForFunction(({ query, wide }) => matchMedia(query).matches === wide, { query: workspaceQuery, wide })
-  const bar = page.locator('.workspace-bar')
-  if (wide) await bar.waitFor({ state: 'visible' })
-  else await bar.waitFor({ state: 'detached' })
+  const workspace = page.locator('.app-shell .workspace')
+  if (wide) await workspace.waitFor({ state: 'visible' })
+  else await workspace.waitFor({ state: 'detached' })
+  if (touch) await page.locator(width >= 1024 ? '.tablet-shell' : '.phone-tabs').waitFor()
 }
 
-async function cross(page, width) {
-  await page.setViewportSize({ width, height: 800 })
-  await layoutAt(page, width)
+async function cross(page, width, touch = false) {
+  await page.setViewportSize({ width, height: page.viewportSize().height })
+  await layoutAt(page, width, touch)
 }
 
-async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, glass = false, transcript = [], seen = alreadySeen } = {}) {
-  const context = await browser.newContext({ viewport: { width: startWidth, height: 800 }, hasTouch: false, serviceWorkers: 'block' })
+async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, glass = false, transcript = [], seen = alreadySeen, recentStrip = false, touch = false } = {}) {
+  const context = await browser.newContext({ viewport: { width: startWidth, height: touch ? 820 : 800 }, hasTouch: touch, serviceWorkers: 'block' })
   try {
     const page = await context.newPage()
     page.setDefaultTimeout(8000)
@@ -59,6 +60,7 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
       selected: alpha.id, voiceOff: true, voiceSound: false, uiUsage: false, attention: false, agentBubble: false, seen,
       layout: { desktop: { sidebar: false, inbox: false }, active: session, desks: { [session]: desk } },
       ...(glass ? { look: { layout: 'classic', surface: 'glass', backdrop: 'ember' } } : {}),
+      ...(recentStrip ? { recentStrip, recentTabs: [alpha.id, beta.id] } : {}),
     }
     const store = prefsStore()
     const frameLoads = [], prefsWrites = [], errors = []
@@ -122,6 +124,8 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         const pane = panes.find(pane => pane.id === url.searchParams.get('session')) ?? alpha
         const responses = {
+          reminders: emptyApiFixtures.reminders,
+          undo: emptyApiFixtures.undo,
           sessions: { sessions: panes, default_thread: alpha.thread },
           chat: { version: 'fixture', messages: transcript, busy: false, session: pane.id, thread: pane.thread,
             agent: pane.agent, state: pane.state, writable: pane.writable, earlier: 0, limit: 40, approval: null },
@@ -172,7 +176,7 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
       }
     }, { prefs, glass })
     await page.goto(`${origin}/chat/?session=${encodeURIComponent(alpha.id)}`)
-    await layoutAt(page, startWidth)
+    await layoutAt(page, startWidth, touch)
     const chat = page.locator(selectedChat)
     await chat.waitFor()
     try {
@@ -205,8 +209,8 @@ async function markTerminal(page, chat) {
   })
 }
 
-async function terminalCross(page, chat, width) {
-  await cross(page, width)
+async function terminalCross(page, chat, width, touch = false) {
+  await cross(page, width, touch)
   await terminalReady(page)
   return chat.evaluate(panel => ({
     width: innerWidth,
@@ -289,7 +293,7 @@ async function scrollToReadingTarget(target, offset) {
   return width
 }
 
-async function assertReadingPosition({ page, holdChat, releaseChat }, chat, id, widths) {
+async function assertReadingPosition({ page, holdChat, releaseChat }, chat, id, widths, touch = false) {
   const row = chat.locator(`.chat-page [data-msg-id="${id}"]`)
   const offset = -12
   await holdChat()
@@ -301,7 +305,7 @@ async function assertReadingPosition({ page, holdChat, releaseChat }, chat, id, 
     `Reading fixture starts at ${id} with a non-zero offset: ${JSON.stringify(saved)}`)
   let previousWidth = saved.viewWidth
   for (const width of widths) {
-    await cross(page, width)
+    await cross(page, width, touch)
     const state = await measureWhenReady(page, readingState, { width, id, offset: saved.offset, previousWidth })
     assert.ok(state?.width === width && state.viewWidth !== previousWidth && state.id === id && Math.abs(state.offset - saved.offset) <= 2,
       `At ${width}px expected ${id} at offset ${saved.offset}px: ${JSON.stringify(state)}`)
@@ -732,7 +736,15 @@ async function windowControls(browser) {
     await page.locator('.app-shell[data-surface="glass"]').waitFor()
     await assertNarrowOverlay()
     await cross(page, 1280)
-    await page.locator('.workspace[data-wco*="r"]').waitFor()
+    const top = page.locator('.desktop-top-tabs[data-wco*="r"]')
+    await top.waitFor()
+    assert.equal(await top.evaluate(el => getComputedStyle(el).getPropertyValue('--wco-r')), '138px')
+    const shellGeometry = await page.locator('.workspace').evaluate(el => ({
+      chatTop: el.getBoundingClientRect().top,
+      controlsBottom: navigator.windowControlsOverlay.getTitlebarAreaRect().bottom,
+    }))
+    assert.ok(shellGeometry.chatTop >= shellGeometry.controlsBottom, JSON.stringify(shellGeometry))
+    assert.equal(await page.locator('.workspace[data-wco]').count(), 0, 'The desktop workspace starts below the controls')
     assert.equal(await page.locator(`${selectedChat}[data-wco]`).count(), 0, 'The chat loses its narrow overlay insets')
     assert.equal(await page.locator(':is(.pane-host, .pane-host-body, .pane-host-slots, .pane-host-slot)[data-wco]').count(), 0)
     await cross(page, 800)
@@ -748,6 +760,33 @@ async function windowControls(browser) {
   }, { startWidth: 800, glass: true })
 }
 
+async function compactCrossing(browser, { recentStrip, touch = false }) {
+  const [startWidth, narrow] = touch ? [1180, 1000] : [1366, 800]
+  await fixture(browser, async controls => {
+    const { page, chat, frameLoads } = controls
+    const input = chat.locator('.composer textarea')
+    const row = page.locator('.recent-tabs-row')
+    const showsStrip = recentStrip && !touch
+    assert.equal(await row.count(), Number(showsStrip), `Unexpected strip count at ${startWidth}px (${touch ? 'touch' : 'mouse'})`)
+    const draft = 'Keep this compact-shell draft.'
+    await input.fill(draft)
+    await input.evaluate(element => { element.__compactDraft = true })
+    await assertReadingPosition(controls, chat, 'message-19', [narrow, startWidth], touch)
+    assert.equal(await input.inputValue(), draft)
+    assert.equal(await input.evaluate(element => element.__compactDraft), true, 'The composer survives the resize')
+
+    const arg = await markTerminal(page, chat)
+    const before = await terminalCross(page, chat, narrow, touch)
+    assert.equal(await row.count(), 0, 'Bare mode has no strip')
+    const after = await terminalCross(page, chat, startWidth, touch)
+    assert.equal(await row.count(), Number(showsStrip))
+    assertTerminal(frameLoads, arg, [before, after])
+    await chat.getByRole('button', { name: 'Back to chat', exact: true }).click()
+    assert.equal(await input.inputValue(), draft)
+    console.log(`  ${startWidth} → ${narrow} → ${startWidth}: composer and reading position kept, 1 terminal load, draft restored`)
+  }, { startWidth, recentStrip, touch, transcript: messages })
+}
+
 async function main() {
   // TETHER_CDP_URL selects the shared browser. Otherwise use local headless Chromium.
   const browser = await getBrowser({ local: !process.env.TETHER_CDP_URL })
@@ -758,6 +797,9 @@ async function main() {
     ['Reading position in two long replies', longReply],
     ['Reading position in a tall image', tallImage],
     ['Window Controls Overlay through the bare wrappers', windowControls],
+    ['Compact shell crossing with the strip off', browser => compactCrossing(browser, { recentStrip: false })],
+    ['Compact shell crossing with the strip on', browser => compactCrossing(browser, { recentStrip: true })],
+    ['Touch shell crossing with the strip on', browser => compactCrossing(browser, { recentStrip: true, touch: true })],
   ]
   let passed = 0
   try {

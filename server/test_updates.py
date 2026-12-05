@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import tarfile
 import threading
@@ -510,7 +511,7 @@ class UpdateEndpointTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        self.worker = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.worker = threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.worker.start()
         self.addCleanup(self.stop_http)
 
@@ -635,6 +636,12 @@ class ReleaseTests(unittest.TestCase):
     apply = install_tests.InstallTests.apply
     calls = install_tests.InstallTests.calls
 
+    def occupy_chat_port(self):
+        listener = self.enterContext(socket.socket())
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        self.port = listener.getsockname()[1]
+
     def prepare(self, mode='notify'):
         self.root = self.home / '.local/share/tether'
         self.releases = self.root / 'releases'
@@ -664,7 +671,7 @@ class ReleaseTests(unittest.TestCase):
                 pass
 
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Quiet)
-        self.worker = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.worker = threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.worker.start()
         self.addCleanup(self.stop_http)
         self.base = f'http://127.0.0.1:{self.http.server_port}'
@@ -796,6 +803,7 @@ class ReleaseTests(unittest.TestCase):
             cli.extract(archive, self.asset_dir / 'out')
 
     def test_successful_switch_saved_choices_and_two_releases(self):
+        self.occupy_chat_port()
         self.prepare('auto')
         (self.releases / '0.0.1').mkdir()
         (self.releases / '0.0.1/VERSION').write_text('0.0.1\n')
@@ -917,6 +925,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.link.resolve(), self.old)
 
     def test_git_checkout_refusal(self):
+        self.occupy_chat_port()
         self.prepare()
         state = json.loads(self.state.read_text())
         state['repo'] = str(ROOT)

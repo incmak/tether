@@ -5,7 +5,7 @@
 //   node ui/tools/verify.cjs --recipe my_surface.cjs         your own surface: see .claude/skills/verify/SKILL.md
 // Options: --dist DIR (a build to reuse; default: build the current sources into a temporary folder), --name LABEL
 // (shots folder label; default: the branch), --shots NEW_DIR, --widths 320,1280, --height N (override the default heights),
-// --local (own headless Chromium), --touch (local Chromium with a touch context).
+// --local (own headless Chromium), --touch (an isolated touch context on the selected browser).
 const fs = require('node:fs')
 const http = require('node:http')
 const { createHash } = require('node:crypto')
@@ -17,6 +17,8 @@ const { displaySurfaces } = require('../responsive_tools/browser_display.cjs')
 
 const UI = path.resolve(__dirname, '..'), REPO = path.resolve(UI, '..')
 const HEIGHTS = { 320: 640, 1280: 800 }
+const workspaceSource = fs.readFileSync(path.join(UI, 'src/workspace.ts'), 'utf8')
+const WORKSPACE_QUERY = workspaceSource.match(/^export const WORKSPACE_QUERY\s*=\s*(['"])([^'"\n]+)\1/m)?.[2]
 // The test Tether starts no browser (it would be a second Chromium or the live container), so these two say so.
 const EXPECTED = { 'browser/agents': 503, 'browser/signed/access': 503 }
 const API = '/mobile/api/'
@@ -27,6 +29,7 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308])
 // and exposed. ctx: { width, phone, pane, thread, url }.
 const SURFACES = {
   ...displaySurfaces(),
+  ...require('./bridge_surfaces.cjs'),
   chat: {
     about: 'The fixture chat and the composer',
     open: async () => {},
@@ -86,7 +89,7 @@ function parseArgs(argv) {
     else if (flag === '--name') args.name = value()
     else if (flag === '--widths') args.widths = value().split(',').map(Number)
     else if (flag === '--height') args.height = Number(value())
-    else if (flag === '--touch') { args.touch = true; args.local = true }
+    else if (flag === '--touch') args.touch = true
     else if (flag === '--local') args.local = true
     else if (flag === '--list') args.list = true
     else if (flag === '--help' || flag === '-h') args.help = true
@@ -235,9 +238,9 @@ async function build(temp, signal) {
   }
 }
 
-function startServer(dist) {
+function startServer(dist, { outbox = false } = {}) {
   const { child, done, diagnostic } = managedChild('python3',
-    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes'],
+    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes', ...(outbox ? ['--outbox'] : [])],
     { stdio: ['pipe', 'pipe', 'pipe'] })
   const ready = new Promise((resolve, reject) => {
     let stdout = ''
@@ -360,6 +363,7 @@ async function routeToServer(context, info, existing, reportFailure) {
 }
 
 function init(pane) {
+  if (window !== window.top) return // Preview frames have their own origins and storage.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('The verify run turns off service workers'))
   localStorage.clear()
   localStorage.setItem('tmux-chat.prefs.synced', '1')
@@ -571,13 +575,15 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
   const notes = []
   let page, captured = false
   try {
+    if (!WORKSPACE_QUERY) throw new Error('Expected a literal WORKSPACE_QUERY in ui/src/workspace.ts.')
     page = await run.newPage()
     signal?.throwIfAborted()
     page.setDefaultTimeout(15000)
     await page.setViewportSize({ width, height })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.addInitScript(init, info.pane)
-    const ctx = { width, height, phone: width < 768, pane: info.pane, thread: info.thread, url: info.url }
+    const desktop = await page.evaluate(query => matchMedia(query).matches, WORKSPACE_QUERY)
+    const ctx = { width, height, phone: !desktop, pane: info.pane, thread: info.thread, url: info.url }
     const checkPage = async () => {
       if (await page.locator('.signin, form[action="/mobile/login"]').count()) throw new Error('the sign-in page opened')
       if (await page.locator('.crash-actions').count()) throw new Error('the crash screen is showing')
@@ -594,10 +600,15 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
     await page.waitForTimeout(400)
     await waitForApi(shot, signal)
     await checkPage()
-    const box = await landmark.boundingBox({ timeout: 1000 }).catch(() => null)
-    const visible = box && await landmark.evaluate(
-      el => el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false, undefined, { timeout: 1000 },
-    ).catch(() => false)
+    // A busy page can take seconds to answer. Only a missing or hidden landmark fails here, never a slow answer.
+    if (!await landmark.count()) throw new Error('landmark is gone at capture: ' + surface.landmark)
+    const { box, visible } = await landmark.evaluate(el => {
+      const rect = el.getBoundingClientRect()
+      return {
+        box: rect.width || rect.height ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+        visible: el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false,
+      }
+    }).catch(error => { throw new Error('landmark did not answer at capture: ' + surface.landmark + ': ' + error.message) })
     if (!box || !visible || box.x < -1 || box.y < -1
         || box.x + box.width > width + 1 || box.y + box.height > height + 1) {
       throw new Error('landmark is outside the viewport or hidden at capture: ' + surface.landmark)
@@ -607,7 +618,7 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
     const edges = await page.evaluate(cutByEdge)
     notes.push(...edges.notes)
     if (edges.cut.length) shot.problems.push('cut off by the screen edge: ' + edges.cut.join(', '))
-    const cover = await landmark.evaluate(landmarkCover, undefined, { timeout: 1000 })
+    const cover = await landmark.evaluate(landmarkCover)
     if (cover) throw new Error('landmark is covered by ' + cover)
     await page.screenshot({ path: file, timeout: 5000 })
     captured = true
@@ -670,7 +681,7 @@ async function main() {
     console.log('Test Tether: ' + info.url + ' (fixture data in ' + info.root + ')')
     browser = await getBrowser({ local: Boolean(args.local) })
     cancel.signal.throwIfAborted()
-    if (args.local) ownContext = await browser.newContext({ serviceWorkers: 'block', hasTouch: Boolean(args.touch) })
+    if (args.local || args.touch) ownContext = await browser.newContext({ serviceWorkers: 'block', hasTouch: Boolean(args.touch) })
     const context = ownContext || browser.contexts()[0]
     if (!context) throw new Error('The shared browser has no open context.')
     run = await useContext(context, info)

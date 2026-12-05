@@ -6,8 +6,10 @@ import subprocess
 from urllib.parse import quote
 import time
 
+from ask_bridge import HoldConflict
 import audit
 import auto_resume
+import backlog_release
 import coordinator
 import groups
 import helper_close
@@ -166,6 +168,7 @@ def name(entry):
     return helper_tabs.visible_name(entry) or entry['id']
 
 
+@backlog_release.budget()
 def close_plan(pane, tree):
     return prepare_close(pane, tree)[0]
 
@@ -213,6 +216,7 @@ def prepare_close(pane, tree):
     return plan, captured, server
 
 
+@backlog_release.budget()
 def close(body, tree):
     pane = body.get('pane')
     try:
@@ -312,9 +316,10 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
                                 without_undo=[name(entries[member]) for member in killed if member not in snapshots])
 
     def finish():
-        for member in killed:
-            if member in snapshots:
-                undo.note_released(snapshots[member], tree.run)
+        tabs = [snapshots[member] for member in killed if member in snapshots]
+        undo.release_claims(*tabs)
+        for tab in tabs:
+            undo.note_released(tab, tree.run)
         journal.save(actions())
 
     try:
@@ -397,6 +402,8 @@ def post(handler, body, tree_factory, lock, answer, changed):
     except CloseInterrupted as exc:
         changed()
         interrupted_response(handler, exc)
+    except HoldConflict as exc:
+        handler.respond(409, exc.response())
     except helper_tabs.Stale as exc:
         handler.respond(409, {'error': str(exc)})
     except groups.GroupError as exc:

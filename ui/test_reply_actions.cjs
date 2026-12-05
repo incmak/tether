@@ -2,12 +2,14 @@
 // thumbs up and thumbs down under the last reply; the one-row phone composer; the "Add to message" sheet.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const pane = (id, name) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null })
 const reply = 'The numbers add up across all the statements: the balance sheet balances, totals foot, and figures that appear in more than one place match.\n\nTwo things to know when you open it:\n\n- **Table of contents:** it is a Word field, so it starts empty.\n- **Page breaks:** a few tables run onto the next page.'
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass')], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Make the SEC-style doc', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -72,7 +74,8 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     const actions = page.locator('.chat-page .assistant-message .message-actions').last()
     await actions.waitFor()
 
-    // Order and names, as in the Claude app.
+    // Order and names, as in the Claude app. The rating buttons show after the ratings request answers.
+    await actions.getByRole('button', { name: 'Good response' }).waitFor()
     const names = await actions.locator('button').evaluateAll(list => list.map(item => item.getAttribute('aria-label')))
     check('the reply actions are Copy, Share, Read aloud, Good, Bad', JSON.stringify(names.filter(name => name !== 'Read aloud')) === JSON.stringify(['Copy message', 'Share message (copies the text)', 'Good response', 'Bad response']), JSON.stringify(names))
     const sizes = await actions.locator('button').evaluateAll(list => list.map(item => { const box = item.getBoundingClientRect(); return [box.width, box.height] }))

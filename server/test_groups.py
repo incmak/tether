@@ -208,7 +208,12 @@ class RenderTests(Bundles):
         run = lambda args, **_: SimpleNamespace(returncode=0, stdout=lines, stderr='')
         mark = projects.marks(run, self.home)['$3']
         self.assertEqual(mark['stale'], ['%2', '%3', '%7', '%8'])
-        self.assertEqual(mark['moved'], ['%8'])
+        # %2 started outside the stack and %8 in another project: both lack a folder until a restart (B631).
+        # %7 left its stack: it keeps the stack folder it does not need, so /clear is enough.
+        self.assertEqual(mark['moved'], ['%2', '%8'])
+        lines = f'$3\t{PID}\t%9\t{PID}:1+{other}:4\tgaaaaaaaa\t{raw}'  # started in another stack
+        self.assertEqual(projects.marks(lambda args, **_: SimpleNamespace(returncode=0, stdout=lines, stderr=''),
+                                        self.home)['$3']['moved'], ['%9'])
 
 
 class LaunchTests(Bundles):
@@ -267,6 +272,49 @@ class LaunchTests(Bundles):
                 self.assertIn(f'Stack folder: {projects.bundle(self.GPID)}\n', text)
                 self.assertLessEqual(len(text) - projects.state(PID, self.home)['fixed_chars'], budget)
 
+
+    def test_clear_records_only_when_the_start_granted_the_stack_folder(self):
+        """B631: claude_args grants the stack folder at start only. A /clear in a stack the tab did not start with
+        must keep the stale mark and say why; a /clear that needs no new folder records the new revision."""
+        other = 'c1c2c3c4c5c6'
+        rev = projects.meta(PID)['revision']
+        cases = (  # (started mark, group now, records, note)
+            (f'{PID}:0', self.group, False, True),  # started outside a stack, then moved into one
+            (f'{PID}:0+{other}:2', self.group, False, True),  # started in another stack
+            ('', self.group, False, True),  # no start mark: nothing says the stack folder was granted
+            (f'{PID}:0+{self.GPID}:0', self.group, True, False),  # same stack, newer revision
+            (f'{PID}:0', None, True, False),  # no stack then or now
+            (f'{PID}:0+{self.GPID}:0', None, True, False),  # left the stack: no folder is missing
+            (None, self.group, False, False),  # tmux could not read the mark: no record, no claim
+            (None, None, False, False),
+        )
+        for started, group, records, noted in cases:
+            with self.subTest(started=started, group=group):
+                read = SimpleNamespace(returncode=1, stdout='', stderr='') if started is None else \
+                    SimpleNamespace(returncode=0, stdout=started + '\n', stderr='')
+                output = io.StringIO()
+                with mock.patch.object(project_launch, 'current_group', return_value=group), \
+                        mock.patch.object(project_launch, 'live_project', return_value=PID), \
+                        mock.patch.object(project_launch, '_tmux', return_value=read) as tmux, \
+                        mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', output):
+                    project_launch.hook(PID)
+                text = json.loads(output.getvalue())['hookSpecificOutput']['additionalContext']
+                tmux.assert_any_call('display-message', '-p', '-t', '%4', '#{@project_rev}')
+                writes = [c.args for c in tmux.call_args_list if c.args[0] == 'set-option']
+                mark = f'{PID}:{rev}' + (f'+{self.GPID}:{projects.meta(self.GPID)["revision"]}' if group else '')
+                self.assertEqual(writes, [('set-option', '-p', '-t', '%4', '@project_rev', mark)] if records else [])
+                self.assertEqual(project_launch.STACK_NOTE in text, noted)
+                self.assertNotIn(project_launch.MOVED_NOTE, text)
+        # A tab moved to another session gets the session note only, and the mark is not read or written.
+        with mock.patch.object(project_launch, 'current_group', return_value=self.group), \
+                mock.patch.object(project_launch, 'live_project', return_value=other), \
+                mock.patch.object(project_launch, '_tmux') as tmux, \
+                mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', io.StringIO()) as output:
+            project_launch.hook(PID)
+        text = json.loads(output.getvalue())['hookSpecificOutput']['additionalContext']
+        self.assertIn(project_launch.MOVED_NOTE, text)
+        self.assertNotIn(project_launch.STACK_NOTE, text)
+        tmux.assert_not_called()
 
 @unittest.skipUnless(shutil.which(paths.TMUX) or os.path.exists(paths.TMUX), 'tmux is not installed')
 class TmuxTests(Bundles):
@@ -408,6 +456,51 @@ def run(argv, **kwargs):
         self.assertEqual(self.status(lambda: groups.reorder(self.a, ['gffffffff'], run)), 404)
         for bad in ([], 'g1', ['%1'], [one['id']] * 51):
             self.assertEqual(self.status(lambda: groups.reorder(self.a, bad, run)), 400)
+
+    def test_reorder_route_saves_unstacked_with_the_session_order(self):
+        run = self.run_tmux
+        one, two, three = (groups.create(self.a, name, run) for name in ('One', 'Two', 'Three'))
+        other = groups.create(self.b, 'Other', run)
+
+        def reorder(ids):
+            handler = Handler(groups_api.PREFIX + 'reorder', {'session': self.a, 'groups': ids})
+            groups_api.post(handler, run)
+            return handler.status, handler.body
+
+        self.assertEqual(reorder([two['id'], 'unstacked', 'gffffffff', three['id']]),
+                         (200, {'groups': [two, three, one], 'unstacked_at': 1}))
+        self.assertEqual(groups.all_groups(run), {self.a: [two, three, one], self.b: [other]})
+        self.assertEqual(groups.list_layouts(run)[1], {self.a: 1})
+        self.assertEqual(reorder(['unstacked', one['id'], two['id'], three['id']])[1]['unstacked_at'], 0)
+        self.assertEqual(reorder([one['id'], two['id'], 'unstacked', three['id']])[1]['unstacked_at'], 2)
+        groups.ungroup(self.a, one['id'], run)
+        four = groups.create(self.a, 'Four', run)
+        self.assertEqual(groups.list_layouts(run), ({self.a: [two, three, four], self.b: [other]}, {self.a: 1}))
+        stored = self.tmux('show-options', '-v', '-t', self.a, '@groups').stdout
+        restored = self.tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'restored').stdout.strip()
+        groups.restore(restored, stored, run)
+        self.assertEqual(groups.list_layouts(run)[1], {self.a: 1, restored: 1})
+        self.assertEqual(reorder(['unstacked', 'gffffffff'])[0], 404)
+        for invalid in ('Unstacked', '', 'unstacked/../', None, ['unstacked']):
+            self.assertEqual(reorder([two['id'], invalid])[0], 400)
+        self.assertEqual(reorder([two['id'], 'unstacked', 'unstacked'])[0], 400)
+        self.assertEqual(reorder([two['id'], three['id'], four['id'], 'unstacked'])[1]['unstacked_at'], 3)
+        new = groups.create(self.a, 'New', run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.a], positions[self.a]), ([two, three, four, new], 3))
+
+    def test_resume_adds_saved_stacks_on_each_side_of_unstacked(self):
+        run = self.run_tmux
+        left = groups.create(self.a, 'Left', run)
+        right = groups.create(self.a, 'Right', run)
+        current = groups.create(self.b, 'Current', run)
+        groups.restore(self.b, json.dumps([left, 'unstacked', right]), run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.b], positions[self.b]), ([current, left, right], 2))
+        legacy = groups.create(self.a, 'Legacy', run)
+        groups.restore(self.b, json.dumps([legacy]), run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.b], positions[self.b]), ([current, left, legacy, right], 3))
 
     def test_pane_session_and_check_group(self):
         run = self.run_tmux
@@ -971,6 +1064,29 @@ def run(argv, **kwargs):
         tmux_merge.break_out(self.a2, run=run)
         self.assertEqual(self.label(self.a2), '')
 
+    def test_color_route_preserves_colors_across_stack_writes(self):
+        run = self.run_tmux
+        docs = groups.create(self.a, 'Docs', run)
+        other = groups.create(self.a, 'Other', run)
+
+        def color(group, value, session=self.a):
+            handler = Handler(groups_api.PREFIX + 'color', {'session': session, 'group': group, 'color': value})
+            groups_api.post(handler, run)
+            return handler.status, handler.body
+
+        self.assertEqual(color(docs['id'], 'blue'), (200, {'group': dict(docs, color='blue')}))
+        self.assertEqual(color(other['id'], 'orange'), (200, {'group': dict(other, color='orange')}))
+        for invalid in ('teal', ['red'], None):
+            self.assertEqual(color(docs['id'], invalid)[0], 400)
+        self.assertEqual(color(docs['id'], 'red', self.b)[0], 404)
+        self.assertEqual(color('bad-id', 'red')[0], 400)
+
+        renamed = groups.rename(self.a, docs['id'], 'Guides', run)
+        self.assertEqual(renamed['color'], 'blue')
+        groups.reorder(self.a, [other['id'], docs['id']], run)
+        third = groups.create(self.a, 'Third', run)
+        self.assertEqual(groups.all_groups(run)[self.a], [dict(other, color='orange'), renamed, third])
+
     def test_http_routes(self):
         run = self.run_tmux
 
@@ -1044,6 +1160,17 @@ class CliAndServerTests(unittest.TestCase):
         self.assertTrue(groups_api.WRITES <= server.TMUX_WRITES)
         self.assertIn('/mobile/api/groups/move', server.TMUX_WRITES)
 
+    def test_color_requires_the_same_write_headers_as_rename(self):
+        route = '/mobile/api/groups/color'
+        body = {'session': '$1', 'group': 'gaaaaaaaa', 'color': 'grey'}
+        with mock.patch.object(groups, 'set_color', return_value={'id': body['group'], 'color': 'grey'}) as save:
+            self.assertEqual(self.request(route, body, {'X-Codex-Mobile': ''})[0], 403)
+            self.assertEqual(self.request(route, body, {'Origin': 'http://evil.test'})[0], 403)
+            save.assert_not_called()
+            self.assertEqual(self.request(route, body)[0], 200)
+            save.assert_called_once()
+        self.assertIn(route, server.TMUX_WRITES)
+
     def test_split_checks_the_group_and_marks_each_placement_as_user_placed(self):
         with mock.patch.object(server, 'choose'), \
                 mock.patch.object(server, 'new_window_after', return_value='%9') as opened, \
@@ -1071,12 +1198,13 @@ class CliAndServerTests(unittest.TestCase):
                 mock.patch.object(server.review_links, 'reviewed_by', return_value={}), \
                 mock.patch.object(server.review_links, 'paused', return_value={}), \
                 mock.patch.object(server.auto_resume, 'notice', return_value={'failed': []}), \
-                mock.patch.object(server.groups, 'all_groups', return_value=found):
+                mock.patch.object(server.groups, 'list_layouts', return_value=(found, {'$1': 0})):
             server.LISTING_CACHE.update(generation=None)  # a new list on each call, not the one-second shared one
             handler.do_GET()
             listing = json.loads(handler.respond.call_args.args[1])
             self.assertEqual((listing['groups'], listing['sessions'][0]['group']), (found, 'gaaaaaaaa'))
-            with mock.patch.object(server.groups, 'all_groups', side_effect=OSError):
+            self.assertEqual(listing['unstacked_at'], {'$1': 0})
+            with mock.patch.object(server.groups, 'list_layouts', side_effect=OSError):
                 server.LISTING_CACHE.update(generation=None)
                 handler.do_GET()
             self.assertNotIn('groups', json.loads(handler.respond.call_args.args[1]))

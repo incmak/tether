@@ -3,7 +3,7 @@
 const { strict: assert } = require('node:assert')
 const { mkdirSync } = require('node:fs')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const origin = 'http://127.0.0.1:5142'
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
@@ -30,6 +30,9 @@ async function main() {
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         const pane = panes.find(item => item.id === url.searchParams.get('session')) || panes[0]
         const fixtures = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
+          undo: emptyApiFixtures.undo,
           sessions: { sessions: panes, default_thread: panes[0].thread },
           chat: { messages: [], earlier: 0, limit: 40, session: pane.id, thread: pane.thread, agent: pane.agent, state: 'Idle', writable: true },
           footer: { observed: true }, host: { name: 'Fixture' },
@@ -62,9 +65,9 @@ async function main() {
     })
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'domcontentloaded', timeout: 45000 })
     await page.locator('.slot').nth(1).waitFor()
-    const labels = () => page.locator('.slot .chat-title h1').allInnerTexts()
+    const labels = () => page.locator('.slot .chat-header h1').allInnerTexts()
     const tab = (slot, name) => page.locator(`.slot[data-slot="${slot}"] .pane-tabs [role="tab"]`).filter({ hasText: name })
-    const settle = want => page.waitForFunction(want => [...document.querySelectorAll('.slot .chat-title h1')].map(el => el.innerText).join('|') === want.join('|'), want)
+    const settle = want => page.waitForFunction(want => [...document.querySelectorAll('.slot .chat-header h1')].map(el => el.innerText).join('|') === want.join('|'), want)
     assert.deepEqual(await labels(), ['Alpha', 'Gamma'])
 
     // The guest slot: a sibling tab of another session opens in that slot, not as its own full-width layout.

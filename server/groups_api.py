@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import audit
 import auto_resume
+import backlog_release
 import groups
 import helper_close
 import helper_tabs
@@ -17,7 +18,7 @@ import undo
 
 PREFIX = '/mobile/api/groups/'
 BODY_LIMIT = 16384
-WRITES = {PREFIX + name for name in ('create', 'rename', 'move', 'ungroup', 'remove', 'arrange', 'reorder', 'close')}  # server.py TMUX_WRITES
+WRITES = {PREFIX + name for name in ('create', 'rename', 'color', 'move', 'ungroup', 'remove', 'arrange', 'reorder', 'close')}  # server.py TMUX_WRITES
 
 
 def handles(path):
@@ -85,6 +86,7 @@ def _threads(sessions):
     return found.get
 
 
+@backlog_release.budget()
 def _close(session_id, group_id, body, fresh, run, status):
     """The caller holds the send, helper record and stack locks through preflight and close."""
     requested = body.get('panes')
@@ -175,7 +177,8 @@ def post(handler, run=subprocess.run, sessions=lambda: [], *, fresh=None, status
             return {'groups': groups.arrange(session_id, body.get('stacks', []), run, body.get('unstack', []),
                                              _threads(sessions))}
         if name == 'reorder':
-            return {'groups': groups.reorder(session_id, body.get('groups'), run)}
+            order, position = groups.reorder(session_id, body.get('groups'), run, include_position=True)
+            return {'groups': order, 'unstacked_at': position}
         if name == 'move':
             group_id = body.get('group')
             undo.group_move(session_id, _pane(body.get('pane')), None if group_id in (None, '') else _group(group_id), run,
@@ -184,6 +187,8 @@ def post(handler, run=subprocess.run, sessions=lambda: [], *, fresh=None, status
         group_id = _group(body.get('group'))
         if name == 'rename':
             return {'group': undo.group_rename(session_id, group_id, body.get('name'), run)}
+        if name == 'color':
+            return {'group': groups.set_color(session_id, group_id, body.get('color'), run)}
         if name == 'ungroup':
             undo.group_ungroup(session_id, group_id, run, by_user=True)
         else:

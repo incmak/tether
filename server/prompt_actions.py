@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from ask_bridge import HoldConflict
 import detection_rules
 import paths
 
@@ -136,10 +137,11 @@ def panel(entry, frame, meta):
     if entry.get('agent') != 'codex':
         return None
     rows = frame.splitlines()
+    if len(rows) < 7 or not plain(rows[0]).strip() or not RULE.fullmatch(plain(rows[2])):
+        return None
     styles = _styles(rows)
-    if (len(rows) < 7 or not plain(rows[0]).strip() or not any(span[0] for span in styles[0])
-            or not any(bold and (underline or background) for bold, _, underline, background in styles[1])
-            or not RULE.fullmatch(plain(rows[2]))):
+    if (not any(span[0] for span in styles[0])
+            or not any(bold and (underline or background) for bold, _, underline, background in styles[1])):
         return None
     hints, start = _footer(rows, styles)
     if not hints or start < 5:
@@ -303,6 +305,8 @@ class Ledger:
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     current = None
                 return record(200, {'ok': True, 'attention': current})
+            except HoldConflict as exc:
+                return record(409, dict(exc.response(), attention=current))
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 return record(409, {'error': str(exc) if isinstance(exc, RuntimeError) else
                                    'The terminal is unavailable. Reload its tab.', 'attention': current})

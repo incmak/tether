@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Antigravity panels, model picker, delivery, and startup banner.",
+  "comment": "Antigravity panels, model picker, startup banner, and composer status.",
   "patterns": {
     "AGY_MODE_HINT": {
       "regex": "\\bmode\\b.*(?:\\(shift\\+tab to cycle\\)|\\.\\.\\.|…)\\s*$",
@@ -16,11 +16,6 @@
       ],
       "comment": "Find Antigravity panel navigation or line counts."
     },
-    "AGY_BUSY": {
-      "regex": "esc to cancel|Loading\\.\\.\\.|Working",
-      "flags": [],
-      "comment": "Find busy text that confirms Antigravity accepted a message."
-    },
     "MODEL_CURRENT": {
       "regex": "\\(curr",
       "flags": [],
@@ -30,6 +25,31 @@
       "regex": "^\\s*─{3,}",
       "flags": [],
       "comment": "Find the rule that ends the Antigravity startup banner."
+    },
+    "AGY_STATUS_ROW": {
+      "regex": "^[⠁-⣿] {2}\\S",
+      "flags": [],
+      "comment": "Find the unindented Braille spinner followed by status text."
+    },
+    "AGY_STATUS_TIP": {
+      "regex": "^└ Tip: ",
+      "flags": [],
+      "comment": "Find a tip between the spinner and the composer."
+    },
+    "AGY_QUEUED_LAST": {
+      "regex": "^▸ .*\\(alt\\+m to send immediately\\)$",
+      "flags": [],
+      "comment": "Find the final queued message by its send hint."
+    },
+    "AGY_TASK_ROW": {
+      "regex": "^  ● \\[\\d{2}:\\d{2}:\\d{2}\\] \\S",
+      "flags": [],
+      "comment": "Find a timestamped background task below the composer."
+    },
+    "AGY_FOOTER": {
+      "regex": "^(?:\\? for shortcuts|esc to cancel|  Press up to edit queued messages)?(?: {2,}\\S.*)?$",
+      "flags": [],
+      "comment": "Find the composer footer with a hint, right-aligned model text, or both."
     }
   }
 }

@@ -5,8 +5,10 @@ Open its options. Enter your Tether HTTPS origin and a fresh code from Tether's 
 Accept Chrome's request for access to that Tether origin. Pin the extension for its Stop control.
 
 Pairing survives Chrome restarts. The server stores only a hash of the device token.
-Revoke the device in Tether to remove its access. Each task needs a separate Allow decision in Tether.
-The optional **Also confirm on this Mac** setting adds a local confirmation window.
+Revoke the device in Tether to remove its access.
+While Settings › Shared browser › **Agents may use my signed-in browsers** is on (the default), agents can start a task without asking you.
+They ask in chat before a risky step. While the setting is off, each task needs a separate Allow decision in Tether.
+The optional **Also confirm on this Mac** setting adds a local confirmation window before each task, in both cases.
 
 The extension opens a new task tab. It attaches the debugger to that tabId only.
 The toolbar badge shows **STOP**. Click it, cancel Chrome's debugger banner, or close the task tab to stop.

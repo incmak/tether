@@ -5,7 +5,7 @@
 // Run: cd ui && npm run test:ui (or DIST=<build> node test_factory_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
@@ -71,6 +71,9 @@ const factoryData = (moved = false) => ({
 })
 const screenText = 'Tasks.tsx  ▸ Edit  src/Tasks.tsx\n\n  ✓ 14 tests pass\n\n⏺ Next: run the deploy check.\n\n────────────────────────────\n> \n────────────────────────────\n  ⏵⏵ accept edits on · 31% context'
 const base = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: '%1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [], context: { percent: 31 } },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -121,13 +124,14 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     await page.emulateMedia({ reducedMotion: 'no-preference', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore({ prefs: { selected: '%1' } })
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin !== ORIGIN) return route.abort('blockedbyclient')
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: { selected: '%1' }, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint === 'factory/history' && request.method() === 'POST') {
           const body = request.postDataJSON()
           state.reports.push({ body, poll: state.factoryPoll, header: request.headers()['x-codex-mobile'] })

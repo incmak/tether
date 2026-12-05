@@ -1,7 +1,9 @@
 """Groups: named sets of tabs (tmux panes) inside one tmux session, each with its own agent context.
 
 The session option @groups holds the list, in order, empty groups included:
-  [{"id": "g1a2b3c4d", "name": "Home dashboard", "project": "<12-hex projects.py id or empty>", "auto": true}]
+  [{"id": "g1a2b3c4d", "name": "Home dashboard", "project": "<12-hex projects.py id or empty>", "color": "blue"}]
+The reserved string "unstacked" in this list marks the position of Unstacked. Without it, Unstacked is last in the tab row.
+"color" is optional. The laptop derives a color from the id until the user picks one.
 "auto" is true for a stack Tether made (auto_stacks.py). Tether removes such a stack when its last tab closes or moves
 out, and dissolves it when only its main session ("root") is left: the root goes to Unstacked (drop_if_alone).
 "by": "user" marks a stack the user made or renamed (groups_api.py): a rename clears "auto" and sets it. Tether
@@ -13,6 +15,7 @@ Quick create. Auto stacks never move a user-placed tab.
 A group's context is a projects.py bundle, made on first use. Removing a group archives the bundle; nothing is deleted.
 This module is the store and its rules. groups_api.py is the HTTP part."""
 import contextlib
+import file_lock
 import json
 import re
 import secrets
@@ -30,10 +33,12 @@ import paths
 import projects
 
 GROUP = re.compile(r'g[0-9a-f]{8}')
+UNSTACKED = 'unstacked'
 SESSION = re.compile(r'\$[0-9]+')
 PANE = re.compile(r'%[0-9]+')
 NAME_LIMIT = 40
 RESERVED = {'unstacked', 'main'}  # names for the tabs in no stack; Main is the old name
+COLORS = frozenset(('grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'))
 _THREADS = threading.RLock()
 _depth = 0
 
@@ -43,16 +48,12 @@ def _locked():
     """Hold for each read-modify-write of @groups. The server, the agent launcher (project_launch.py), auto-resume and
     tmux merge are separate processes, so a thread lock is not enough: the outermost holder also takes a file lock."""
     global _depth
-    with _THREADS:
-        handle = None
+    with _THREADS, contextlib.ExitStack() as stack:
         if _depth == 0 and fcntl is not None:
             try:
                 paths.CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = open(paths.CACHE / 'groups.lock', 'a')
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                stack.enter_context(file_lock.exclusive(paths.CACHE / 'groups.lock'))
             except OSError:
-                if handle:
-                    handle.close()
                 # Without the file lock another process could write @groups between a read and a write: refuse.
                 raise GroupError(503, LOCK_FAILED) from None
         _depth += 1
@@ -60,8 +61,6 @@ def _locked():
             yield
         finally:
             _depth -= 1
-            if handle:
-                handle.close()  # closing releases the lock
 
 
 LOCK = _locked
@@ -103,6 +102,10 @@ def clean_name(value):
     return name
 
 
+def _color(value):
+    return value if isinstance(value, str) and value in COLORS else None
+
+
 def _valid(item):
     if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not GROUP.fullmatch(item['id']):
         return None
@@ -113,6 +116,8 @@ def _valid(item):
     project = item.get('project')
     group = {'id': item['id'], 'name': name,
              'project': project if isinstance(project, str) and projects.ID.fullmatch(project) else ''}
+    if color := _color(item.get('color')):
+        group['color'] = color
     if item.get('auto') is True:
         group['auto'] = True  # Tether made it
         if isinstance(item.get('root'), str) and PANE.fullmatch(item['root']):
@@ -122,23 +127,30 @@ def _valid(item):
     return group
 
 
-def parse(text):
-    """The @groups value as a list. Bad JSON reads as []; bad entries and repeated ids are dropped."""
+def _parse_layout(text):
+    """Named stacks and the optional position of Unstacked, from the same stored value."""
     try:
         data = json.loads(text) if text else []
     except ValueError:
-        return []
-    found, seen = [], set()
+        return [], None
+    found, seen, position = [], set(), None
     for item in data if isinstance(data, list) else []:
+        if item == UNSTACKED and position is None:
+            position = len(found)
         group = _valid(item)
         if group and group['id'] not in seen:
             seen.add(group['id'])
             found.append(group)
-    return found
+    return found, position
 
 
-def _session(session_id, run):
-    """(session name, groups) of a live session, or GroupError(404)."""
+def parse(text):
+    """Named stacks only. Bad JSON reads as []; bad entries and repeated ids are dropped."""
+    return _parse_layout(text)[0]
+
+
+def _session_layout(session_id, run):
+    """(session name, named stacks, position of Unstacked) of a live session, or GroupError(404)."""
     if not isinstance(session_id, str) or not SESSION.fullmatch(session_id):
         raise GroupError(400, 'Choose a session.')
     shown = _tmux(run, 'display-message', '-p', '-t', session_id + ':', '#{session_id}\t#{session_name}\t#{@groups}')
@@ -146,7 +158,12 @@ def _session(session_id, run):
     if shown.returncode or found != session_id or '\t' not in rest:
         raise GroupError(404, GONE_SESSION)
     name, _, raw = rest.rpartition('\t')
-    return name, parse(raw)
+    return name, *_parse_layout(raw)
+
+
+def _session(session_id, run):
+    name, groups, _ = _session_layout(session_id, run)
+    return name, groups
 
 
 def read(session_id, run=subprocess.run):
@@ -164,27 +181,50 @@ def _maker(group):
 
 
 def write(session_id, groups, run=subprocess.run):
-    """Save the list. An empty list unsets @groups, so the session looks as it did before groups."""
-    if groups:
-        value = json.dumps([dict({'id': g['id'], 'name': g['name'], 'project': g.get('project') or ''}, **_maker(g))
-                            for g in groups])
-        _check(_tmux(run, 'set-option', '-t', session_id, '@groups', value))
+    """Save named stacks and keep Unstacked between the surviving stacks."""
+    _, previous, position = _session_layout(session_id, run)
+    if position is not None:
+        before = {g['id'] for g in previous[:position]}
+        position = next((i for i, group in enumerate(groups) if group['id'] not in before), len(groups))
+    _write_layout(session_id, groups, position, run)
+
+
+def _write_layout(session_id, groups, position, run):
+    if groups or position is not None:
+        stored = []
+        for group in groups:
+            item = dict({'id': group['id'], 'name': group['name'], 'project': group.get('project') or ''}, **_maker(group))
+            if color := _color(group.get('color')):
+                item['color'] = color
+            stored.append(item)
+        if position is not None:
+            stored.insert(position, UNSTACKED)
+        _check(_tmux(run, 'set-option', '-t', session_id, '@groups', json.dumps(stored)))
     else:
         _check(_tmux(run, 'set-option', '-u', '-t', session_id, '@groups'))
 
 
 def all_groups(run=subprocess.run):
     """{session id: [groups]} for every session that has groups, from one tmux call."""
+    return list_layouts(run)[0]
+
+
+def list_layouts(run=subprocess.run):
+    """The named stacks and explicit Unstacked positions across all sessions, from one tmux call."""
     shown = _tmux(run, 'list-sessions', '-F', '#{session_id}\t#{@groups}')
     if shown.returncode:
-        return {}
-    out = {}
+        return {}, {}
+    out, positions = {}, {}
     for line in shown.stdout.splitlines():
         session_id, _, raw = line.partition('\t')
-        found = parse(raw)
-        if SESSION.fullmatch(session_id) and found:
+        found, position = _parse_layout(raw)
+        if not SESSION.fullmatch(session_id):
+            continue
+        if found:
             out[session_id] = found
-    return out
+        if position is not None:
+            positions[session_id] = position
+    return out, positions
 
 
 def _find(groups, group_id):
@@ -284,6 +324,18 @@ def rename(session_id, group_id, name, run=subprocess.run, by_user=True):
         write(session_id, groups, run)
     if group['project']:
         projects.set_name(group['project'], name)  # the name an archive shows
+    return group
+
+
+def set_color(session_id, group_id, color, run=subprocess.run):
+    if not _color(color):
+        raise GroupError(400, 'Choose a stack color.')
+    with LOCK():
+        groups = read(session_id, run)
+        group = _find(groups, group_id)
+        if group.get('color') != color:
+            group['color'] = color
+            write(session_id, groups, run)
     return group
 
 
@@ -483,7 +535,7 @@ def remove(session_id, group_id, run=subprocess.run, *, entries=None, after_clos
     """Drop an empty group. after_close requires a complete preflight under LOCK before any kills."""
     with LOCK():
         try:
-            groups = read(session_id, run)
+            _, groups, position = _session_layout(session_id, run)
             group = _find(groups, group_id)
         except GroupError as exc:
             if after_close and exc.status == 404:  # the last pane or the auto stack may be gone
@@ -495,26 +547,39 @@ def remove(session_id, group_id, run=subprocess.run, *, entries=None, after_clos
             if members:
                 raise GroupError(409, 'The stack still has tabs. Move or close them first.')
         index = groups.index(group)
-        write(session_id, [g for g in groups if g['id'] != group_id], run)
+        groups.pop(index)
+        _write_layout(session_id, groups, None if position is None else position - (index < position), run)
     _archive(group)
-    return group, index
+    return _remember_position(group, index, position), index
 
 
-def reorder(session_id, ids, run=subprocess.run):
+def _remember_position(group, index, position):
+    """Keep a stack's side of Unstacked in its Undo record, separate from the live stack fields."""
+    return dict(group, before_unstacked=position is None or index < position)
+
+
+def reorder(session_id, ids, run=subprocess.run, *, include_position=False):
     """Put the stacks in the order of ids (the user dragged a stack). Ids of stacks that went meanwhile are skipped;
     stacks missing from ids (made meanwhile) keep their place after the listed ones. Returns the stacks in the new order."""
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or not all(isinstance(i, str) and GROUP.fullmatch(i) for i in ids):
+    if (not isinstance(ids, list) or not ids or ids.count(UNSTACKED) > 1
+            or len(ids) - ids.count(UNSTACKED) > 50
+            or not all(isinstance(i, str) and (i == UNSTACKED or GROUP.fullmatch(i)) for i in ids)):
         raise GroupError(400, 'Send the stack ids in their new order.')
     with LOCK():
-        groups = read(session_id, run)
+        _, groups, previous = _session_layout(session_id, run)
         by_id = {g['id']: g for g in groups}
         listed = [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
         if not listed:
             raise GroupError(404, 'Those stacks are gone. Refresh and try again.')
         order = listed + [g for g in groups if g not in listed]
-        if order != groups:
-            write(session_id, order, run)
-    return order
+        position = previous
+        if UNSTACKED in ids:
+            position = len(set(ids[:ids.index(UNSTACKED)]) & by_id.keys())
+        if position == len(order) and previous is None:
+            position = None
+        if order != groups or position != previous:
+            _write_layout(session_id, order, position, run)
+    return (order, position if position is not None else len(order)) if include_position else order
 
 
 def find_or_create(session_id, name, run=subprocess.run, auto=True):
@@ -717,7 +782,7 @@ def merged(target, source):
         remap[group['id']] = group_id
         names.add(name.lower())
         ids.add(group_id)
-        out.append(dict({'id': group_id, 'name': name, 'project': group['project']}, **_maker(group)))
+        out.append(dict(group, id=group_id, name=name))
     return out, remap
 
 
@@ -738,13 +803,20 @@ def merge_into(source, target, run=subprocess.run):
 
 
 def restore(session_id, text, run=subprocess.run):
-    """Auto-resume: add saved groups that the session does not have (by id). A saved name that is taken is skipped."""
-    saved = parse(text)
-    if not saved:
+    """Add missing stacks on their saved side of Unstacked. Keep the order of stacks already in the session."""
+    saved, position = _parse_layout(text)
+    if not saved and position is None:
         return
     with LOCK():
-        groups = read(session_id, run)
+        _, groups, current = _session_layout(session_id, run)
         ids, names = {g['id'] for g in groups}, {g['name'].lower() for g in groups}
         added = [g for g in saved if g['id'] not in ids and g['name'].lower() not in names]
-        if added:
-            write(session_id, groups + added, run)
+        if position is None and current is None:
+            if added:
+                _write_layout(session_id, groups + added, None, run)
+        elif added or (not groups and current is None):
+            split = current if current is not None else len(groups)
+            before = {g['id'] for g in saved[:position]}
+            left = [g for g in added if g['id'] in before]
+            right = [g for g in added if g['id'] not in before]
+            _write_layout(session_id, [*groups[:split], *left, *groups[split:], *right], split + len(left), run)

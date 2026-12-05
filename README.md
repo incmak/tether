@@ -269,6 +269,11 @@ also accept a clean merge of remote `main` into that commit; a tag push and auto
 pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
+The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
+Set `tether.pushEmail` in local Git config to the one allowed email address.
+Add one `tether.leakPattern` value for each private regular expression.
+
 The gate compares possible cleanup results for `#` and any single configured comment character. If the results
 disagree, the gate lets the commit through and records `unknown` with reason `cleanup`. It also records `unknown`
 when the result is `would_block` but any raw message line is a valid stamp or starts with `fixup! `, `squash! `
@@ -347,6 +352,19 @@ These checks guard against mistakes such as a stale approval, a change outside t
 Agents on this OS account can still use your Git credentials to push directly to `main`. To require auto-merge for
 updates to `main`, give it a separate identity and block direct pushes on the Git host.
 
+## Worktree release report
+
+Tether reports which linked Git worktrees could be released and why it holds the others.
+It finds repositories through tmux panes, saved tabs, project folders and any extra roots you configure.
+It checks process use, Git status and history, protected files and delivery to the target branch.
+For GitHub repositories it can also check merged pull requests with `gh`.
+
+The report runs every six hours and deletes nothing. Find `report.md` and `report.json`
+in `~/.cache/mobile-tmux/worktree-release/` by default. To scan now, run
+`python3 server/worktree_release_cli.py report`. Use `--out DIR` to save elsewhere outside a repository.
+Optional settings, including extra roots and per-repository targets, go in
+`~/.config/mobile-tmux/worktree-release.json`.
+
 ## Usage reports
 
 Claude Code and Antigravity supply usage through status-line hooks.
@@ -367,9 +385,19 @@ For Claude Code, a standalone recorder in `~/.claude/settings.json` looks like t
 ```
 
 Antigravity uses `~/.gemini/antigravity-cli/settings.json`, `server/antigravity_status.py`, and `"enabled": true` in that block.
-Without the Antigravity status hook, Tether cannot show Working or Stop for Antigravity tabs.
+Without the hook, Tether reads Working from the status row that Antigravity draws above its input box.
+On a screen it does not recognize, Tether does not show Working.
 Restart the agent after a hook change. Codex needs no hook.
 Without hooks, chat still works, but some usage reports are unavailable.
+
+### Claude prompt bridge
+
+Use `--ask-bridge` to answer Claude Code questions, tool permissions, and plan approvals from Tether.
+The prompt also stays open in the terminal. The first answer wins.
+The hook can wait for up to 12 hours. If Tether is unavailable or the wait ends, use the terminal or the screen-based card.
+The bridge checks that the Claude user settings have Tether’s completion hooks and that the session sent an event within the last 15 minutes.
+Use `--hooks` to install those hooks if they are missing. The installer keeps the bridge entry with `--ask-bridge` even if the saved `hooks` option is off.
+The old `--ask-bridge-wait` flag is accepted and ignored.
 
 ## Configuration
 
@@ -383,7 +411,7 @@ Saved choices live in `~/.config/tether/install.json`. Runs without options reus
 Each switch accepts a `--no-` form. `--build-ui` forces a build; the default builds missing or stale `ui/dist`.
 Voice uses `~/.local/share/tether/whisper-venv`; push and images share that environment or use `~/.local/share/tether/server-venv`.
 `--images` installs Pillow there, to make small WebP copies of backdrop photos. Without it, Tether uses ffmpeg when it is installed, or keeps the original file.
-Uninstall removes only Tether's Claude live state hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
+Uninstall removes Tether's Claude live state and prompt bridge hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
 The installer prints the optional `loginctl enable-linger $USER` command for services that must survive logout.
 It does not run this command; admin permission may be needed.
 
@@ -440,6 +468,14 @@ To give voice a higher CPU share on a busy host, you can run the worker as a sys
 5. Remove the user copy: `systemctl --user disable --now tether-friday.service`, then delete `~/.config/systemd/user/tether-friday.service`.
 
 Check which copy runs with `systemctl status tether-friday.service` and `systemctl --user status tether-friday.service`.
+
+The server and the Friday worker must resolve the same data folders.
+If you set `MOBILE_TMUX_HOME`, `MOBILE_TMUX_CONFIG`, `MOBILE_TMUX_CACHE`, `TETHER_HOME` or `TETHER_FRIDAY_NOTES` for one unit, set the same value for the other.
+`HOME` and the unit's `User=` move all four folders, so keep them the same too.
+Live mode checks the folders at each start.
+On a mismatch, Live mode uses the basic voice and says why.
+The server log names both paths.
+
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
 Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.
