@@ -158,13 +158,60 @@ function updateApproval(value, newEpoch = false) {
   document.querySelector('#approval-submit').disabled = !value?.actionable || approvalChoice === null || sending;
 }
 
-function updateHookCard(attention) {
-  const ask = attention?.askBridge;
+// Match validateAskBridge in ui/src/api.ts. A missing bridge and a malformed bridge have different controls.
+function validateAskBridge(attention) {
+  const isObject = item => !!item && typeof item === 'object' && !Array.isArray(item);
+  const hasStrings = (item, keys) => keys.every(key => typeof item[key] === 'string');
+  const optionalStrings = (item, keys) => keys.every(key => item[key] === undefined || typeof item[key] === 'string');
+  if (!isObject(attention) || !('askBridge' in attention)) return undefined;
+  const ask = attention.askBridge;
+  if (!isObject(ask) || !hasStrings(ask, ['id', 'nonce']) || !optionalStrings(ask, ['tool'])
+      || (ask.waiting !== undefined && !Number.isFinite(ask.waiting))
+      || (ask.agent != null && (!isObject(ask.agent) || (ask.agent.type !== null && typeof ask.agent.type !== 'string')))
+      || !Array.isArray(ask.choices) || !ask.choices.every(choice => isObject(choice)
+        && hasStrings(choice, ['id', 'label'])
+        && (choice.tone === 'primary' || choice.tone === 'default' || choice.tone === 'danger'))) return 'mismatch';
+  switch (ask.kind) {
+    case 'ask':
+      if (!Array.isArray(ask.questions) || !ask.questions.every(question => isObject(question)
+        && typeof question.question === 'string' && optionalStrings(question, ['header'])
+        && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
+        && Array.isArray(question.options) && question.options.every(option => isObject(option)
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))) return 'mismatch';
+      break;
+    case 'plan':
+      if (typeof ask.plan !== 'string') return 'mismatch';
+      break;
+    case 'permission': {
+      const {detail} = ask;
+      if (!isObject(detail) || typeof detail.title !== 'string'
+          || !optionalStrings(detail, ['description', 'command', 'path', 'preview'])
+          || (detail.truncated !== undefined && typeof detail.truncated !== 'boolean')
+          || (detail.flags !== undefined && (!Array.isArray(detail.flags)
+            || !detail.flags.every(flag => isObject(flag) && typeof flag.text === 'string'
+              && (flag.tone === undefined || flag.tone === 'danger'))))) return 'mismatch';
+      break;
+    }
+    default: return 'mismatch';
+  }
+  return ask;
+}
+
+function updateHookCard(ask, attentionText) {
   const panel = document.querySelector('#hook-card');
   panel.hidden = !ask;
   if (!ask) {
     hookCard = null;
     panel.replaceChildren();
+  } else if (ask === 'mismatch') {
+    if (hookCard !== 'mismatch') {
+      hookCard = 'mismatch';
+      const message = document.createElement('p');
+      message.id = 'hook-title';
+      message.setAttribute('role', 'status');
+      message.textContent = 'Tether is updating. Wait a minute, then reload this page to answer.';
+      panel.replaceChildren(message);
+    }
   } else if (hookCard?.id !== ask.id || hookCard.nonce !== ask.nonce
       || hookCard.session !== selected || hookCard.thread !== thread) {
     const card = hookCard = {id: ask.id, nonce: ask.nonce, session: selected, thread, kind: ask.kind,
@@ -176,7 +223,7 @@ function updateHookCard(attention) {
       return node;
     };
     panel.replaceChildren();
-    const title = ask.kind === 'plan' ? 'Review plan' : attention.text;
+    const title = ask.kind === 'plan' ? 'Review plan' : attentionText;
     add('strong', title).id = 'hook-title';
     if (ask.kind === 'permission') {
       if (ask.detail.description) add('p', ask.detail.description);
@@ -218,7 +265,7 @@ function updateHookCard(attention) {
     }
     add('div', '').setAttribute('role', 'alert');
   }
-  if (hookCard) setHookButtons(hookCard);
+  if (hookCard && hookCard !== 'mismatch') setHookButtons(hookCard);
   updateModelKeys();
 }
 
@@ -650,14 +697,14 @@ async function refresh(pushed) {
     document.querySelector('#launch-agent').hidden = agent !== 'shell';
     document.querySelector('#launch-agent p').textContent = starting ? 'Starting ' + agentNames[starting.agent] + '…' : 'Start an agent in this tmux pane';
     for (const button of document.querySelectorAll('#launch-agent button')) button.disabled = !!starting || sending;
-    const bridge = data.attention?.askBridge;
-    if (hookNotice && (bridge ? bridge.id !== hookNotice.id || bridge.nonce !== hookNotice.nonce
+    const bridge = validateAskBridge(data.attention);
+    if (hookNotice && (bridge ? bridge === 'mismatch' || bridge.id !== hookNotice.id || bridge.nonce !== hookNotice.nonce
       : data.approval || data.attention || data.plan)) showNotice('');
     const newEpoch = holdEpoch !== data.holdEpoch;
     holdEpoch = data.holdEpoch;
     updateApproval(bridge ? null : data.approval, newEpoch);
     updateAttention(bridge ? null : data.attention);
-    updateHookCard(bridge ? data.attention : null);
+    updateHookCard(bridge, data.attention?.text);
     suggestion.firstElementChild.dataset.text = data.suggestion || '';
     suggestion.firstElementChild.textContent = data.suggestion || '';
     suggestion.hidden = !data.suggestion || !!input.value || !writable;

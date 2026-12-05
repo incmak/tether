@@ -36,8 +36,81 @@ const folded = [
 
 const state = { messages, busy: false }
 const applying = 'Claude is applying the answer. Try again in a moment.'
+const bridgeUpdate = 'Tether is updating. Wait a minute, then reload this page to answer.'
 // The page polls the chat every 2 s while its stream is down (the mock has no stream), so a state change shows within one poll.
 const settle = (page, check, arg) => page.waitForFunction(check, arg, { timeout: 8000 })
+
+async function checkMixedBridges(page, errors) {
+  const url = `${origin}/mobile/chat/?session=%2521`
+  const card = page.locator('#hook-card')
+  const notice = card.getByRole('status')
+  const base = { id: 'bridge', nonce: 'fixture-bridge', choices: [{ id: 'handoff', label: 'Answer in the terminal', tone: 'default' }] }
+  const ask = { ...base, kind: 'ask', questions: [{ question: 'Which layout?', options: [{ label: 'Columns' }] }] }
+  const plan = { ...base, kind: 'plan', plan: 'Write a plan.' }
+  const permission = { ...base, kind: 'permission', detail: { title: 'Run a command', command: 'printf fixture' } }
+  const screen = { id: 'screen', reason: 'menu', text: 'Which color?', question: 'Which color?',
+    menu_verified: 'a'.repeat(64), options: [{ id: 1, text: 'Blue' }, { id: 2, text: 'Red' }] }
+  const approval = { id: 'approval', actionable: true, text: 'Run this command?', options: screen.options }
+  const cases = [
+    ['old question', { id: base.id, nonce: base.nonce, questions: ask.questions, expires: 2000000000, idle: 60 }],
+    ['permission without detail', { ...permission, detail: undefined }],
+    ['missing choices', { ...plan, choices: undefined }],
+    ['unknown kind', { ...base, kind: 'future' }],
+    ['question without options', { ...ask, questions: [{ question: 'Which layout?' }] }],
+    ['flags not an array', { ...permission, detail: { ...permission.detail, flags: { text: 'Warning' } } }],
+    ['null bridge', null],
+    ['string bridge', 'x'],
+  ]
+  state.approval = approval
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const [name, askBridge] of cases) {
+      const label = `${width} px, ${name}`
+      const message = `Chat message for ${name}.`
+      state.messages = [user(1, message)]
+      state.attention = { ...screen, askBridge }
+      await page.goto(url)
+      await settle(page, () => document.querySelector('#switcher').dataset.state === 'Offline'
+        || document.querySelector('#chat article') !== null)
+      assert.notEqual(await page.locator('#switcher').getAttribute('data-state'), 'Offline',
+        `${label}: ${await page.locator('#status').textContent()}`)
+      assert.equal(await notice.count(), 1, `${label}: one reload notice`)
+      assert.equal(await notice.textContent(), bridgeUpdate, label)
+      assert.ok(await notice.isVisible(), label)
+      assert.equal(await card.locator('button').count(), 0, label)
+      assert.equal(await page.locator('#approval').isVisible(), false, label)
+      assert.equal(await page.locator('#attention').isVisible(), false, label)
+      assert.ok(await page.locator('#chat').getByText(message).isVisible(), label)
+      assert.deepEqual(errors, [], label)
+    }
+
+    // The page stays open while the same prompt becomes valid or goes away.
+    state.attention = { ...screen, askBridge: permission }
+    await card.getByText(permission.detail.command, { exact: true }).waitFor()
+    state.attention = { ...screen, askBridge: { ...permission, detail: undefined } }
+    await notice.waitFor()
+    assert.equal(await card.locator('button').count(), 0, `${width} px: the old hook button was removed`)
+    state.attention = { ...screen, askBridge: permission }
+    await card.getByRole('button', { name: 'Answer in the terminal' }).waitFor()
+    assert.equal(await notice.count(), 0, `${width} px: the same valid identity replaces the notice`)
+    for (const [askBridge, detail, button] of [[ask, 'Which layout?', 'Answer from the screen'],
+      [plan, plan.plan, 'Answer in the terminal'], [permission, permission.detail.command, 'Answer in the terminal']]) {
+      state.attention = { ...screen, askBridge }
+      await page.goto(url)
+      await card.getByText(detail, { exact: true }).waitFor()
+      assert.ok(await card.getByRole('button', { name: button }).isVisible(), `${width} px: valid ${askBridge.kind}`)
+    }
+    state.attention = { ...screen, askBridge: null }
+    await notice.waitFor()
+    state.attention = screen
+    await card.waitFor({ state: 'hidden' })
+    assert.ok(await page.locator('#attention-card').getByRole('button', { name: '1 Blue' }).isVisible())
+    assert.ok(await page.locator('#approval').isVisible())
+    assert.deepEqual(errors, [])
+  }
+  state.approval = null
+  console.log('Legacy bridge payloads: 8 mismatches, all 3 valid kinds, and in-place recovery pass at 320 and 1280 px.')
+}
 
 async function main() {
   const browser = await getBrowser({ local: true })
@@ -64,7 +137,7 @@ async function main() {
         }
         if (request.method() !== 'GET') return route.fulfill({ json: { accepted: true, delivery: 'queued' } })  // never a real write
         if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [pane], default_thread: pane.thread } })
-        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: state.messages, busy: state.busy, earlier: 0, attention: state.attention, holdEpoch: state.holdEpoch } })
+        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: state.messages, busy: state.busy, earlier: 0, approval: state.approval, attention: state.attention, holdEpoch: state.holdEpoch } })
         return route.fulfill({ json: {} })
       }
       if (url.pathname === '/mobile/chat/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(server, 'index.html')) })
@@ -144,12 +217,14 @@ async function main() {
       assert.ok(await page.locator('#working button').isVisible(), `"${example}" in a message: Stop stays visible`)
     }
     state.busy = false
+    await checkMixedBridges(page, errors)
+    await page.setViewportSize({ width: 320, height: 900 })
     for (const [kind, choice, label, expected] of [
       ['permission', 'deny', 'Deny', 'Deny sent. Tell Claude what to do instead.'],
       ['plan', 'revise', 'Keep planning', 'Sent. Tell Claude what to change in the plan.'],
     ]) {
       const askBridge = { id: kind, nonce: 'fixture-' + kind, agent: null, kind, plan: 'Write a plan.',
-        detail: { command: 'printf fixture' }, choices: [{ id: choice, label, tone: 'default' }] }
+        detail: { title: 'Run a command', command: 'printf fixture' }, choices: [{ id: choice, label, tone: 'default' }] }
       state.attention = { id: kind, reason: 'prompt', askBridge }
       await page.goto(`${origin}/mobile/chat/?session=%2521`)
       const message = page.locator('#message')
@@ -186,7 +261,7 @@ async function main() {
     }
     const optionPreview = 'A   | B\n' + '-'.repeat(100)
     state.attention = { id: 'ask', reason: 'prompt', text: 'Claude has questions for you.', askBridge: {
-      id: 'ask', nonce: 'fixture-ask', kind: 'ask', choices: [{ id: 'handoff', label: 'Answer in the terminal' }],
+      id: 'ask', nonce: 'fixture-ask', kind: 'ask', choices: [{ id: 'handoff', label: 'Answer in the terminal', tone: 'default' }],
       questions: [{ question: 'Which layout?', options: [{ label: 'Columns', preview: optionPreview }, { label: 'List' }] }],
     } }
     await page.setViewportSize({ width: 320, height: 740 })
