@@ -147,9 +147,20 @@ function updateAttention(value) {
   if (!value) { document.querySelector('#attention-error').textContent = ''; return; }
   const atBottom = text.scrollHeight - text.scrollTop - text.clientHeight < 40;
   const info = value.reason === 'info';
+  // Codex's agent command center and its blocked cards: Tether sends no keys there (a key lands on a row or a chat
+  // that nobody checked), so the page names the screen and offers only the interactive terminal, as the React card does.
+  const center = value.reason === 'command-center';
+  const heading = info ? 'Terminal panel' : !center ? 'Terminal needs input'
+    : value.center?.state === 'locked' ? 'Conversation open elsewhere'
+    : value.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center';
   text.textContent = info ? value.body : value.text;
-  panel.setAttribute('aria-label', info ? 'Terminal panel' : 'Terminal needs input');
-  panel.querySelector(':scope > strong').textContent = info ? 'Terminal panel' : 'Terminal needs input';
+  panel.setAttribute('aria-label', heading);
+  panel.querySelector(':scope > strong').textContent = heading;
+  const note = document.querySelector('#attention-note');  // null on a page from before the note
+  if (note) note.hidden = !center;
+  if (note) note.textContent = !center ? '' : [value.unread?.message ?? value.center?.message,
+    value.unread?.kind === 'blocked' || value.center?.state === 'locked' ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.',
+  ].filter(Boolean).join(' ');
   document.querySelector('#attention-type').style.display = info ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
@@ -161,7 +172,7 @@ function updateAttention(value) {
   card.hidden = !choices;
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
-  const terminalOnly = !info && value.reason === 'menu' && !choices;
+  const terminalOnly = !info && ((value.reason === 'menu' && !choices) || center);
   document.querySelector('#attention-terminal').hidden = !terminalOnly;
   if (terminalOnly) {
     document.querySelector('#attention-keys').style.display = 'none';

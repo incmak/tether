@@ -534,6 +534,19 @@ DRAFTS = {
     # Not from the review: the same draft typed mid-turn, under the queue hint.
     'queued draft, blank line before 🔒': chat_with_draft(
         '› next step:', '', LOCK_ROW, footer=['  tab to queue message                                   ⚠ 4 warnings · f2 to view']),
+    # Review 20 R8: Codex 0.172.0 composer footers that the composer reader does not know (chat_composer.rs snapshots
+    # footer_mode_hidden_while_typing, footer_collapse_queue_full, footer_collapse_queue_mode_only). Key hints are bold.
+    'idle footer, 100% context left': chat_with_draft(
+        '› quoting the card:', '', LOCK_ROW, footer=[' ' * 81 + '100% context left']),
+    'queue footer with context': chat_with_draft(
+        '› next step:', '', LOCK_ROW, footer=[f'  {B}tab{E} to queue message' + ' ' * 80 + '98% context left']),
+    '30 columns, tab to queue': chat_with_draft(
+        '› next step:', '', '  🔒  This conversation is', '  open in another app', footer=[f'  {B}tab{E} to queue']),
+    # Not from the review: Plan mode's queue footer, and a draft that also quotes the card's key row.
+    'Plan mode queue footer': chat_with_draft(
+        '› next step:', '', LOCK_ROW, footer=[f'  {B}tab{E} to queue message' + ' ' * 69 + 'Plan mode · 98% context left']),
+    'draft quoting the key row too': chat_with_draft(
+        '› quoting the card:', '', LOCK_ROW, footer=['   r retry   f fork   ←/esc command center   ^c/q exit']),
 }
 
 
@@ -582,11 +595,44 @@ class DraftTests(unittest.TestCase):
     def test_a_live_draft_with_a_lock_row_is_a_chat(self):
         for name, screen in DRAFTS.items():
             with self.subTest(name=name):
-                self.assertIn(LOCK_ROW, screen)
+                self.assertIn('  🔒  ', screen)
                 self.assertIsNone(center.unread(ENTRY, screen))
                 self.assertIsNone(center.read(ENTRY, screen))
                 status = LockLayoutTests().status(screen)
                 self.assertNotEqual((status.get('attention') or {}).get('reason'), 'command-center')
+
+
+class CardChromeTests(unittest.TestCase):
+    """Review 20: a blocked card needs Codex's own chrome. Its title is bold, its message dim, and its key rows are bold
+    keys with plain labels (rendering.rs card_lines, footer_lines); a typed draft is plain text."""
+
+    card = LOCK_LAYOUTS['remapped Left key']
+
+    def test_the_card_is_blocked(self):
+        self.assertEqual(center.unread(ENTRY, self.card)['kind'], 'blocked')
+
+    def test_without_the_chrome_it_is_not(self):
+        title = f'{B}This conversation is open in another app{E}'
+        keys = f'   {B}r{E} retry   {B}f{E} fork   {B}esc{E} command center   {B}^c/q{E} exit   {B}←{E} transcript'
+        cases = {
+            'plain title': self.card.replace(title, 'This conversation is open in another app'),
+            'half bold title': self.card.replace(title, f'This conversation is {B}open in another app{E}'),
+            'search match title': self.card.replace(title, f'\x1b[1;7mThis conversation is open in another app{E}'),
+            'plain key row': self.card.replace(keys, prompt_actions.plain(keys)),
+            'one key item': self.card.replace(keys, f'   {B}r{E} retry'),
+            'bold label': self.card.replace(keys, f'   {B}r retry{E}   {B}f{E} fork'),
+            'plain message': self.card.replace(MESSAGE, prompt_actions.plain(MESSAGE)),
+            # A bold markdown line in Codex's transcript pager (pager_overlay.rs): its dim rule row and dim key hints.
+            'transcript pager': lock_screen(
+                f'{TITLE}', MESSAGE, '', '\x1b[2m' + '─' * 108 + f' 100% ─{E}',
+                f'\x1b[2m  {B}↑{E}\x1b[2m/{B}↓{E}\x1b[2m to scroll   {B}pgup{E}\x1b[2m/{B}pgdn{E}\x1b[2m to page{E}',
+                f'\x1b[2m  {B}q{E}\x1b[2m close{E}'),
+        }
+        for name, screen in cases.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(screen, self.card)
+                self.assertIsNone(center.unread(ENTRY, screen))
+                self.assertNotEqual((LockLayoutTests().status(screen).get('attention') or {}).get('reason'), 'command-center')
 
 
 class RefusalMessageTests(unittest.TestCase):

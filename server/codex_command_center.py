@@ -249,23 +249,80 @@ def _composer_footer(rows):
             or any(row == 'U L T R A' or terminal_input.CODEX_STATUS_START.match(row) for row in rows))
 
 
-def _blocked_card(texts):
+def _strong(style):
+    return style['bold'] and not style['reverse']  # Codex's composer bolds draft text only in a reversed search match
+
+
+def _card_title(text, styles):
+    """Codex draws the card's title bold after the 🔒 (rendering.rs card_lines, read_only_card_lines). A typed draft
+    is plain text, so a draft row that quotes the card is not a title."""
+    if not text.startswith(LOCK_MARK):
+        return False
+    start = len(LOCK_MARK)
+    while start < len(text) and text[start] == ' ':
+        start += 1
+    end = text.find('  ', start)  # a wide lock card puts its retry hint on the title row, after a gap
+    end = len(text) if end < 0 else end
+    return end > start and all(text[at] == ' ' or _strong(styles[at]) for at in range(start, end))
+
+
+def _card_description(rows):
+    """Codex always draws the card's message dim below the title (read-only reason, provider error message)."""
+    return any(text.strip() and all(char == ' ' or (style['dim'] and not style['bold']) for char, style in zip(text, styles))
+               for text, styles in rows)
+
+
+# A label follows its key after one space, or on the next row when Codex wraps between them; it may wrap itself.
+LABEL = re.compile(r'(?: |[ ]*\n[ ]*)[^\s·][^\n]*?(?:\n[^\n]*?)*\s*')
+LABEL_THEN_NEXT = re.compile(LABEL.pattern[:-3] + r'(?:   | · |[ ]*·?[ ]*\n[ ]*·?[ ]*)')
+
+
+def _card_keys(rows):
+    """Codex's key rows under the card (rendering.rs footer_lines): a bold key, a space and a plain label for each
+    item, the items apart by '   ' (lock) or ' · ' (provider error), wrapped onto up to four rows. At least two items."""
+    cells = []
+    for row, (text, styles) in enumerate(rows):
+        cells += [('\n', False)] * bool(row) + [(char, _strong(style)) for char, style in zip(text, styles)]
+    runs = []  # [bold, text]: one run per stretch of bold or plain characters, rows joined by a plain newline
+    for char, strong in cells:
+        if runs and runs[-1][0] == strong:
+            runs[-1][1] += char
+        else:
+            runs.append([strong, char])
+    if runs and not runs[0][0] and not runs[0][1].strip():
+        runs.pop(0)
+    if len(runs) < 4 or len(runs) % 2 or not all(strong == (at % 2 == 0) for at, (strong, _) in enumerate(runs)):
+        return False
+    for at, (_, text) in enumerate(runs):
+        if at % 2 == 0:
+            if not text.strip() or text != text.strip():
+                return False
+        elif (LABEL if at == len(runs) - 1 else LABEL_THEN_NEXT).fullmatch(text) is None:
+            return False
+    return True
+
+
+def _blocked_card(rows):
     """A 🔒 card at the foot of the screen in place of the composer, in any layout or wording: the lock, a provider
-    error (Codex 0.172.0 draws both alike). The 🔒 row is in the block above the last blank row and at most four key
-    rows follow. A screen with a live input box is a chat, even when a draft holds a 🔒 row (review 19)."""
-    texts = list(texts)
-    while texts and not texts[-1].strip():
-        texts.pop()
+    error (Codex 0.172.0 draws both alike). The card needs Codex's own chrome (review 20): a bold title after the 🔒
+    and a dim message in the block above the last blank row, and at most four key rows of bold keys with plain labels
+    below it. A screen
+    with a live input box is a chat, even when a draft holds a 🔒 row (review 19)."""
+    rows = list(rows)
+    while rows and not rows[-1][0].strip():
+        rows.pop()
+    texts = [text for text, _ in rows]
     if terminal_input.codex_composer_row(texts) is not None:
         return False
     blank = next((at for at in range(len(texts) - 1, -1, -1) if not texts[at].strip()), None)
     if blank is None or len(texts) - blank - 1 > 4:
         return False
     top = next((at + 1 for at in range(blank - 1, -1, -1) if not texts[at].strip()), 0)
-    card, keys = texts[top:blank], texts[blank + 1:]
-    if _composer_footer(keys) or any(text.startswith(terminal_input.PROMPT_MARKERS['codex']) for text in card + keys):
+    card, keys = rows[top:blank], rows[blank + 1:]
+    if _composer_footer(texts[blank + 1:]) or any(
+            text.startswith(terminal_input.PROMPT_MARKERS['codex']) for text, _ in card + keys):
         return False
-    return any(text.startswith(LOCK_MARK) for text in card)
+    return bool(card) and _card_title(*card[0]) and _card_description(card[1:]) and _card_keys(keys)
 
 
 def _parse(styled_frame):
@@ -279,7 +336,7 @@ def _parse(styled_frame):
         if len(lock) == 3 and LOCK.fullmatch(lock[0]) and lock[1] == '      ' + LOCK_NEXT:
             return _frame('locked', message=f'{LOCK_TEXT}.')  # the card words the next step itself
         return 'unrecognized conversation lock'
-    if _blocked_card(text for text, _ in rows):
+    if _blocked_card(rows):
         # A wrapped card, a remapped key or a provider error: its keys may not be the ones the card names.
         return 'unrecognized blocked card'
     if len(rows) < 5 or (title := TITLE_ROW.fullmatch(rows[0][0])) is None:
@@ -320,7 +377,7 @@ def _kind(styled_screen):
     """'list' for the command center, 'blocked' for a 🔒 card (its cause is not read), None for any other screen."""
     if on_screen(styled_screen):
         return 'list'
-    if '🔒' in styled_screen and _blocked_card(prompt_actions.plain(styled_screen).split('\n')):
+    if '🔒' in styled_screen and _blocked_card(choice_state._rows(styled_screen)):
         return 'blocked'
     return None
 
