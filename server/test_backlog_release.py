@@ -70,6 +70,12 @@ class BacklogReleaseTests(unittest.TestCase):
             self.assertEqual(backlog_release.release(claims), [])
             replace.assert_not_called()
 
+    def test_capture_skips_a_handoff_reservation(self):
+        # B683: a reservation for a new tab names the handing tab, but it must stay when that tab closes.
+        self.file.write_text(f'- [ ] Handed #B1\n{self.doing} · handoff to a new tab · note see B1\n'
+                             f'- [ ] Own #B2\n{self.doing}\n')
+        self.assertEqual(self.capture(), [self.claim('B2')])
+
     def test_release_removes_only_the_last_doing_line(self):
         self.file.write_text(f'- [ ] Item #B1\n  - Doing: Mak\n\n{self.doing}\n  - Detail\n')
         self.assertEqual(backlog_release.release(self.capture()), ['B1'])
@@ -131,18 +137,18 @@ class BacklogReleaseTests(unittest.TestCase):
             try:
                 self.assertTrue(held.wait(5))
                 with patch.object(backlog_release, 'time', clock), redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(self.capture(), [])
-                    self.assertEqual(elapsed, 2)
+                    self.assertEqual(self.capture(), claims)  # a read needs no lock
+                    self.assertEqual(elapsed, 0)
                     self.assertEqual(backlog_release.release(claims), [])
-                    self.assertEqual(elapsed, 4)
+                    self.assertEqual(elapsed, 2)
                     with backlog_release.budget():
                         self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
-                        self.assertEqual(elapsed, 6)
+                        self.assertEqual(elapsed, 4)
                         with patch.object(backlog, '_try_locked', wraps=backlog._try_locked) as try_lock:
-                            self.assertEqual(self.capture(), [])
+                            self.assertEqual(backlog_release.release(claims), [])
                             try_lock.assert_called_once()
-                        self.assertEqual(elapsed, 6)
-                self.assertEqual(len(errors.getvalue().splitlines()), 4)
+                        self.assertEqual(elapsed, 4)
+                self.assertEqual(len(errors.getvalue().splitlines()), 3)
                 self.assertIn('the backlog lock is busy', errors.getvalue())
             finally:
                 stop.set()

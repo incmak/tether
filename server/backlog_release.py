@@ -10,6 +10,9 @@ import backlog
 LOCK_WAIT = 2.0
 LOCK_POLL = 0.05
 SESSION_REF = re.compile(r'\btmux \$[0-9]+\b')
+# B683 (not merged yet: backlog.HANDOFF there) reserves an item for a new tab with the handing tab's own Doing
+# line plus this marker. The reservation must outlive the handing tab until the new tab runs start.
+HANDOFF = ' · handoff to a new tab'
 _deadline = ContextVar('backlog_claim_deadline', default=None)
 
 
@@ -57,17 +60,24 @@ def capture(pane, chat):
     """Record the exact last Doing line of each open item this pane and chat own."""
     if not pane or not chat:
         return []
+
     def collect(current):
         lines = backlog._lines(current)
         claims = []
         for ref, at, end in _open_items(lines):
             doing = backlog._last_status(lines[at + 1:end], '- Doing:')
-            if (doing and backlog.PANE_REF.findall(doing) == [pane]
+            if (doing and HANDOFF not in doing and backlog.PANE_REF.findall(doing) == [pane]
                     and backlog.CHAT_REF.findall(doing) == [chat]):
                 claims.append({'id': ref, 'doing': doing})
         return claims
 
-    return _with_lock('capture', collect)
+    # No lock: the backlog is replaced atomically (os.replace), and the release compares the exact line under the
+    # lock. A busy lock must not cost the capture: Undo needs the claims to move the line (B676 review 2).
+    try:
+        return collect(backlog.read()['text'])
+    except Exception as error:
+        print(f'backlog: could not capture claims: {error!r}', file=sys.stderr)
+        return []
 
 
 def _edit(current, claims, replacement):

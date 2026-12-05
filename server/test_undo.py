@@ -802,6 +802,19 @@ class CloseAndStartTests(TmuxBase):
             entry['registry'] = True
         return entry
 
+    @contextlib.contextmanager
+    def busy_backlog(self):
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+        with backlog._locked(), mock.patch.object(backlog_release, 'time', clock), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            yield clock.monotonic, errors
+
     def test_tab_close_undo_and_redo_use_the_verified_pane_and_chat(self):
         entry = self.claim(self.a2, 1)
         second = f'codex · tmux {self.a} · pane {self.a2} · chat {entry["thread"]}'
@@ -834,6 +847,69 @@ class CloseAndStartTests(TmuxBase):
         undo.close_tab(self.a2, self.run_tmux, tab, 'Work')
         self.assertNotIn(self.a2, self.panes(self.a))
         self.assertIn(f'pane {self.a2} · chat {entry["thread"]}', backlog.show('B1'))
+
+    def test_tab_close_with_a_busy_backlog_keeps_claims_for_undo(self):
+        entry = self.claim(self.a2, 1)
+        claims = backlog_release.capture(self.a2, entry['thread'])
+        self.assertEqual([claim['id'] for claim in claims], ['B1'])
+        with self.busy_backlog() as (elapsed, errors):
+            tab = undo.capture(self.a2, self.run_tmux, entry)
+            undo.close_tab(self.a2, self.run_tmux, tab, 'Work')
+
+        self.assertEqual(elapsed(), 2)
+        self.assertIn('could not release claims: the backlog lock is busy.', errors.getvalue())
+        self.assertNotIn(self.a2, self.panes(self.a))
+        self.assertEqual(undo_store.entries()[-1]['actions'][0]['tab']['claims'], claims)
+        self.assertEqual(backlog_release.capture(self.a2, entry['thread']), claims)
+        with mock.patch('history.find_chat', return_value={'id': entry['thread']}), \
+                mock.patch.object(undo, 'resume_command', return_value=':'):
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        reopened, = set(self.panes(self.a)) - {self.a1}
+        self.assertNotEqual(reopened, self.a2)
+        self.assertIn(f'pane {reopened} · chat {entry["thread"]}', backlog.show('B1'))
+
+    def test_proven_tab_redo_with_a_busy_backlog_keeps_claims_for_undo(self):
+        entry = self.claim(self.a2, 1)
+        tab = undo.capture(self.a2, self.run_tmux, entry)
+        undo.close_tab(self.a2, self.run_tmux, tab, 'Work')
+        with mock.patch('history.find_chat', return_value={'id': entry['thread']}), \
+                mock.patch.object(undo, 'resume_command', return_value=':'):
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+            reopened, = set(self.panes(self.a)) - {self.a1}
+            claims = backlog_release.capture(reopened, entry['thread'])
+            self.assertEqual([claim['id'] for claim in claims], ['B1'])
+            self.env.entries = lambda: [dict(entry, id=reopened)]
+            with self.busy_backlog() as (elapsed, errors):
+                self.assertEqual(self.redo(confirmed=True)['status'], 'done')
+            self.assertEqual(elapsed(), 2)
+            self.assertIn('could not release claims: the backlog lock is busy.', errors.getvalue())
+            self.assertNotIn(reopened, self.panes(self.a))
+            self.assertEqual(undo_store.entries()[-1]['actions'][0]['tab']['claims'], claims)
+            self.assertEqual(backlog_release.capture(reopened, entry['thread']), claims)
+            self.env.entries = lambda: []
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        newest, = set(self.panes(self.a)) - {self.a1}
+        self.assertNotEqual(newest, reopened)
+        self.assertIn(f'pane {newest} · chat {entry["thread"]}', backlog.show('B1'))
+
+    def test_stack_close_shares_one_lock_budget_across_both_tabs(self):
+        run = self.run_tmux
+        anchor = self.tmux('new-window', '-t', self.a + ':', '-P', '-F', '#{pane_id}').stdout.strip()
+        group = groups.create(self.a, 'Work', run)
+        entries = [dict(self.claim(self.a1, 1), tmux_session=self.a),
+                   dict(self.claim(self.a2, 2, agent='claude'), tmux_session=self.a)]
+        for entry in entries:
+            groups.move(self.a, entry['id'], group['id'], run)
+        body = {'panes': [{'pane': entry['id'], 'thread': entry['thread'], 'bucket': 'idle'} for entry in entries]}
+        before = backlog.read()['text']
+        with self.busy_backlog() as (elapsed, errors):
+            result = groups_api._close(self.a, group['id'], body, lambda: entries, run, lambda _: {'state': 'Idle'})
+
+        self.assertEqual(result, {'ok': True})
+        self.assertEqual(elapsed(), 2)
+        self.assertEqual(errors.getvalue().count('could not release claims: the backlog lock is busy.'), 2)
+        self.assertEqual(self.panes(self.a), [anchor])
+        self.assertEqual(backlog.read()['text'], before)
 
     def test_tab_close_redo_before_discovery_keeps_claims_for_the_next_undo(self):
         entry = self.claim(self.a2, 1)
@@ -929,19 +1005,11 @@ class CloseAndStartTests(TmuxBase):
 
     def test_session_undo_shares_one_lock_budget_across_both_tabs(self):
         self.close_claimed_session()
-        elapsed = 0.0
-
-        def advance(seconds):
-            nonlocal elapsed
-            elapsed += seconds
-
-        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
-        with backlog._locked(), mock.patch.object(backlog_release, 'time', clock), \
+        with self.busy_backlog() as (elapsed, errors), \
                 mock.patch('history.find_chat', return_value={'id': 'present'}), \
-                mock.patch.object(undo, 'resume_command', return_value=':'), \
-                contextlib.redirect_stderr(io.StringIO()) as errors:
+                mock.patch.object(undo, 'resume_command', return_value=':'):
             self.assertEqual(self.undo(confirmed=True)['status'], 'done')
-        self.assertEqual(elapsed, 2)
+        self.assertEqual(elapsed(), 2)
         self.assertEqual(errors.getvalue().count('could not restore claims: the backlog lock is busy.'), 2)
         session = self.show('=alpha:', '#{session_id}')
         self.assertEqual(len(self.panes(session)), 2)
