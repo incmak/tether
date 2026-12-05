@@ -16,11 +16,9 @@ import json
 import os
 import re
 import secrets
-import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -719,17 +717,17 @@ def _render(pid, settings, home, group=None, backlog_project=None):
         content.extend(group_parts)
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
-    fixed.append('\n## Naming tabs\nIn replies, write the visible name of a tab in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
+    fixed.append('\n## Naming tabs\nIn replies, write a tab\'s visible name in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
-                 'Re-arm it when it expires. Use CronCreate for scheduled work only. Never use it to poll.\n')
-    cli = Path(__file__).resolve().with_name('agent_tab_cli.py')
+                 'Re-arm it when it expires. Use CronCreate for scheduled work only, never to poll.\n')
+    tab_cli = paths.agent_cli('agent_tab_cli.py')
     fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for searches, research and side work. '
                  'Give worker tabs a full spec for separate tasks. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
-                 f'Start tabs, sessions and reviewers with `{sys.executable} {cli} start ...` instead of tmux. '
+                 f'Start tabs, sessions and reviewers with `{tab_cli} start ...` instead of tmux. '
                  '`--review-it`: review each new tab turn. `--reviews-me`: let the new tab review you. '
                  '`--agent claude|codex`, `--name NAME`, `--cwd DIR`, `--worktree BRANCH` (new branch and folder), `--context`, '
                  '`--owner self|%N` (default: this tab; self: separate task), '
@@ -745,29 +743,31 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  'Save worker and review results in notes/ (work, outcome, findings), '
                  'then run `close --pane %N`. Busy tabs stay open. '
                  'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
-                 "When this tab's task is finished and verified and your reply ends Needs you: no, run "
-                 '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
+                 "When this tab's task is done and verified and your reply ends Needs you: no, run "
+                 '`done --self`: the tab moves to Done (a new user prompt reopens it). '
                  'Helper and reviewer tabs skip this. '
-                 'To coordinate tabs: `agent_coordinator_cli.py claim` (same folder).\n')
-    backlog = f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}'
+                 f'Coordinate tabs: `{paths.agent_cli("agent_coordinator_cli.py")} claim`.\n')
+    backlog = paths.agent_cli('agent_backlog_cli.py')
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
                  'Commands: `list`, `add "title" --detail "why"`, `detail B12 "text"`, `start B12`, `done B12 "result"`, `move B12 PROJECT`. '
                  '`--project NAME` files elsewhere. `list`: the inbox and this project\'s open items. `show B12`: its details.\n'
                  '- Add an item, without asking, for real work outside your task over about 5 minutes. No style nits or steps of your task.\n'
                  '- Work on an item when the user asks, or when your autonomy level tells you to work the backlog. '
                  'Run `start` first. When finished, run `done` with the commit, PR, or outcome.\n'
-                 '- An item that is not the task this tab was started for goes to a new tab, at every autonomy level, also mid-work. '
+                 '- An item that is not this tab\'s task goes to a new tab, at every autonomy level, also mid-work. '
                  'First `hand B12`; if refused, pick another. '
                  'Write a handoff note in the work-notes folder (goal, state, decisions, evidence, files, open PRs and branches, what not to redo). '
-                 'Run `agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`; TASK gives the note path and says to run `start B12` first. '
+                 f'Run `{tab_cli} start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"` '
+                 'as its own command, not after `cd` or `;`. '
+                 'TASK gives the note path and says to run `start B12` first. '
                  'Report the new tab name. Hand off one item, then stop.\n')
-    reminder = shlex.join((sys.executable, str(Path(__file__).resolve().with_name('agent_reminder_cli.py'))))
+    reminder = paths.agent_cli('agent_reminder_cli.py')
     tools = ('\n## Tether tools\n'
-             'Use Tether tools first. Use outside apps (Outlook, Microsoft To Do, calendar events, cron or CronCreate) '
+             'Use outside apps (Outlook, Microsoft To Do, calendars, cron or CronCreate) '
              'only if the user names them.\n'
-             f'- Reminders ("remind me", "set a reminder", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
-             '- Times like `in 2h`, `tomorrow 10:00`, and `10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
-             '- `tether tools` lists every Tether agent command with its full path and purpose.\n')
+             f'- Reminders ("remind me", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
+             '- Times like `in 2h` and `tomorrow 10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
+             '- `tether tools` lists each Tether agent command: full path and purpose.\n')
     waiting = []
     if backlog_project is not None:
         import backlog as backlog_store  # backlog imports this module
