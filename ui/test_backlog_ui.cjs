@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('backlog-detail')
@@ -37,7 +37,7 @@ const fixture = {
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -265,9 +265,11 @@ async function main() {
     })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
+      if (url.pathname === '/mobile/api/prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         if (endpoint === 'projects/backlog') {
@@ -307,6 +309,61 @@ async function main() {
       check(`${at} views show counts`, (await sheet.getByRole('button', { name: /In progress/ }).innerText()).includes('1'))
       check(`${at} no page overflow`, !(await overflow()))
       await page.screenshot({ path: path.join(SHOTS, `page-${width}.png`) })
+
+      if (width === 1280 || width === 320) {
+        const poll = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        const endpoint = '**/mobile/api/projects/backlog'
+        const text = 'Item just sent by the outbox'
+        const fresh = { ...saved, text: `- [ ] ${text} #B99\n${saved.text}`, version: 'replayed' }
+        const older = { ...saved, version: 'stale' }
+        await page.evaluate(() => {
+          const fetch = window.fetch
+          window.fetch = async (url, init) => {
+            if (String(url).endsWith('/projects/backlog') && init?.method === 'GET' && init.priority !== 'low') {
+              init = { ...init, headers: { ...init.headers, 'x-fixture-backlog-panel': '1' } }
+            }
+            const response = await fetch(url, init)
+            if (response.headers.has('x-fixture-stale-poll')) {
+              const json = response.json.bind(response)
+              response.json = async () => {
+                const payload = await json()
+                requestAnimationFrame(() => requestAnimationFrame(() => { window.stalePollRead = true }))
+                return payload
+              }
+            }
+            return response
+          }
+        })
+        let held = false
+        const routeLoad = async route => {
+          if (!route.request().headers()['x-fixture-backlog-panel']) return route.fallback()
+          if (!held) {
+            held = true
+            poll.resolve()
+            await release.promise
+            return route.fulfill({ json: older, headers: { 'x-fixture-stale-poll': '1' } })
+          }
+          return route.fulfill({ json: fresh })
+        }
+        await page.route(endpoint, routeLoad)
+        try {
+          // Start the panel poll now. The change event then starts a separate refresh.
+          await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+          await Promise.race([poll.promise, page.waitForEvent('close').then(() => { throw new Error('Page closed before poll') })])
+          await page.evaluate(() => window.dispatchEvent(new Event('tether-backlog-changed')))
+          const item = sheet.getByText(text, { exact: true })
+          await item.waitFor()
+          release.resolve()
+          await page.waitForFunction(() => window.stalePollRead === true)
+          check(`${at} older poll keeps the item from the outbox refresh`, await item.isVisible())
+        } finally {
+          release.resolve()
+          await page.unroute(endpoint, routeLoad)
+          await page.evaluate(() => window.dispatchEvent(new Event('tether-backlog-changed')))
+          await sheet.getByText(text, { exact: true }).waitFor({ state: 'detached' })
+        }
+      }
 
       // Search: every word, any case, details too. A match is marked.
       const search = sheet.getByRole('searchbox', { name: 'Search the backlog' })

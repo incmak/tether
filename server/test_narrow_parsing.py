@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agents
 import footer
@@ -121,6 +121,139 @@ class NarrowControlTests(unittest.TestCase):
             with self.assertRaises(terminal.DraftError):
                 terminal.unqueue({'id': '%test', 'agent': 'claude'}, run=run, sleep=lambda _: None)
         self.assertTrue(all(argv[1] in ('capture-pane', 'display-message') for argv in run.commands))
+
+    def test_unqueue_keeps_unproven_wrapped_draft_in_claude(self):
+        entry = {'id': '%test', 'agent': 'claude', 'agent_version': '2.1.336'}
+        capture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'unqueue_two.ansi'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture', side_effect=['❯ Press up to edit queued messages', capture.read_text()]):
+            with self.assertRaises(RuntimeError) as caught:
+                terminal.unqueue(entry, run=run, sleep=lambda _: None)
+        self.assertIsInstance(caught.exception, terminal.DraftKept)
+        self.assertEqual(str(caught.exception),
+                         'Draft kept in Claude. The queued text is back in Claude’s input box; '
+                         'Tether could not tell where its lines break. '
+                         'Open the tab in Terminals to edit or send it. Tether checks this against '
+                         'Claude’s transcript; Claude 2.1.336 may have changed it.')
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_refuses_a_matching_prompt_without_a_transcript_offset(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        run = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            transcript.write_text(json.dumps({
+                'type': 'user', 'message': {'content': 'Probe four: write a 400 word essay about forests.'},
+            }) + '\n')
+            with patch.object(terminal, '_claude_transcript_mark', return_value=None), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'clear_draft') as clear:
+                with self.assertRaises(terminal.DraftKept):
+                    terminal.unqueue(entry, run=run, sleep=lambda _: None)
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_keeps_draft_without_pop_all_after_up(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        record = json.dumps({
+            'type': 'queue-operation', 'operation': 'popAll',
+            'content': 'Probe four: write a 400 word essay about forests.',
+        }) + '\n'
+
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            for old_record in ('', record):
+                with self.subTest(old_pop_all=bool(old_record)):
+                    transcript.write_text(old_record)
+                    run, sleep = Mock(), Mock()
+                    with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                            patch.object(terminal, 'capture', side_effect=capture):
+                        with self.assertRaises(terminal.DraftKept):
+                            terminal.unqueue(entry, run=run, sleep=sleep)
+                    clear.assert_not_called()
+                    self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.2)] * 5)
+
+    def test_unqueue_keeps_a_draft_whose_row_looks_like_a_rule(self):
+        """B572 review: a pulled row that starts with ─ must not end the draft early and pass as one row."""
+        entry = {'id': '%test', 'agent': 'claude'}
+        screen = '──────────\n❯ first row\n─ keep this line\n──────────'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture',
+                             side_effect=['❯ Press up to edit queued messages', screen] + ['redrawing'] * 30), \
+                patch.object(terminal, 'small_pane_reason', return_value=None):
+            with self.assertRaises(terminal.DraftKept):
+                terminal.unqueue(entry, run=run, sleep=Mock())
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
+        entry = {'id': '%test', 'agent': 'claude'}
+        rows = ['original']
+        for latest in (['edited'], RuntimeError('No input box')):
+            run = Mock()
+            with self.subTest(latest=latest), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'capture', return_value='❯ Press up to edit queued messages'), \
+                    patch.object(terminal, 'prompt_draft', side_effect=[rows, latest]):
+                with self.assertRaises(terminal.DraftKept):
+                    terminal.unqueue(entry, run=run, sleep=Mock())
+            run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                        check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_measures_transcript_before_up_and_waits_for_complete_pop_all(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
+        screen = (folder / 'unqueue_two.ansi').read_text()
+        capture = ['❯ Press up to edit queued messages', screen]
+        rows = ['Queued A: a note that is long enough to wrap', 'on this screen.', 'Queued B: short.']
+        records = (folder / 'transcript_queue.jsonl').read_bytes().splitlines(keepends=True)
+        first, second = (line for line in records if b'"popAll"' in line)
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            transcript.write_bytes(b''.join(records))
+            actions = Mock()
+            actions.size.side_effect = terminal._claude_transcript_mark
+
+            def write_batch(*args, **kwargs):
+                with transcript.open('ab') as stream:
+                    stream.write(first)
+                    if not delayed:
+                        stream.write(second)
+
+            def write_on_third_read(_delay):
+                if delayed and actions.sleep.call_count == 3:
+                    with transcript.open('ab') as stream:
+                        stream.write(second)
+
+            actions.run.side_effect = write_batch
+            actions.sleep.side_effect = write_on_third_read
+            for delayed in (False, True):
+                with self.subTest(delayed=delayed):
+                    actions.reset_mock()
+                    transcript.write_bytes(b''.join(records))
+                    with patch.object(terminal, '_claude_transcript_mark', actions.size), patch.object(terminal, 'verify'), \
+                            patch.object(terminal, 'capture', side_effect=capture), \
+                            patch.object(terminal, 'clear_draft') as clear:
+                        self.assertEqual(terminal.unqueue(entry, run=actions.run, sleep=actions.sleep),
+                                         'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
+                    self.assertEqual(actions.mock_calls, [
+                        call.size(entry),
+                        call.run([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                 check=True, capture_output=True, timeout=5),
+                        call.sleep(.15),
+                    ] + ([call.sleep(.2)] * 2 if delayed else []))
+                    clear.assert_called_once_with(entry, actions.run, expect=rows)
 
     def test_wrapped_login_code_instruction_stays_detected(self):
         self.assertTrue(terminal.login_link(['https://claude.com/cai/oauth/authorize', '', 'Paste', 'code here'])['code'])
@@ -340,6 +473,8 @@ class CapturedScreenTests(unittest.TestCase):
                 agent = fixture['agent']
                 initial = next(item for item in self.fixtures if item['agent'] == agent
                                and item['width'] == fixture['width'] and item['kind'] == 'empty')
+                typed = next(item for item in self.fixtures if item['agent'] == agent
+                             and item['width'] == fixture['width'] and item['kind'] == 'typed')
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
 
@@ -348,7 +483,9 @@ class CapturedScreenTests(unittest.TestCase):
                         self.assertEqual(argv[-1], 'Enter')
                         enters.append(True)
                         state.styled = fixture['screen']
-                    elif argv[1] not in ('load-buffer', 'paste-buffer', 'delete-buffer'):
+                    elif argv[1] == 'paste-buffer':
+                        state.styled = typed['screen'].replace('keep this draft', '/model')
+                    elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 

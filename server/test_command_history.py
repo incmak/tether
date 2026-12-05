@@ -10,12 +10,14 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import threading
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 import auth
 import command_history as history
+import file_lock
 import paths
 import server
 
@@ -45,6 +47,11 @@ class HistoryFixture(unittest.TestCase):
         return leftovers
 
 
+def store_files(directory):
+    """Each file in the store with its bytes. The B605 writer lock has mode 0200 (no read bit): only its name counts."""
+    return {path.name: b'' if path.name == '.writer.lock' else path.read_bytes() for path in directory.iterdir()}
+
+
 class StoreTests(HistoryFixture):
     def test_clear_leftovers_removes_only_staging_files(self):
         leftovers = self.write_leftovers('tmpab12cd34', '.staging-a1_b2.jsonl')
@@ -55,7 +62,8 @@ class StoreTests(HistoryFixture):
         history.clear_leftovers()
 
         self.assertFalse(any(path.exists() for path in leftovers))
-        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, keep)
+        # B605: the writer lock (mode 0200) sits beside the legacy `.lock`.
+        self.assertEqual(store_files(self.directory), {**keep, '.writer.lock': b''})
 
     def test_clear_leftovers_leaves_missing_store_missing(self):
         self.assertFalse(self.directory.exists())
@@ -185,16 +193,57 @@ class StoreTests(HistoryFixture):
         month = self.directory / 'history-2026-11.jsonl'
         raw = json.dumps(entry(time=self.now.return_value)).encode() + b'\n'
         month.write_bytes(raw)
-        for with_lock in (False, True):
+        # No lock file; the legacy `.lock` of an earlier version; and the B605 writer lock alone (a read must not
+        # create the legacy file beside it).
+        for with_lock in ('none', 'legacy', 'writer'):
             with self.subTest(with_lock=with_lock):
-                if with_lock:
+                if with_lock == 'legacy':
                     (self.directory / '.lock').touch(mode=0o600)
+                if with_lock == 'writer':
+                    (self.directory / '.lock').unlink()
+                    os.close(os.open(self.directory / '.writer.lock', os.O_WRONLY | os.O_CREAT, 0o200))
                 names = sorted(path.name for path in self.directory.iterdir())
                 self.assertEqual(history.count(None), 1)
                 self.assertEqual(history.facets()['total'], 1)
                 self.assertEqual(sorted(path.name for path in self.directory.iterdir()), names)
                 self.assertEqual(self.directory.stat().st_mode & 0o777, 0o750)
                 self.assertEqual(month.read_bytes(), raw)
+
+    def read_in_thread(self):
+        """Start search, count and facets in a thread; return the thread and its results."""
+        results = []
+        reader = threading.Thread(target=lambda: results.append(
+            (len(history.search()['entries']), history.count(None), history.facets()['total'])), daemon=True)
+        reader.start()
+        return reader, results
+
+    def test_reads_go_on_while_another_process_holds_the_legacy_lock(self):
+        # B605 merge: a sandboxed agent can open and hold the legacy `.lock` for good. A read must not hang on it.
+        history.append(entry('kept-001'))
+        for writer_lock in (True, False):
+            with self.subTest(writer_lock=writer_lock):
+                if not writer_lock:  # a store that only an earlier version wrote
+                    (self.directory / '.writer.lock').unlink()
+                with open(self.directory / '.lock', 'rb') as holder:
+                    fcntl.flock(holder, fcntl.LOCK_EX)
+                    reader, results = self.read_in_thread()
+                    reader.join(10)
+                    hung = reader.is_alive()
+                # Closing the holder frees a hung read, so a failure here never blocks the next test.
+                reader.join(10)
+                self.assertFalse(hung, 'A read hung on the legacy lock')
+                self.assertEqual(results, [(1, 1, 1)])
+
+    def test_a_read_waits_while_a_writer_holds_the_writer_lock(self):
+        history.append(entry('kept-001'))
+        writer = file_lock.writer_path(self.directory / '.lock')
+        with file_lock.exclusive(writer, legacy=False):
+            reader, results = self.read_in_thread()
+            reader.join(0.3)
+            self.assertTrue(reader.is_alive(), 'A read did not wait for the writer lock')
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(results, [(1, 1, 1)])
 
     def test_delete_refuses_when_the_confirmed_records_changed(self):
         studio = history._project_selector('Studio')
@@ -306,7 +355,7 @@ class StoreTests(HistoryFixture):
         path.unlink()
         real_open = os.open
 
-        def competing_create(name, flags, mode):
+        def competing_create(name, flags, mode=0o777):
             if name == path:
                 with os.fdopen(real_open(name, flags, mode), 'w') as file:
                     file.write(token)
@@ -391,7 +440,7 @@ class RouteTests(HistoryFixture):
 
     @staticmethod
     def snapshot(directory):
-        return {path.name: path.read_bytes() for path in directory.iterdir()}
+        return store_files(directory)
 
     def append_two_months(self):
         for month, matches in ((10, 1), (11, 2)):

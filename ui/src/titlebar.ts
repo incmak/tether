@@ -70,19 +70,22 @@ function subscribeTitlebar(notify: () => void) {
 }
 
 export type TitlebarSides = { left: number; right: number }
-let lastSides: TitlebarSides | null = null
+type TitlebarGeometry = TitlebarSides & { height: number }
+let lastGeometry: TitlebarGeometry | null = null
 
-function titlebarSides() {
+function titlebarGeometry() {
   const overlay = windowControlsOverlay()
   if (!overlay?.visible) return null
-  const { x, width } = overlay.getTitlebarAreaRect()
+  const { x, width, height } = overlay.getTitlebarAreaRect()
   const left = Math.max(0, x)
   const right = Math.max(0, document.documentElement.clientWidth - x - width)
-  if (lastSides?.left !== left || lastSides.right !== right) lastSides = { left, right }
-  return lastSides
+  if (lastGeometry?.left !== left || lastGeometry.right !== right || lastGeometry.height !== height) {
+    lastGeometry = { left, right, height }
+  }
+  return lastGeometry
 }
 
-export const useTitlebarSides = () => useSyncExternalStore(subscribeTitlebar, titlebarSides)
+export const useTitlebarGeometry = () => useSyncExternalStore(subscribeTitlebar, titlebarGeometry)
 
 export function useWindowControls(shown: boolean) {
   useEffect(() => {

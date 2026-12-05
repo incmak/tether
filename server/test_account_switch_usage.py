@@ -44,7 +44,7 @@ class AccountSwitchUsage(unittest.TestCase):
             data = {agent: {'accounts': [{'number': 1, 'active': True, 'usage': {
                 'fiveHour': {'pct': 0, 'resetsAt': '2030-01-01T00:00:00Z'},
                 'sevenDay': {'pct': 0}}}]}}
-            return subprocess.CompletedProcess(command, 0 if listing else code, json.dumps(data), 'failed')
+            return subprocess.CompletedProcess(command, 0 if listing else code, json.dumps(data), 'No credentials found for current account')
         clock = Mock(return_value=100)
         with own_time(saved_accounts, time=clock), own_time(agents, time=clock), own_time(claude_probe, time=clock):
             return saved_accounts.switch(agent, 1, run=run)
@@ -121,7 +121,7 @@ class AccountSwitchUsage(unittest.TestCase):
                 self.assertEqual(report['live_errors'], {'claude': 'check failed', 'codex': 'check failed'})
 
     def test_failed_switch_does_not_reset_cache_or_record_timestamp(self):
-        with self.assertRaisesRegex(ValueError, 'failed'):
+        with self.assertRaisesRegex(ValueError, 'No credentials found for current account'):
             self.switch(code=1)
         self.assertFalse((paths.CACHE / 'account_switch.json').exists())
         self.assertEqual(claude_probe._usage['at'], 90)

@@ -1,10 +1,12 @@
 """Discover live tmux chats and use each agent's own transcript and message route."""
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
 import html
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
@@ -36,13 +38,26 @@ def records(path):
                 continue
 
 
-def descendants(pid, processes):
+def _process_children(processes):
+    children = defaultdict(list)
+    for pid, (parent, _) in processes.items():
+        children[parent].append(pid)
+    return children
+
+
+def _descendants(pid, children):
     found = {pid}
-    while True:
-        children = {child for child, (parent, _) in processes.items() if parent in found}
-        if children <= found:
-            return found
-        found |= children
+    pending = [pid]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def descendants(pid, processes):
+    return _descendants(pid, _process_children(processes))
 
 
 def _pane_agent(pane_pid, processes, tree, registered=()):
@@ -256,25 +271,69 @@ def daemon_threads(connection, processes, strict=False):
     return loaded
 
 
+class _CodexConnection(sqlite3.Connection):
+    rollout_database = None
+
+
+_ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_rollout_cache = (None, {})
+_rollout_lock = threading.Lock()
+
+
+def _rollout_stamp(path, identity):
+    try:
+        db = path.stat()
+        if (db.st_dev, db.st_ino) != identity:
+            return None  # The connection may still read the inode that was replaced.
+        try:
+            wal = path.with_name(path.name + '-wal').stat()
+        except FileNotFoundError:
+            wal_stamp = None
+        else:
+            wal_stamp = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except OSError:
+        return None
+    return (path, identity, db.st_size, db.st_mtime_ns, wal_stamp)
+
+
+def _cached_rollouts(connection):
+    global _rollout_cache
+    if not isinstance(connection, _CodexConnection) or connection.rollout_database is None or connection.in_transaction:
+        return None  # A stand-in or explicit transaction has its own view of the table.
+    with _rollout_lock:
+        stamp = _rollout_stamp(*connection.rollout_database)
+        if stamp is None:
+            return None
+        cached_stamp, cached_rows = _rollout_cache
+        if stamp == cached_stamp:
+            return cached_rows
+        rows = {}
+        for row in connection.execute('SELECT id,rollout_path FROM threads WHERE ' + _ROLLOUT_FILTER):
+            rows.setdefault(row[1], tuple(row))  # Keep the first match, as fetchone() did.
+        if stamp == _rollout_stamp(*connection.rollout_database):
+            _rollout_cache = (stamp, rows)
+        return rows
+
+
 def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
     try:
-        candidates = set()
-        for _, target in procinfo.fd_targets(pid):
-            if not Path(target).name.startswith('rollout-') or not target.endswith('.jsonl'):
-                continue
-            row = connection.execute(
-                "SELECT id,rollout_path FROM threads WHERE rollout_path=? AND archived=0 AND source IN ('cli','vscode')",
-                (target,)).fetchone()
-            if row:
-                candidates.add(tuple(row))
-        if len(candidates) == 1:
-            return candidates.pop()
+        targets = {target for _, target in procinfo.fd_targets(pid)
+                   if target.endswith('.jsonl') and Path(target).name.startswith('rollout-')}
     except OSError:
         if strict:
             raise
-    return None
+        return None
+    if not targets:
+        return None
+    rows = _cached_rollouts(connection)
+    if rows is None:
+        candidates = {tuple(row) for target in targets if (row := connection.execute(
+            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
+    else:
+        candidates = {rows[target] for target in targets if target in rows}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def resume_argument(connection, pid):
@@ -533,8 +592,16 @@ def codex_database():
     """Codex's thread index (newest state_N.sqlite), read-only; an empty stand-in when Codex has never run on this machine."""
     found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
     if found:
+        path = found[-1]
         try:
-            return sqlite3.connect('file:' + str(found[-1]) + '?mode=ro', uri=True)
+            info = path.stat()
+            database = (path, (info.st_dev, info.st_ino))
+        except OSError:
+            database = None
+        try:
+            connection = sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True, factory=_CodexConnection)
+            connection.rollout_database = database
+            return connection
         except sqlite3.Error:
             pass
     connection = sqlite3.connect(':memory:')
@@ -633,6 +700,7 @@ def discover(config, run, *, repair_zoom=True):
         panes.append((fields, role))
     processes = procinfo.table(run)
     claude = claude_registries(processes)
+    children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
@@ -659,7 +727,7 @@ def discover(config, run, *, repair_zoom=True):
                 pane_start = process_start(pane_pid)
             except (FileNotFoundError, ProcessLookupError):
                 continue  # The pane process exited after tmux listed it.
-            tree = descendants(pane_pid, processes)
+            tree = _descendants(pane_pid, children)
             registered = _pane_registries(claude, pane, tree)
             owner, agent = _pane_agent(pane_pid, processes, tree, registered)
             if agent in ('claude', 'codex'):
@@ -677,6 +745,8 @@ def discover(config, run, *, repair_zoom=True):
                 entry['helper'] = 'reviewer'  # not a role: reviewers keep their AI tab names (tab_brief.py)
             elif role == FRIDAY_DRAFT_ROLE:
                 entry['friday_draft'] = True
+            elif role == 'canary':
+                entry['canary'] = True
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
                 entry['coordinator'] = role.partition('-')[2] or 'all'  # the session's coordinator tab and what it gets (coordinator.py)
             live = registered.get(owner) if agent == 'claude' else None
@@ -703,14 +773,14 @@ def discover(config, run, *, repair_zoom=True):
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 # The native binary can hold the conversation lock inside the agy wrapper.
-                pids = [owner] + sorted(p for p in descendants(owner, processes)
+                pids = [owner] + sorted(p for p in _descendants(owner, children)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
                 entry.update(antigravity_entry(pids, cwd=cwd))
             entries.append(entry)
         bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
-    counts = {e['label']: sum(other['label'] == e['label'] for other in entries) for e in entries}
+    counts = Counter(entry['label'] for entry in entries)
     for entry in entries:
         if counts[entry['label']] > 1:
             entry['label'] += ':' + entry['position']
@@ -940,10 +1010,12 @@ def claude_advisor_result(messages, part, ts):
         break
 
 
-def claude_consume(messages, index, record, clean):
+def claude_consume(messages, index, record, clean, *, state=None):
     """Fold one transcript record into the list of chat messages."""
     fire = scheduled_fire(record)
     if fire:
+        if state is not None:
+            state['turn_start'] = index
         # A session cron job (CronCreate) started this turn. Claude Code writes its prompt as a hidden record.
         import session_crons
         messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': 'Scheduled run',
@@ -952,6 +1024,13 @@ def claude_consume(messages, index, record, clean):
         return
     if record.get('isSidechain') or record.get('isMeta'):
         return
+    if record.get('type') == 'system' and record.get('subtype') == 'turn_duration':
+        activity.mark_worked(messages, record.get('durationMs'), state.get('turn_start', 0) if state is not None else 0)
+        if state is not None:
+            state['turn_start'] = index + 1
+        return
+    if state is not None and (record.get('interruptedMessageId') or record.get('isAbortedMidStream')):
+        state['turn_start'] = index + 1
     if record.get('type') == 'attachment':
         # A message sent while Claude is busy is delivered as an attachment, not as a user record.
         attachment = record.get('attachment') or {}
@@ -1009,10 +1088,13 @@ def claude_consume(messages, index, record, clean):
                                  'text': text, 'time': record.get('timestamp')})
         return
     content = message.get('content', '')
-    notice = task_notice(content if isinstance(content, str) else '\n'.join(
-        part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text'),
-        index, record.get('timestamp')) if role == 'user' and isinstance(content, (str, list)) else None
+    text = content if isinstance(content, str) else '\n'.join(
+        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
+    notice = task_notice(text, index, record.get('timestamp')) if role == 'user' else None
     if notice:
+        # Task notifications can start a turn without adding a user row. Queued attachments can arrive mid-turn.
+        if state is not None and text.lstrip().startswith('<task-notification>'):
+            state['turn_start'] = index
         messages.append(notice)
         return
     if role == 'user' and isinstance(content, str):
@@ -1027,8 +1109,6 @@ def claude_consume(messages, index, record, clean):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'terminal', 'text': result,
                                  'time': record.get('timestamp')})
             return
-    text = content if isinstance(content, str) else '\n'.join(
-        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
     text = clean(text)
     if role == 'user':
         text = tidy_user_text(text)
@@ -1201,7 +1281,7 @@ def claude_report(thread):
 def claude_snapshot(entry, clean):
     def consume(state, index, record):
         claude_queue(state, index, record)
-        claude_consume(state['messages'], index, record, clean)
+        claude_consume(state['messages'], index, record, clean, state=state)
         scheduled_runs(state, index, record)
         if record.get('type') == 'custom-title' and isinstance(record.get('customTitle'), str):
             state['name'] = ' '.join(record['customTitle'].split()) or None  # set by /rename or claude --name

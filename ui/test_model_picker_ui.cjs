@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('model-picker')
@@ -17,7 +17,7 @@ const fixture = {
   footer: { observed: true, model: 'Opus 5.5', effort: 'medium', mode: 'default', notices: [], advisor: null },
   'model-options': OPTIONS,
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -28,7 +28,7 @@ const fixture = {
 async function main() {
   let browser, page, server, failed = 0
   const pageErrors = [], applied = []
-  let optionReads = 0, nextApply = null, holdOptions = null
+  let optionReads = 0, nextApply = null, holdOptions = null, holdApply = null
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -51,11 +51,13 @@ async function main() {
     page.setDefaultTimeout(10000)
     page.on('pageerror', error => pageErrors.push(error.stack))
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'model-options') { optionReads++; if (holdOptions) await holdOptions }
@@ -63,6 +65,7 @@ async function main() {
           applied.push(route.request().postDataJSON())
           const answer = nextApply ?? { json: { message: 'Model changed.' } }
           nextApply = null
+          if (holdApply) await holdApply
           return route.fulfill(answer)
         }
         return fixture[endpoint] ? route.fulfill({ json: fixture[endpoint] }) : route.fulfill({ status: 404, json: { error: 'Not in this test.' } })
@@ -141,9 +144,13 @@ async function main() {
     check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
 
     // A model pick sends no effort; the agent keeps its own level for that model.
-    nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only' } }
+    const switchResult = { message: 'Set model to Sonnet 5.5 for this session only',
+      note: 'Claude re-reads the whole conversation on the next reply.' }
+    const switchFeedback = `${switchResult.message} · ${switchResult.note}`
+    nextApply = { json: switchResult }
     await row('Sonnet 5.5').click()
-    await picker.getByText('Set model to Sonnet 5.5').waitFor()
+    await picker.getByText(switchFeedback, { exact: true }).waitFor()
+    await page.screenshot({ path: path.join(SHOTS, 'switch-note-1280.png') })
     check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).label === 'Sonnet 5.5' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
     check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Opus 5.5').getAttribute('aria-current') !== 'true')
 
@@ -230,8 +237,26 @@ async function main() {
       check(`320: ${name} is at least 24 px tall and inside the screen`, size && size.height >= 24 && size.x >= 0 && size.x + size.width <= 320, JSON.stringify(size))
     }
     await page.screenshot({ path: path.join(SHOTS, 'model-320.png') })
-    await picker.getByRole('button', { name: 'Close' }).click()
-    await picker.waitFor({ state: 'detached' })
+    // If the sheet closes during the switch, the same receipt and note appear in the chat toast.
+    let finishApply
+    holdApply = new Promise(resolve => { finishApply = resolve })
+    nextApply = { json: switchResult }
+    try {
+      await row('Sonnet 5.5').click()
+      await picker.getByRole('status').filter({ hasText: 'Switching model' }).waitFor()
+      await picker.getByRole('button', { name: 'Close' }).click()
+      await picker.waitFor({ state: 'detached' })
+    } finally {
+      finishApply()
+      holdApply = null
+    }
+    const toast = page.locator('.notice-card[role="status"]').filter({ hasText: switchFeedback })
+    await toast.waitFor()
+    check('320: switch toast shows the whole note', await toast.evaluate(node => {
+      const box = node.getBoundingClientRect(), text = node.querySelector('.notice-text')
+      return box.left >= 0 && box.right <= innerWidth && text.scrollWidth <= text.clientWidth + 1
+    }))
+    await page.screenshot({ path: path.join(SHOTS, 'switch-toast-320.png') })
 
     // Codex: six levels (Max and Ultra too) fit one track at both widths, and an Ultra pick reads its level from the
     // Codex receipt ("… gpt-6.2-sol ultra for this session only").

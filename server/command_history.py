@@ -2,9 +2,9 @@
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-import fcntl
 from hashlib import sha256
 from heapq import nlargest
+import file_lock
 import hmac
 import json
 import logging
@@ -57,33 +57,30 @@ def _locked():
         directory = paths.CONFIG / 'command'
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory.chmod(0o700)
-        fd = os.open(directory / '.lock', os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with file_lock.exclusive(directory / '.lock'):
             yield directory
-        finally:
-            os.close(fd)
 
 
 @contextmanager
 def _reading():
     """Hold the store for readers that must not change it: no new folder, no mode change, no new lock file.
 
-    Every writer runs in this process under LOCK and creates `.lock` before it writes, so a store without `.lock`
-    has no writer, and LOCK alone keeps the read whole."""
+    Every writer of this version runs under LOCK in this process, or in another process (friday_agent.py) under
+    file_lock.exclusive, which creates `.writer.lock` before the first write. So a store with `.writer.lock` takes the
+    same lock (B605: a sandbox can not hold it, so a read never hangs on it), and a store without it has had no writer
+    of this version: LOCK alone keeps the read whole. Only a process of an earlier version, during an update, writes
+    without it; it only appends one line at a time."""
     with LOCK:
         directory = paths.CONFIG / 'command'
-        try:
-            fd = os.open(directory / '.lock', os.O_RDONLY)
-        except FileNotFoundError:
-            fd = None
-        try:
-            if fd is not None:
-                fcntl.flock(fd, fcntl.LOCK_SH)
-            yield directory if directory.is_dir() else None
-        finally:
-            if fd is not None:
-                os.close(fd)
+        if not directory.is_dir():
+            yield None
+            return
+        legacy, writer = directory / '.lock', file_lock.writer_path(directory / '.lock')
+        if not os.path.lexists(writer):
+            yield directory
+            return
+        with file_lock.exclusive(writer, legacy=legacy if os.path.lexists(legacy) else False):
+            yield directory
 
 
 class Partial(Exception):

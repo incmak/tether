@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('responsive/files', process.env.PHASE || 'after')
@@ -41,7 +41,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%3', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -74,11 +74,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         const key = endpoint.split('?')[0]
         const respond = json => route.fulfill({ json })
         if (key === 'files/places') return respond({ pinned: ['~/' + LONG], sessions: [{ session: '%3', name: LONG, cwd: '~' }], disk: { used: 1234, total: 12345678 }, home: '~' })
@@ -189,9 +191,13 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%253&prefs=${encodeURIComponent(JSON.stringify({ voiceOff: true }))}`, { waitUntil: 'load' })
       await page.locator('.chat-panel').first().waitFor()
       const wide = width >= 900
-      if (wide) await page.locator('.app-rail').getByRole('button', { name: screen, exact: true }).click()
-      else if (screen === 'Files') await page.locator('.phone-tabbar').getByRole('button', { name: 'Files', exact: true }).click()
-      else { await page.locator('.phone-tabbar').getByRole('button', { name: 'More', exact: true }).click(); await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click() }
+      const nav = page.locator(wide ? '.app-rail' : '.phone-tabbar')
+      if (screen === 'Files') await nav.getByRole('button', { name: 'Files', exact: true }).click()
+      else {
+        await nav.getByRole('button', { name: 'More', exact: true }).click()
+        if (wide) await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
+        else await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click()
+      }
       await page.locator(screen === 'Share' ? '.share' : wide ? '.explorer' : '.xp').waitFor()
       await page.waitForTimeout(300)
       return wide

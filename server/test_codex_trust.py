@@ -1,6 +1,6 @@
 """Trust a folder for Codex (codex_trust.py). Files live in temporary folders; no real Codex config is read."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-import fcntl
+import file_lock
 import json
 import os
 from pathlib import Path
@@ -102,7 +102,7 @@ class Edit(Base):
         backup = self.home / codex_trust.BACKUP
         self.assertEqual((backup.read_text(), stat.S_IMODE(backup.stat().st_mode)), (KEEP, 0o640))
         self.assertEqual(sorted(path.name for path in self.home.iterdir()),
-                         ['.config.toml.tether-lock', 'config.toml', codex_trust.BACKUP])
+                         [codex_provider.LOCK_FILE, codex_provider.WRITER_FILE, 'config.toml', codex_trust.BACKUP])
 
     def test_inline_comment_and_single_quotes_kept(self):
         self.write(KEEP + "[projects.'/workspace/app']\ntrust_level = 'untrusted' # important\n")
@@ -160,7 +160,7 @@ class Edit(Base):
             codex_trust.write_trust('/workspace/app')
         self.assertEqual(self.config.read_text(), KEEP + '# Codex wrote this\n')
         self.assertFalse([path for path in self.home.iterdir() if path.name.startswith('.config.toml.tether-')
-                          and path.name != '.config.toml.tether-lock'])
+                          and path.name not in (codex_provider.LOCK_FILE, codex_provider.WRITER_FILE)])
 
 
 class Api(Base):
@@ -346,16 +346,12 @@ class SharedLock(unittest.TestCase):
         home = Path(folder.name)
         (home / 'foundry.config.toml').write_text('model_provider = "azure"\n')
         (home / 'config.toml').write_text('model_provider = "openai"\n')
-        lock = os.open(home / '.config.toml.tether-lock', os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with file_lock.exclusive(home / codex_provider.WRITER_FILE, legacy=False):
             worker = threading.Thread(target=codex_provider.set_default, args=('foundry', home))
             worker.start()
             worker.join(0.5)
             self.assertTrue(worker.is_alive(), 'the provider switch did not wait for the lock')
             self.assertEqual((home / 'config.toml').read_text(), 'model_provider = "openai"\n')
-        finally:
-            os.close(lock)
         worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual((home / 'config.toml').read_text(), 'model_provider = "azure"\n')

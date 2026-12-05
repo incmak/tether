@@ -3,7 +3,7 @@ import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
 import { useEffect, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -24,6 +24,8 @@ import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
+import { TabFitMenu } from './TabMenus'
+import type { TabFitChoice } from './TabMenus'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
 import { fmtDateTime, useTetherZone } from './zone'
@@ -229,10 +231,12 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
-export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect }: {
+export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect, tabFit, tabMoves }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
   onSelect?: () => void  // "Select tabs": start choosing several tabs (the way to multi-select on touch)
+  tabFit?: TabFitChoice
+  tabMoves?: { left?: () => void; right?: () => void }
   color?: string; onColor?: (color: TagColor | null) => void
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
@@ -312,6 +316,8 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           })}><Check size={18} />{initialPane.done || initialPane.done_mark ? <>Reopen<small>{doneByLabel(initialPane)}</small></> : 'Mark done'}</button>}
           <button disabled={pending} onClick={() => setMode('move')}><ArrowRightLeft size={18} />Move to session…</button>
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
+          {tabMoves?.left && <button disabled={pending} onClick={() => { tabMoves.left?.(); onClose() }}><ArrowLeft size={18} />Move {words.pane} left</button>}
+          {tabMoves?.right && <button disabled={pending} onClick={() => { tabMoves.right?.(); onClose() }}><ArrowRight size={18} />Move {words.pane} right</button>}
           {(pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
           {canCoordinate(pane) && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
           <hr />
@@ -323,6 +329,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
+          {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}
         </div>}
     {error && mode !== 'coordinator' && <p className="error" role="alert">{error}</p>}
   </dialog>

@@ -738,7 +738,8 @@ class TurnOutcome(unittest.TestCase):
 class OutcomeCache(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(history, '_states', {}))
+        self.enterContext(patch.object(history, '_states', type(history._states)()))
+        self.enterContext(patch.object(history, '_last_thrash_warning', None))
 
     def fixture(self, agent):
         path = Path(__file__).parent / 'fixtures' / 'coordinator_failed' / f'{agent}.jsonl'
@@ -1920,7 +1921,7 @@ class HookRouteTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_verified_caller_can_list_its_session_tabs(self):
-        with patch.object(self.server, 'sessions', self.world.fresh), \
+        with patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'last_reply', self.world.last_reply), \
                 patch.object(self.server, 'timeline', return_value={}):
@@ -1936,7 +1937,7 @@ class HookRouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as config, patch.object(audit.paths, 'CONFIG', Path(config)), \
                 patch.dict(audit.KINDS, {'test.send': 'tabs'}), \
                 patch.object(audit, '_tab_name', return_value=(None, None)), \
-                patch.object(self.server, 'sessions', self.world.fresh), \
+                patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'fresh_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'fresh_status', self.world.fresh_status), \

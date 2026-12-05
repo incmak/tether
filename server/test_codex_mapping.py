@@ -1,14 +1,139 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
+from threading import Barrier
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, call, Mock, patch
 from types import SimpleNamespace
 
 import agents
 import procinfo
+import prompt_actions
 import terminal_input
 import terminal_replies
+
+
+class CodexRolloutCacheTests(unittest.TestCase):
+    first = '/r/rollout-first.jsonl'
+    second = '/r/rollout-second.jsonl'
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.database = self.folder / 'state_5.sqlite'
+        self.wal = self.database.with_name(self.database.name + '-wal')
+        self.writer = self.enterContext(closing(sqlite3.connect(self.database)))
+        self.writer.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, source TEXT)')
+        self.insert('first', self.first)
+        self.enterContext(patch.object(agents.paths, 'CODEX', self.folder))
+        self.fds = self.enterContext(patch.object(procinfo, 'fd_targets'))
+        self.queries = []
+
+    def insert(self, thread, path, archived=0, source='cli'):
+        with self.writer:
+            self.writer.execute('INSERT INTO threads VALUES (?, ?, ?, ?)', (thread, path, archived, source))
+
+    def lookup(self, *targets, strict=False):
+        self.fds.return_value = list(enumerate(targets))
+        with closing(agents.codex_database()) as reader:
+            reader.set_trace_callback(self.trace)
+            return agents.open_rollout(reader, 100, strict=strict)
+
+    def trace(self, query):
+        if query.startswith('SELECT') and 'FROM threads' in query:
+            self.queries.append(query)
+
+    def change_stamp(self, path):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    def test_reuses_one_query_across_connections_then_rebuilds_on_db_change(self):
+        self.assertFalse(self.wal.exists())
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.second))
+        self.assertEqual(len(self.queries), 1)
+
+        self.insert('second', self.second, source='vscode')
+        self.change_stamp(self.database)
+        self.assertEqual(self.lookup(self.second), ('second', self.second))
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_rebuilds_on_wal_change(self):
+        self.assertEqual(self.writer.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+        self.insert('wal-first', '/r/rollout-wal-first.jsonl')
+        db_before = self.database.stat()
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.second))
+        self.assertEqual(len(self.queries), 1)
+
+        self.insert('second', self.second)
+        self.change_stamp(self.wal)
+        db_after = self.database.stat()
+        self.assertEqual((db_after.st_ino, db_after.st_size, db_after.st_mtime_ns),
+                         (db_before.st_ino, db_before.st_size, db_before.st_mtime_ns))
+        self.assertEqual(self.lookup(self.second), ('second', self.second))
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_replaced_file_does_not_take_rows_from_an_old_connection(self):
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        replacement = self.folder / 'replacement'
+        with closing(sqlite3.connect(replacement)) as db, db:
+            db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, source TEXT)')
+            db.execute("INSERT INTO threads VALUES ('replacement', ?, 0, 'cli')", (self.first,))
+        self.writer.close()
+        with closing(agents.codex_database()) as old_reader:
+            replacement.replace(self.database)
+            self.assertEqual(self.lookup(self.first), ('replacement', self.first))
+            self.assertEqual(agents.open_rollout(old_reader, 100), ('first', self.first))
+            self.assertEqual(self.lookup(self.first), ('replacement', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_concurrent_connections_share_one_build(self):
+        self.fds.return_value = [('7', self.first)]
+        callers = Barrier(4, timeout=5)
+
+        def lookup(_):
+            with closing(agents.codex_database()) as reader:
+                reader.set_trace_callback(self.trace)
+                callers.wait()
+                return agents.open_rollout(reader, 100)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(lookup, range(4))), [('first', self.first)] * 4)
+        self.assertEqual(len(self.queries), 1)
+
+    def test_filters_rows_and_requires_one_distinct_match(self):
+        archived = '/r/rollout-archived.jsonl'
+        child = '/r/rollout-child.jsonl'
+        self.insert('archived', archived, archived=1)
+        self.insert('child', child, source='subagent')
+        self.insert('second', self.second, source='vscode')
+        self.assertIsNone(self.lookup(archived, child))
+        self.assertEqual(self.lookup(archived, self.first, child, self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.first, self.second))
+
+    def test_fd_read_failure_still_raises_in_strict_mode(self):
+        self.lookup(self.first)  # A warm map does not make an unreadable process match.
+        self.fds.side_effect = PermissionError
+        self.assertIsNone(self.lookup(self.first))
+        with self.assertRaises(PermissionError):
+            self.lookup(self.first, strict=True)
+
+    def test_in_memory_stand_in_reads_its_own_rows(self):
+        empty = self.folder / 'empty'
+        self.fds.return_value = [('7', self.first)]
+        with patch.object(agents.paths, 'CODEX', empty), closing(agents.codex_database()) as reader:
+            self.assertIsNone(agents.open_rollout(reader, 100))
+            reader.execute('INSERT INTO threads (id, rollout_path, archived, source) VALUES (?, ?, 0, ?)',
+                           ('memory', self.first, 'cli'))
+            self.assertEqual(agents.open_rollout(reader, 100), ('memory', self.first))
 
 
 class CodexMappingTests(unittest.TestCase):
@@ -44,9 +169,6 @@ class CodexMappingTests(unittest.TestCase):
         self.assertFalse(any(entry.get('pending_conversation') for entry in entries))
 
     def test_real_open_rollout_wins_over_newer_thread(self):
-        import os
-        import tempfile
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'rollout-owner.jsonl'
             path.write_text('')
@@ -262,6 +384,16 @@ class CodexDaemonBindingTests(unittest.TestCase):
             terminal_input.verify_codex(entry, self.run_tmux)
             with self.assertRaisesRegex(RuntimeError, 'could not check'):
                 terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
+
+    def test_send_check_uses_the_current_open_rollout_without_a_pane_scan(self):
+        self.db.execute("UPDATE threads SET rollout_path='/r/rollout-gamma.jsonl' WHERE id=?", (GAMMA,))
+        entry = {'id': '%11', 'owner_pid': 11, 'thread': GAMMA, 'codex_binding': 'open'}
+        with patch.object(procinfo, 'fd_targets', return_value=[('7', '/r/rollout-gamma.jsonl')]), \
+                patch.object(agents, 'codex_recheck') as recheck:
+            terminal_input.verify_codex(entry, self.run_tmux)
+            with self.assertRaisesRegex(terminal_input.ConversationChanged, 'Codex conversation changed'):
+                terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
+            recheck.assert_not_called()
 
     def test_a_missing_title_never_lets_the_resume_argument_send(self):
         self.argv[11] = [b'codex', b'resume', DAEMON.encode()]
@@ -606,14 +738,721 @@ class CodexTerminalNoiseTests(unittest.TestCase):
         self.assertEqual(len(notices), 2)
 
 
-class CodexSendTests(unittest.TestCase):
-    def test_upload_paths_are_messages_and_only_commands_capture_terminal_replies(self):
+class CodexSlashReplyTests(unittest.TestCase):
+    fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+    pwd = 'Current working directory: /srv/project'
+    prompt = '› Ask Codex to do anything'
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', root / 'replies'))
+        self.rollout = root / 'rollout.jsonl'
+        self.entry = {'agent': 'codex', 'owner_pid': 42, 'process_start': '7', 'transcript': self.rollout}
+        self.before = self.screen('before_pwd')
+        self.after = self.screen('after_pwd')
+
+    def screen(self, name):
+        return prompt_actions.plain((self.fixtures / f'history_quotes_hint_{name}.ansi').read_text())
+
+    def append(self, record, end='\n'):
+        with self.rollout.open('a') as stream:
+            stream.write(json.dumps(record) + end)
+
+    def event(self, kind, end='\n'):
+        self.append({'type': 'event_msg', 'payload': {'type': kind}}, end)
+
+    def finished_mark(self):
+        self.event('task_complete')
+        return terminal_input.codex_rollout_mark(self.rollout)
+
+    def record(self, before, after, mark=None, command='/pwd', folder=None):
+        return terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None, mark=mark,
+                                       command=command, folder=folder and (lambda: folder))
+
+    def assert_pwd_saved(self, mark):
+        notice = self.record(self.before, self.after, mark)
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice['text'], self.pwd)
+        self.assertEqual(terminal_replies.saved(self.entry), [notice])
+
+    def assert_refused(self, before, after, mark=None):
+        with patch.object(terminal_replies, 'add') as add:
+            self.assertIsNone(self.record(before, after, mark))
+        add.assert_not_called()
+
+    def test_pwd_after_history_quotes_hints_with_rollout(self):
+        self.assert_pwd_saved(self.finished_mark())
+
+    def test_pwd_after_history_quotes_hints_without_rollout(self):
+        self.entry.pop('transcript')
+        mark = terminal_input.codex_rollout_mark(None)
+        self.assertIsNone(mark)
+        self.assert_pwd_saved(mark)
+
+    def test_pwd_with_missing_pending_transcript(self):
+        self.entry['transcript'] = pending = self.rollout.with_name('pending')
+        mark = terminal_input.codex_rollout_mark(pending)
+        self.assertIsNone(mark)
+        self.assert_pwd_saved(mark)
+
+    def test_two_history_cells_in_one_block_are_refused(self):
+        # Review of 372538c3: /status typed by another route (legacy /mobile/api/type, Termius) while /pwd settled.
+        # One slash command adds one history cell; a second cell starts at column 0 again.
+        mark = self.finished_mark()
+        card = self.real_block('status') + '\n'
+        for extra in (card, '• Working directory changed to: /srv/project/sub\n', '■ Usage: /pwd\n'):
+            with self.subTest(extra=extra.splitlines()[0]):
+                after = self.after.replace(self.prompt, f'{extra}\n{self.prompt}')
+                self.assert_refused(self.before, after, mark)
+                before_reply = self.after.replace(f'• {self.pwd}', f'{extra}\n• {self.pwd}')
+                self.assert_refused(self.before, before_reply, mark)
+
+    def test_real_narrow_pwd_wraps_without_indent_and_is_saved(self):
+        # Real Codex 0.172.0 at 64 columns: the /pwd message wraps to a second row at column 0 with no blank row.
+        before, after = (self.real(f'narrow_pwd_{name}') for name in ('before', 'after'))
+        self.assertIn('\nwwwwwwwwww/probe', after)
+        mark = self.finished_mark()
+        path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
+        # Review of 88c56b25: the saved path had a space at the wrap point. Codex breaks after '/' without one.
+        notice = self.record(before, after, mark, folder=path)
+        self.assertEqual(notice['text'], f'Current working directory: {path}')
+
+    def session_pwd(self, rows, thread_cwd=None, turn_cwd=None):
+        """Record a /pwd reply drawn on these rows, with the folder lookup the server uses (codex_session_folder)."""
         import server
-        for message, expected in (('/uploads/shot.png See this bug', False), ('/fixtures/screenshots/shot.png See this', False), ('/goal Finish this task', True), ('/status', True), ('/model', False)):
-            with self.subTest(message=message), patch.object(server, 'submit') as submit, \
-                    patch.object(server, 'capture', return_value='') as capture, \
+        entry = dict(self.entry)
+        if thread_cwd:
+            entry['thread_cwd'] = thread_cwd
+        if turn_cwd:
+            rollout = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'rollout.jsonl'
+            rollout.write_text(json.dumps({'type': 'turn_context', 'payload': {'turn_id': 'a', 'cwd': turn_cwd}}, separators=(',', ':')) + '\n')
+            entry['transcript'] = str(rollout)
+        block = self.with_block('• Current working directory: ' + '\n'.join(rows))
+        notice = terminal_replies.record(entry, self.before, lambda _: block, sleep=lambda _: None, command='/pwd',
+                                         folder=lambda: server.codex_session_folder(entry))
+        return notice and notice['text'].removeprefix('Current working directory: ')
+
+    def test_a_wrapped_pwd_spells_the_current_thread_folder_not_an_older_turn(self):
+        # Review of 2b55f010: an older turn's folder won over the entry's current thread_cwd and was saved.
+        rows = ['/srv/my pro', 'ject']  # wrapped mid-word; the space is on screen
+        self.assertEqual(self.session_pwd(rows, thread_cwd='/srv/my project', turn_cwd='/srv/myproject'), '/srv/my project')
+        self.assertIsNone(self.session_pwd(rows, thread_cwd='/srv/myproject', turn_cwd='/srv/myproject'))
+        self.assertIsNone(self.session_pwd(rows, thread_cwd='/srv/myproject', turn_cwd='/srv/my project'))
+        # Only without a thread_cwd does the latest turn stand in.
+        self.assertEqual(self.session_pwd(rows, turn_cwd='/srv/my project'), '/srv/my project')
+        self.assertIsNone(self.session_pwd(rows, turn_cwd='/srv/myproject'))
+        self.assertIsNone(self.session_pwd(rows))  # no known folder
+
+    def test_a_wrapped_pwd_is_walked_row_by_row_against_the_known_folder(self):
+        # A second path of each kind: wrapped right after a space (Codex drops it) and wrapped mid-word.
+        after_space = ['/opt/team', 'notes/q4']
+        self.assertEqual(self.session_pwd(after_space, thread_cwd='/opt/team notes/q4'), '/opt/team notes/q4')
+        self.assertIsNone(self.session_pwd(after_space, thread_cwd='/opt/team notes/q5'))
+        self.assertIsNone(self.session_pwd(after_space, thread_cwd='/opt/team  notes/q4'))  # a break is one space at most
+        mid_word = ['/opt/longfol', 'dername/q4']
+        self.assertEqual(self.session_pwd(mid_word, thread_cwd='/opt/longfoldername/q4'), '/opt/longfoldername/q4')
+        for folder in ('/opt/longfoldername', '/opt/longfoldername/q4/x', '/opt/longfolXername/q4', '/opt/longfol'):
+            with self.subTest(folder=folder):
+                self.assertIsNone(self.session_pwd(mid_word, thread_cwd=folder))
+        # Many rows: every row is walked, with no limit on the number of breaks.
+        deep = '/srv/' + '/'.join(f'level{n:02}' for n in range(30))
+        rows = [deep[at:at + 20] for at in range(0, len(deep), 20)]
+        self.assertGreater(len(rows), 9)
+        self.assertEqual(self.session_pwd(rows, thread_cwd=deep), deep)
+
+    def test_one_cell_with_wrapped_or_card_rows_is_saved(self):
+        mark = self.finished_mark()
+        wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n/folder/name')
+        notice = self.record(self.before, wrapped, mark, folder='/srv/project/a/very/long/folder/name')
+        self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long/folder/name')
+        self.assertIsNotNone(self.record(self.before, self.with_block(self.real_block('status')), mark, command='/status'))
+
+    def real_block(self, command):
+        """The reply rows of a real Codex 0.172.0 capture, from the echo to the input box."""
+        rows = self.real(f'real_{command}_after').splitlines()
+        start = rows.index(f'/{command}')
+        end = next(index for index in range(start, len(rows)) if rows[index].startswith('› '))
+        return '\n'.join(rows[start:end]).rstrip()
+
+    def real_pair(self, command, block=None):
+        before, after = self.real(f'real_{command}_before'), self.real(f'real_{command}_after')
+        return before, after if block is None else after.replace(self.real_block(command), block)
+
+    def test_status_counts_only_with_its_real_card(self):
+        # Review of 67901f02: the /status echo alone, or the echo over another command's card, was saved.
+        mark = self.finished_mark()
+        ps_body = self.real_block('ps').split('\n\n', 1)[1]  # Background terminals and its items
+        self.assertTrue(ps_body.startswith('Background terminals'))
+        cases = {'echo alone': '/status', 'echo + Background terminals card': f'/status\n\n{ps_body}',
+                 'echo + indented Background terminals card': '/status\n\n' + '\n'.join(
+                     f'  {row}' if row else row for row in ps_body.splitlines())}
+        for name, block in cases.items():
+            with self.subTest(name):
+                with patch.object(terminal_replies, 'add') as add:
+                    self.assertIsNone(self.record(*self.real_pair('status', block), mark, command='/status'))
+                add.assert_not_called()
+        notice = self.record(*self.real_pair('status'), mark, command='/status')
+        self.assertIsNotNone(notice)
+        for row in ('/status', 'OpenAI Codex (v0.172.0)', 'Model:', 'Directory:', 'Permissions:', 'Agents.md:'):
+            self.assertIn(row, notice['text'])
+
+    def test_a_message_reply_with_a_card_after_a_blank_row_is_refused(self):
+        # A message cell has no blank row inside it: an indented card after one is another reply.
+        mark = self.finished_mark()
+        ps_body = self.real_block('ps').split('\n\n', 1)[1]
+        indented = '\n'.join(f'  {row}' if row else row for row in ps_body.splitlines())
+        for command, first in (('/pwd', f'• {self.pwd}'), ('/pwd x', '■ Usage: /pwd'),
+                               ('/debug-m-drop', '■ Memory maintenance: Not available in TUI yet.')):
+            with self.subTest(command):
+                self.assertIsNotNone(self.record(self.before, self.with_block(first), mark, command=command))
+                self.assertIsNone(self.record(self.before, self.with_block(f'{first}\n\n{indented}'), mark,
+                                              command=command))
+
+    def test_the_command_is_matched_without_its_surrounding_whitespace(self):
+        # send_text decides on message.strip() and hands the recorder the message as typed.
+        mark = self.finished_mark()
+        for command in (' /status', '/status ', '/status\n'):
+            with self.subTest(repr(command)):
+                self.assertIsNotNone(self.record(*self.real_pair('status'), mark, command=command))
+
+    def test_a_real_reply_followed_by_rows_outside_its_shape_is_refused(self):
+        # Review of 88c56b25: the shapes read the start of each body and took any indented tail.
+        mark = self.finished_mark()
+        status, ps = self.real_block('status'), self.real_block('ps')
+        card = status.split('\n\n', 1)[1]
+        cases = {
+            ('/ps', 'status card after a blank row'): f'{ps}\n\n{card}',
+            ('/ps', 'status card right under the item'): f'{ps}\n{card}',
+            ('/ps', 'unknown indented row'): f'{ps}\n  Something else',
+            ('/ps', 'item after the last row'): f'{ps}\n  • ... and 2 more running\n  • echo',
+            ('/status', 'unknown indented row'): f'{status}\n  Something else',
+            ('/status', 'unknown row after a blank row'): f'{status}\n\n  Something else',
+            ('/status', 'field off the value column'): f'{status}\n  Extra:  value',
+            ('/status', '/ps body after the card'): f'{status}\n\n' + ps.split('\n\n', 1)[1].replace('Background', '  Background'),
+        }
+        for (command, name), block in cases.items():
+            with self.subTest(command=command, case=name), patch.object(terminal_replies, 'add') as add:
+                self.assertIsNone(self.record(self.before, self.with_block(block), mark, command=command))
+                add.assert_not_called()
+        for command, block in (('/status', status), ('/ps', ps)):
+            self.assertIsNotNone(self.record(self.before, self.with_block(block), mark, command=command))
+
+    def test_rows_outside_the_card_and_list_grammar_are_refused(self):
+        # Review of 2e260248: an invented field on the card's value column, and a process after the empty-state row.
+        mark = self.finished_mark()
+        status, ps = self.real_block('status'), self.real_block('ps')
+        column = next(row for row in status.splitlines() if row.startswith('  Model:')).index('GPT')
+        invented = '  Invented:'.ljust(column) + 'value'
+        cases = {
+            ('/status', 'invented label on the value column'): f'{status}\n{invented}',
+            ('/status', 'known label out of the card order'): f'{status}\n' + '  Model:'.ljust(column) + 'again',
+            ('/status', 'required label missing'): status.replace('\n  Permissions:', '\n  Permission:'),
+            ('/ps', 'running process after the empty state'): f'{ps}\n  • npm run dev',
+        }
+        for (command, name), block in cases.items():
+            with self.subTest(command=command, case=name), patch.object(terminal_replies, 'add') as add:
+                self.assertIsNone(self.record(self.before, self.with_block(block), mark, command=command))
+                add.assert_not_called()
+
+    def test_card_rows_the_source_can_draw_are_saved(self):
+        # status/card.rs: a limit header with no value, more limit rows, a stale Warning and thread usage rows.
+        mark = self.finished_mark()
+        status = self.real_block('status')
+        column = next(row for row in status.splitlines() if row.startswith('  Model:')).index('GPT')
+        field = lambda label, value: f'  {label}:'.ljust(column) + value
+        extra = '\n'.join(['  GPT-6.2-Sol limit:', field('5h limit', '[░░░░] 90% left'), field('Warning', 'limits may be stale'),
+                           '', field('Thread usage', '$1.20'), field('  Models', 'GPT-6.2-Sol 100%')])
+        block = f'{status}\n{extra}'
+        notice = self.record(self.before, self.with_block(block), mark, command='/status')
+        self.assertEqual(notice['text'], self.drawn(block))
+
+    def test_ps_items_with_output_rows_are_saved_as_drawn(self):
+        # history_cell/exec.rs: "  • command", "    ↳ " first output row, "      " later ones, "... and N more running".
+        mark = self.finished_mark()
+        block = ('/ps\n\nBackground terminals\n\n  • npm run dev\n    ↳ ready on :5173\n      compiled\n  • tail -f log'
+                 '\n  • ... and 2 more running')
+        notice = self.record(self.before, self.with_block(block), mark, command='/ps')
+        self.assertEqual(notice['text'], self.drawn(block))
+
+    def test_ps_counts_only_with_its_real_card(self):
+        # A second echo command of the same kind: the rule is the command's own shape, not a /status special case.
+        mark = self.finished_mark()
+        status_card = self.real_block('status').split('\n', 1)[1]
+        for name, block in {'echo alone': '/ps', 'echo + status card': f'/ps\n{status_card}',
+                            'header without items': '/ps\n\nBackground terminals'}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.record(*self.real_pair('ps', block), mark, command='/ps'))
+        notice = self.record(*self.real_pair('ps'), mark, command='/ps')
+        self.assertEqual(notice['text'], '/ps\n\nBackground terminals\n\n• No background terminals running.')
+        self.assertIsNone(self.record(*self.real_pair('ps'), mark, command='/status'))
+        self.assertIsNone(self.record(*self.real_pair('status'), mark, command='/ps'))
+
+    def test_a_wrapped_path_row_that_starts_with_a_slash_stays_in_its_reply(self):
+        # Review of 67901f02: at 64 columns the path can wrap just before "/probe"; that row is no command echo.
+        before, after = (self.real(f'narrow_pwd_{name}').replace('pp/\nwwwwwwwwww/probe', 'pp/wwwwwwwwww\n/probe')
+                         for name in ('before', 'after'))
+        self.assertIn('\n/probe\n', after)
+        path = '/srv/pppppppppppppppppppppppppp/wwwwwwwwww/probe'
+        notice = self.record(before, after, self.finished_mark(), folder=path)
+        self.assertEqual(notice['text'], f'Current working directory: {path}')
+
+    def with_block(self, rows):
+        return self.after.replace(f'• {self.pwd}', rows)
+
+    def test_one_new_reply_must_answer_the_command_sent(self):
+        # Review of 54d2195a: /pwd was sent, but the one new cell was a /status card typed by another route.
+        mark = self.finished_mark()
+        status = self.with_block(self.real_block('status'))
+        self.assert_refused(self.before, status, mark)  # self.record sends /pwd
+        self.assertIsNotNone(self.record(self.before, status, mark, command='/status'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command='/status'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command='/pwd x'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command=None))  # no command: no attribution
+
+    def test_each_command_is_matched_by_its_real_reply_shape(self):
+        # Replies from live Codex 0.172.0 captures.
+        mark = self.finished_mark()
+        debug_config = ('/debug-config\n\nConfig layer stack (lowest precedence first):\n  1. packaged defaults (/usr/lib/x\n'
+                        'linux-musl/bin/codex) (enabled)\n\nRequirements:\n  <none>')
+        self.assertIsNone(self.record(self.before, self.with_block(debug_config), mark, command='/debug-config'))
+        cases = {
+            '/ps': self.real_block('ps'),
+            '/status': self.real_block('status'),
+            '/pwd x': '■ Usage: /pwd',
+            '/cwd x': '■ Usage: /pwd',
+            '/debug-m-drop': '■ Memory maintenance: Not available in TUI yet.',
+            '/debug-m-update': '■ Memory maintenance: Not available in TUI yet.',
+            '/cwd': f'• {self.pwd}',
+        }
+        for command, rows in cases.items():
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.record(self.before, self.with_block(rows), mark, command=command))
+                other = '/pwd' if not command.startswith(('/pwd', '/cwd')) else '/status'
+                self.assertIsNone(self.record(self.before, self.with_block(rows), mark, command=other))
+
+    def test_a_second_cell_after_an_echo_reply_is_refused(self):
+        mark = self.finished_mark()
+        ps = '/ps\n\nBackground terminals\n\n  • No background terminals running.'
+        for extra in (f'• {self.pwd}', '■ Usage: /pwd', '/status', '› Check this', '⚠ Heads up'):
+            with self.subTest(extra=extra):
+                self.assert_refused(self.before, self.with_block(f'{ps}\n\n{extra}'), mark)
+                with patch.object(terminal_replies, 'add') as add:
+                    self.assertIsNone(self.record(self.before, self.with_block(f'{ps}\n\n{extra}'), mark, command='/ps'))
+                add.assert_not_called()
+
+    def test_watched_replies_one_after_another_both_save(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
+        for before, after in ((self.before, self.after), (self.after, after2)):
+            watch = terminal_replies.watch(self.entry)
+            self.assertIsNotNone(terminal_replies.record(self.entry, before, lambda _, a=after: a,
+                                                         sleep=lambda _: None, watch=watch, command='/pwd'))
+        self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_any_send_while_a_reply_settles_drops_it(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        watch = terminal_replies.watch(self.entry)
+        terminal_replies.note_send({'id': 'other pane'})  # another pane does not count
+        self.assertFalse(terminal_replies.WATCHES[self.entry.get('id')][watch])
+        terminal_replies.note_send(self.entry)  # a prompt, or a command such as /title, sent to the same pane
+        self.assertIsNone(terminal_replies.record(self.entry, self.before, lambda _: self.after,
+                                                  sleep=lambda _: None, watch=watch))
+        self.assertEqual(terminal_replies.saved(self.entry), [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_a_failed_read_still_releases_its_watch(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+        watch = terminal_replies.watch(self.entry)
+
+        def fail(_):
+            raise OSError('pane gone')
+
+        self.assertIsNone(terminal_replies.record(self.entry, self.before, fail, sleep=lambda _: None, watch=watch))
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_pwd_twice_saves_both_replies(self):
+        mark = self.finished_mark()
+        after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
+        self.record(self.before, self.after, mark)
+        self.record(self.after, after2, mark)
+        self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
+
+    def footer(self):
+        """The real Codex 0.172.0 rows below the input box: a blank row, then the footer."""
+        return self.after.partition(self.prompt)[2]
+
+    def test_footer_change_does_not_enter_reply(self):
+        body, prompt, footer = self.after.partition(self.prompt)
+        self.assertIn('Context 3% used', footer)
+        after = body + prompt + footer.replace('Context 3% used', 'Context 4% used').replace('20% left', '19% left')
+        notice = self.record(self.before, after, self.finished_mark())
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice['text'], self.pwd)
+
+    def test_rewrapped_history_is_refused(self):
+        after = self.after.replace('Worked for 3s • 22:09', 'Worked for 3s\n  • 22:09')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_missing_input_row_is_refused(self):
+        mark = self.finished_mark()
+        for before, after in (('Ready', 'Ready\n• Reply\n› Input'),
+                              ('Ready\n› Input', 'Ready\n• Reply')):
+            with self.subTest(before=before, after=after):
+                self.assert_refused(before, after, mark)
+
+    def test_submitted_prompt_in_reply_block_is_refused(self):
+        after = self.after.replace(f'• {self.pwd}', f'› Check this code\n\n• {self.pwd}')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_real_picker_captures_are_refused(self):
+        # Real Codex 0.172.0 screens: the picker's selected row ("› 2. Approve for me", "› 1. GPT-6.2-Sol (current)")
+        # starts with the prompt marker, and the picker hint sits below it. The input box does not verify.
+        cases = (('/permissions', self.after, self.screen('picker')),
+                 ('/model', self.real('pwd_then_model_before'), self.real('pwd_then_model_after')))
+        for command, before, after in cases:
+            with self.subTest(command=command):
+                self.assertIn('›', after)
+                self.assertIsNotNone(terminal_input.codex_composer_row(before.splitlines()))
+                self.assertIsNone(terminal_input.codex_composer_row(after.splitlines()))
+                self.assertIsNone(terminal_replies.reply_block(before, after))
+                for mark in (None, self.finished_mark()):
+                    self.assert_refused(before, after, mark)
+        self.assertEqual(terminal_replies.saved(self.entry), [])
+
+    def real(self, name):
+        return prompt_actions.plain((self.fixtures / f'{name}.ansi').read_text())
+
+    def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
+        before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
+        after = f'Old last row\n\n{self.real_block("status")}\n\n{self.prompt}{self.footer()}'
+        notice = self.record(before, after, self.finished_mark(), command='/status')
+        self.assertEqual(notice['text'], self.drawn(self.real_block('status')))
+
+    def drawn(self, block):
+        """A card or list saved as Codex drew it: the two-column card indent removed, nothing joined."""
+        return '\n'.join(row[2:] if row.startswith('  ') else row for row in block.splitlines())
+
+    def test_screen_with_no_history_overlap_is_refused(self):
+        before = f'Old history\n{self.prompt}{self.footer()}'
+        after = f'• Entirely new screen\n{self.prompt}{self.footer()}'
+        self.assertEqual(terminal_replies.reply_block(before, before), [])
+        self.assert_refused(before, after, self.finished_mark())
+
+    def test_new_turn_without_spinner_is_refused(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_quick_turn_without_spinner_is_refused(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.event('task_complete')
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_running_turn_at_mark_is_refused_even_if_it_finishes(self):
+        self.event('task_started')
+        mark = terminal_input.codex_rollout_mark(self.rollout)
+        self.assertEqual(mark['last'], 'task_started')
+        self.assert_refused(self.before, self.after, mark)
+        self.event('task_complete')
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_valid_shape_is_saved_without_mark(self):
+        self.assert_pwd_saved(None)
+
+    def test_new_spinner_is_refused_with_or_without_rollout(self):
+        after = self.after.replace(self.prompt, f'• Working (1s • esc to interrupt)\n{self.prompt}')
+        for mark in (None, self.finished_mark()):
+            with self.subTest(mark=mark):
+                self.assert_refused(self.before, after, mark)
+
+    def test_new_reply_that_quotes_spinner_is_refused(self):
+        after = self.after.replace(f'• {self.pwd}', '• Model: GPT\n• Use esc to interrupt a turn\n• Approval policy: default')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_pwd_reply_with_picker_words_in_directory_is_refused(self):
+        after = self.after.replace(self.pwd, 'Current working directory: /srv/press enter')
+        self.assert_refused(self.before, after, self.finished_mark())
+
+    def test_replaced_rollout_vetoes_reply(self):
+        mark = self.finished_mark()
+        self.rollout.rename(self.rollout.with_suffix('.old'))
+        self.event('task_complete')
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_shrunk_rollout_vetoes_reply(self):
+        mark = self.finished_mark()
+        self.rollout.write_text('')
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_unterminated_event_tail_vetoes_reply(self):
+        mark = self.finished_mark()
+        with self.rollout.open('ab') as stream:
+            stream.write(b'{"type":"event_msg","pay')
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_append_read_error_vetoes_reply(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        with patch.object(terminal_input, '_rollout_read', side_effect=OSError('read failed')):
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+            self.assert_refused(self.before, self.after, mark)
+
+    def test_mark_read_errors_veto_reply(self):
+        self.event('task_complete')
+        for function in ('_rollout_read', '_codex_rollout_state'):
+            with self.subTest(function=function), patch.object(terminal_input, function, side_effect=OSError('read failed')):
+                mark = terminal_input.codex_rollout_mark(self.rollout)
+                self.assertEqual(mark, {'file': None, 'last': None, 'error': True})
+                self.assert_refused(self.before, self.after, mark)
+
+    def test_response_item_quoting_lifecycle_event_does_not_veto(self):
+        mark = self.finished_mark()
+        self.append({'type': 'response_item', 'payload': {'text': 'task_started'}})
+        self.append({'type': 'response_item', 'payload': {'text': 'task_started'}}, end='')
+        self.assert_pwd_saved(mark)
+
+    def test_rollout_is_scanned_once_after_the_mark(self):
+        mark = self.finished_mark()
+        self.append({'type': 'response_item'})
+        with patch.object(terminal_input, '_codex_rollout_state') as state:
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
+        state.assert_not_called()
+
+    def test_event_that_completes_after_partial_line_at_mark_is_detected(self):
+        self.event('task_complete')
+        offset = self.rollout.stat().st_size
+        start = json.dumps({'type': 'event_msg', 'payload': {'type': 'task_started'}})
+        split = len(start) // 2
+        with self.rollout.open('a') as stream:
+            stream.write(start[:split])
+        mark = terminal_input.codex_rollout_mark(self.rollout)
+        with self.rollout.open('a') as stream:
+            stream.write(start[split:] + '\n')
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), True)
+        info = self.rollout.stat()
+        self.assertEqual(mark['file'], (info.st_dev, info.st_ino, offset))
+
+    def test_nonregular_rollout_vetoes_reply(self):
+        self.rollout.mkdir()
+        mark = terminal_input.codex_rollout_mark(self.rollout)
+        self.assertEqual(mark, {'file': None, 'last': None, 'error': True})
+        self.assert_refused(self.before, self.after, mark)
+
+    def test_mark_refuses_tail_without_newline_in_bounded_scan(self):
+        self.event('task_complete')
+        with self.rollout.open('ab') as stream:
+            stream.write(b'x' * 262144)
+        with patch.object(terminal_input, '_rollout_read', wraps=terminal_input._rollout_read) as read:
+            self.assertEqual(terminal_input.codex_rollout_mark(self.rollout),
+                             {'file': None, 'last': None, 'error': True})
+        self.assertGreater(sum(item.args[1] for item in read.call_args_list), 0)
+        self.assertLessEqual(sum(item.args[1] for item in read.call_args_list), 262144)
+
+    def test_quick_turn_is_found_across_bounded_reads(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.event('task_complete')
+        with patch.object(terminal_input, '_rollout_read', wraps=terminal_input._rollout_read) as read:
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark, window=16), True)
+        self.assertTrue(read.call_args_list)
+        self.assertLessEqual(max(call.args[1] for call in read.call_args_list), 16)
+
+
+class CodexSendTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
+
+    def test_two_captures_on_one_pane_before_either_settles_save_nothing(self):
+        # Review: /pwd then /status reached the pane before the /pwd reply settled; both read one final screen.
+        import server
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', directory / 'replies'))
+        config = {'agent': 'codex', 'id': '%fixture', 'owner_pid': 1, 'process_start': '1'}
+        fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+        before = prompt_actions.plain((fixtures / 'history_quotes_hint_before_pwd.ansi').read_text())
+        after = prompt_actions.plain((fixtures / 'history_quotes_hint_after_pwd.ansi').read_text())
+        both = after.replace('› Ask Codex to do anything', '• Status card\n\n› Ask Codex to do anything')
+        screens = iter((before, after))
+        with patch.object(server, 'submit_locked'), patch.object(server, 'capture', side_effect=lambda _: next(screens)), \
+                patch.object(server.threading, 'Thread') as thread:
+            server.send_text(config, '/pwd', state='Idle')
+            server.send_text(config, '/status', state='Idle')
+        for started in thread.call_args_list:
+            kwargs = dict(started.kwargs['kwargs'], sleep=lambda _: None)
+            self.assertIsNone(started.kwargs['target'](*started.kwargs['args'][:2], lambda _: both, **kwargs))
+        self.assertEqual(terminal_replies.saved(config), [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def overlap_run(self, finish_first_during):
+        """Send /pwd, then /status; the /pwd recorder runs to its end during one step of the /status send."""
+        import server
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', directory / 'replies'))
+        config = {'agent': 'codex', 'id': '%fixture', 'owner_pid': 1, 'process_start': '1'}
+        fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+        before = prompt_actions.plain((fixtures / 'history_quotes_hint_before_pwd.ansi').read_text())
+        after = prompt_actions.plain((fixtures / 'history_quotes_hint_after_pwd.ansi').read_text())
+        both = after.replace('› Ask Codex to do anything', '• Status card\n\n› Ask Codex to do anything')
+        threads, results = [], {}
+
+        def run(index, screen):
+            started = threads[index]
+            kwargs = dict(started.kwargs['kwargs'], sleep=lambda _: None)
+            results[index] = started.kwargs['target'](*started.kwargs['args'][:2], lambda _: screen, **kwargs)
+
+        def capture(_):
+            if len(threads) == 1 and finish_first_during == 'capture':
+                run(0, after)
+            return before  # the /pwd reply has not printed when each send reads its starting screen
+
+        def submit(message, config, **kwargs):
+            terminal_replies.note_send(config, keep=kwargs.get('reply_watch'))  # what the real submit_locked does first
+            if message == '/status' and finish_first_during == 'submit':
+                run(0, after)
+
+        def thread(**kwargs):
+            threads.append(Mock(kwargs=kwargs))
+            return Mock()
+
+        with patch.object(server, 'submit_locked', side_effect=submit), patch.object(server, 'capture', side_effect=capture), \
+                patch.object(server.threading, 'Thread', side_effect=thread):
+            server.send_text(config, '/pwd', state='Idle')
+            server.send_text(config, '/status', state='Idle')
+        run(1, both)
+        texts = [notice['text'] for notice in terminal_replies.saved(config)]
+        self.assertFalse(any('Status card' in text for text in texts), texts)
+        self.assertEqual(texts, [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_a_send_that_fails_before_submit_releases_its_watch(self):
+        import server
+        config = {'agent': 'codex', 'id': '%fixture'}
+        for step in ('capture', 'submit_locked'):
+            with self.subTest(step=step), patch.object(server, 'capture', return_value=''), \
+                    patch.object(server, 'submit_locked'), patch.object(server, step, side_effect=OSError('tmux gone')), \
                     patch.object(server.threading, 'Thread') as thread:
-                server.send_text({'agent': 'codex', 'id': '%fixture'}, message, state='Idle')
+                with self.assertRaises(OSError):
+                    server.send_text(config, '/pwd', state='Idle')
+                thread.assert_not_called()
+                self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_a_recorder_that_cannot_start_releases_its_watch(self):
+        # Review of 372538c3: Thread.start() raised after the submit and left the pane's watch registered.
+        import server
+        config = {'agent': 'codex', 'id': '%fixture'}
+        with patch.object(server, 'capture', return_value=''), patch.object(server, 'submit_locked'), \
+                patch.object(server.threading, 'Thread') as thread:
+            thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+            with self.assertRaises(RuntimeError):
+                server.send_text(config, '/pwd', state='Idle')
+        self.assertEqual(terminal_replies.WATCHES, {})
+        watch = terminal_replies.watch(config)
+        self.assertFalse(terminal_replies.WATCHES['%fixture'][watch])  # the next /pwd is not treated as overlapping
+        terminal_replies.unwatch(config, watch)
+
+    def test_first_reply_ending_during_the_second_submit_drops_both(self):
+        # Review of 85020558: the /pwd recorder ended during the /status submit, so /status registered as clear.
+        self.overlap_run('submit')
+
+    def test_first_reply_ending_during_the_second_capture_drops_both(self):
+        self.overlap_run('capture')
+
+    def test_every_submit_marks_replies_settling_on_its_pane(self):
+        import server
+
+        class Marked(Exception):
+            pass
+
+        with patch.object(terminal_replies, 'note_send', side_effect=Marked) as note:
+            with self.assertRaises(Marked):
+                server.submit_locked('hello', {'agent': 'codex', 'id': '%fixture'})
+        note.assert_called_once_with({'agent': 'codex', 'id': '%fixture'}, keep=None)
+
+    def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
+        import server
+        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-m-drop', '/debug-m-update',
+                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
+        other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
+                 '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/rollout', '/debug-config', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
+                 '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
+                 '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
+        for message in local + other:
+            expected = message in local
+            with self.subTest(message=message), patch.object(server, 'submit') as submit, \
+                    patch.object(server, 'submit_locked') as submit_locked, \
+                    patch.object(server, 'capture', return_value='') as capture, \
+                    patch.object(server, 'codex_rollout_mark') as mark, \
+                    patch.object(server.threading, 'Thread') as thread, \
+                    patch.object(server.shell_log, 'folder_note', return_value=''), patch.object(server, 'agent_folder'):
+                config = {'agent': 'codex', 'id': '%fixture'}
+                server.send_text(config, message, state='Idle')
                 self.assertEqual(capture.called, expected)
+                self.assertEqual(mark.called, expected)
                 self.assertEqual(thread.called, expected)
-                submit.assert_called_once_with(message, {'agent': 'codex', 'id': '%fixture'}, user=False)
+                used, unused = (submit_locked, submit) if expected else (submit, submit_locked)
+                if expected:
+                    used.assert_called_once_with(message, config, user=False, reply_watch=ANY)
+                else:
+                    used.assert_called_once_with(message, config, user=False)
+                unused.assert_not_called()
+
+    def test_status_captures_marks_and_submits_under_one_lock(self):
+        import server
+        config = {'agent': 'codex', 'id': '%fixture', 'transcript': '/r/status.jsonl'}
+        trace = Mock()
+        mark = {'file': (1, 2, 3), 'last': 'task_complete'}
+
+        def under_lock(result=None):
+            def check(*args, **kwargs):
+                self.assertTrue(server.SEND_LOCK.locked())
+                return result
+            return check
+
+        trace.capture.side_effect = under_lock('before')
+        trace.mark.side_effect = under_lock(mark)
+        trace.submit_locked.side_effect = under_lock()
+        with patch.object(server, 'submit') as submit, patch.object(server, 'capture', trace.capture), \
+                patch.object(server, 'codex_rollout_mark', trace.mark), \
+                patch.object(server, 'submit_locked', trace.submit_locked), \
+                patch.object(server.SEND_LOCK, '_acquire', wraps=server.SEND_LOCK._acquire) as acquire, \
+                patch.object(server.threading, 'Thread') as thread:
+            def start():
+                self.assertFalse(server.SEND_LOCK.locked())
+
+            thread.return_value.start.side_effect = start
+            server.send_text(config, '/status', state='Idle')
+        acquire.assert_called_once()
+        submit.assert_not_called()
+        self.assertEqual(trace.mock_calls, [
+            call.capture(config),
+            call.mark(config['transcript']),
+            call.submit_locked('/status', config, user=False, reply_watch=ANY),
+        ])
+        thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
+                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status', 'folder': ANY}, daemon=True)
+        thread.return_value.start.assert_called_once_with()
+
+    def test_status_with_lock_held_does_not_reacquire(self):
+        import server
+        config = {'agent': 'codex', 'id': '%fixture', 'transcript': '/r/status.jsonl'}
+        trace = Mock()
+        with server.SEND_LOCK, patch.object(server.SEND_LOCK, '_acquire',
+                                            side_effect=AssertionError('reentered SEND_LOCK')) as acquire, \
+                patch.object(server, 'submit') as submit, patch.object(server, 'capture', trace.capture), \
+                patch.object(server, 'codex_rollout_mark', trace.mark), \
+                patch.object(server, 'submit_locked', trace.submit_locked), \
+                patch.object(server.threading, 'Thread'):
+            server.send_text(config, '/status', state='Idle', held=True, user=True)
+            self.assertTrue(server.SEND_LOCK.locked())
+        acquire.assert_not_called()
+        submit.assert_not_called()
+        self.assertEqual(trace.mock_calls, [
+            call.capture(config),
+            call.mark(config['transcript']),
+            call.submit_locked('/status', config, user=True, reply_watch=ANY),
+        ])

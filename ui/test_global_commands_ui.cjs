@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const shots = process.env.SHOTS
@@ -19,7 +19,6 @@ const fixture = {
   'side-shells': { shells: [] },
   'browser/agents': { enabled: false, available: false, agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
-  prefs: { prefs: {}, version: 1 },
   'projects/backlog': { text: '', version: 'v1', limit: 50000 },
   'work/board': { projects: [], items: [] },
   reminders: { reminders: [] },
@@ -71,11 +70,13 @@ async function main() {
         page.on('pageerror', error => errors.push(error.message))
         await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
         await page.routeWebSocket('**/*', socket => socket.close())
+        const prefs = prefsStore()
         await page.route('**/*', async route => {
           const url = new URL(route.request().url())
           if (url.origin !== origin) return route.abort('blockedbyclient')
           if (url.pathname.startsWith('/mobile/api/')) {
             const endpoint = url.pathname.slice('/mobile/api/'.length)
+            if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
             if (endpoint === 'stream') return route.fulfill({ status: 204 })
             if (endpoint === 'sessions') return route.fulfill({ json: { sessions: workspace ? [pane] : [], default_thread: null } })
             return route.fulfill({ json: fixture[endpoint] ?? {} })
@@ -111,7 +112,7 @@ async function main() {
         await page.goto(`${origin}/chat/${width < 900 ? '?go=search' : ''}`)
         if (workspace) {
           await page.waitForFunction(id => history.state?.place?.pane === id, pane.id)
-          const historyGroup = page.locator('.app-rail').getByRole('group', { name: 'History' })
+          const historyGroup = page.locator('.desktop-top-lead').getByRole('group', { name: 'History' })
           assert.deepEqual(await historyGroup.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
             ['Back', 'Forward', 'Undo', 'Redo'])
           await page.getByRole('button', { name: 'Command menu' }).click()
@@ -161,7 +162,8 @@ async function main() {
           }
           await page.keyboard.press('Escape')
           await menu.waitFor({ state: 'detached' })
-          await page.getByRole('button', { name: 'Files', exact: true }).click()
+          const nav = page.locator(width < 900 ? '.phone-tabbar' : '.app-rail')
+          await nav.getByRole('button', { name: 'Files', exact: true }).click()
           await page.locator(width < 900 ? '.phone-files' : '.screen-files').waitFor()
           // Wait for the listing, so it lands before search opens and not at a random later point.
           await page.getByText('notes.md', { exact: true }).first().waitFor()

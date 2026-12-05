@@ -212,8 +212,8 @@ class Lessons(unittest.TestCase):
                 self.add(force_new=True)
         self.assertEqual(file.read_bytes(), old)
         self.assertFalse(list(file.parent.glob('.lessons-*')))
-        for file in file.parent.iterdir():
-            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+        for file in file.parent.iterdir():  # a lock file is write-only (B605)
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o200 if file.name.endswith('.writer.lock') else 0o600)
         for pid in ('../x', None, '000000000000'):
             with self.assertRaises(ValueError):
                 lessons.entries(pid)

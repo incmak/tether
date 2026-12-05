@@ -46,8 +46,7 @@ def saved_notices(thread):
         return []
 
 
-def capture_notices(entry, screen):
-    """Capture native quota warnings omitted from the exported transcript."""
+def _screen_notices(screen):
     found = []
     lines = screen.splitlines()
     for index, line in enumerate(lines):
@@ -62,11 +61,18 @@ def capture_notices(entry, screen):
         error = re.search(r'Error ID:\s*([\w-]+(?:\n[\da-fA-F-]+)*)', text)
         identity = error[1].replace('\n', '') if error else hashlib.sha256(re.sub(r'Resets.*', '', text, flags=re.S).encode()).hexdigest()
         step = re.search(r'-(\d+)$', identity) if error else None
-        found.append({'id': 'notice:' + identity, 'role': 'assistant', 'kind': 'notice',
-                      'text': text, 'time': datetime.now(timezone.utc).isoformat(),
-                      'step_index': int(step[1]) if step else None})
+        found.append(('notice:' + identity, text, int(step[1]) if step else None))
+    return found
+
+
+def capture_notices(entry, screen, *, parse_screen=None):
+    """Capture native quota warnings omitted from the exported transcript."""
+    found = parse_screen(_screen_notices, screen) if parse_screen else _screen_notices(screen)
     if not found:
         return
+    found = [{'id': identifier, 'role': 'assistant', 'kind': 'notice',
+              'text': text, 'time': datetime.now(timezone.utc).isoformat(), 'step_index': step}
+             for identifier, text, step in found]
     with NOTICES_LOCK:
         notices = {notice['id']: notice for notice in saved_notices(entry['thread'])}
         changed = False

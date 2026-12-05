@@ -5,11 +5,13 @@ index into items, not an input-focus claim. A bare overflow arrow has count -1
 (present, count unknown). No transcript or title supplies missing screen state.
 """
 import re
+from types import MappingProxyType
 import unicodedata
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+INVALID_ROW = re.compile(r'[\x00-\x08\x0a-\x1f]')
 RULE = re.compile(r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$')
 ROW = re.compile(r'^(?P<indent>\s*)(?:(?P<cursor>[>❯›])\s+)?'
                  r'(?:(?P<number>\d+)[.)]\s+)?'
@@ -20,6 +22,8 @@ KEY_START = re.compile(r'^\s*(?:Enter|Space|Esc|Tab|left/right|Keyboard:|ctrl\+[
 HINT_END = re.compile(r'\besc(?:ape)?(?:\s+to)?\s+(?:cancel|back|close|interrupt|clear)\s*$', re.I)
 ACCEPT = re.compile(r'\benter(?:\s+to)?\s+(?:select|confirm|continue|save|submit answer|edit|open|default)\b', re.I)
 CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
+CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
+CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
 def _number(match):
@@ -30,20 +34,22 @@ def _rows(frame):
     """Keep character attributes; SGR state persists across physical rows."""
     state = {'bold': False, 'dim': False, 'reverse': False, 'underline': False,
              'fg': None, 'bg': None}
+    attrs = MappingProxyType(state)
     rows = []
     for raw in OSC.sub('', frame).splitlines():
         text, styles, pos = '', [], 0
         for match in SGR.finditer(raw):
             part = raw[pos:match.start()]
             text += part
-            styles.extend([state.copy() for _ in part])
+            styles.extend([attrs] * len(part))
+            # The previous run still refers to its state, including across rows.
+            state = state.copy()
             codes = [int(c or 0) for c in match[1].replace(':', ';').split(';')]
             i = 0
             while i < len(codes):
                 code = codes[i]
                 if code == 0:
-                    state = dict.fromkeys(state, False)
-                    state.update(fg=None, bg=None)
+                    state.update(bold=False, dim=False, reverse=False, underline=False, fg=None, bg=None)
                 elif code in (1, 2, 4, 7):
                     state[{1: 'bold', 2: 'dim', 4: 'underline', 7: 'reverse'}[code]] = True
                 elif code in (22, 24, 27):
@@ -61,11 +67,12 @@ def _rows(frame):
                 elif 40 <= code <= 47 or 100 <= code <= 107:
                     state['bg'] = code
                 i += 1
+            attrs = MappingProxyType(state)
             pos = match.end()
         part = raw[pos:]
         text += part
-        styles.extend([state.copy() for _ in part])
-        if '\x1b' in text or any(ord(c) < 32 and c != '\t' for c in text):
+        styles.extend([attrs] * len(part))
+        if INVALID_ROW.search(text):
             return []  # not a capture-pane SGR frame
         rows.append((text.rstrip(), styles))
     return rows
@@ -417,9 +424,54 @@ def _preview_ask_options(rows, item_row):
     return options
 
 
+def claude_confirm_menu(frame):
+    """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
+    if CLAUDE_CONFIRM_FOOTER not in SGR.sub('', frame):
+        return None
+    styled = _rows(frame)
+    rows = [text for text, _ in styled]
+    while rows and not rows[-1]:
+        rows.pop()
+    if not rows or rows.pop() != CLAUDE_CONFIRM_FOOTER:
+        return None
+    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
+    if top is None:
+        return None
+    block = [row for row in rows[top + 1:] if row]
+    # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
+    # row that wraps keeps its paragraph's colour. The card keeps those paragraphs apart.
+    colours = [styles[2].get('fg') if len(styles) > 2 else None for text, styles in styled[top + 1:len(rows)] if text]
+    first = next((i for i, row in enumerate(block) if CLAUDE_CONFIRM_ROW.fullmatch(row)), 0)
+    if first == 0 or len(block) - first < 2:
+        return None
+    header = block[:first]
+    if any(not re.fullmatch(r'  \S.*', row) or CHAT.match(row) or KEY_START.match(row)
+           or row[2] in '❯›>↑↓☐☒' or re.match(r'\d+[.)]', row[2:]) for row in header):
+        return None
+    options = []
+    for index, row in enumerate(block[first:], 1):
+        match = CLAUDE_CONFIRM_ROW.fullmatch(row)
+        if not match or match[2] != str(index) or '…' in match[3] or '...' in match[3]:
+            return None
+        options.append({'id': index, 'text': match[3], 'selected': match[1] == '  ❯ ', 'kind': 'option'})
+    if sum(option['selected'] for option in options) != 1 or any('…' in row or '...' in row for row in header):
+        return None
+    title, *body = [row[2:] for row in header]
+    paragraphs = []
+    for row, colour in zip(header, colours):
+        if paragraphs and paragraphs[-1][0] == colour:
+            paragraphs[-1][1].append(row[2:])
+        else:
+            paragraphs.append((colour, [row[2:]]))
+    return {'title': title, 'body': ' '.join(body), 'question': '\n'.join(' '.join(rows) for _, rows in paragraphs),
+            'options': options, 'menu_identity': ['claude confirm']}
+
+
 def numbered_prompt(frame, agent):
     """Read complete prompt content for alerts, independently of the authority to answer."""
     if agent == 'claude':
+        if menu := claude_confirm_menu(frame):
+            return menu
         current = ask_current(frame)
         if current is None or current['ellipsis']:
             return None
@@ -470,19 +522,23 @@ def ask_current(frame):
         return None
     stop, end, hints = footer
     hint = ' '.join(hints)
-    legacy = hint == 'Enter to select ↑/↓ to navigate Esc to cancel'
+    # Claude 2.1.335 adds the Vim hint when the cursor sits on the own-answer row of a one-question ask.
+    single_hint = hint in {
+        'Enter to select ↑/↓ to navigate Esc to cancel',
+        'Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
+    }
     preview_hint = ' '.join(text.strip() for text, _ in rows[stop:end])
     preview_start = 'Enter to select · ↑/↓ to navigate · n to add notes · '
     preview_single = preview_hint == preview_start + 'Esc to cancel'
     preview = preview_single or preview_hint == preview_start + 'Tab to switch questions · Esc to cancel'
-    if not (legacy or preview) and hint not in ('Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
-                                   'Enter to select Tab/Arrow keys to navigate Esc to cancel',
-                                   # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
-                                   'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
+    if not (single_hint or preview) and hint not in (
+            'Enter to select Tab/Arrow keys to navigate Esc to cancel',
+            # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
+            'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
         return None
     pattern = r'\s*←\s+(.+?)\s+✔ Submit\s+→\s*'
     chips = [(i, re.fullmatch(pattern, text) or
-              ((legacy or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
+              ((single_hint or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
              for i, (text, _) in enumerate(rows[:stop])]
     chips = [(i, match) for i, match in chips if match]
     if len(chips) != 1:
@@ -516,9 +572,9 @@ def ask_current(frame):
         return None
     block = [(text, styles) for text, styles in rows[top + 1:first] if text.strip()]
     lines = [text.strip() for text, _ in block]
-    # Claude 2.1.330 draws a dim "│" gutter in column 0 of each row of a question that wraps. It is not question
-    # text. The preview layout also draws that gutter on a single question row.
-    if (preview or len(block) > 1) and all(
+    # Claude draws a dim "│" gutter in column 0 of each question row: 2.1.330 on a question that wraps, 2.1.334 on a
+    # preview question, and 2.1.335 on a long question that fits on one row. It is not question text, at any row count.
+    if all(
             re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
             for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]

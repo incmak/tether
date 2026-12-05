@@ -20,6 +20,7 @@ import { CleanUpSettings, OpsSettings } from './Upkeep'
 import { AutonomySetup } from './AutonomySetup'
 import { AgentBrowserSettings } from './AgentBrowser'
 import { Choice, Notifications, SessionSettings, SystemSettings } from './SettingsControls'
+import { TAB_FIT_LABEL } from './TabMenus'
 import { matchesSetting, SETTINGS_GROUPS } from './settingsIndex'
 import type { SettingIndex, SettingsGroup } from './settingsIndex'
 import { keyLabel } from './keys'
@@ -115,6 +116,8 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('paths', 'workspace', 'Folder paths', 'sidebar location directory', <Toggle title="Folder paths" note="Show the folder under each session name." checked={prefs.showPaths} onChange={showPaths => update(() => ({ showPaths }))} />),
     item('terms', 'workspace', 'tmux words', 'pane split tab terminology ctrl-b', <Toggle title="tmux words" note="Use pane, split and Ctrl-b in place of Tether’s terms." checked={prefs.tmuxWords} onChange={tmuxWords => update(() => ({ tmuxWords }))} />),
     item('header-swipe', 'workspace', 'Swipe on the tab bar scrolls it', 'trackpad two finger swipe gesture header tab bar stacks scroll back forward history mac', <Toggle title="Swipe on the tab bar scrolls it" note="On a trackpad, swipe with two fingers over a chat’s tabs or stacks, or just above them, to scroll that row. The swipe does not go Back or Forward anywhere in the chat’s header. Off: it goes Back or Forward, as on the rest of the page." scope="This device" checked={prefs.headerSwipe} onChange={headerSwipe => update(() => ({ headerSwipe }))} />),
+    item('tab-fit', 'workspace', TAB_FIT_LABEL, 'workspace tab bar width squeeze scroll fit', <Field scope="This device"><Choice legend={TAB_FIT_LABEL} name="tab-fit" value={prefs.tabFit} options={[[ 'squeeze', 'Squeeze' ], [ 'scroll', 'Scroll' ]]} onChange={tabFit => update(() => ({ tabFit }))} /></Field>),
+    item('recent-mode', 'workspace', 'Recent tabs', 'recent history tabs dropdown strip', <Field scope="This device"><Choice legend="Recent tabs" name="recent-mode" value={prefs.recentMode} options={[[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ]]} onChange={recentMode => update(() => ({ recentMode }))} /></Field>),
     item('preview', 'workspace', 'Live reply preview', 'claude response stream messages', <Toggle title="Live reply preview" note="Show Claude’s reply as it arrives." checked={prefs.liveReplyPreview} onChange={liveReplyPreview => update(() => ({ liveReplyPreview }))} />),
     item('attention', 'workspace', 'Attention mode', 'waiting on you needs you ask oldest handled snooze remind tomorrow digest daily summary later stale automation', <>
       <Toggle title="Attention mode" note="Keep a tab in “Waiting on you” until you answer it, mark it handled or snooze it." checked={prefs.attention} onChange={attention => update(() => ({ attention }))} />

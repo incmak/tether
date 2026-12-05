@@ -55,7 +55,7 @@ class CloseTabTest(unittest.TestCase):
         handler.deny = Mock(return_value=False)
         handler.respond = Mock()
         with patch.object(server.subprocess, 'run', self.run_tmux), \
-                patch.object(server, 'sessions', lambda: self.listed), \
+                patch.object(server, 'current_sessions', lambda: self.listed), \
                 patch.object(server, 'forget_sessions') as forget, \
                 patch.object(server.undo, 'capture_safe', return_value=self.snapshot), \
                 patch.object(server.undo, 'capture_session_safe', return_value=self.session_snapshot), \
@@ -130,6 +130,60 @@ class CloseTabTest(unittest.TestCase):
         self.assertEqual(status, 200)
         forget.assert_not_called()
         self.assertEqual(self.killed, ['%1'])
+
+    def close_if_idle(self, status, *, ask=None, browser_asks=(), body=None, escalated=()):
+        proxy = Mock()
+        proxy.state.return_value = {'asks': list(browser_asks)}
+        with patch.object(server, 'fresh_status', return_value=status) as fresh, \
+                patch.object(server.attention.STORE, 'ask', return_value=ask), \
+                patch.object(server.review_links, 'escalated', return_value=set(escalated)), \
+                patch.object(server.browser_cdp, 'PROXY', proxy):
+            result = self.close(body or {'pane': '%1', 'thread': 'chat-a', 'if_idle': True})[0]
+        return result, fresh
+
+    def test_friday_close_closes_an_idle_chat_that_needs_nothing(self):
+        (status, body), fresh = self.close_if_idle({'state': 'Idle'})
+        self.assertEqual((status, body), (200, {'closed': '%1'}))
+        self.assertEqual(self.killed, ['%1'])
+        fresh.assert_called_once()
+
+    def test_friday_close_keeps_a_chat_that_works_or_needs_the_user(self):
+        for status, ask, browser, reason in (
+                ({'state': 'Working'}, None, (), 'Audit Log is working, so it stays open.'),
+                ({'state': 'Approval'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Input needed'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, {'id': 'a1', 'snoozed_until': 99}, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, None, ({'pane': '%1', 'text': 'Sign in'},), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Stopped'}, None, (), 'Audit Log is not idle, so it stays open.'),
+                ({}, None, (), 'Audit Log is not idle, so it stays open.')):
+            with self.subTest(status=status, ask=ask, browser=browser):
+                self.killed.clear()
+                (code, body), _ = self.close_if_idle(status, ask=ask, browser_asks=browser)
+                self.assertEqual((code, body), (409, {'error': reason}))
+                self.assertEqual(self.killed, [])
+        # A review escalated to Mak waits on him, as in a group close.
+        (code, body), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%1'})
+        self.assertEqual((code, body), (409, {'error': 'Audit Log needs you, so it stays open.'}))
+        self.assertEqual(self.killed, [])
+        # Another pane's browser ask or escalated review does not hold this one.
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%2'})
+        self.assertEqual(code, 200)
+        self.killed.clear()
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, browser_asks=({'pane': '%2'},))
+        self.assertEqual(code, 200)
+
+    def test_friday_close_needs_the_chat_it_names(self):
+        for body in ({'pane': '%1', 'if_idle': True}, {'pane': '%1', 'thread': None, 'if_idle': True},
+                     {'pane': '%1', 'thread': ' ', 'if_idle': True}, {'pane': '%1', 'thread': 'chat-a', 'if_idle': 1},
+                     {'pane': '%1', 'thread': 'chat-a', 'if_idle': 'yes'}):
+            with self.subTest(body=body):
+                (code, reply), fresh = self.close_if_idle({'state': 'Idle'}, body=body)
+                self.assertEqual((code, reply), (400, {'error': 'Name the chat to close.'}))
+                fresh.assert_not_called()
+        (code, _), fresh = self.close_if_idle({'state': 'Idle'}, body={'pane': '%1', 'thread': 'chat-old', 'if_idle': True})
+        self.assertEqual(code, 409)
+        fresh.assert_not_called()
+        self.assertEqual(self.killed, [])
 
     def test_only_successfully_closed_panes_lose_review_records(self):
         for path, payload, closed in (('/mobile/api/session', {'pane': '%1'}, {'%1'}),

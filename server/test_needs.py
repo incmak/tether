@@ -80,6 +80,16 @@ class SessionRowTests(unittest.TestCase):
         self.assertEqual(row['dir'], '~/w')
         self.assertIn('finished', row)
 
+    def test_claude_canary_tab_never_shows_in_needs_you(self):
+        entry = {'id': '%9', 'tmux_session': '$1', 'label': 'work:0.0', 'agent': 'claude', 'thread': 't', 'writable': True,
+                 'canary': True}
+        status = {'state': 'Input needed', 'approval': None, 'attention': {'id': 'q', 'reason': 'menu', 'text': '', 'question': 'Ship it?'}}
+        with patch.object(server, 'cached_status', return_value=(status, False)), \
+                patch.object(server, 'tab_folder', return_value='/w'), patch.object(server, 'home_path', return_value='~/w'):
+            row = server.session_row(entry)
+        self.assertIsNone(row['needs'])
+        self.assertEqual(row['state'], 'Input needed')
+
 
 if __name__ == '__main__':
     unittest.main()

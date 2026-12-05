@@ -75,8 +75,9 @@ export function orderAround(from: Element): string[] {
  * Close one tab with the server's close route. thread: the chat the page saw in it; the server refuses the close
  * when the tab now holds another chat (server.py do_DELETE), so a stale list cannot close the wrong agent.
  */
-export function closeTab(api: Api, pane: Pick<Pane, 'id' | 'thread'>) {
-  return api('session', { pane: pane.id, thread: pane.thread ?? null }, undefined, 'DELETE')
+export function closeTab(api: Api, pane: Pick<Pane, 'id' | 'thread'>, { ifIdle = false } = {}) {
+  // ifIdle (Friday): the server also refuses a chat that works or needs the user.
+  return api('session', { pane: pane.id, thread: pane.thread ?? null, ...(ifIdle ? { if_idle: true } : {}) }, undefined, 'DELETE')
 }
 
 /**

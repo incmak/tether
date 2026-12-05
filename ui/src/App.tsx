@@ -1,6 +1,6 @@
 import { moveIntoTask, taskOf } from './taskTree'
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Terminal } from 'lucide-react'
 import { ApiError, canFork, errorText, request, requestIfChanged } from './api'
@@ -11,7 +11,7 @@ import { useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
-import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useNavAvailability } from './backNav'
+import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability } from './backNav'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
 import { usePrefs } from './prefs'
 import { chatCache } from './chatCache'
@@ -37,7 +37,9 @@ import { BacklogSheet } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
-import { orderPanes, reorderPanes } from './PaneTabs'
+import { OUTBOX_REJECTED } from './outbox'
+import { orderPanes, PaneTabs, reorderPanes } from './PaneTabs'
+import type { StackTabs } from './PaneTabs'
 import { worktreeNotice } from './Worktree'
 import { NewTask } from './NewTask'
 import { isTabArchived, tabNeighbor, withTabArchived, withoutTab } from './tabArchive'
@@ -47,8 +49,9 @@ import { resumeChat } from './ChatPicker'
 import type { ChatAgent } from './api'
 import { Chat } from './Chat'
 import type { SlotControls } from './Chat'
-import { SlotPicker, Workspace } from './Workspace'
+import { RecentStrip, SlotPicker, Workspace } from './Workspace'
 import { RecentTabs } from './RecentTabs'
+import { RecentChooser } from './RecentChooser'
 import { recordRecent, removeRecent, shownRecent } from './recentTabs'
 import { Inbox } from './Inbox'
 import { inboxItems } from './needs'
@@ -66,14 +69,14 @@ import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind } from './panels'
 import type { PanelKind, SetPanels } from './panels'
 import type { Side } from './workspace'
 import { withoutShells } from './sideShells'
-import type { DesktopLayout, SidePin, WaitOrder } from './prefs'
+import type { DesktopLayout, SidePin, TabFit, WaitOrder } from './prefs'
 import { CommandMenu } from './CommandMenu'
 import type { Command } from './CommandMenu'
 import { Shortcuts } from './Shortcuts'
 import { UndoCenter } from './Undo'
 import { IS_MAC, toggleTerminal, toggleVoice } from './keys'
 import { copyPaneName, nameKindOf } from './CopyNames'
-import { LayoutChoices, Rail } from './Rail'
+import { DesktopLead, DesktopTopTabs, LayoutChoices, Rail } from './Rail'
 import type { Screen } from './Rail'
 import { mentionText } from './fileWrites'
 import type { FilesTarget } from './Explorer'
@@ -85,7 +88,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
 import { Explorer, ExplorerPhone, Live, prefetchPanels, Share } from './lazyPanels'
-import { BrowserFloat, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
+import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
 import { SidePins } from './SidePins'
@@ -93,25 +96,27 @@ import { AgentsPage } from './AgentsView'
 import { Factory } from './Factory'
 import { choosePhoneScreen, isWorkspaceScreen, screenDestination, type WorkspaceDestination, type WorkspaceScreen } from './phoneScreen'
 import { WordsContext, wordsFor } from './words'
-import { GroupMenu } from './Groups'
+import { GroupBar, GroupMenu } from './Groups'
 import type { GroupHooks } from './Groups'
-import { groupOf, placesOf, stepPlace, tabFor } from './groups'
+import { groupOf, groupPanes, placesOf, stepPlace, tabFor } from './groups'
 import './App.css'
 import './CompactChat.css'
 import './screens.css'
 import './TitleBar.css'
-import { useTitlebarSides, useWindowControls } from './titlebar'
+import './WorkspaceTabs.css'
+import { useTitlebarGeometry, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
 import { WorkSheet } from './WorkBoard'
 import type { WorkView } from './WorkBoard'
-import { PANELS as SIDE_PANEL_SELECTORS, RAIL_NARROW, columnOverhead, sizeVars } from './panelEdges'
+import { PANELS as SIDE_PANEL_SELECTORS, RAIL_WIDTH, columnOverhead, sizeVars } from './panelEdges'
 import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
 
 const TABLET_WIDTH = '(min-width: 1024px)'
+const TABLET_NARROW = '(min-width: 744px) and (min-height: 600px) and (pointer: coarse)'
 const viewportWidth = () => document.documentElement.clientWidth
 function subscribeViewportWidth(notify: () => void) {
   window.addEventListener('resize', notify)
@@ -119,6 +124,8 @@ function subscribeViewportWidth(notify: () => void) {
 }
 const TABLET_PANEL_KEY = 'tether.tablet.sessions-panel'
 
+// The installed panel's header clearance predates the wider desktop rail.
+const LEFT_PANEL_HEADER_INSET = 48
 const columnSelectors: Record<string, string> = { ...SIDE_PANEL_SELECTORS, activity: '.app-rail', chat: '.workspace' }
 
 function measureColumnRoom(shell: HTMLElement, columnNames: string) {
@@ -144,7 +151,7 @@ function measureColumnRoom(shell: HTMLElement, columnNames: string) {
       padding: paddingLeft + paddingRight, gap, columns: columns.length, rail: railWidth,
       margins: columns.reduce((sum, column) => sum + column.left + column.right, 0),
     }),
-    left: paddingLeft + (rail ? rail.left + railWidth + rail.right + gap : 0) + (first?.left ?? 0),
+    leftGutter: paddingLeft + (rail ? rail.left + rail.right + gap : 0) + (first?.left ?? 0),
     right: paddingRight + (columns[columns.length - 1]?.right ?? 0),
     margins: Object.fromEntries(columns.filter(column => column.left + column.right !== 0)
       .map(column => [column.name, column.left + column.right])),
@@ -171,15 +178,25 @@ const subscribeVisibility = (notify: () => void) => {
   return () => document.removeEventListener('visibilitychange', notify)
 }
 
+const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
+
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
   useKeyboardState()
   useWindowControls(!unauthorized)
-  const api: Api = useCallback(async (path, body, signal, method, timeout, priority) => {
-    try { return await request(path, body, signal, method, timeout, priority) } catch (error) {
-      if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
+  const api: Api = useCallback(async (path, body, signal, method, timeout, priority, op) => {
+    try { return await request(path, body, signal, method, timeout, priority, op) } catch (error) {
+      // The outbox reports a rejection only after it applies the first-send outcome.
+      if (!op && error instanceof ApiError && error.status === 401) setUnauthorized(true)
       throw error
     }
+  }, [])
+  useEffect(() => {
+    const rejected = (event: Event) => {
+      if ((event as CustomEvent<ApiError>).detail?.status === 401) setUnauthorized(true)
+    }
+    window.addEventListener(OUTBOX_REJECTED, rejected)
+    return () => window.removeEventListener(OUTBOX_REJECTED, rejected)
   }, [])
   // The list moves no bytes while it is unchanged (ETag and 304), and the first one comes from index.html (B24).
   const lastSessions = useRef<{ tag?: string; data?: SessionsData }>({})
@@ -263,7 +280,9 @@ function App() {
   // A layout with its own colours also sets light or dark to match them (layouts.ts).
   const [wide, setWide] = useState(() => typeof matchMedia === 'function' && matchMedia(WORKSPACE_QUERY).matches)
   const [tabletWidth, setTabletWidth] = useState(() => matchMedia(TABLET_WIDTH).matches)
-  const tablet = !wide && tabletWidth
+  const [tabletNarrow, setTabletNarrow] = useState(() => matchMedia(TABLET_NARROW).matches)
+  const tablet = !wide && (tabletWidth || tabletNarrow)
+  const tabletSessionsOverlay = tablet && !tabletWidth
   const compactChrome = tablet || wide
   const [tabletPanel, setTabletPanel] = useState(() => {
     try { return localStorage.getItem(TABLET_PANEL_KEY) !== 'closed' } catch { return true }
@@ -340,11 +359,28 @@ function App() {
   }, [data, orderedSessions, pane, panes, prefs.selected, update])
   // Desktop workspace: on only at desktop width with a mouse or trackpad. The phone keeps one pane.
   useEffect(() => {
-    const query = matchMedia(WORKSPACE_QUERY), tabletQuery = matchMedia(TABLET_WIDTH)
-    const change = () => { setWide(query.matches); setTabletWidth(tabletQuery.matches) }
-    query.addEventListener('change', change)
-    tabletQuery.addEventListener('change', change)
-    return () => { query.removeEventListener('change', change); tabletQuery.removeEventListener('change', change) }
+    const query = matchMedia(WORKSPACE_QUERY), tabletQuery = matchMedia(TABLET_WIDTH), narrowQuery = matchMedia(TABLET_NARROW)
+    let lastWidth = viewportWidth()
+    const change = () => {
+      const width = viewportWidth()
+      setWide(query.matches)
+      setTabletWidth(tabletQuery.matches)
+      // The software keyboard can shrink the same tablet viewport. A rotation can change its width.
+      if (narrowQuery.matches || width !== lastWidth || !document.documentElement.hasAttribute('data-keyboard')) {
+        setTabletNarrow(narrowQuery.matches)
+      }
+      lastWidth = width
+    }
+    const queries = [query, tabletQuery, narrowQuery]
+    for (const media of queries) media.addEventListener('change', change)
+    window.addEventListener('resize', change)
+    const keyboard = new MutationObserver(change)
+    keyboard.observe(document.documentElement, { attributeFilter: ['data-keyboard'] })
+    return () => {
+      for (const media of queries) media.removeEventListener('change', change)
+      window.removeEventListener('resize', change)
+      keyboard.disconnect()
+    }
   }, [])
   const [zoomed, setZoomed] = useState(false)
   // Desktop rail: Chats and Terminals are the workspace (chat or terminal view of the focused slot); Files is the explorer.
@@ -359,18 +395,41 @@ function App() {
   const focusedMode = workspace.pane === pane?.id ? workspace.mode : undefined
   const screen = workspaceRoute ? focusedMode ?? route : route
   const documentVisible = useSyncExternalStore(subscribeVisibility, foreground)
-  // Files and Share use the full area beside the rail. The panel can open over them without changing the saved Chat/Home layout.
-  const tabletCover = tablet && (screen === 'files' || screen === 'share')
-  const [tabletOverlay, setTabletOverlay] = useState<'files' | 'share' | null>(null)
-  if (tabletOverlay && (!tablet || tabletOverlay !== screen)) setTabletOverlay(null)
-  const tabletPanelShown = tabletCover ? tabletOverlay === screen : tabletPanel
+  // The overlay starts closed and does not change the saved panel state for a wider tablet.
+  const tabletCover = tablet && (tabletSessionsOverlay || screen === 'files' || screen === 'share')
+  // A narrow overlay belongs to the chat it covers. A selection change dismisses it through any entry point.
+  const overlayPlace = { screen, pane: tabletSessionsOverlay ? pane?.id : undefined }
+  const [tabletOverlay, setTabletOverlay] = useState<typeof overlayPlace | null>(null)
+  const overlayHere = tabletOverlay?.screen === screen && tabletOverlay.pane === overlayPlace.pane
+  if (tabletOverlay && (!tabletCover || !overlayHere)) setTabletOverlay(null)
+  const tabletPanelShown = tabletCover ? overlayHere : tabletPanel
+  const hideTabletOverlay = useCallback(() => {
+    setTabletOverlay(null)
+    document.querySelector<HTMLElement>('.tablet-shell [aria-controls="tablet-sessions"]')?.focus({ preventScroll: true })
+  }, [])
+  const tabletOverlayShown = tabletSessionsOverlay && tabletPanelShown
+  useBackStep(tabletOverlayShown, hideTabletOverlay)
+  useLayoutEffect(() => {
+    if (tabletOverlayShown) shellRef.current?.querySelector<HTMLElement>('#tablet-sessions .side-modes button[aria-pressed="true"]')?.focus({ preventScroll: true })
+  }, [tabletOverlayShown])
+  useEffect(() => {
+    if (!tabletOverlayShown) return
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      hideTabletOverlay()
+    }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [tabletOverlayShown, hideTabletOverlay])
   const toggleTabletPanel = () => {
-    if (tabletCover) setTabletOverlay(tabletPanelShown ? null : screen)
+    if (tabletSessionsOverlay && tabletPanelShown) hideTabletOverlay()
+    else if (tabletCover) setTabletOverlay(tabletPanelShown ? null : overlayPlace)
     else setTabletPanelOpen(!tabletPanel)
   }
   const showSessions = () => {
     if (!tablet) { setDrawer(true); return }
-    flushSync(() => setTabletPanelOpen(true))
+    flushSync(() => { if (tabletCover) setTabletOverlay(overlayPlace); else setTabletPanelOpen(true) })
     document.querySelector<HTMLInputElement>('#tablet-sessions .sidebar-search input')?.focus()
   }
   // Home takes over when you pick it, and when there is no pane to show. Nothing is on screen behind it, so no pane counts as open.
@@ -422,18 +481,18 @@ function App() {
   const shownPaneId = openId
   const dataLoaded = !!data
   useEffect(() => {
-    if (!wide || !dataLoaded || !shownPaneId) return
+    if (!compactChrome || !dataLoaded || !shownPaneId) return
     update(current => {
       const recentTabs = recordRecent(current.recentTabs, shownPaneId, paneThreadsRef.current)
       return recentTabs === current.recentTabs ? {} : { recentTabs }
     })
-  }, [wide, dataLoaded, shownPaneId, update])
+  }, [compactChrome, dataLoaded, shownPaneId, update])
   const desked = !!view
   const tabPickControls = useMemo<TabPickControls>(() => ({
     picked: new Set(tabPick.ids), choosing,
     onPick: (id, mode, order, open) => setTabPick(current => choose(current, paneThreadsRef.current, id, mode, order, open)),
-    onCloseTab: (id, at) => { setDrawer(false); setMenuAt(desked ? at : undefined); setPaneClose(true); setPaneActions(id) },
-  }), [tabPick.ids, choosing, desked])
+    onCloseTab: (id, at) => { setDrawer(false); setMenuAt(desked || tablet ? at : undefined); setPaneClose(true); setPaneActions(id) },
+  }), [tabPick.ids, choosing, desked, tablet])
   const slotPanes = view ? view.slots.map(id => panes.find(item => item.id === id)).filter((item): item is Pane => !!item) : []
   const multi = slotPanes.length > 1
   const slotKey = view ? `${view.slots.join(',')}|${view.focus}` : ''
@@ -591,31 +650,35 @@ function App() {
   // "Watch" in a chat's browser card (AgentBrowser.tsx): show the Browser panel, or the full-screen sheet without a workspace.
   const watchRef = useRef({ panel: false, open: false, sheet: false, setPanels })
   useLayoutEffect(() => { watchRef.current = { panel: !!view, open: hasPanel(panelCols(desk), 'browser'), sheet: browserSheet, setPanels } })
-  const paneLabels = useMemo(() => panes.map(item => ({ id: item.id, label: [paneTitle(item), shownIndex(item)].filter(Boolean).join(' ') })), [panes])
+  const paneLabels = useMemo(() => panes.map(item => ({ id: item.id, label: browserPaneLabel(item) })), [panes])
   const dockBrowser = () => {
     const { open, setPanels: change } = watchRef.current
     if (!open) togglePanelKind(change, 'browser')
   }
   const browserInWindow = useBrowserWindow({
-    pane: pane?.id ?? null, label: pane ? paneTitle(pane) : '', labels: paneLabels, theme: themeShown, onDock: dockBrowser,
+    pane: pane?.id ?? null, label: pane ? browserPaneLabel(pane) : '', labels: paneLabels, theme: themeShown, onDock: dockBrowser, onNotice: setNotice,
   })
+  const openBrowserSheet = useCallback(() => {
+    if (!focusBrowserWindow('app')) setBrowserSheet(true)
+  }, [])
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<BrowserWatch>).detail
-      if (detail && forwardBrowserWatch(detail)) return
       const { panel, open, sheet, setPanels: change } = watchRef.current
-      if (detail?.tab && (panel ? !open : !sheet)) {
+      if (detail && forwardBrowserWatch(detail, panel && open ? 'panel' : 'app')) return
+      // A replay comes from the pop-out's return: the browser that shows now has not mounted its own Watch listener.
+      if (detail?.tab && (detail.replay || (panel ? !open : !sheet))) {
         const browser = detail.browser ?? 'test'
         try { localStorage.setItem('tether-browser-which', browser) } catch { /* private mode */ }
         // The panel does not exist yet to receive the user's explicit Watch action.
         if (browser !== 'chrome') void api('browser/show', { tab: detail.tab, browser }).catch(error => setNotice(errorText(error)))
       }
-      if (!panel) setBrowserSheet(true)
+      if (!panel) openBrowserSheet()
       else if (!open) togglePanelKind(change, 'browser')
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
-  }, [api])
+  }, [api, openBrowserSheet])
   useEffect(() => setPaneLabels(paneLabels), [paneLabels])
   const focusSlot = (index: number) => {
     const target = slotPanes[index]
@@ -916,7 +979,8 @@ function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
-  const drawerModal = useModal(drawer, () => setDrawer(false), { onInterrupt: () => setDrawer(true) })
+  if (tablet && drawer) setDrawer(false)
+  const drawerModal = useModal(!tablet && drawer, () => setDrawer(false), tablet ? undefined : { onInterrupt: showSessions })
   const [drawerPresent, setDrawerPresent] = useState(false)
   if (drawer && !drawerPresent) setDrawerPresent(true)
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 5000); return () => clearTimeout(timer) }, [notice])
@@ -948,9 +1012,13 @@ function App() {
     chooseScreen('chats')
   }
   const shellsEnded = (panes: string[]) => setPanels(current => withoutShells(current, panes))
+  const dismissSessionsForChat = () => {
+    setDrawer(false)
+    if (tabletOverlayShown) hideTabletOverlay()
+  }
   const openPane = (target: Pane, mode?: WorkspaceScreen, focus = false) => {
     update(current => ({ selected: target.id, lastPane: { ...current.lastPane, [target.tmux_session]: target.id } }))
-    setDrawer(false)
+    dismissSessionsForChat()
     if (mode) setScreen(screenDestination(mode, target.id, focus))
     else if (!pane && route === 'terminals') setScreen(screenDestination('terminals', target.id))
     else if (route === 'files' || route === 'share') setScreen(screenDestination('chats', target.id))
@@ -1034,13 +1102,18 @@ function App() {
     return true
   }
   useEffect(() => { groupKeys.current = stepGroup })
-  const openById = (id: string) => { update(() => ({ selected: id })); setDrawer(false); setScreen(screenDestination('chats', id)); void refresh() }
+  const openById = (id: string) => {
+    update(() => ({ selected: id }))
+    dismissSessionsForChat()
+    setScreen(screenDestination('chats', id))
+    void refresh()
+  }
   // A new tmux pane. On the desktop workspace it opens in a new slot beside the focused one, on the same side as the tmux split.
   // The list is fetched first so the slot keeps it.
   const openNewPane = async (id: string, direction: 'right' | 'down' = 'right') => {
-    setDrawer(false)
     if (!workspaceRoute) revealWorkspace()
     if (!view) return openById(id)
+    setDrawer(false)
     await refresh()
     const shape = splitSlot(view.slots, stacked, view.focus, direction === 'down' ? 'bottom' : 'right', id)
     const next = shape ? { ...shape, focus: shape.panes.indexOf(id) } : { ...addSlot(view.slots, view.focus, id), stack: false }
@@ -1113,13 +1186,25 @@ function App() {
       ...extraPanels(desk, pane).map(({ kind, key, open }) => ({ label: open ? `Hide the ${PANELS[kind].title.toLowerCase()} panel` : kind === 'chat' ? 'Side chat: fork this chat beside it' : `Show ${PANELS[kind].title.toLowerCase()}`, key, run: () => kind === 'chat' ? void sideChat() : togglePanelKind(setPanels, kind) }))] : []),
   ] : []
   const sidebarCommand = { label: desk.sidebar ? 'Hide the sidebar' : 'Show the sidebar', key: desktopKeys ? '⌘B' : undefined, run: () => setDesk({ sidebar: !desk.sidebar }) }
-  const recentOpen = !!shownPaneId && prefs.recentStrip
-  const toggleRecent = () => update(current => ({ recentStrip: !current.recentStrip }))
+  // Only the wide workspace uses the look's grid and its choice of chat tabs.
+  const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
+  const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
+  const sharedTabs = (desked || tablet) && !!owner && showChatTabs && !home && !files && !phoneFiles && !share
+  const recentOpen = !!shownPaneId && prefs.recentStrip && (!sharedTabs || prefs.recentMode === 'strip')
+  const toggleRecent = () => update(current => sharedTabs
+    ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
+    : { recentStrip: !current.recentStrip })
   const layoutButton = useRef<HTMLButtonElement>(null)
+  const recentButton = useRef<HTMLButtonElement>(null)
   const hideRecent = () => {
     update(() => ({ recentStrip: false }))
-    layoutButton.current?.focus()
+    const opener = recentButton.current ?? layoutButton.current
+    opener?.focus({ preventScroll: true })
   }
+  const recentTabs = sharedTabs || (view && recentOpen) ? {
+    panes: shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId), selected: shownPaneId, sessions,
+    onOpen: openPane, onRemove: (id: string) => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) })),
+  } : null
   const commandList: Command[] = [
     ...(!home ? [{ label: 'Home', key: wide ? '⌥H' : undefined, run: () => chooseScreen('home') }] : []),
     ...(desktopKeys && !home ? slotCommands : slotCommands.map(command => ({ ...command, key: undefined }))),
@@ -1127,7 +1212,7 @@ function App() {
     ...(view && livePins.length > 1 ? [{ label: 'Next pinned chat', key: '⌥]', run: () => stepPin(1) }, { label: 'Previous pinned chat', key: '⌥[', run: () => stepPin(-1) }] : []),
     { label: 'New session', key: desktopKeys ? '⌥N' : undefined, run: () => setNewSession({}) },
     ...(view ? [sidebarCommand] : []),
-    ...(view && !home && !files && !share ? [{ label: prefs.recentStrip ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
+    ...(sharedTabs || (view && !home && !files && !share) ? [{ label: recentOpen ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
     // After the menu closes: its own entry goes first, then the step.
     ...(navAvailable.back ? [{ label: 'Back', key: BACK_KEY, run: () => setTimeout(goBack, 0) }] : []),
     ...(navAvailable.forward ? [{ label: 'Forward', key: FORWARD_KEY, run: () => setTimeout(goForward, 0) }] : []),
@@ -1157,7 +1242,7 @@ function App() {
     seen: prefs.seen, selected: openId, hidden: archivedTabs.filter(item => item.tmux_session === owner.id),
     onStart: (group, from) => void split('right', from, group),
     onContext: group => setProject({ session: owner.id, group: group.id }),
-    onNewStack: (from, at) => setNewStack({ pane: from, at: view ? at : undefined }),
+    onNewStack: (from, at) => setNewStack({ pane: from, at: view || tablet ? at : undefined }),
     mainModel: prefs.mainModel,
   } : undefined
   const showTabletChips = tablet && !!pane && !home && !phoneFiles && !share
@@ -1169,9 +1254,50 @@ function App() {
     onHide={() => { update(() => ({ agentBubble: false })); setNotice(`Agents ${chip ? 'chip' : 'bubble'} hidden. Turn it on in Settings › Appearance.`) }} />
   const pinsControl = (chip = false) => livePins.length > 0 && <SidePins chip={chip} api={api} pins={prefs.sidePins} sessions={sessions}
     seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} />
-  // Only the wide workspace uses the look's grid and its choice of chat tabs.
-  const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
-  const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
+  const tabFit = { fit: prefs.tabFit, onFit: (tabFit: TabFit) => update(() => ({ tabFit })) }
+  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view || tablet ? at : undefined); setPaneClose(false); setPaneActions(id) }
+  const reorderTabs = (session: Session, ids: string[]) => update(current => ({
+    paneOrder: { ...current.paneOrder, [session.id]: reorderPanes(
+      groupSessions(panes).find(item => item.id === session.id)?.panes ?? [], current.paneOrder[session.id], ids,
+    ) },
+  }))
+  const tabMoves = (target: Pane, session: Session | undefined) => {
+    if (!tablet || !sharedTabs || !session || target.task) return
+    const ids = groupPanes(session.panes, session.groups, target).filter(item => !item.task).map(item => item.id)
+    const at = ids.indexOf(target.id)
+    if (at < 0 || ids.length < 2) return
+    const move = (by: number) => {
+      const next = [...ids]
+      next.splice(at, 1)
+      next.splice(at + by, 0, target.id)
+      reorderTabs(session, next)
+    }
+    return { left: at > 0 ? () => move(-1) : undefined, right: at < ids.length - 1 ? () => move(1) : undefined }
+  }
+  let workspaceRow: ReactNode
+  if (sharedTabs && pane && owner) {
+    const shownTasks = slotPanes.map(item => taskOf(item, panes))
+    const guests = shownTasks.filter((item, index) => item.tmux_session !== owner.id && shownTasks.indexOf(item) === index)
+    const groupHooks = groupHooksFor(owner)
+    const openWorkspaceTab = (target: Pane) => {
+      if (!view) { openPane(target); return }
+      const elsewhere = view.slots.indexOf(target.id)
+      if (elsewhere >= 0 && elsewhere !== view.focus) showInSlot(target.id, view.focus)
+      else openInSlot(target, view.focus)
+    }
+    const row = (stacks?: StackTabs[]) => <PaneTabs session={owner} pane={taskOf(pane, owner.panes)}
+      panelId={`workspace-slot-${view?.focus ?? 0}`} onOpenPane={openWorkspaceTab} onPaneActions={showPaneActions}
+      onSplit={direction => void split(direction, pane)} onReorder={ids => reorderTabs(owner, ids)}
+      onDropGroup={(id, group) => moveTabToStack(owner.id, id, group)} stacks={stacks} fixedAdd
+      workspace={{ ...tabFit, slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view?.focus ?? 0, guests,
+        swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
+        onNewStack: at => setNewStack({ pane, at }),
+        recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} onHold={onHold} /> : undefined }}
+      pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} colors={prefs.colors} />
+    workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
+      hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
+  }
   const chatFor = (target: Pane, slot?: SlotControls, chips = showTabletChips, sidePanel?: string) => {
     const owner = sessions.find(item => item.id === target.tmux_session)
     const at = livePins.findIndex(item => item.pane.id === target.id)
@@ -1180,25 +1306,26 @@ function App() {
     const ask = prefs.attention ? visibleAsk(target, now) ?? (target.ask?.later ? target.ask : null) : null
     const groupHooks = groupHooksFor(owner)
     const onDropGroup = owner ? (id: string, group: string) => moveTabToStack(owner.id, id, group) : undefined
-    return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
+    return <Chat tagColors={prefs.colors} inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
+      slotPanels={wide && view && !sidePanel ? { desk, setPanels } : undefined}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={(id, at) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) update(current => ({ paneOrder: { ...current.paneOrder, [owner.id]: reorderPanes(groupSessions(panes).find(item => item.id === owner.id)!.panes, current.paneOrder[owner.id], ids) } })) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
   const width = useSyncExternalStore(subscribeViewportWidth, viewportWidth)
-  const titlebar = useTitlebarSides()
+  const titlebar = useTitlebarGeometry()
   const gap = lookGrid ? lookShown.style.gap : 0
   const glass = deviceLook.surface === 'glass'
   const savedSizes = prefs.panelSizes[lookId]
   const closedPanels = lookGrid ? prefs.panelsClosed[lookId] : undefined
   const panelsClosed = (closedPanels ?? []).filter(name => layoutHas(lookShown, name as PanelName))
   const fitLayout = lookGrid ? lookShown : CLASSIC
+  const tabsInTitlebar = wide && !glass && !gap && !fitLayout.grid.columns.some(column => column.main === 'chat' && column.top)
   const shown = { rail: wide, sessions: desk.sidebar && layoutHas(fitLayout, 'sessions'), inbox: desk.inbox, closed: panelsClosed }
   const columns = panelsOn ? gridColumns(fitLayout, shown) : []
   const columnNames = columns.map(column => column.main).join(' ')
-  const rail = RAIL_NARROW
   const [measured, setMeasured] = useState<ReturnType<typeof measureColumnRoom> | null>(null)
   useLayoutEffect(() => {
     if (!panelsOn || !shellRef.current) return
@@ -1206,13 +1333,13 @@ function App() {
     // Match the committed shell geometry before paint.
     setMeasured(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
   }, [panelsOn, columnNames, lookId, closedPanels, gap, glass, width, unauthorized])
-  const overhead = measured?.overhead ?? columnOverhead({ padding: 2 * gap, margins: 0, gap, columns: columns.length, rail })
+  const overhead = measured?.overhead ?? columnOverhead({ padding: 2 * gap, margins: 0, gap, columns: columns.length, rail: RAIL_WIDTH })
   const fit = panelsOn ? fitColumns(fitLayout, shown, {
     available: width - overhead,
     inbox: Math.min(320, Math.max(240, 0.22 * width)),
     inboxMin: lookGrid || !titlebar ? undefined : titlebar.right + HEADER_CLEARANCE,
     controlReach: titlebar ? {
-      left: titlebar.left - (measured?.left ?? rail + 2 * gap),
+      left: titlebar.left - LEFT_PANEL_HEADER_INSET - (measured?.leftGutter ?? 2 * gap),
       right: titlebar.right - (measured?.right ?? gap),
     } : undefined,
   }, savedSizes) : { caps: {}, needs: {} }
@@ -1233,7 +1360,10 @@ function App() {
   const blur = glass && typeof deviceLook.blur === 'number' ? Math.min(40, Math.max(0, Math.round(deviceLook.blur))) : undefined
   const photoStage = usePhotoStage(api, photo ? deviceLook.photo : undefined, update)
   const glassVars = { ...tint ? { '--g-tint': tint } : {}, ...photoStage, ...fill !== undefined ? { '--g-alpha': `${Math.round(fill * 100)}%` } : {}, ...blur !== undefined ? { '--g-blur': `${blur}px` } : {} }
-  const shellStyle = Object.keys(glassVars).length ? { ...lookStyle, ...glassVars } as CSSProperties : lookStyle
+  const titlebarVars = wide && titlebar ? {
+    '--desktop-wco-l': `${titlebar.left}px`, '--desktop-wco-r': `${titlebar.right}px`, '--desktop-wco-h': `${titlebar.height}px`,
+  } : undefined
+  const shellStyle = titlebarVars || Object.keys(glassVars).length ? { ...lookStyle, ...glassVars, ...titlebarVars } as CSSProperties : lookStyle
   const backdrop = deviceLook.backdrop === 'photo' ? (photo ? 'photo' : 'ember') : ['graphite', 'dusk', 'colour'].includes(deviceLook.backdrop) ? deviceLook.backdrop : 'ember'
   const lookAttrs = {
     ...variantAttrs(lookKeep ? { ...lookShown, variants: undefined } : lookShown),
@@ -1260,7 +1390,7 @@ function App() {
     screen: home ? 'home' : screen, waiting: waitingCount, onScreen: chooseScreen, onLive: openLive,
     browser: pane ? {
       // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
-      onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else setBrowserSheet(true) },
+      onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else openBrowserSheet() },
       busy: Array.isArray(agentBrowser?.agents) && agentBrowser.agents.some(agent => Array.isArray(agent?.tabs) && agent.tabs.length > 0),
       asking: asks.length > 0,
     } : undefined,
@@ -1272,7 +1402,13 @@ function App() {
   // The bare workspace shows this one chat. Build it during render, not in a slot callback:
   // the React Compiler lint then reads App as before and keeps checking it.
   const bareChat = pane && !view ? chatFor(pane) : null
-  return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined} style={shellStyle} {...lookAttrs}>
+  const recentStrip = recentOpen && recentTabs ? <RecentStrip onHide={hideRecent}
+    choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
+    strip={<RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} />} /> : undefined
+  return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined}
+    data-tablet-overlay={tabletSessionsOverlay || undefined} style={shellStyle} {...lookAttrs}>
+    {wide && <DesktopLead panelOpen={desk.sidebar} catchUp={waitCount(visiblePanes, now, prefs.attention)}
+      onToggle={() => setDesk({ sidebar: !desk.sidebar })} />}
     {wide && <Rail api={api} screen={home ? 'home' : screen} desk={desk}
       workspace={view && pane && !home && !files && !share ? {
         pane, zoomed: zoomed && multi, onCount: setCount,
@@ -1280,22 +1416,27 @@ function App() {
         recent: { open: recentOpen, onToggle: toggleRecent },
         onSplit: direction => void split(direction), setPanels, onSideChat: () => void sideChat(),
       } : undefined}
-      waiting={waitingCount} now={now} catchUp={waitCount(visiblePanes, now, prefs.attention)} inboxCount={inbox.length + decisionCount}
+      waiting={waitingCount} now={now} inboxCount={inbox.length + decisionCount}
       oldest={waiting.length ? { count: waiting.length, onOpen: () => openPane(waiting[0].pane) } : undefined}
       loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
-      onToggleSidebar={() => setDesk({ sidebar: !desk.sidebar })} onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
+      onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
       onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
       usageOpen={planSheet} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
       catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
       onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
       usageOpen={planSheet} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
+    {tabletOverlayShown && <div className="tablet-panel-backdrop" aria-hidden="true" onClick={hideTabletOverlay} />}
     <aside className="sidebar" id={tablet ? 'tablet-sessions' : wide ? 'desktop-sessions' : undefined}>
       <Sidebar {...sidebarProps} compact={compactChrome} onDropStack={view && !home ? moveTabToStack : undefined} />
     </aside>
     <dialog {...drawerModal} className="drawer" aria-label="Sessions" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); if (event.target === event.currentTarget && (event.clientX > box.right || event.clientX < box.left || event.clientY < box.top || event.clientY > box.bottom)) setDrawer(false) }} onClose={() => setDrawerPresent(false)}>{(drawer || drawerPresent) && <Sidebar {...sidebarProps} onSharedUsage={onSharedUsage} onClose={() => setDrawer(false)} />}</dialog>
-    {pane && <Workspace bare={!view} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi}
+    {wide && <DesktopTopTabs recent={tabsInTitlebar ? recentStrip : undefined} columnOrder={columnNames}>
+      {tabsInTitlebar ? workspaceRow : undefined}
+    </DesktopTopTabs>}
+    {pane && <Workspace bare={!view} inert={tabletOverlayShown || undefined} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi}
+      tabs={tabsInTitlebar ? undefined : workspaceRow} tabsOnTop={tabsInTitlebar && !!workspaceRow}
       onFocus={focusSlot} onLayout={setDesk}
       renderSlot={view ? (target, index, shown) => chatFor(target, shown > 1 || (zoomed && multi) ? {
         index, zoomed, onZoom: toggleZoom, onClose: () => closeSlot(index), onPick: () => setPicking(index),
@@ -1303,23 +1444,19 @@ function App() {
         onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' },
       } : undefined, showDesktopChips) : () => bareChat}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
-      recent={view && recentOpen ? { onHide: hideRecent,
-        choices: <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
-        strip:
-        <RecentTabs panes={shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId)} selected={shownPaneId} sessions={sessions}
-          onOpen={openPane} onRemove={id => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) }))} /> } : undefined}
+      recent={tabsInTitlebar ? undefined : recentStrip}
       panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
     {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
-    {home && <Home api={api} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={() => setDrawer(true)} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
-    {noTerminal && <NoTerminal loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
+    {home && <Home api={api} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
+    {noTerminal && <NoTerminal inert={tabletOverlayShown || undefined} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
     {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} /></Suspense>}
-    {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
+    {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} inert={tabletOverlayShown || undefined} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
       appendMentions(pane, paths)
       choosePhoneScreen('chats', setScreen)
     } : undefined} /></Suspense>}
-    {phoneFiles && <Suspense fallback={<PanelLoading label="Files" cover />}><ExplorerPhone api={api} target={filesTarget?.path ?? null} onTarget={() => setFilesTarget(null)} onPin={pinTarget} chatName={pane ? (pane.pane_name || owner?.name || pane.label) : undefined}
+    {phoneFiles && <Suspense fallback={<PanelLoading label="Files" cover />}><ExplorerPhone api={api} inert={tabletOverlayShown || undefined} target={filesTarget?.path ?? null} onTarget={() => setFilesTarget(null)} onPin={pinTarget} chatName={pane ? (pane.pane_name || owner?.name || pane.label) : undefined}
       onAddToChat={pane ? paths => {
         // "Add to chat": append @~/path to the open chat's unsent draft, then go back to the chat.
         appendMentions(pane, paths)
@@ -1373,7 +1510,7 @@ function App() {
       onGroup={(group, created) => update(current => ({ groups: created ? [...current.groups, created] : current.groups, groupOf: withGroup(current.groupOf, actionSession.id, group?.id), ...current.groupBy === 'custom' || !group ? {} : { groupBy: 'custom' as const } }))}
       onMove={step => move(actionSession.id, step)} onProject={() => { setActions(null); setProject({ session: actionSession.id }) }} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
     {stackMenuView}
-    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={sessions.find(item => item.id === target.tmux_session)} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
+    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} tabFit={sharedTabs ? tabFit : undefined} tabMoves={tabMoves(target, shown)} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={shown} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
     {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}
     {resume && <ResumeChat api={api} chat={resume} sessions={sessions} onClose={() => setResume(null)} onOpened={id => { setResume(null); openById(id) }} />}
     {notice && <div className="toast app-toast" role="status">{notice}</div>}

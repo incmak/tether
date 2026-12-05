@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from concurrent.futures import ThreadPoolExecutor
 
 import paths
 import server
@@ -35,6 +36,7 @@ class ListingParentsTests(unittest.TestCase):
         self.enterContext(patch.object(server.auto_resume, 'notice', return_value={'failed': False}))
         self.enterContext(patch.object(server.review_links, 'reviewed_by', return_value={'%1': ['%5']}))
         self.enterContext(patch.object(server.review_links, 'paused', return_value={}))
+        self.enterContext(patch.object(server.review_links, 'held', return_value={}))
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.review_file = Path(temp) / 'review-links.json'
         self.enterContext(patch.object(server.review_links, 'FILE', self.review_file))
@@ -105,6 +107,7 @@ class ListingParentsTests(unittest.TestCase):
         self.tmux_rows([('%2', json.dumps(record))])
         row = self.listing()['%2']
         self.assertEqual(row, {'id': '%2', 'parent': '%1', 'owner': '%5', 'helper': True, 'reviewers_paused': [],
+                               'reviewers_held': [],
                                'task': '%5', 'task_depth': 1, 'task_role': 'Worker',
                                'opened_by': {'pane': '%1', 'name': 'Current opener', 'live': True}})
         self.entries[0]['thread'] = home_thread
@@ -287,7 +290,9 @@ class SessionContextTests(unittest.TestCase):
 
 class SessionsListingTests(unittest.TestCase):
     def setUp(self):
-        server.LISTING_CACHE.update(at=0.0, generation=None, body=b'', tag='')
+        self.enterContext(patch.object(server, 'LISTING_CACHE', dict(at=0.0, generation=None, body=b'', tag='')))
+        self.enterContext(patch.object(server, 'SESSIONS_CACHE', [0.0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.builds = 0
         self.rows = [{'id': '%1', 'state': 'Idle'}]
 
@@ -349,6 +354,29 @@ class SessionsListingTests(unittest.TestCase):
             for thread in threads:
                 thread.join(2)
         self.assertEqual(self.builds, 1)
+
+    def test_http_read_uses_recent_json_while_discovery_is_in_progress(self):
+        first = self.route()
+        self.clock[0] += 2
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            if not release.wait(10):
+                raise AssertionError('Test did not release listing')
+            return {'sessions': [{'id': '%2'}], 'default_thread': None}
+
+        with patch.object(server, 'build_listing', side_effect=slow) as build, ThreadPoolExecutor(2) as pool:
+            rebuilding = pool.submit(self.route)
+            try:
+                self.assertTrue(started.wait(2))
+                follower = pool.submit(self.route, first[1]['ETag'])
+                status, _, body = follower.result(2)
+                self.assertEqual((status, body), (304, b''))
+                build.assert_called_once_with()
+            finally:
+                release.set()
+            self.assertNotEqual(rebuilding.result(2)[1]['ETag'], first[1]['ETag'])
 
     def test_a_write_during_a_build_is_not_cached_as_new(self):
         gate, started = threading.Event(), threading.Event()

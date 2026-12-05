@@ -3,68 +3,119 @@
    workspace before the chunk arrives. */
 
 /* The mouse rail holds the global workspace controls. Tablet navigation has its own touch rules. */
-.app-rail {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: var(--rail-width, 48px);
-  min-height: 0;
-  padding-bottom: 6px;
+:root { --rail-width: 60px; }
+.app-shell.with-rail {
+  --desktop-row-height: max(36px, var(--desktop-wco-h, 0px));
+  --desktop-step-size: 28px;
+  --desktop-step-gap: 2px;
+  --desktop-group-gap: 10px;
+  --desktop-lead-pad: 8px;
+  --desktop-controls-width: calc(var(--desktop-wco-l, 0px) + 2 * var(--desktop-lead-pad) + 5 * var(--desktop-step-size)
+    + 2 * var(--desktop-step-gap) + 2 * var(--desktop-group-gap));
+  --desktop-lead-width: max(var(--desktop-controls-width), var(--desktop-panel-edge, 0px));
+  padding-top: calc(var(--desktop-row-height) + var(--l-gap, 0px));
+}
+
+/* Keep the desktop controls first in focus order and the tabs after Sessions. */
+.app-shell.with-rail > :is(.desktop-top-lead, .desktop-top-tabs) {
+  position: absolute;
+  grid-area: auto;
+  top: 0;
+  height: var(--desktop-row-height);
   background: var(--sidebar);
-  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--g-line, var(--line));
+  isolation: isolate;
 }
-.desktop-rail-panel { display: grid; place-items: center; flex: none; height: 40px; }
-.desktop-rail-panel > .app-rail-button { align-self: end; height: 32px; margin-bottom: 1px; }
-.history-buttons { display: flex; gap: 2px; flex: none; }
-.app-shell:not(.with-rail) .history-buttons { display: none; }
-.app-rail .app-rail-history {
+.desktop-top-lead {
+  left: 0;
+  width: var(--desktop-lead-width);
+  display: flex;
+  align-items: center;
+  gap: var(--desktop-group-gap);
+  padding-left: calc(var(--desktop-lead-pad) + var(--desktop-wco-l, 0px));
+}
+.desktop-top-tabs {
+  left: var(--desktop-lead-width);
+  right: 0;
+  padding-right: max(var(--desktop-wco-r, 0px), var(--desktop-workspace-inset, 0px));
+  z-index: 1;
+}
+/* Leave the backdrop visible around floating cards, including above the chat tabs. */
+.app-shell.with-rail:is([data-gap], [data-surface="glass"]) > :is(.desktop-top-lead, .desktop-top-tabs) {
+  background: transparent;
+  border-bottom-color: transparent;
+}
+.history-buttons { display: flex; gap: var(--desktop-step-gap); flex: none; }
+.history-step:nth-child(3) { margin-left: calc(var(--desktop-group-gap) - var(--desktop-step-gap)); }
+.desktop-top-lead :is(.desktop-panel-toggle, .history-step) {
   flex: none;
-  display: grid;
-  /* Fit inside a 48 px rail with 4 px side insets and 24 px between target centers. */
-  grid-template-columns: repeat(2, 15px);
-  gap: 2px 9px;
-  margin-bottom: 4px;
-}
-.history-step {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: var(--desktop-step-size);
+  height: var(--desktop-step-size);
   min-height: 0;
   padding: 0;
   border-radius: var(--radius);
   color: var(--muted);
 }
-.history-step:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
-.history-step[aria-disabled=true] { color: color-mix(in srgb, var(--muted) 45%, transparent); cursor: default; }
-.history-step:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.app-rail-history .history-step { width: 100%; height: 22px; border-radius: var(--radius-sm); }
-.app-rail-history svg { width: 14px; height: 14px; }
+.desktop-top-lead button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+.desktop-top-lead .desktop-panel-toggle[aria-expanded=true] { background: var(--surface); color: var(--text); }
+.desktop-top-lead .history-step[aria-disabled=true] {
+  color: color-mix(in srgb, var(--muted) 45%, transparent);
+  cursor: default;
+}
+:is(.desktop-top-lead, .app-rail) button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.desktop-panel-toggle { position: relative; }
+.desktop-panel-toggle .desktop-rail-badge { top: 0; right: 0; font-size: 9px; min-width: 13px; height: 13px; }
+
+.app-rail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: var(--rail-width);
+  min-height: 0;
+  padding-block: 4px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
 .desktop-rail-scroll {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
   width: 100%;
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: none;
   overscroll-behavior: contain;
 }
-.desktop-rail-divider { flex: none; width: 24px; height: 1px; margin-block: 4px; background: var(--line); }
+.desktop-rail-divider { flex: none; width: 28px; height: 1px; margin-block: 2px; background: var(--line); }
 .app-rail-button {
   position: relative;
   flex: none;
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 54px;
+  height: 44px;
   min-height: 0;
+  padding: 0;
   border-radius: var(--radius);
   color: var(--muted);
 }
-.app-rail-button svg { width: 19px; height: 19px; }
+.app-rail-button svg { width: 20px; height: 20px; flex: none; }
+.desktop-rail-label {
+  flex: none;
+  max-width: 100%;
+  height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 10.5px/13px system-ui, sans-serif;
+}
+.app-rail-button[aria-current=page] .desktop-rail-label { font-weight: 600; }
 .app-rail .app-rail-button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
 .app-rail-button:where(:not([aria-disabled=true])):is([aria-current=page], [aria-expanded=true], [aria-pressed=true], [data-selected]) {
   background: var(--surface);
@@ -75,7 +126,6 @@
   color: color-mix(in srgb, var(--muted) 45%, transparent);
   cursor: default;
 }
-.app-rail button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 @media (forced-colors: active) { :is(.app-rail button, .history-step)[aria-disabled=true] { color: GrayText; } }
 .desktop-rail-figure { display: flex; align-items: center; gap: 4px; }
 .desktop-rail-badge {
@@ -94,18 +144,37 @@
   line-height: 12px;
   text-align: center;
 }
+/* Outbox counts sit left of the icon, stacked, and end 1 px before it: a wider font grows them toward the button edge.
+   The widest, "!9+", is about 14 px, so it fits the 16 px beside the 20 px icon. */
+.desktop-rail-outbox {
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-end: calc(50% + 11px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  white-space: nowrap;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 10px;
+}
+.desktop-rail-outbox > span { padding-inline: 1px; border-radius: 5px; }
+.desktop-rail-waiting { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+.desktop-rail-failed { background: var(--attention); color: var(--bg); }
+.app-rail .desktop-rail-badge { inset-block-start: 4px; inset-inline-end: 4px; }
 .desktop-rail-bottom {
   flex: none;
   display: grid;
-  gap: 2px;
   margin-top: auto;
 }
-.desktop-rail-connection { color: var(--attention); }
+.desktop-rail-connection { height: 16px; color: var(--attention); }
+.desktop-rail-connection svg { width: 16px; height: 16px; }
 .app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
-.app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
+.app-rail .app-rail-button.desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
 .desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.desktop-rail-usage[data-tone] { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; line-height: 1; color: var(--text); }
+.desktop-rail-usage[data-tone] { gap: 1px; line-height: 1; color: var(--text); }
 .desktop-rail-usage > .meter-bar { width: 26px; height: 3px; }
 .desktop-rail-usage > .meter-bar.normal > span { background: var(--done); }
 .desktop-rail-usage > small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; font-weight: 500; color: var(--muted); }
