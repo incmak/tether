@@ -353,6 +353,8 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertIs(server.commit_gate.record_landed(row), True)
         self.rewrite_reflog(row, '--expire=never')
         self.assertIs(server.commit_gate.record_landed(row), True)
+        self.git('commit', '--allow-empty', '-qm', 'Descendant')
+        self.assertIs(server.commit_gate.record_landed(row), True)
 
     def test_landed_worktree_merge_is_confirmed_after_reflog_rewrite(self):
         self.git('commit', '--allow-empty', '-qm', 'Other branch')
@@ -389,6 +391,36 @@ class ReviewFolderTests(unittest.TestCase):
         self.git('commit', '--allow-empty', '-qm', message, env=previous)
         self.rewrite_reflog(row, '--expire=never')
         self.assertIs(server.commit_gate.record_landed(row), True)
+
+    def test_replaced_reflog_cannot_confirm_an_old_match_when_the_reset_was_pruned(self):
+        at = int(time.time()) - 120
+        message = 'Same commit'
+        same_second = {**os.environ, 'GIT_COMMITTER_DATE': f'{at} +0000'}
+        self.git('commit', '--allow-empty', '-qm', message, env=same_second)
+        self.git('commit', '--allow-empty', '-qm', 'Descendant', env=same_second)
+        self.git('reset', '--hard', self.start_head,
+                 env={**same_second, 'GIT_COMMITTER_DATE': f'{at - 60} +0000'})
+        row = dict(self.gate_fields(self.start, message), at=at + 0.5)
+        self.assertIs(server.commit_gate.record_landed(row), False)
+
+        self.rewrite_reflog(row, f'--expire=@{at - 30}', '--expire-unreachable=never')
+
+        messages = self.git('reflog', '--format=%gs').splitlines()
+        self.assertEqual(messages[:2], ['commit: Descendant', f'commit: {message}'])
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.start_head)
+        self.assertIsNone(server.commit_gate.record_landed(row))
+
+    def test_replaced_reflog_cannot_confirm_a_landing_that_was_reset_away(self):
+        message = 'Landed commit'
+        row = dict(self.gate_fields(self.work, message), at=time.time())
+        self.git('commit', '--allow-empty', '-qm', message, cwd=self.work)
+        self.git('commit', '--allow-empty', '-qm', 'Descendant', cwd=self.work)
+        self.git('reset', '--hard', self.start_head, cwd=self.work)
+        self.assertIs(server.commit_gate.record_landed(row), True)
+
+        self.rewrite_reflog(row, '--expire=never')
+
+        self.assertIsNone(server.commit_gate.record_landed(row))
 
     def test_replaced_reflog_needs_a_usable_hook_time_and_ident_timestamp(self):
         row = self.work_check

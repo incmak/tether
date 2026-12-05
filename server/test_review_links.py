@@ -9553,6 +9553,62 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('scope_recovery', link)
         self.assertNotEqual(link['cap_reset'], reset)
 
+    def assert_turn_without_feedback_replaces_pending_scope_recovery(self, old_turn, new_turn):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.turn_source = Mock(return_value=old_turn)
+        self.request_review()
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertIn('scope_recovery', link)
+        self.assertNotIn('feedback_turn', link)
+        old = self.scope.return_value
+        new = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[new['folder']] = self.REPO
+        self.scope.side_effect = lambda entry: old if entry.get('review_folder') == old['folder'] else new
+        self.turn_source.return_value = new_turn
+        self.reply.return_value = f'Completed work at {self.HASH}.'
+
+        self.observe(**{'%12': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.send.call_args.args[1])
+        self.assertNotIn('scope_recovery', self.links()[0])
+
+    def test_user_turn_between_ticks_without_feedback_replaces_pending_scope_recovery(self):
+        self.assert_turn_without_feedback_replaces_pending_scope_recovery(
+            ('background', 100, 101), ('user', 102, 103))
+
+    def test_agent_turn_between_ticks_without_feedback_replaces_pending_scope_recovery(self):
+        self.assert_turn_without_feedback_replaces_pending_scope_recovery(
+            ('background', 100, 101), ('background', 102, 103))
+
+    def test_untimed_turn_between_ticks_replaces_pending_scope_recovery_by_reply_digest(self):
+        self.assert_turn_without_feedback_replaces_pending_scope_recovery('background', 'background')
+
+    def test_unavailable_turn_read_keeps_recovery_pending_even_with_a_deferral(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.turn_source = Mock(return_value=('background', 100, 101))
+        self.request_review()
+        recovery = self.links()[0]['scope_recovery']
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12')['deferred'] = dict(
+            commit=self.HASH, dirty=False, mark='previous', folder=self.worker['cwd'], wait='commit')
+        self.file.write_text(json.dumps(rows))
+        self.scope.reset_mock()
+        self.turn_source.side_effect = injected_prompts.ReceiptsUnreadable('unavailable')
+
+        self.observe(**{'%12': 'Idle'})
+
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+        self.assertEqual(self.links()[0]['scope_recovery'], recovery)
+        self.turn_source.side_effect = None
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
+
     def test_reviewer_linked_after_scope_recovery_does_not_inherit_it(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'

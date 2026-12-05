@@ -236,9 +236,10 @@ def _sanitize(row):
             row.pop(field, None)
     recovery = row.pop('scope_recovery', None)
     if (_is_cap(row) and not row.get('unreadable') and isinstance(recovery, dict)
-            and recovery.keys() == {'token', 'commit', 'folder', 'repo'}
+            and recovery.keys() == {'token', 'commit', 'folder', 'repo', 'turn'}
             and all(isinstance(recovery[field], str) and recovery[field] for field in ('token', 'commit', 'folder'))
-            and FULL.fullmatch(recovery['commit']) and _is_repo(recovery['repo'])):
+            and FULL.fullmatch(recovery['commit']) and _is_repo(recovery['repo'])
+            and (_is_time(recovery['turn']) or isinstance(recovery['turn'], str))):
         row['scope_recovery'] = recovery
     stage = row.pop('parent_stage', None)
     if (isinstance(stage, dict) and isinstance(stage.get('pane'), str) and isinstance(stage.get('notice'), str)
@@ -2200,10 +2201,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
+    recovery = cap.get('scope_recovery')
+    pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
     read_turn = state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working']
                                     or resumed_work and cap.get('unreadable')
                                     or link.get('approved_turn') or cap.get('review_prompts')
-                                    or cap.get('feedback_turn') or turn in sources)
+                                    or cap.get('feedback_turn') or turn in sources or pending_recovery)
     if read_turn and key not in turn_reads:
         turn_reads[key] = None
         try:
@@ -2215,7 +2218,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
     turn_unavailable = key in turn_reads and turn_reads[key] is None
+    same_recovery_turn = False
     if read_turn and not turn_unavailable:
+        if recovery is not None:
+            completion = turn_reads[key][2]
+            if not _is_time(completion):
+                reply = _call(turn_reply, worker)
+                completion = _digest(reply) if isinstance(reply, str) else None
+            previous = recovery['turn']
+            same_recovery_turn = completion == previous
+            if _is_time(completion) and _is_time(previous):
+                superseded = completion > previous
+            else:
+                superseded = completion is not None and not same_recovery_turn
+            if superseded:
+                _drop_scope_recovery(cap)
         if upgrade_paused:
             # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
             with _lock:
@@ -2649,8 +2666,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         probe_folder, target = None, None
         turn_trigger = resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn'))
         recovery = cap.get('scope_recovery')
-        if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
-            recovery = None
+        if recovery is not None:
+            if link.get('scope_recovery_sent') == recovery['token']:
+                recovery = None
+            elif not same_recovery_turn:
+                return link
         if ((turn_trigger or can_probe or recovery is not None) and not cap.get('unreadable')
                 and 'scope_retry_at' in link and link.get('scope_reset') == cap.get('scope_reset')):
             now = time.time()
@@ -2698,8 +2718,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return link
             _clear_unreadable_scope(cap)
             recovery = cap['scope_recovery'] = dict(token=secrets.token_hex(8), commit=target['commit'],
-                                                   folder=target['folder'], repo=target['repo'])
-            link.pop('scope_retry_seen', None)
+                                                   folder=target['folder'], repo=target['repo'],
+                                                   turn=link.pop('scope_retry_seen'))
             for key in SCOPE_RETRY_FIELDS:
                 link.pop(key, None)
         if not turn_trigger and recovery is None:

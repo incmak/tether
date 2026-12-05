@@ -1424,6 +1424,11 @@ def _confirm_landing(row, *, deadline):
                 # Git can append the entry before the corresponding ref update succeeds.
                 if _matches_hook_commit(commit, _commit_digest(key, commit), hook, lambda: (
                         replaced is not None and replaced.parent_list == commit.parent_list)):
+                    if replacement:
+                        # Expiry can remove the reset that took HEAD away from this commit.
+                        ancestry = _git(folder, 'merge-base', '--is-ancestor', new, current, deadline=deadline)
+                        if ancestry is None or ancestry.returncode != 0 or time.monotonic() >= deadline:
+                            return None
                     return True
                 uncertain = True  # The repo's commit-msg hook may have rewritten the message after Tether read it.
         later_heads.add(old)
