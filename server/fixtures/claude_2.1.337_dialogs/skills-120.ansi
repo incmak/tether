@@ -1,0 +1,50 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.337[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/apps/tether[39m
+
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/memory[39m [49m
+[38;5;246m  ⎿  [39mClosed memory
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/effort[39m
+[38;5;246m[49m  ⎿  [39mCancelled
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/plugin[39m
+[49m
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSkills[0m
+  [38;5;246m17 skills[39m
+
+  [38;5;246m⌕ Search skills…[39m
+
+  [38;5;153m❯[39m [38;5;114m✔[39m [38;5;153mclaude_ai_Atlassian_MCP:assess-release[39m           [38;5;246mmcp · ~240 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:atlassian-design         [38;5;246mmcp · ~100 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:before-you-start         [38;5;246mmcp · ~270 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:catch-up                 [38;5;246mmcp · ~250 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:decision-trace           [38;5;246mmcp · ~270 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:dependency-map           [38;5;246mmcp · ~200 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:how-it-works             [38;5;246mmcp · ~280 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:organize-space           [38;5;246mmcp · ~90 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:spec-to-backlog          [38;5;246mmcp · ~180 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:teamwork-graph-context   [38;5;246mmcp · ~210 tokens[39m
+    [38;5;114m✔[39m claude_ai_Atlassian_MCP:whos-the-expert          [38;5;246mmcp · ~290 tokens[39m
+    [38;5;114m✔[39m claude_ai_Resend:agent-email-inbox               [38;5;246mmcp · ~170 tokens[39m
+    [38;5;114m✔[39m claude_ai_Resend:email-best-practices            [38;5;246mmcp · ~120 tokens[39m
+    [38;5;114m✔[39m claude_ai_Resend:react-email                     [38;5;246mmcp · ~130 tokens[39m
+    [38;5;114m✔[39m claude_ai_Resend:resend                          [38;5;246mmcp · ~230 tokens[39m
+    [38;5;114m✔[39m claude_ai_Resend:resend-cli                      [38;5;246mmcp · ~180 tokens[39m
+    [38;5;114m✔[39m verify                                           [38;5;246mproject · ~60 tokens[39m
+
+  [38;5;246mSkills from MCP servers are in beta[39m
+
+  [38;5;246m↑/↓ to navigate · Space to change · / to search · t to sort · Esc to close[39m

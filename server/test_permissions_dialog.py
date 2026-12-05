@@ -13,6 +13,36 @@ HINT = '←/→ to switch · ↓ to select · Esc to cancel'
 
 
 class PermissionsDialogTests(unittest.TestCase):
+    def test_337_wraps_tabs_at_60_columns(self):
+        for width in (120, 60):
+            with self.subTest(width=width):
+                screen = (FIXTURES / 'claude_2.1.337_dialogs' / f'permissions-{width}.ansi').read_text()
+                found = permissions_dialog.parse(screen, screen)
+                self.assertEqual(found['tabs'], TABS)
+                self.assertEqual(found['tab'], 'Allow')
+                self.assertTrue(found['lines'][1].startswith("Claude Code won't ask for these."))
+                self.assertEqual(found['lines'][found['selected']], '❯ Add a new rule…')
+
+    def test_active_tab_and_selection_can_follow_the_first_tab_row(self):
+        first = '  Permissions  Recently blocked   Allow   Ask   Deny\n'
+        wrapped = ' ' * 15 + 'Auto mode   Workspace\n'
+        screen = first + wrapped + '\n  First\n  Second\n  ' + HINT
+        styled = screen.replace('Workspace', '\x1b[7mWorkspace\x1b[27m').replace('Second', '\x1b[44mSecond\x1b[0m')
+        found = permissions_dialog.parse(screen, styled)
+        self.assertEqual(found['tabs'], TABS)
+        self.assertEqual(found['tab'], 'Workspace')
+        self.assertEqual(found['lines'], ['', 'First', 'Second'])
+        self.assertEqual(found['selected'], 2)
+
+    def test_wrap_requires_aligned_distinct_tab_names(self):
+        first = '  Permissions  Recently blocked   Allow   Ask   Deny\n'
+        for line in (' ' * 14 + 'Auto mode   Workspace', ' ' * 15 + 'Deny   Workspace',
+                     ' ' * 15 + 'Auto mode Workspace', ' ' * 15 + 'Ordinary body text'):
+            with self.subTest(line=line):
+                found = permissions_dialog.parse(first + line, None)
+                self.assertEqual(found['tabs'], TABS[:4])
+                self.assertEqual(found['lines'], [line.strip()])
+
     def test_saved_dialogs(self):
         for name, tab in [('ask', 'Ask'), ('recently_blocked', 'Recently blocked')]:
             with self.subTest(name=name):

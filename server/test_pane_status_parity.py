@@ -37,7 +37,9 @@ def fingerprints():
                                                    # B919's live captures: test_claude_337_model_picker checks them.
                                                    'claude_2.1.337_model_picker',
                                                    # B670's live captures: test_elicitation_screens checks them.
-                                                   'claude_2.1.337_elicitation'))
+                                                   'claude_2.1.337_elicitation',
+                                                   # B691's live captures: test_claude_dialog checks them.
+                                                   'claude_2.1.337_dialogs'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':

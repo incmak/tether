@@ -1,4 +1,4 @@
-"""Claude slash-command dialogs read as data. Fixtures are styled frames of Claude Code 2.1.325 (names and paths replaced)."""
+"""Claude slash-command dialogs read as data from sanitized 2.1.325 and 2.1.337 frames."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import re
 import subprocess
@@ -9,10 +9,15 @@ import claude_dialog
 import terminal_input
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+FIXTURES_337 = FIXTURES / 'claude_2.1.337_dialogs'
 
 
 def frame(name):
     return (FIXTURES / f'claude_dialog_{name}.ansi').read_text()
+
+
+def frame_337(name):
+    return (FIXTURES_337 / f'{name}.ansi').read_text()
 
 
 def dialog(name):
@@ -228,6 +233,125 @@ class Parse(unittest.TestCase):
         self.assertIsNone(claude_dialog.parse(''))
         for path in FIXTURES.glob('claude_btw_*'):
             self.assertIsNone(claude_dialog.parse(path.read_text()), path.name)  # /btw has its own card
+
+
+class Parse337(unittest.TestCase):
+    def dialog(self, name):
+        found = claude_dialog.parse(frame_337(name))
+        self.assertIsNotNone(found, name)
+        return found
+
+    def test_captured_dialogs_and_closed_screens(self):
+        titles = {'config': ('Settings', 'Config'), 'effort': ('Effort', None), 'help': ('Help', 'General'),
+                  'mcp': ('MCP servers', None), 'memory': ('Memory', None), 'permissions': ('Permissions', 'Allow'),
+                  'plugin': ('Plugins', 'Discover'), 'skills': ('Skills', None), 'stats': ('Settings', 'Stats'),
+                  'status': ('Settings', 'Status'), 'usage': ('Settings', 'Usage')}
+        list_dialogs = {'config', 'mcp', 'memory', 'permissions', 'plugin', 'skills'}
+        for path in sorted(FIXTURES_337.glob('*.ansi')):
+            name = path.stem
+            with self.subTest(name=name):
+                if name.startswith('start-') or name.endswith('-after'):
+                    self.assertIsNone(claude_dialog.parse(path.read_text()))
+                    self.assertFalse(claude_dialog.tall(path.read_text()))
+                    continue
+                command = name.split('-')[0]
+                found = self.dialog(name)
+                self.assertEqual((found['title'], found.get('tab')), titles[command])
+                for item in found['blocks']:
+                    self.assertFalse([key for key in item if key.startswith('_')])
+                if command in list_dialogs:
+                    self.assertEqual(sum(item['selected'] for item in items(found)), 1)
+        clipped = frame_337('status-tall-120x14')
+        self.assertEqual(claude_dialog.parse(clipped)['hints'], [])
+        self.assertFalse(claude_dialog.tall(clipped))
+
+    def test_title_indent_bounds_every_row_and_tall_needs_a_known_indent(self):
+        rule = '▔' * 60 + '\n\n'
+        for indent in (1, 2, 3, 4):
+            with self.subTest(indent=indent):
+                pad = ' ' * indent
+                tail = pad + 'Body\n' + pad + 'Esc to close\n'
+                screen = rule + pad + 'Title\n' + tail
+                self.assertEqual(claude_dialog.parse(screen) is not None, indent in (2, 3))
+                self.assertEqual(claude_dialog.tall(tail), indent in (2, 3))
+                self.assertIsNone(claude_dialog.parse(screen + pad[1:] + 'Chat below rule\n'))
+
+    def test_task_and_model_screens_still_belong_to_their_own_readers(self):
+        for name in ('claude_2.1.327_tasks/list_no_sections.txt', 'claude_2.1.330_tasks/detail_agent.txt',
+                     'claude_2.1.337_model_picker/120x14.ansi', 'claude_2.1.336_model_switch/default-switch-120.ansi'):
+            with self.subTest(name=name):
+                screen = (FIXTURES / name).read_text()
+                self.assertIsNone(claude_dialog.parse(screen))
+                self.assertFalse(claude_dialog.tall(screen))
+
+    def test_status_facts_include_the_empty_value(self):
+        for width in (120, 60):
+            with self.subTest(width=width):
+                found = self.dialog(f'status-{width}')
+                self.assertEqual([item['type'] for item in found['blocks']], ['facts'])
+                facts = {row['label']: row['value'] for row in block(found, 'facts')['rows']}
+                self.assertEqual(list(facts), ['Version', 'Session name', 'Session ID', 'Session kind', 'Peer address',
+                                               'cwd', 'Login method', 'Organization', 'Email', 'Cloud sessions', 'Model',
+                                               'MCP servers', 'Setting sources', 'Auto mode server'])
+                self.assertEqual(facts['Setting sources'], '')
+                self.assertTrue(facts['Peer address'].endswith('.sock'))
+                self.assertEqual([hint['text'] for hint in found['hints']], ['←/→ to switch', 'Esc to close'])
+
+    def test_borderless_search_placeholder_and_focus(self):
+        for command, placeholder, focus, focused in (('config', 'Search settings…', 'search', True),
+                                                     ('permissions', 'type to search', 'search', True),
+                                                     ('skills', 'Search skills…', 'list', False)):
+            for width in (120, 60):
+                with self.subTest(command=command, width=width):
+                    found = self.dialog(f'{command}-{width}')
+                    self.assertEqual(found['focus'], focus)
+                    self.assertEqual(block(found, 'search'), {'type': 'search', 'placeholder': placeholder,
+                                                              'value': '', 'focused': focused})
+        typed = frame_337('config-60').replace('\x1b[38;5;246mSearch settings…', '\x1b[39mcompact')
+        self.assertEqual(block(claude_dialog.parse(typed), 'search'), {'type': 'search', 'placeholder': '',
+                                                                    'value': 'compact', 'focused': True})
+
+    def test_help_reads_the_same_shortcuts_at_both_widths(self):
+        tables = [[item['items'] for item in self.dialog(f'help-{width}')['blocks'] if item['type'] == 'shortcuts']
+                  for width in (120, 60)]
+        self.assertEqual(len(tables[0]), 1)
+        self.assertEqual(tables[0], tables[1])
+        self.assertEqual([(item['keys'], item['effect']) for item in tables[0][0]], [
+            ('!', 'shell mode'), ('/', 'commands'), ('@', 'file paths'), ('/btw', 'side question'),
+            ('esc esc', 'clear input'), ('shift+tab', 'cycle modes'), ('ctrl+x =/-', 'change effort'),
+            ('ctrl+o', 'see full transcript'), ('ctrl+t', 'toggle tasks'), ('\\ then enter', 'newline'),
+            ('ctrl+shift+_', 'undo'), ('ctrl+z', 'suspend'), ('ctrl+v', 'paste images'), ('alt+p', 'switch model'),
+            ('ctrl+s', 'stash prompt'), ('ctrl+g', 'edit in $EDITOR'), ('/keybindings', 'customize')])
+
+    def test_help_keeps_an_unreadable_shortcut_table_as_text(self):
+        for old, new in (('! for shell', '% for shell'), ('ctrl+z to suspend', 'enter to suspend')):
+            with self.subTest(key=new):
+                screen = frame_337('help-120').replace(old, new)
+                found = claude_dialog.parse(screen)
+                self.assertFalse(any(item['type'] == 'shortcuts' for item in found['blocks']))
+                self.assertTrue(any(item['type'] == 'text' and item['mono'] for item in found['blocks']))
+
+    def test_empty_plugin_checkbox_keeps_the_item_label(self):
+        for width in (120, 60):
+            with self.subTest(width=width):
+                item = items(self.dialog(f'plugin-{width}'))[0]
+                self.assertEqual((item['text'], item['mark']), ('frontend-design', '☐'))
+
+    def test_settled_stats_has_its_footer_chart_and_facts(self):
+        legacy = dialog('stats')
+        charts = []
+        for width in (120, 60):
+            with self.subTest(width=width):
+                found = self.dialog(f'stats-{width}')
+                self.assertIn('Esc to close', [hint['text'] for hint in found['hints']])
+                chart = block(found, 'heatmap')
+                charts.append(chart)
+                self.assertEqual([row['label'] for row in chart['rows']],
+                                 [row['label'] for row in block(legacy, 'heatmap')['rows']])
+                self.assertTrue(all(len(row['cells']) >= 50 for row in chart['rows']))
+                self.assertEqual([row['label'] for row in block(found, 'facts')['rows']],
+                                 [row['label'] for row in block(legacy, 'facts')['rows']])
+        self.assertEqual(charts[0], charts[1])
 
 
 class Hints(unittest.TestCase):
@@ -489,6 +613,14 @@ class Act(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'control characters'):
             self.act(Terminal([frame('resume')]), title='Resume session', action='filter', text='a\x1bb')
 
+    def test_filter_refuses_337_config_without_a_typing_hint(self):
+        for width in (120, 60):
+            with self.subTest(width=width):
+                terminal = Terminal([frame_337(f'config-{width}')])
+                with self.assertRaisesRegex(ValueError, 'no search box that Tether can type in'):
+                    self.act(terminal, title='Settings', action='filter', text='compact')
+                self.assertEqual(terminal.sent, [])
+
     def test_filter_replaces_the_old_text(self):
         typed = frame('resume').replace('\x1b[38;5;246m⌕ Search…\x1b[39m', '⌕ voice')
         self.assertEqual(block(claude_dialog.parse(typed), 'search')['value'], 'voice')
@@ -553,6 +685,21 @@ class Attention(unittest.TestCase):
         for name in ('help', 'mcp', 'memory', 'resume', 'tasks', 'privacy', 'effort', 'plugin', 'status', 'config', 'usage', 'stats', 'stats_body', 'stats_models', 'skills'):
             terminal_input._attention_seen.clear()
             self.assertEqual(self.attention(name)['reason'], 'dialog', name)
+
+    def test_each_337_dialog_gets_its_card(self):
+        # B691: on 2.1.337 these screens showed the terminal only. /permissions has its own card.
+        for path in sorted(FIXTURES_337.glob('*.ansi')):
+            terminal_input._attention_seen.clear()
+            styled = path.read_text()
+            screen = terminal_input.prompt_actions.plain(styled)
+            for now in (100, 100 + terminal_input.ATTENTION_DELAY + 1):  # only a dialog card shows at once
+                found = terminal_input.attention({'id': '%9', 'agent': 'claude'}, screen, False, now=now, styled_screen=styled,
+                                                 dialog=claude_dialog.parse(styled))
+            reason = (found or {}).get('reason')
+            if path.stem.startswith('start') or path.stem.endswith('-after'):
+                self.assertNotIn(reason, ('dialog', 'panel', 'permissions'), path.name)
+            else:
+                self.assertEqual(reason, 'permissions' if path.stem.startswith('permissions') else 'dialog', path.name)
 
 
 if __name__ == '__main__':
