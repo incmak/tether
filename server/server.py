@@ -1,6 +1,7 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache, partial
 import gzip
@@ -26,6 +27,7 @@ from agents import claude_consume, claude_snapshot, discover, usage
 from agents import records
 import agents
 import audit
+import caller_pane
 import codex_messages
 import codex_queue
 import continuations
@@ -227,14 +229,6 @@ def chat_folder(value):
 def watching(session):
     with WATCHING_LOCK:
         return WATCHING.get(session, 0) > 0 or time.monotonic() - WATCHED.get(session, float('-inf')) < 10
-
-
-def ask_watching(session, window):
-    with WATCHING_LOCK:
-        return WATCHING.get(session, 0) > 0 or time.monotonic() - WATCHED.get(session, float('-inf')) < window
-
-
-ask_bridge.pending.watching = ask_watching
 
 
 def notify(payload, urgent):
@@ -750,13 +744,22 @@ def task_close_sweep(entries):
         print(f'task close sweep failed: {exc}', file=sys.stderr)
 
 
+@contextmanager
+def screen_write(entry, body):
+    with ask_bridge.screen_reply(entry):
+        if entry.get('agent') == 'claude':
+            ask_bridge.pending.check_epoch(entry['id'], body)
+        yield
+
+
 def task_answer(body, tree):
     pane = body.get('pane')
     entry = tree.bound(pane, body.get('thread'))
     if pane not in tree.fields:
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
-    result = task_tree_answer.answer(body, entry, tree.run, fresh_status, partial(send_text, held=True, user=True),
-                                     reply_turn=notification_reply_turn)
+    with screen_write(entry, body):
+        result = task_tree_answer.answer(body, entry, tree.run, fresh_status, partial(send_text, held=True, user=True),
+                                         reply_turn=notification_reply_turn)
     if body.get('text') is not None:
         task_user_delivery(entry)
     else:
@@ -895,13 +898,27 @@ STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
 
 
+def read_screen_status(entry, *, on_screen=None):
+    """Read one status. A Claude pane also gets the hold epoch from before the screen capture."""
+    if entry.get('agent') == 'claude':
+        if ask_bridge.enabled() or ask_bridge.pending.held(entry['id']):
+            with ask_bridge.status_sample(entry) as (epoch, observe):
+                status = live_status(entry, on_screen=observe)
+            return dict(status, holdEpoch=epoch)
+        return live_status(entry)
+    return live_status(entry, on_screen=on_screen) if on_screen else live_status(entry)
+
+
 def cached_status(entry, *, fresh=False):
     """Share one pane read and cache the Codex banner separately from the status fields."""
     with STATUS_LOCK:
         pane_lock = STATUS_PANE_LOCKS.setdefault(entry['id'], threading.Lock())
     with pane_lock:
         when, status, codex_fresh = STATUS_CACHE.get(entry['id'], (0.0, None, False))
-        if status is None or fresh or time.monotonic() - when > 1:
+        # A cached Claude status is stale as soon as its hold epoch is: a write with the old epoch is refused.
+        stale = (status is not None and 'holdEpoch' in status
+                 and status['holdEpoch'] != ask_bridge.pending.sample_epoch(entry))
+        if status is None or fresh or stale or time.monotonic() - when > 1:
             codex_fresh = False
 
             def observe_banner(screen):
@@ -909,7 +926,7 @@ def cached_status(entry, *, fresh=False):
                 codex_fresh = fresh_codex_screen(screen)
 
             try:
-                sampled = live_status(entry, on_screen=observe_banner) if entry.get('agent') == 'codex' else live_status(entry)
+                sampled = read_screen_status(entry, on_screen=observe_banner if entry.get('agent') == 'codex' else None)
                 status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
                 status = {'state': 'Unavailable', 'approval': None}
@@ -989,11 +1006,10 @@ def fresh_sessions():
     return discover(settings(), subprocess.run)
 
 
-def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
+def sessions(*, allow_stale=True, refresh=False):
     """Share one discovery. Readers can use a recent list while it runs.
 
     refresh asks for a new scan without invalidating the list for other callers.
-    prefer_recent is for a caller that proves the selected entry's identity live.
     """
     global SESSIONS_REFRESHING
     while True:
@@ -1001,7 +1017,7 @@ def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
             at, entries = SESSIONS_CACHE
             age = time.monotonic() - at
             if not refresh and at:
-                if allow_stale and (SESSIONS_REFRESHING or prefer_recent) and age <= SESSIONS_MAX_AGE:
+                if allow_stale and SESSIONS_REFRESHING and age <= SESSIONS_MAX_AGE:
                     return entries
                 if age <= SESSIONS_TTL:
                     return entries  # within the one-second freshness, even while a scan (auto_resume) runs
@@ -1031,6 +1047,9 @@ def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
 def current_sessions():
     """Use the one-second cache for actions that depend on current pane data."""
     return sessions(allow_stale=False)
+
+
+side_question.current_entries = current_sessions
 
 
 def watch_auto_resume():
@@ -1299,11 +1318,11 @@ def name_in_tmux(pane, name):
     subprocess.run([paths.TMUX, *command], capture_output=True, timeout=5)
 
 
-def name_together(pane, name, from_session, keep_session=False):
+def name_together(pane, name, from_session, keep_session=False, *, entries=None):
     """Keep one name per pane: the agent gets `/rename NAME`, and in a tmux session with only this pane the session
     and the pane share the name too unless keep_session is set. from_session: the user renamed the session
     (else the pane). Returns a note or ''."""
-    entries = current_sessions()
+    entries = current_sessions() if entries is None else entries
     entry = next((e for e in entries if e['id'] == pane), None)
     if not entry or not name:
         return ''
@@ -1318,11 +1337,40 @@ def name_together(pane, name, from_session, keep_session=False):
     return rename_agent(entry, name)
 
 
-def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
-    if not allow_stale:
-        entries = current_sessions()
+@contextmanager
+def name_write(entries, pane, body):
+    entry = next((entry for entry in entries if entry['id'] == pane), None)
+    if entry is None:
+        yield
+        return
+    with screen_write(entry, body):
+        if entry.get('agent') == 'claude' and ask_bridge.enabled() and body.get('thread') != entry.get('thread'):
+            raise ask_bridge.HoldEpochChanged()
+        yield
+
+
+def resume_in_new_window(after, cwd, name, command):
+    pane = new_window_after(after, subprocess.run, cwd=cwd)
+    subprocess.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
+                    'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000)), ';',
+                    'set-option', '-p', '-t', pane, '@chat_name_auto', name],  # the chat's first prompt
+                   check=True, capture_output=True, timeout=5)
+    subprocess.run([paths.TMUX, 'send-keys', '-t', pane, '-l', command],
+                   check=True, capture_output=True, timeout=5)
+    subprocess.run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'],
+                   check=True, capture_output=True, timeout=5)
+    return pane
+
+
+PANEL_WRITE = ContextVar('panel_write', default=None)
+
+
+def choose(identifier=None, *, allow_stale=True, refresh=False):
+    panel = PANEL_WRITE.get()
+    if refresh:
+        entries = sessions(allow_stale=False, refresh=True)
     else:
-        entries = sessions(prefer_recent=True) if prefer_recent else sessions()
+        entries = sessions() if allow_stale and panel is None else current_sessions()
     if identifier is None:
         if not entries:
             raise ValueError('No tmux sessions found. Start one (tmux new -s work) and run an agent in it.')
@@ -1330,20 +1378,10 @@ def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
     entry = next((entry for entry in entries if entry['id'] == identifier), None)
     if not entry:
         raise ValueError('That session has ended. Select another tab.')
+    if panel is not None:
+        stack, body = panel
+        stack.enter_context(screen_write(entry, body))
     return entry
-
-
-def choose_message(identifier, thread):
-    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing.
-    A row whose thread differs from the client's may only be old, so it gets one fresh lookup before a 409."""
-    try:
-        entry = choose(identifier, prefer_recent=True)
-    except ValueError:
-        pass  # A new pane may not be in the list yet.
-    else:
-        if entry['agent'] in ('claude', 'codex') and entry.get('thread') == thread:
-            return entry
-    return choose(identifier, allow_stale=False)
 
 
 SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
@@ -2181,14 +2219,15 @@ def _require_writable(config):
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures."""
     _require_writable(config)
-    # A slash reply still settling on this pane would mix in this send's output.
-    terminal_replies.note_send(config, keep=reply_watch)
-    wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
-    if marker:
-        continuations.stage(config, wrapped, marker)
-    started = time.time()
-    with send_timing.phase('submit'):
-        delivery = terminal_submit(config, wrapped)
+    with ask_bridge.screen_reply(config):
+        # A slash reply still settling on this pane would mix in this send's output.
+        terminal_replies.note_send(config, keep=reply_watch)
+        wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
+        if marker:
+            continuations.stage(config, wrapped, marker)
+        started = time.time()
+        with send_timing.phase('submit'):
+            delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -2266,38 +2305,41 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # The CLI changes links under this lock. Check the request after acquiring it and before saving its receipt.
-    locked = receipt or ready is not None
-    with ExitStack() as stack:
-        if locked and not held:
-            stack.enter_context(SEND_LOCK)
-        if ready is not None and not ready():
-            return None
-        delivery = stack.enter_context(injected_prompts.track_send(config, message, 'review')) if receipt else message
-        stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
-        try:
-            result = send_text(config, delivery, state, held=locked or held)
-        except Exception as exc:
+    # The reservation refuses without waiting and covers the stash, delivery, cleanup and restore.
+    with ask_bridge.screen_reply(config):
+        with ExitStack() as stack:
+            # The CLI changes links under this lock. Check before saving a receipt.
+            locked = receipt or ready is not None
+            if locked and not held:
+                stack.enter_context(SEND_LOCK)
+            if ready is not None and not ready():
+                return None
+            delivery = stack.enter_context(injected_prompts.track_send(config, message, 'review')) if receipt else message
+            stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
             try:
-                if 'reached the agent input' in str(exc):
-                    terminal_clear_draft(config)
-                else:
-                    clear_unsent(config, message)
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                pass
-            if stashed:
+                result = send_text(config, delivery, state, held=locked or held)
+            except Exception as exc:
                 try:
-                    if not any(prompt_draft(config)):
-                        verify(config)
-                        subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
-                                       check=True, capture_output=True, timeout=5)
+                    if 'reached the agent input' in str(exc):
+                        terminal_clear_draft(config)
+                    else:
+                        clear_unsent(config, message)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
-            if isinstance(exc, (OSError, subprocess.SubprocessError)):
-                raise RuntimeError('Could not deliver the review message.') from exc
-            raise
-    if stashed:
-        restore_check(config, stashed)
+                if stashed:
+                    try:
+                        if not any(prompt_draft(config)):
+                            verify(config)
+                            subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
+                                           check=True, capture_output=True, timeout=5)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                if isinstance(exc, (OSError, subprocess.SubprocessError)):
+                    raise RuntimeError('Could not deliver the review message.') from exc
+                raise
+        # After the lock and the receipt, as before; still inside the reservation.
+        if stashed:
+            restore_check(config, stashed)
     return result
 
 
@@ -2381,7 +2423,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if shell:
         state = {'state': 'Shell', 'approval': None}
     else:
-        status = live_status(config, on_screen=screens.append) if read_codex_queue else live_status(config)
+        status = read_screen_status(config, on_screen=screens.append if read_codex_queue else None)
         state = auto_resume.overlay(config, status)
     data = shell_snapshot(config) if shell else marked_snapshot(config)
     if not shell and isinstance(data.get('messages'), list):
@@ -2488,7 +2530,9 @@ def change_signature(config):
             parts.append((info.st_ino, info.st_mtime_ns, info.st_size))
         except (OSError, TypeError):
             parts.append(None)
-    return (*parts, injected_prompts.revision(config))
+    # sample_epoch also applies a release that is due, so an open stream sends the new epoch without a status read.
+    epoch = ask_bridge.pending.sample_epoch(config) if config.get('agent') == 'claude' else None
+    return (*parts, injected_prompts.revision(config), epoch)
 
 
 CHAT_UI_ROOT = Path(os.environ.get('TMUX_CHAT_DIST', str(Path(__file__).resolve().parent.parent / 'ui' / 'dist')))
@@ -3081,6 +3125,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, {'files': catalog.find_files(folder, query.get('q', [''])[0][:200])})
             elif path == '/mobile/api/footer':
                 config = choose(parse_qs(urlsplit(self.path).query).get('session', [None])[0])
+                pane = config.get('id') if config['agent'] == 'claude' else None
+                epoch = ask_bridge.pending.sample_epoch(config) if pane is not None else None
                 screen_read_at = time.time()  # before capture: hooks during the read still win
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
@@ -3109,8 +3155,12 @@ class Handler(BaseHTTPRequestHandler):
                     metrics = agents.claude_metrics(config.get('thread'))
                     result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at, metrics=metrics)
                     result['heads_up'] = footer.card_note(result.get('heads_up'), config.get('thread'), screen=screen)
+                    if ask_bridge.pending.has_request(config):
+                        result['heads_up'] = None
                     result['model'] = agents.claude_model(config.get('thread'), metrics=metrics)
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
+                if epoch is not None:
+                    result['holdEpoch'] = epoch
                 self.respond(200, result)
             elif path == '/mobile/api/shell-output':
                 query = parse_qs(urlsplit(self.path).query)
@@ -3121,7 +3171,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
             elif path == '/mobile/api/live':
                 config = choose(parse_qs(urlsplit(self.path).query).get('session', [None])[0])
-                self.respond(200, live_state.for_thread(config.get('thread')) if config['agent'] == 'claude' else {'goal': live_state.codex_goal(config), 'tasks': []})
+                if config['agent'] == 'claude':
+                    result = dict(live_state.for_thread(config.get('thread')), thread=config.get('thread'))
+                    if config.get('id'):
+                        result['holdEpoch'] = ask_bridge.pending.sample_epoch(config)
+                else:
+                    result = {'goal': live_state.codex_goal(config), 'tasks': []}
+                self.respond(200, result)
             elif path == '/mobile/api/accounts':
                 try:
                     self.respond(200, saved_accounts.snapshot())
@@ -3282,7 +3338,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
-                self.respond(200, subagents.listing(config))
+                epoch = ask_bridge.pending.sample_epoch(config) if config['agent'] == 'claude' and config.get('id') else None
+                result = subagents.listing(config)
+                self.respond(200, dict(result, thread=config.get('thread'), holdEpoch=epoch) if epoch is not None else result)
             elif path == '/mobile/api/subagent':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -3400,6 +3458,17 @@ class Handler(BaseHTTPRequestHandler):
 
     @send_timing.timed_post
     def do_POST(self):
+        started = time.monotonic() if self.path == '/mobile/api/unqueue' else None
+        if self.path == ask_bridge.HOOK_PATH:
+            self.close_connection = True
+            authenticated = auth.authenticate_hook(self.client_address[0], self.headers.get('X-Tether-Hook-Mac'),
+                                                   self.rfile, self.headers.get('Content-Length'), ask_bridge.MAX_REGISTER)
+            if authenticated is None:
+                self.respond(403, {})
+            else:
+                body, reply_key = authenticated
+                ask_bridge.serve(self, body, choose, reply_key=reply_key)
+            return
         if self.path in ('/mobile/api/office/open', '/mobile/api/files/save'):
             text_save = self.path == '/mobile/api/files/save'
             if self.deny():
@@ -3458,7 +3527,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
-        if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
+        if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
                          '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
@@ -3663,11 +3732,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'results': media_files.openable(names, tab_folder(choose(body.get('session'))))})
                 return
             if self.path == '/mobile/api/prompt-action':
-                with SEND_LOCK:
-                    status, result = prompt_actions.ledger.perform(body, choose)
+                with SEND_LOCK, ExitStack() as stack:
+                    # The ledger resolves the pane only after validation and replay checks.
+                    token = PANEL_WRITE.set((stack, body))
+                    try:
+                        status, result = prompt_actions.ledger.perform(body, choose)
+                    finally:
+                        PANEL_WRITE.reset(token)
                 self.respond(status, result)
                 return
-            if ask_bridge.handles(self.path):
+            if self.path == ask_bridge.ANSWER_PATH:
                 ask_bridge.serve(self, body, choose)
                 return
             if attention.handles(self.path):
@@ -3749,6 +3823,7 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(body.get('session'), allow_stale=False)
                 if config['agent'] != 'claude':
                     raise ValueError('Select a Claude conversation.')
+                # No pane guard: this signals the task's own process group and sends nothing to the Claude screen.
                 self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
                 return
             if self.path == '/mobile/api/shell':
@@ -3771,14 +3846,16 @@ class Handler(BaseHTTPRequestHandler):
                 # One hold of SEND_LOCK from the read of the old names to the record: an undo (undo_api, which holds it
                 # too) cannot run between them.
                 with SEND_LOCK:
-                    was = undo.session_of(pane)
-                    pane_was = undo.name_state(pane)
-                    result = subprocess.run([paths.TMUX, 'rename-session', '-t', pane, name], capture_output=True, text=True, timeout=5)
-                    if not result.returncode:
-                        note = name_together(pane, name, from_session=True)
-                        if was:
-                            undo.record_session_name(was[0], was[1], name)
-                        undo.record_pane_name(pane, pane_was, (undo.name_state(pane) or {}).get('@chat_name', ''))
+                    entries = current_sessions()
+                    with name_write(entries, pane, body):
+                        was = undo.session_of(pane)
+                        pane_was = undo.name_state(pane)
+                        result = subprocess.run([paths.TMUX, 'rename-session', '-t', pane, name], capture_output=True, text=True, timeout=5)
+                        if not result.returncode:
+                            note = name_together(pane, name, from_session=True, entries=entries)
+                            if was:
+                                undo.record_session_name(was[0], was[1], name)
+                            undo.record_pane_name(pane, pane_was, (undo.name_state(pane) or {}).get('@chat_name', ''))
                 if result.returncode:
                     self.respond(409, {'error': 'That name is already used.' if 'duplicate' in result.stderr else 'Could not rename the session.'})
                     return
@@ -3854,17 +3931,19 @@ class Handler(BaseHTTPRequestHandler):
                                          ';', 'set-option', '-p', '-t', pane, auto_stacks.NAME_BY, 'cleared'])
                 command += [';', 'set-option', '-p', '-t', pane, '-u', '@chat_name_auto']  # the placeholder ends
                 with SEND_LOCK:
-                    name_was = undo.name_state(pane)
-                    session_was = undo.session_of(pane)
-                    result = subprocess.run([paths.TMUX, *command], capture_output=True, text=True, timeout=5)
-                    if result.returncode:
-                        raise RuntimeError('Could not rename the pane. It may have closed.')
-                    name_in_tmux(pane, name)
-                    note = name_together(pane, name, from_session=False, keep_session=keep_session)
-                    undo.record_pane_name(pane, name_was, name)
-                    session_now = undo.session_of(pane)
-                    if session_was and session_now and session_now[1] != session_was[1]:
-                        undo.record_session_name(session_was[0], session_was[1], session_now[1])
+                    entries = current_sessions()
+                    with name_write(entries, pane, body):
+                        name_was = undo.name_state(pane)
+                        session_was = undo.session_of(pane)
+                        result = subprocess.run([paths.TMUX, *command], capture_output=True, text=True, timeout=5)
+                        if result.returncode:
+                            raise RuntimeError('Could not rename the pane. It may have closed.')
+                        name_in_tmux(pane, name)
+                        note = name_together(pane, name, from_session=False, keep_session=keep_session, entries=entries)
+                        undo.record_pane_name(pane, name_was, name)
+                        session_now = undo.session_of(pane)
+                        if session_was and session_now and session_now[1] != session_was[1]:
+                            undo.record_session_name(session_was[0], session_was[1], session_now[1])
                 self.respond(200, {'pane': pane, 'name': name, **({'note': note} if note else {})})
                 return
             if self.path == tab_brief.PATH:
@@ -4135,15 +4214,7 @@ class Handler(BaseHTTPRequestHandler):
                             pane = resume_session(name, cwd, chat['id'], run=subprocess.run, agent=agent, profile=profile)
                         else:
                             name = chat['title'][:60]
-                            pane = new_window_after(body['after'], subprocess.run, cwd=cwd)
-                            subprocess.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
-                                            'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000)), ';',
-                                            'set-option', '-p', '-t', pane, '@chat_name_auto', name],  # the chat's first prompt
-                                           check=True, capture_output=True, timeout=5)
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', pane, '-l', command],
-                                           check=True, capture_output=True, timeout=5)
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'],
-                                           check=True, capture_output=True, timeout=5)
+                            pane = resume_in_new_window(body['after'], cwd, name, command)
                     except RuntimeError as exc:
                         if 'already exists' not in str(exc):
                             raise
@@ -4186,14 +4257,25 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
             with send_timing.phase('choose'):
-                config = (choose_message(body.get('session'), body.get('thread')) if self.path == '/mobile/api/message'
-                          else choose(body.get('session'), allow_stale=False))
-            if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
+                session, thread = body.get('session'), body.get('thread')
+                config = choose(session, allow_stale=False)
+                if (self.path == '/mobile/api/message' and config['agent'] in ('claude', 'codex')
+                        and thread != config.get('thread')):
+                    # The current action cache can still predate a conversation change.
+                    config = choose(session, allow_stale=False, refresh=True)
+            legacy_stop = self.path == '/mobile/api/subagent-stop' and 'thread' not in body and not (
+                config['agent'] == 'claude' and ask_bridge.enabled())
+            if not legacy_stop and thread != config.get('thread'):
                 self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                 return
             if self.path == '/mobile/api/message' and config['agent'] == 'shell' and body.get('mode') == 'shell':
-                with SEND_LOCK:
-                    shell_submit(config, message.strip())
+                with SEND_LOCK, ask_bridge.screen_reply(config, possible_claude=True):
+                    # The pane may have launched an agent while this request waited for SEND_LOCK.
+                    live = next((entry for entry in fresh_sessions() if entry['id'] == config['id']), None)
+                    if (not live or live['agent'] != 'shell' or live.get('pane_start') != config.get('pane_start')):
+                        self.respond(409, {'error': 'The shell changed. Reload its tab before sending.'})
+                        return
+                    shell_submit(live, message.strip())
                 self.respond(200, {'accepted': True, 'delivery': 'shell'})
                 return
             if self.path == '/mobile/api/start':
@@ -4207,12 +4289,12 @@ class Handler(BaseHTTPRequestHandler):
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
             if self.path == '/mobile/api/subagent-stop':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     result = subagent_stop.stop(config, body.get('id'))
                 self.respond(200, result)
                 return
             if self.path in ('/mobile/api/model-options', '/mobile/api/model'):
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     if self.path == '/mobile/api/model-options':
                         result = model_picker.options(config)
                     else:
@@ -4228,7 +4310,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/mode':
                 if config['agent'] != 'claude':
                     raise ValueError('Modes are for Claude sessions.')
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     verify(config)
                     def read_mode():
                         return footer.parse(capture(config, styled=True))
@@ -4242,7 +4324,7 @@ class Handler(BaseHTTPRequestHandler):
                 if key not in ('C-c', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Escape', 'Tab', 'BTab', 'Space', 'y', 'n', 'r', 'f', *'0123456789'):
                     self.respond(400, {'error': 'Invalid key.'})
                     return
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     if body.get('card') is True and config['agent'] == 'claude' and key in '0123456789':
                         card_key(config, key)
                     else:
@@ -4275,7 +4357,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Dialogs are for Claude sessions.')
                 import claude_dialog
                 try:
-                    with SEND_LOCK:
+                    with SEND_LOCK, screen_write(config, body):
                         verify(config)
                         claude_dialog.act(config, body)
                 except claude_dialog.Changed as exc:
@@ -4294,7 +4376,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('The answer contains terminal control characters.')
                 from terminal_input import MenuChanged, menu_refusal
                 try:
-                    with SEND_LOCK:
+                    with SEND_LOCK, screen_write(config, body):
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
                         menu_choose(config, choice, label=label, answer=answer, revision=revision)
@@ -4309,7 +4391,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/pick':
                 from terminal_input import MenuChanged
                 try:
-                    with SEND_LOCK:
+                    with SEND_LOCK, screen_write(config, body):
                         picker_choose(config, body.get('row'), body.get('labels'), then=body.get('then', 'Enter'),
                                       heading=body.get('heading'), revision=body.get('revision'),
                                       ticked=body.get('ticked'))
@@ -4321,7 +4403,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/type':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     type_text(config, body.get('text'), enter=body.get('enter') is True, login_url=body.get('login_url'))
                     if body.get('enter') is True and not body.get('login_url'):
                         task_user_delivery(config)
@@ -4331,20 +4413,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/mobile/api/unqueue':
                 try:
-                    with SEND_LOCK:
-                        text = unqueue(config)
+                    with SEND_LOCK, screen_write(config, body):
+                        if config['agent'] == 'codex':
+                            text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
+                        else:
+                            text = unqueue(config)
+                except codex_queue.ClearIncomplete as exc:
+                    self.respond(200, {'text': exc.text, 'kept': str(exc)})
                 except DraftKept as exc:
                     self.respond(200, {'text': '', 'kept': str(exc)})
                 else:
                     self.respond(200, {'text': text})
                 return
             if self.path == '/mobile/api/clear-draft':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     terminal_clear_draft(config)
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/approval':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     tab = delegate.source_title(config, fallback=config['id'])
 
                     def answer_record(action):
@@ -4373,6 +4460,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
+        except ask_bridge.HoldConflict as exc:
+            self.respond(409, exc.response())
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -4537,7 +4626,9 @@ class Handler(BaseHTTPRequestHandler):
             self._post_without_share()
             return
         import share_api
-        actor = audit.actor_from_request(getattr(self, 'headers', {}))
+        actor = checked_actor(self)
+        if actor is None:
+            return
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             if not share_api.dispatch(self):
                 self._post_without_share()
@@ -4545,13 +4636,29 @@ class Handler(BaseHTTPRequestHandler):
     _delete_plain = do_DELETE
 
     def do_DELETE(self):
-        with audit.acting(**audit.actor_from_request(self.headers)), undo_store.acting('user'), undo_store.step():
+        actor = checked_actor(self)
+        if actor is None:
+            return
+        with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             self._delete_plain()
 
     def do_HEAD(self):
         import share_api
         if not share_api.dispatch(self):
             self.send_error(404)
+
+
+def checked_actor(handler):
+    """The audit actor of a write, or None after a refusal. A signed-in request that claims a pane must come from
+    that pane (caller_pane.gate). An unsigned claim is dropped, so the route answers its own sign-in error."""
+    headers = getattr(handler, 'headers', {})
+    actor = audit.actor_from_request(headers)
+    if 'pane' not in actor:
+        return actor
+    if not (auth.signed_in(headers.get('Cookie'))
+            or auth.tailscale_signed_in(headers.get('Tailscale-User-Login'), handler.client_address[0])):
+        return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
+    return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
 
 
 class OfficeOriginHandler(Handler):
@@ -4662,6 +4769,7 @@ if __name__ == '__main__':
     host = os.environ.get('MOBILE_TMUX_HOST', '127.0.0.1')
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
     auth.check_startup(host)
+    ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = ThreadingHTTPServer((host, port), Handler)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(

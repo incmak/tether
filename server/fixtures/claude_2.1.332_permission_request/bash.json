@@ -1,0 +1,30 @@
+{
+  "session_id": "d92a8a18-7d7d-400d-a392-51840de4bba0",
+  "transcript_path": "/srv/project/.claude/projects/project/d92a8a18-7d7d-400d-a392-51840de4bba0.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "d3d69466-4f4c-4161-8db3-c1df7d2d1411",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "python3 -c \"print(41+1)\"",
+    "description": "Print the result of 41 plus 1 with Python"
+  },
+  "permission_suggestions": [
+    {
+      "type": "addRules",
+      "rules": [
+        {
+          "toolName": "Bash",
+          "ruleContent": "python3 -c \"print(41+1)\""
+        }
+      ],
+      "behavior": "allow",
+      "destination": "localSettings"
+    }
+  ]
+}

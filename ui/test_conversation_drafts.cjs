@@ -5,7 +5,8 @@ const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const pane = { id: '%45', tmux_session: '$1', label: 'Draft fixture', pane_name: 'Draft fixture',
-  agent: 'claude', dir: '/fixture', state: 'Idle', writable: true, thread: 'first-thread', approval: null }
+  agent: 'claude', dir: '/fixture', state: 'Idle', writable: true, thread: 'first-thread', approval: null, holdEpoch: 'boot:1' }
+const chatEpoch = 'boot:2'
 const second = 'second-thread'
 const pendingThread = 'pending-321-800'
 const otherProcess = 'pending-321-801'
@@ -33,11 +34,15 @@ function snapshot(thread, extra = {}) {
   const marker = thread ?? extra.pending_thread ?? 'Fresh thread'
   return {
     thread, agent: pane.agent, session: pane.id, writable: true, approval: null, earlier: 0, limit: 40,
-    busy: false, state: 'Idle', messages: [{ id: marker, text: marker, role: 'assistant', time }], ...extra,
+    busy: false, state: 'Idle', holdEpoch: chatEpoch, messages: [{ id: marker, text: marker, role: 'assistant', time }], ...extra,
   }
 }
 const working = { busy: true, state: 'Working' }
 const queued = { ...working, queued: [{ text: 'Text waiting in the terminal', time }] }
+const applying = 'Claude is applying the answer. Try again in a moment.'
+const staleScreen = 'A permission request was answered after this screen was shown. Review the screen and try again.'
+const threadChanged = 'The thread changed. Review the chat, then try again.'
+const chatChanged = 'The chat changed. Check it, then try again.'
 const requestFor = (page, endpoint) => page.waitForRequest(request =>
   request.method() === 'POST' && new URL(request.url()).pathname === api + endpoint)
 async function draftIs(page, box, expected) {
@@ -89,7 +94,9 @@ async function withChat(context, width, { initial, initialThread = pane.thread, 
         const pending = held.get(endpoint)
         if (pending) {
           held.delete(endpoint)
-          json = await pending.promise ?? json
+          const response = await pending.promise
+          if (response?.status) return route.fulfill(response)
+          json = response ?? json
         }
         return route.fulfill({ json })
       }
@@ -98,12 +105,12 @@ async function withChat(context, width, { initial, initialThread = pane.thread, 
       assert(asset.startsWith(dist + path.sep))
       return route.fulfill({ path: asset })
     })
-    await page.addInitScript(paneId => {
+    await page.addInitScript(({ paneId, prefs }) => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
       if (!sessionStorage.getItem('draft-fixture')) {
         sessionStorage.setItem('draft-fixture', '1')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
-        localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: paneId, voiceOff: true, voiceSound: false }))
+        localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: paneId, voiceOff: true, voiceSound: false, ...prefs }))
       }
       window.revokedDraftFixtureUrls = []
       const revoke = URL.revokeObjectURL
@@ -111,7 +118,7 @@ async function withChat(context, width, { initial, initialThread = pane.thread, 
         window.revokedDraftFixtureUrls.push(url)
         revoke.call(URL, url)
       }
-    }, pane.id)
+    }, { paneId: pane.id, prefs })
     await page.goto(`${origin}/chat/?session=${encodeURIComponent(pane.id)}`, { waitUntil: 'domcontentloaded' })
     const box = page.locator('.composer textarea')
     await page.locator('.composer textarea:enabled').waitFor()
@@ -152,7 +159,7 @@ async function beginRecovery({ page, hold }, action) {
   const label = action === 'Stop' ? 'Stop response (Esc)' : 'Cancel this queued message'
   const trigger = page.getByRole('button', { name: label, exact: true })
   const [request] = await Promise.all([requestFor(page, endpoint), action === 'Stop' ? trigger.click() : trigger.press('Enter')])
-  const scope = { session: pane.id, thread: pane.thread }
+  const scope = { session: pane.id, thread: pane.thread, holdEpoch: chatEpoch }
   assert.deepEqual(request.postDataJSON(), action === 'Stop' ? { ...scope, key: 'Escape', stop: true } : scope)
   return text => release(action === 'Stop' ? { restored: text } : { text })
 }
@@ -161,6 +168,19 @@ async function sendFromBox(page, box, thread, message) {
   await box.fill(message)
   const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
   assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message })
+}
+
+async function refuse(page, hold, endpoint, act, json, status = 409) {
+  const release = hold(endpoint)
+  const [request] = await Promise.all([requestFor(page, endpoint), act()])
+  release({ status, json })
+  return request.postDataJSON()
+}
+
+async function checkRefusal(page, text, other) {
+  const notice = page.getByText(text, { exact: true }).or(page.getByText(other, { exact: true }))
+  await notice.first().waitFor()
+  assert.equal(await notice.first().textContent(), text)
 }
 
 async function addMention(page, surface) {
@@ -206,7 +226,90 @@ async function main() {
   }
   try {
     if (!context || context.pages().length >= 3) throw new Error('The browser has no context or already has three tabs')
+    const updating = 'Tether is updating. Wait a minute, then reload this page to answer.'
+    const choice = { id: 'allow', label: 'Allow once', tone: 'primary' }
+    const questions = [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }]
+    const base = { id: 'fixture-bridge', nonce: 'fixture-nonce', waiting: 1, agent: null, tool: 'Fixture', choices: [choice] }
+    const old = { id: base.id, nonce: base.nonce, questions, expires: 2000000000, idle: 60 }
+    const scenarios = [
+      ['old question payload', old],
+      ['permission without detail', { ...base, kind: 'permission' }],
+      ['question without choices', { ...base, choices: undefined, kind: 'ask', questions }],
+      ['unknown kind', { ...base, kind: 'other' }],
+      ['valid question', { ...base, kind: 'ask', questions }, 'Send answer'],
+      ['valid plan', { ...base, kind: 'plan', plan: 'A fixture plan', choices: [{ ...choice, id: 'approve:auto', label: 'Approve · auto mode' }] }, 'Approve · auto mode'],
+      ['valid permission', { ...base, kind: 'permission', detail: { title: 'Fixture tool', truncated: false } }, 'Allow once'],
+    ]
+    for (const [name, askBridge, button] of scenarios) {
+      const initial = { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', text: 'Waiting', askBridge } }
+      await run(`Dock handles ${name}`, button ? 1280 : 320, { initial }, async ({ page }) => {
+        if (button) {
+          await page.locator('.bridge-dock').getByRole('button', { name: button, exact: true }).waitFor()
+          return
+        }
+        const dock = page.getByRole('region', { name: 'Claude is waiting', exact: true })
+        const status = dock.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), updating)
+        assert.equal(await dock.locator('button, input, textarea').count(), 0)
+        assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
+      })
+    }
+    await run('Quick Reply handles an old question payload', 1280,
+      { initial: { state: 'Input needed', attention: { id: old.id, reason: 'prompt', text: 'Waiting', askBridge: old } },
+        prefs: { sidePins: [{ pane: pane.id }] } }, async ({ page }) => {
+        await page.locator('.side-pin-bubble, .pins-status-chip').click()
+        await page.locator('.side-pin-action').click()
+        const quick = page.locator('.side-pin-quick')
+        const status = quick.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), updating)
+        assert.equal(await quick.locator('input, textarea, button[type=submit]').count(), 0)
+      })
+    if (process.env.PART === 'bridge-versions') {
+      assert.deepEqual(failures, [])
+      return
+    }
     for (const width of [320, 1280]) {
+      await run('composer send shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
+        const message = 'Composer text to keep'
+        await box.fill(message)
+        assert.deepEqual(await refuse(page, hold, 'message', () => box.press('Control+Enter'),
+          { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+        await checkRefusal(page, applying, threadChanged)
+        assert.equal(await box.inputValue(), message)
+        await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: 'Conversation changed.' })
+        await page.getByText(threadChanged, { exact: true }).waitFor()
+        assert.equal(await box.inputValue(), message)
+      })
+      await run('Clear input shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
+        const message = 'Keep this while clearing terminal input'
+        await box.fill(message)
+        await refuse(page, hold, 'message', () => box.press('Control+Enter'),
+          { error: 'Claude has a terminal draft.', draft: true }, 503)
+        const clear = page.getByRole('button', { name: 'Clear Claude’s input', exact: true })
+        // The button stays disabled until the refused send settles. A key on a disabled button sends nothing.
+        await clear.and(page.locator(':enabled')).waitFor()
+        assert.deepEqual(await refuse(page, hold, 'clear-draft', () => clear.press('Enter'),
+          { error: staleScreen, hold: true }), { session: pane.id, thread: pane.thread, holdEpoch: chatEpoch })
+        await checkRefusal(page, staleScreen, threadChanged)
+        assert.equal(await box.inputValue(), message)
+      })
+      await run('Quick Reply shows the guard refusal and keeps the draft', width,
+        { prefs: { sidePins: [{ pane: pane.id }] } }, async ({ page, hold }) => {
+          await page.locator('.side-pin-bubble, .pins-status-chip').click()
+          await page.locator('.side-pin-action').click()
+          const quickBox = page.locator('.side-pin-quick textarea')
+          const message = 'Quick reply to keep'
+          await quickBox.fill(message)
+          assert.deepEqual(await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+          await checkRefusal(page, applying, chatChanged)
+          assert.equal(await quickBox.inputValue(), message)
+          await refuse(page, hold, 'message', () => quickBox.press('Enter'), { error: 'Conversation changed.' })
+          await page.getByText(chatChanged, { exact: true }).waitFor()
+          assert.equal(await quickBox.inputValue(), message)
+        })
       await run('same pane reset isolates drafts and offers explicit recovery', width, {}, async ({ page, box, advance }) => {
         await box.fill('Old conversation draft')
         await advance(second)

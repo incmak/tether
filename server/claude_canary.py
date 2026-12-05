@@ -838,13 +838,15 @@ class Trial:
             raise CanaryError('Canary conversation changed')
         return chat
 
-    def post(self, endpoint, *, require_accepted=True, **body):
+    def post(self, endpoint, *, require_accepted=True, hold_epoch=None, **body):
         self.require_owned()
+        if isinstance(hold_epoch, str):
+            body['holdEpoch'] = hold_epoch
         try:
             reply = self.request(API + endpoint, dict(session=self.pane, thread=self.thread, **body))
         except ApiError as exc:
             if exc.code == 409 and exc.hold:
-                raise CanaryError(HOLD) from None
+                raise CanaryError(exc.error or HOLD) from None
             raise
         if require_accepted and reply.get('accepted') is not True:
             raise CanaryError(f'{endpoint} did not accept the request')
@@ -1065,7 +1067,8 @@ class Trial:
                 raise
 
         def options():
-            reply = post('model-options')
+            epoch = self.chat().get('holdEpoch')
+            reply = post('model-options', hold_epoch=epoch)
             models = reply.get('models') if isinstance(reply, dict) else None
             if not isinstance(models, list) or any(not isinstance(item, dict) or not all(
                     isinstance(item.get(field), str) and item[field] for field in ('id', 'label')) for item in models):
@@ -1073,7 +1076,7 @@ class Trial:
             current = [item for item in models if item.get('current') is True]
             if len(current) != 1:
                 raise CanaryError('model-options did not report one current model')
-            return current[0], models
+            return current[0], models, epoch
 
         def read_after_switch():
             nonlocal card
@@ -1083,8 +1086,8 @@ class Trial:
                 raise ModelRefusal('Chat still needs attention or approval after the model switch')
             return chat
 
-        def switch(model, leg):
-            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False)
+        def switch(model, leg, epoch):
+            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False, hold_epoch=epoch)
             row[f'{leg}_confirm'] = 'note' in reply if isinstance(reply, dict) else False  # Claude's "Switch model?"
             if (not isinstance(reply, dict) or reply.get('applied') is not True
                     or not isinstance(reply.get('message'), str) or not reply['message'].strip()):
@@ -1092,7 +1095,7 @@ class Trial:
             # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
             self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
             try:
-                current, _ = options()
+                current, _, next_epoch = options()
             except (ApiError, ModelRefusal):
                 # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
                 read_after_switch()
@@ -1101,18 +1104,19 @@ class Trial:
                 raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
                                    f'after switching to {self.redact(model["label"])}')
             self.require_width(width)
+            return next_epoch
 
         try:
             self.poll(20, lambda: self.idle(self.chat()) or None, 'Claude was not idle before the model check')
-            original, models = options()
+            original, models, epoch = options()
             row['from'] = self.redact(original['label'])
             target = next((item for item in models if item['id'] != original['id'] and item['label'] != original['label']), None)
             if target is None:
                 row.update(status='inconclusive', reason='only one model in the picker')
                 return True
             row['to'] = self.redact(target['label'])
-            switch(target, 'to')
-            switch(original, 'back')
+            epoch = switch(target, 'to', epoch)
+            switch(original, 'back', epoch)
             row['status'] = 'pass'
             return True
         except ModelRefusal as exc:
@@ -1168,7 +1172,7 @@ class Trial:
             card = chat.get('attention') or {}
             if card.get('askBridge') and not row['hook']:
                 row.update(hook=True, hook_seconds=round(self.clock() - started, 2))
-            return card
+            return card, chat.get('holdEpoch')
 
         def native_screen():
             read_card()
@@ -1202,21 +1206,22 @@ class Trial:
 
         def stable():
             nonlocal previous
-            card = read_card()
+            card, epoch = read_card()
             ask = new_ask()
             if card.get('askBridge'):
                 previous = None
                 return None
-            matches, previous = card == previous, card
+            sample = card, epoch
+            matches, previous = sample == previous, sample
             if matches and ask:
-                return card, ask
+                return card, epoch, ask
 
         try:
-            card, (part, question) = self.poll(10, stable, 'Question card did not settle')
+            card, epoch, (part, question) = self.poll(10, stable, 'Question card did not settle')
         except CanaryError as exc:
             if str(exc) == 'Question card did not settle' and not new_ask():
                 raise CanaryError('Claude did not ask') from None
-            if str(exc) == 'Question card did not settle' and read_card().get('askBridge'):
+            if str(exc) == 'Question card did not settle' and read_card()[0].get('askBridge'):
                 raise CanaryError(HOLD) from None
             raise
         self.require_width(width)
@@ -1232,7 +1237,7 @@ class Trial:
             # /key verifies the process, not the question. Leave an unrecognized screen alone.
             return False
         label = question['options'][0]['label']
-        self.answer(card, label, read_card)
+        self.answer(card, label, read_card, epoch)
 
         def answered():
             chat = self.chat()
@@ -1247,10 +1252,10 @@ class Trial:
         row.update(status='pass')
         return True
 
-    def answer(self, card, label, read_card):
+    def answer(self, card, label, read_card, epoch):
         revision = card['menu_verified']
         if not (card.get('ask_current') or {}).get('multi'):
-            self.post('menu', choice=1, label=label, revision=revision)
+            self.post('menu', choice=1, label=label, revision=revision, hold_epoch=epoch)
             return
 
         def checked(current):
@@ -1261,16 +1266,19 @@ class Trial:
             raise CanaryError('Multi-select question already has ticks')
         options = card['options']
         self.post('pick', row=0, labels=[terminal_input.picker_row_key(option) for option in options],
-                  then='Space', heading=card['question'], revision=revision, ticked=False)
+                  then='Space', heading=card['question'], revision=revision, ticked=False, hold_epoch=epoch)
 
         def ticked():
-            current = read_card()
+            current, current_epoch = read_card()
+            if current_epoch != epoch:
+                raise CanaryError('The Claude pane hold changed after the question was read.')
             if current.get('menu_verified') == revision and current.get('ask_current') and checked(current) == {1}:
                 return True
 
         self.poll(10, ticked, 'First multi-select option did not stay ticked')
         # /pick verifies the review's question and selected labels and submits it.
-        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision)
+        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision,
+                  hold_epoch=epoch)
 
     def close(self):
         with _state(profile=self.profile) as state:

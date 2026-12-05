@@ -6,6 +6,7 @@ import subprocess
 from urllib.parse import quote
 import time
 
+from ask_bridge import HoldConflict
 import audit
 import auto_resume
 import backlog_release
@@ -401,6 +402,8 @@ def post(handler, body, tree_factory, lock, answer, changed):
     except CloseInterrupted as exc:
         changed()
         interrupted_response(handler, exc)
+    except HoldConflict as exc:
+        handler.respond(409, exc.response())
     except helper_tabs.Stale as exc:
         handler.respond(409, {'error': str(exc)})
     except groups.GroupError as exc:

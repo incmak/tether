@@ -3,7 +3,7 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Terminal } from 'lucide-react'
-import { ApiError, canFork, errorText, request, requestIfChanged } from './api'
+import { ApiError, canFork, errorText, normalizeSessionBridges, request, requestIfChanged } from './api'
 import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
@@ -203,8 +203,9 @@ function App() {
   const fetchSessions = useCallback(async (signal: AbortSignal) => {
     const early = await takeBootSessions()
     if (early) {
-      lastSessions.current = { tag: early.tag ?? undefined, data: early.data as SessionsData }
-      return early.data as SessionsData
+      const data = normalizeSessionBridges(early.data as SessionsData)
+      lastSessions.current = { tag: early.tag ?? undefined, data }
+      return data
     }
     try { return await requestIfChanged<SessionsData>('sessions', lastSessions.current, signal) } catch (error) {
       if (error instanceof ApiError && error.status === 401) setUnauthorized(true)

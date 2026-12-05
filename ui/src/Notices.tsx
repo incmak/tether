@@ -23,7 +23,7 @@ export interface NoticeItem {
   dismissLabel?: string
   onDismiss?: () => void
   live?: boolean  // a status that changes, read by screen readers as it changes
-  wrap?: boolean
+  wrap?: boolean  // keep a short instruction visible at narrow widths
 }
 
 const GROUPS: NoticeGroup[] = ['environment', 'attention']
@@ -41,7 +41,7 @@ function NoticeCard({ item }: { item: NoticeItem }) {
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [item.title, item.detail])
+  }, [item.title, item.detail, item.wrap])
   const variant = item.variant ?? 'default'
   return <div className={`notice-card ${variant}${open ? ' open' : ''}${item.wrap ? ' wrap' : ''}`} role={variant === 'error' || variant === 'warning' ? 'alert' : item.live ? 'status' : undefined}>
     <span className="notice-icon" aria-hidden="true">{item.icon}</span>

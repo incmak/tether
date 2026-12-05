@@ -390,6 +390,15 @@ On a screen it does not recognize, Tether does not show Working.
 Restart the agent after a hook change. Codex needs no hook.
 Without hooks, chat still works, but some usage reports are unavailable.
 
+### Claude prompt bridge
+
+Use `--ask-bridge` to answer Claude Code questions, tool permissions, and plan approvals from Tether.
+The prompt also stays open in the terminal. The first answer wins.
+The hook can wait for up to 12 hours. If Tether is unavailable or the wait ends, use the terminal or the screen-based card.
+The bridge checks that the Claude user settings have Tether’s completion hooks and that the session sent an event within the last 15 minutes.
+Use `--hooks` to install those hooks if they are missing. The installer keeps the bridge entry with `--ask-bridge` even if the saved `hooks` option is off.
+The old `--ask-bridge-wait` flag is accepted and ignored.
+
 ## Configuration
 
 1. Review changes with `python3 install.py --plan --port 7800 --host 127.0.0.1 --auth token`.
@@ -402,7 +411,7 @@ Saved choices live in `~/.config/tether/install.json`. Runs without options reus
 Each switch accepts a `--no-` form. `--build-ui` forces a build; the default builds missing or stale `ui/dist`.
 Voice uses `~/.local/share/tether/whisper-venv`; push and images share that environment or use `~/.local/share/tether/server-venv`.
 `--images` installs Pillow there, to make small WebP copies of backdrop photos. Without it, Tether uses ffmpeg when it is installed, or keeps the original file.
-Uninstall removes only Tether's Claude live state hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
+Uninstall removes Tether's Claude live state and prompt bridge hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
 The installer prints the optional `loginctl enable-linger $USER` command for services that must survive logout.
 It does not run this command; admin permission may be needed.
 

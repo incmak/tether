@@ -93,6 +93,7 @@ async function main() {
           const body = req.postDataJSON()
           writes.push({ endpoint, body })
           if (endpoint === 'task-tree/answer' && staleAnswer) return route.fulfill({ status: 409, json: { error: 'The helper’s question changed.' } })
+          if (endpoint === 'ask-answer') return route.fulfill({ json: { status: 'submitted' } })
           if (endpoint === 'task-tree/close' && staleClose) {
             staleClose = false
             listing.sessions.find(pane => pane.id === '%84').state = 'Working'
@@ -273,7 +274,72 @@ async function main() {
     console.log(`Task tree at ${width}px touch: Active only, no-Undo opt-in and auto-close setting pass (${tablet ? 'tablet shell' : 'phone layout'})`)
   }
   const waitWrite = endpoint => waitWriteOn(page, endpoint)
+  async function checkHelperBridgeMismatch() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const saved = { ...worker }
+    const askBridge = { id: 'old-ask', nonce: 'old-nonce', expires: 2000000000, idle: 60,
+      questions: [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }] }
+    Object.assign(worker, { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', askBridge },
+      answer_digest: replyDigest })
+    try {
+      for (const width of [320, 1280]) {
+        await open('%1', width)
+        const helper = page.getByRole('region', { name: `${workerName} needs you` })
+        const status = helper.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), 'Tether is updating. Wait a minute, then reload this page to answer.')
+        assert.equal(await helper.locator('button:not(.task-answer-open), input, textarea').count(), 0)
+        assert(await helper.evaluate(node => node.scrollWidth <= node.clientWidth))
+        assert.deepEqual(errors, [])
+      }
+      console.log('Helper bridge mismatch at 320 and 1280 px: the status replaces answer controls.')
+    } finally {
+      Object.assign(worker, saved, { attention: undefined, answer_digest: undefined })
+    }
+  }
+  async function checkHelperAsk() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const question = 'Which layout should I use?'
+    const saved = { ...worker }
+    for (const width of [320, 1280]) {
+      const previewText = width === 320 ? 'A   | B\n' + '-'.repeat(240) : '設定  | Name\n' + '項目 | '.repeat(90)
+      const askBridge = { id: 'helper-ask', nonce: `ask-${width}`, kind: 'ask', waiting: 1, agent: null, choices: [],
+        questions: [{ question, options: [{ label: 'Columns', preview: previewText }, { label: 'List' }] }] }
+      Object.assign(worker, { state: 'Input needed', attention: { reason: 'prompt', askBridge }, answer_digest: undefined })
+      await open('%1', width)
+      const helper = page.getByRole('region', { name: `${workerName} needs you` })
+      const preview = helper.getByRole('region', { name: 'Preview: Columns' })
+      assert.equal(await preview.textContent(), previewText)
+      await preview.focus()
+      const dimensions = await preview.evaluate(el => ({
+        focused: document.activeElement === el, content: el.scrollWidth, box: el.clientWidth,
+        row: el.parentElement.clientWidth, card: el.closest('.task-answer').clientWidth,
+      }))
+      assert(dimensions.focused && dimensions.content > dimensions.box && dimensions.box <= dimensions.card && dimensions.row <= dimensions.card,
+        `Helper preview at ${width}px: ${JSON.stringify(dimensions)}`)
+      assert(await helper.getByRole('button', { name: `Open ${workerName}` }).isVisible())
+      if (process.env.SHOTS) {
+        await fs.mkdir(process.env.SHOTS, { recursive: true })
+        await helper.screenshot({ path: path.join(process.env.SHOTS, `helper-ask-${width}.png`) })
+      }
+      const option = helper.getByRole('button', { name: 'Columns' })
+      assert(await option.evaluate(el => !!document.getElementById(el.getAttribute('aria-describedby'))))
+      await option.focus()
+      await Promise.all([waitWrite('ask-answer'), page.keyboard.press('Enter')])
+      const { requestId, ...posted } = write('ask-answer')
+      assert(requestId)
+      assert.deepEqual(posted, { session: worker.id, thread: worker.thread, id: askBridge.id, nonce: askBridge.nonce,
+        choice: 'answer', answers: { [question]: 'Columns' } })
+      await helper.getByText(`Sent to ${workerName}.`).waitFor()
+    }
+    Object.assign(worker, saved, { attention: undefined })
+    console.log('Helper ask at 320 and 1280 px: preview fits and keyboard answer posts the option label.')
+  }
   try {
+    await checkHelperBridgeMismatch()
+    if (process.env.PART === 'bridge-mismatch') return
+    await checkHelperAsk()
+    if (process.env.PART === 'helper-ask') return
     await open()
     assert.equal(await tasks().getByRole('tab').count(), 3, 'Only the three roots in this stack')
     const parent = tasks().getByRole('tab', { name: /B446 Task tree, Task, needs you, 5 helpers/ })
