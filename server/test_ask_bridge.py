@@ -1161,7 +1161,6 @@ class RouteTests(unittest.TestCase):
             ('pick', {'row': 1, 'then': 'Space', 'screenPrompt': 'picker'}, 'picker_choose'),
             ('dialog', {'action': 'key', 'key': 'Enter', 'screenPrompt': 'dialog'}, 'act'),
             ('type', {'text': 'a code', 'enter': True, 'login_url': 'https://claude.example/code'}, 'type_text'),
-            ('type', {'text': 'raw'}, 'type_text'),
         ]
 
     def test_screen_writes_refuse_stale_or_missing_epoch_after_answer_and_retire(self):

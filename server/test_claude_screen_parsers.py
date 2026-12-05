@@ -169,6 +169,43 @@ class ClaudeApprovalKeysTests(unittest.TestCase):
                 self.assertNotEqual(changed, plain)
                 self.assertEqual(terminal.screen_key_prompt(ENTRY, changed)[1], {})
 
+    def test_337_consent_rows_from_the_binary_give_keys(self):
+        # Claude Code 2.1.337 builds these rows from fixed words around paths and command names (strings read from the
+        # installed binary's consent-row factory). Each one on a real capture must keep the card answerable.
+        bash = frame('approval-bash-120.txt')
+        shown = '2. Yes, and always allow access to /workspace/probe-00/work from this project'
+        rows = (
+            "Yes, and allow Claude to edit files in this project's .claude folder for this session",
+            'Yes, and allow Claude to edit files in its ~/.claude folder for this session',
+            'Yes, allow reading from ~/notes from this project',
+            'Yes, allow reading from src/ and docs/ during this session',
+            'Yes, and allow access to /workspace/probe-00/work and git commands',
+            'Yes, and allow /workspace/a and /workspace/b access and git and npm commands',
+            'Yes, and always allow access to ~/work from this project',
+            "Yes, and don't ask again for git commands in /workspace/probe-00/work",
+        )
+        for row in rows:
+            with self.subTest(row=row):
+                card = approval(bash.replace(shown, '2. ' + row))
+                self.assertEqual(card['options'][1]['text'], row)
+                self.assertEqual(terminal.approval_keys(card), MOVEMENT + ['Escape'])
+        refused = (
+            'Yes, and allow Claude to edit files in some folder for this session',
+            'Yes, and allow /workspace/a access and git',
+            'Yes, and allow access to /workspace/a',
+            'Yes, allow reading from /etc for ever',
+            'Yes, and allow access to /workspace/probe-00/… and git commands',
+        )
+        for row in refused:
+            with self.subTest(refused=row):
+                self.assertEqual(terminal.approval_keys(approval(bash.replace(shown, '2. ' + row))), [])
+        # Live capture of the .claude folder row (2.1.337, 120 columns).
+        self.check_capture(frame('approval-edit-claude-folder.txt'), frame('approval-edit-claude-folder.ansi'),
+                           MOVEMENT + ['Escape'])
+        trust = frame('trust.txt').replace('Yes, I trust this folder', 'Yes, I trust this folder and its repository')
+        self.assertEqual(terminal.approval_keys(approval(trust)), MOVEMENT + ['Escape'])
+        self.assertEqual(terminal.approval_keys(approval(trust.replace('and its repository', 'and its files'))), [])
+
     def test_permission_choice_requires_allow_once_first_and_reject_last(self):
         plain = OLD_BASH.replace('1. Yes', '1. Yes, allow once')
         once, rule = 'Yes, allow once', "Yes, and don't ask again for rm commands in /work"

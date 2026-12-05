@@ -261,3 +261,10 @@ Edit approval after a plan was accepted. Claude named the session, so the dialog
 name under the footer: `──── … ──── add-comment-to-sample ─`. Footer: `Esc to cancel · Tab to amend · ctrl+x r to
 report unwanted prompt`. Options: `1. Yes` / `2. Yes, and switch to accept edits (auto-approve file edits and common
 file commands) for this session (shift+tab)` / `3. No`. Paths replaced with same-length `/workspace/ppp…`.
+
+## approval-edit-claude-folder (added by the B695 owner, live run 2026-12-05, 120x40, named session)
+Edit approval for `.claude/notes.md` inside the project. Options: `1. Yes` / `2. Yes, and allow Claude to edit files in
+this project's .claude folder for this session` / `3. No`. Footer: `Esc to cancel · Tab to amend · ctrl+x r to report
+unwanted prompt`, then the session-name rule. The OSC 8 file link in the `.ansi` capture points at `/workspace/proj`.
+The other consent rows of 2.1.337 (read from the installed binary) are tested by substitution in
+`test_337_consent_rows_from_the_binary_give_keys`.

@@ -69,6 +69,18 @@ class StaleScreenRouteTests(unittest.TestCase):
             self.assertNotEqual(terminal.bound_approval(entry, screen)['id'], card['id'])
             self.assert_refused(self.request('approval', entry, screen, approval=card['id'], choice=2))
 
+    def test_raw_text_cannot_answer_a_claude_prompt(self):
+        # Text without a sign-in binding is a key press on a Claude screen: "1" picks row 1, "y" accepts.
+        for name, text in (('approval-bash-120.txt', '1'), ('trust.txt', 'y'), ('approval-edit.txt', '2')):
+            for enter in (False, True):
+                with self.subTest(name=name, text=text, enter=enter):
+                    screen = frame('claude_2.1.337_screen_keys/' + name)
+                    self.assert_refused(self.request('type', ENTRY, screen, text=text, enter=enter))
+                    run = Mock()
+                    with self.assertRaises(terminal.ScreenPromptChanged):
+                        terminal.type_text(ENTRY, text, enter=enter, run=run)
+                    run.assert_not_called()
+
     def test_enter_for_permissions_cannot_answer_a_later_prompt(self):
         shown = frame('claude_2.1.337_screen_keys/permissions-down.ansi')
         prompt = terminal.screen_key_prompt(ENTRY, shown)[1]['screenPrompt']

@@ -4792,8 +4792,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/type':
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
-                    if (config['agent'] == 'claude' and body.get('enter') is True
-                            and not isinstance(body.get('login_url'), str)):
+                    if config['agent'] == 'claude' and not isinstance(body.get('login_url'), str):
+                        # Raw text on a Claude screen is a key press: "1" chooses row 1 of an approval. Only the
+                        # sign-in code is typed, and type_text binds it to the sign-in prompt the card showed.
                         raise ScreenPromptChanged(config)
                     type_text(config, body.get('text'), enter=body.get('enter') is True, login_url=body.get('login_url'))
                     if body.get('enter') is True and not body.get('login_url'):

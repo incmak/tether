@@ -2102,7 +2102,7 @@ class AnswerEndpointTest(unittest.TestCase):
         self.clear.assert_not_called()
 
     def test_type_clears_only_when_submitted(self):
-        self.assertEqual(self.post('type', text='Default', enter=False), 200)
+        self.assertEqual(self.post('type', text='Default', enter=False), 409)  # B695: Claude types only a bound sign-in code
         self.clear.assert_not_called()
         self.assertEqual(self.post('type', text='Default', enter=True), 409)
         self.clear.assert_not_called()

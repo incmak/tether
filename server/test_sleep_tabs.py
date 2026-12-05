@@ -3463,7 +3463,7 @@ class SleepReadTests(unittest.TestCase):
                 patch.object(server, 'verify_screen_key'):
             for route, fields, write in (
                 ('key', {'key': 'Up', 'screenPrompt': 'a' * 64}, run),  # B695: a Claude key names the card it answers
-                ('type', {'text': 'draft'}, type_text),
+                ('type', {'text': 'draft', 'login_url': 'https://claude.example/code'}, type_text),  # B695: Claude types only a sign-in code
                 ('menu', {'choice': 1, 'revision': 'a' * 64}, menu_choose),
             ):
                 with self.subTest(route=route):

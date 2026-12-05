@@ -544,10 +544,15 @@ DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
 APPROVAL_REJECT = re.compile(r'(?:No\b|Reject\b|Cancel\b|Exit\b|Don.t trust\b|Do not trust\b)', re.I)
 APPROVAL_ONCE = re.compile(r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', re.I)
+# The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
+# paths and command names (its consent-row factory); a path prints bold and may be absolute, ~/ or relative.
 CLAUDE_PERMISSION_ALLOW = re.compile(
     r"Yes, and don[’']t ask again for:? [^\s…][^…]*"
-    r"|Yes, and always allow access to /[^…]+ (?:from this project|for this session(?: \(shift\+tab\))?)"
-    r"|Yes, allow reading from /[^…]+ during this session"
+    r"|Yes, and always allow access to [^\s…][^…]* (?:from this project|for this session(?: \(shift\+tab\))?)"
+    r"|Yes, allow reading from [^\s…][^…]* (?:during this session|from this project)"
+    r"|Yes, and allow access to [^\s…][^…]* and [^\s…][^…]* commands"
+    r"|Yes, and allow [^\s…][^…]* access and [^\s…][^…]* commands"
+    r"|Yes, and allow Claude to edit files in (?:this project's \.claude|its ~/\.claude) folder for this session"
     r"|Yes, and switch to auto mode · auto mode handles these prompts for you"
     r"|Yes, and switch to accept edits \(auto-approve file edits and common file commands\) for this session"
     r"(?:; Yes, and always allow access to /[^…]+ for this session)? \(shift\+tab\)"
@@ -1218,7 +1223,8 @@ def approval_keys(card):
             or any('…' in label for label in labels)):
         return []
     if card['_trust']:
-        if set(labels) != {'No, exit', 'Yes, I trust this folder'}:
+        if set(labels) not in ({'No, exit', 'Yes, I trust this folder'},
+                               {'No, exit', 'Yes, I trust this folder and its repository'}):
             return []
     elif card['_plan']:
         # The latest plan chooser ends with a feedback row; the older one also offered "No, keep planning".
@@ -3609,8 +3615,8 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
     if not isinstance(text, str) or not 0 < len(text) <= 500 or any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise ValueError('Enter up to 500 characters of text.')
     if login_url is None:
-        if enter and entry['agent'] == 'claude':
-            raise ScreenPromptChanged(entry)
+        if entry['agent'] == 'claude':
+            raise ScreenPromptChanged(entry)  # Unbound text on a Claude screen can answer a prompt (B695).
         verify(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
