@@ -163,14 +163,16 @@ class AuditRouteTests(unittest.TestCase):
                             self.assertEqual(handler.respond.call_args.args[0], accepted)
 
     def test_permission_decisions_use_verified_option_and_store_no_prompt_data(self):
-        config = {'id': '%12', 'thread': 'chat', 'agent': 'codex', 'pane_name': 'Audit Log', 'writable': True}
+        config = {'id': '%12', 'thread': 'chat', 'agent': 'codex', 'pane_name': 'Audit Log',
+                  'owner_pid': 1, 'writable': True}
         for choice, kind, action in ((2, 'approval.approve', 'approve'), (3, 'approval.deny', 'deny')):
             with self.subTest(kind=kind):
                 screen = '\n'.join(['Command: sensitive prompt data', 'Would you like to run the following command?',
                                     '  1. Yes, proceed (y)',
                                     ('›' if choice == 2 else ' ') + " 2. Yes, and don't ask again",
                                     ('›' if choice == 3 else ' ') + ' 3. No, and tell Codex what to do differently'])
-                identifier = terminal_input.approval(screen)['id']
+                with patch.object(terminal_input, 'capture', return_value=screen):
+                    identifier = terminal_input.live_status(config)['approval']['id']
                 payload = {'session': '%12', 'thread': 'chat', 'approval': identifier, 'choice': choice,
                            'action': 'reject' if choice == 2 else 'approve'}
                 handler = self.handler('POST', '/mobile/api/approval', payload)

@@ -136,7 +136,7 @@ tabs.addEventListener('click', event => { if (event.target.closest('[role="tab"]
 document.addEventListener('click', event => { if (!tabs.hidden && !event.target.closest('#tabs, #switcher')) setPanel(false); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tabs.hidden) { setPanel(false); switcher.focus(); } });
 function updateApproval(value, newEpoch = false) {
-  const changed = newEpoch || pendingApproval?.id !== value?.id;
+  const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
   panel.hidden = !value?.actionable;

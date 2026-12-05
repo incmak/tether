@@ -264,6 +264,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
   const asking = agents.filter(approvalOf)
   const approvalPane = target && approvalOf(target) ? target : asking[0]
   const approval = approvalPane ? approvalOf(approvalPane) : null
+  const approvalKey = approval?.text_id ?? approval?.id
   const [phase, setPhase] = useState<Phase>('starting')
   const [said, setSaid] = useState('')
   const [reply, setReply] = useState({ who: ASSISTANT, text: '' })
@@ -314,7 +315,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     if (!box) return
     if (following.current) box.scrollTop = box.scrollHeight
     else setBehind(true)
-  }, [said, reply.text, problem, approval?.id, past.length])
+  }, [said, reply.text, problem, approvalKey, past.length])
   const hasPast = past.length > 0
   // Keep the newest line in view while the box or its lines change size, for example when the orb shrinks.
   useEffect(() => {
@@ -829,10 +830,11 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
   useEffect(() => {
     for (const pane of asking) {
       const item = approvalOf(pane)!
-      if (announced.current.has(item.id!)) continue
-      announced.current.add(item.id!)
+      const id = item.text_id ?? item.id!
+      if (announced.current.has(id)) continue
+      announced.current.add(id)
       if (phaseNow.current === 'starting') continue  // the briefing covers it
-      if (agent.current) flow.current.announce(paneTitle(pane), shortText(item.text, 200), { id: item.id!, kind: 'approval', priority: 'now' })
+      if (agent.current) flow.current.announce(paneTitle(pane), shortText(item.text, 200), { id, kind: 'approval', priority: 'now' })
       else flow.current.announce(ASSISTANT, `${paneTitle(pane)} needs your OK: ${shortText(item.text, 140)} Say approve or deny.`)
     }
   })

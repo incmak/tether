@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import sys
@@ -100,6 +101,12 @@ def executable(command):
 
 def valid_session(session):
     return isinstance(session, str) and re.fullmatch(r'[a-zA-Z0-9-]+', session)
+
+
+def read_state(thread):
+    """Read the hook record for a validated session ID."""
+    import paths
+    return json.loads((paths.CACHE / 'hooks' / (thread + '.json')).read_text())
 
 
 def valid_process_identity(pid, started):
@@ -275,6 +282,8 @@ def task_labels(tasks):
 
 def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
+    if event == 'PermissionRequest':
+        state['permission_nonce'] = secrets.token_hex(16)
     if state.get('agent', 'claude') == 'claude':
         seen = state.get('seen_at')
         state['seen_at'] = max(now, seen) if is_timestamp(seen) else now
@@ -397,15 +406,17 @@ def capture(data, now=None, agent='claude'):
     target = folder / (session + '.json')
     # Atomic rename protects readers; a short lock also protects concurrent writers.
     with contextlib.ExitStack() as stack:
-        deadline = time.monotonic() + .1
+        # Give permission requests up to 0.5 s for the writer lock. Claude's hook timeout is 1 s.
+        deadline = time.monotonic() + (.5 if data['hook_event_name'] == 'PermissionRequest' else .1)
         while True:
             try:
                 stack.enter_context(file_lock.exclusive(folder / (session + '.lock'), blocking=False))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return
-                time.sleep(.005)
+                time.sleep(min(.005, remaining))
         try:
             state = json.loads(target.read_text())
         except (OSError, ValueError):
@@ -493,10 +504,9 @@ def codex_live(entry, now=None, *, parse_screen=None):
     if entry.get('ambiguous') or not valid_session(entry.get('thread')):
         return None
     import math
-    import paths
     now = time.time() if now is None else now
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (entry['thread'] + '.json')).read_text())
+        state = read_state(entry['thread'])
         reported = state['reported_at']
         if (state['session_id'] != entry['thread'] or state.get('agent') != 'codex' or state.get('ended')
                 or not math.isfinite(reported) or now < reported):
@@ -594,11 +604,10 @@ def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
     bridge_waiting = ask_bridge.enabled() and ask_bridge.pending.attention(config)
     if bridge_waiting:
         result = dict(result, spinner=None, running=None)
-    import paths
     metrics = metrics or {}
     now = time.time() if now is None else now
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
+        state = read_state(config['thread'])
         reported = state['reported_at']
         age = now - reported
         if state['session_id'] != config['thread'] or state.get('ended') or age < 0:

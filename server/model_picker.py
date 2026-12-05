@@ -50,6 +50,7 @@ def press(entry, *keys, run=subprocess.run):
 LEVEL_IN_NAME = detection_rules.pattern('common', 'MODEL_LEVEL_IN_NAME')
 CLAUDE_HINT = 'enter to set as default · s to use this session only · '
 CLAUDE_SAVE_HINT = 's to use this session only · enter to save · '
+CLAUDE_NAVIGATE_HINT = '↑/↓ to navigate · '
 CLAUDE_EXPAND_HINT = 'enter to expand · '
 RULE_LINE = detection_rules.pattern('common', 'RULE_LINE')
 CLAUDE_DIALOG_RULE = detection_rules.pattern('claude', 'DIALOG_RULE')
@@ -66,9 +67,22 @@ CODEX_BASIC_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
 CODEX_ADVANCED_EFFORTS = ('max', 'ultra')
 
 
-def picker_tail(text):
-    tail = [line for line in text.splitlines() if line.strip()][-14:]
-    return ' '.join(' '.join(tail).lower().split())
+CLAUDE_FOOTERS = tuple(prefix + hint + 'esc to cancel' for prefix in ('', CLAUDE_NAVIGATE_HINT)
+                       for hint in (CLAUDE_HINT, CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT))
+
+
+def claude_footer(lines):
+    """Claude's picker footer: the last block of lines, after a blank line, that is exactly one known key hint (a narrow
+    pane wraps it). 2.1.337 adds "↑/↓ to navigate · " in front at 80 columns and more. None for anything else: text
+    after the footer, an unknown hint, or a cut one. Each key the picker sends depends on this check (B919)."""
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start and lines[start - 1].strip():
+        start -= 1
+    footer = ' '.join(' '.join(lines[start:end]).lower().split())
+    return (start, footer) if start and footer in CLAUDE_FOOTERS else None
 
 
 def picker_open(agent, text):
@@ -78,16 +92,16 @@ def picker_open(agent, text):
     if agent == 'antigravity':
         return antigravity_open(text)
     if agent == 'claude':
-        before, _, after = picker_tail(text).rpartition('esc to cancel')
-        if any(mark in after for mark in ('❯', '⎿', '●')):
+        found = claude_footer(text.splitlines())
+        if found is None:
             return False
-        if before.endswith(CLAUDE_HINT):
-            return True
-        if before.endswith((CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT)):
+        if found[1].endswith(CLAUDE_HINT + 'esc to cancel'):
+            return claude_window_valid(text)
+        if found[1].endswith((CLAUDE_SAVE_HINT + 'esc to cancel', CLAUDE_EXPAND_HINT + 'esc to cancel')):
             # These hints need the model heading in the same panel.
             for line in reversed(text.splitlines()):
                 if line.strip() == 'Select model':
-                    return True
+                    return claude_window_valid(text)
                 if line.strip() and (RULE_LINE.match(line) or CLAUDE_DIALOG_RULE.match(line)):
                     break
                 if line.lstrip().startswith('❯') and not (NUMBERED.match(line) or more_row(line)):
@@ -658,7 +672,7 @@ MORE = detection_rules.pattern('claude', 'MODEL_MORE', groups=1)
 MORE_ABOVE = detection_rules.pattern('claude', 'MODEL_MORE_ABOVE', groups=1)
 MORE_BELOW = detection_rules.pattern('claude', 'MODEL_MORE_BELOW', groups=1)
 CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. Check the terminal view.'
-CHECKED_CLAUDE_PICKER = '2.1.332'
+CHECKED_CLAUDE_PICKER = '2.1.337'
 
 
 def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_CLAUDE_PICKER):
@@ -671,16 +685,40 @@ def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_C
                        f'Tether checked version {checked}.')
 
 
+class WindowChanged(ValueError):
+    """The visible window of the Claude model list does not match the known layout."""
+
+
+def claude_window_valid(text):
+    """Every key the picker sends needs a window that claude_view() can read: a clipped scroll hint, a gap or a
+    misplaced row means no open picker. Other claude_view() refusals, such as cut model names, still let close()
+    cancel the picker (B919 review 2)."""
+    try:
+        claude_window_counts(region(text, 'Select model') or text.splitlines())
+    except WindowChanged:
+        return False
+    return True
+
+
 def claude_window(entry, lines):
+    try:
+        return claude_window_counts(lines)
+    except WindowChanged:
+        raise claude_picker_error(entry) from None
+
+
+def claude_window_counts(lines):
     """Read row counts from one window. The last row can be a model or More models."""
     layout = []
-    for line in lines:
+    for index, line in enumerate(lines):
         if match := MORE_ABOVE.fullmatch(line):
             layout.append(('above', int(match[1])))
         elif match := MORE_BELOW.fullmatch(line):
             layout.append(('below', int(match[1])))
         elif line.lstrip().startswith(('↑', '↓')):
-            raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
+            if (found := claude_footer(lines)) and found[0] == index and found[1].startswith(CLAUDE_NAVIGATE_HINT):
+                break  # the footer ends the list
+            raise WindowChanged  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
         elif more_row(line):
@@ -689,7 +727,7 @@ def claude_window(entry, lines):
         return None
 
     if any(kind in ('above', 'below') and count < 1 for kind, count in layout):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     up = layout.pop(0)[1] if layout[0][0] == 'above' else 0
     down = layout.pop()[1] if layout and layout[-1][0] == 'below' else 0
     total = up + len(layout) + down
@@ -698,7 +736,7 @@ def claude_window(entry, lines):
     # Check the first position, then reject gaps, duplicate rows and misplaced hints.
     if (not layout or numbered != [('row', pos) for pos in range(up + 1, up + len(numbered) + 1)]
             or (more_shown and (down or total < 2))):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     model_count = total - int(more_shown) if down == 0 else None
     return total, model_count
 
@@ -1221,7 +1259,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
             return {**result, 'message': message}
     message = 'Could not confirm the model change. Check the terminal view.'
     if agent == 'claude':
-        raise claude_picker_error(entry, message, checked='2.1.336')
+        raise claude_picker_error(entry, message)
     raise PickerError(message)
 
 

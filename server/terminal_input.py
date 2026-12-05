@@ -20,6 +20,7 @@ import uuid
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
 import antigravity
 import antigravity_provider
+import approval_identity
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
 import detection_rules
@@ -281,7 +282,8 @@ def approval(screen):
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
     once = next((i for i, option in enumerate(options) if re.fullmatch(
         r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', option['text'], re.I)), None)
-    full_text = '\n'.join(lines[begin:last]).strip()
+    # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
+    full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
     if trust:
         canonical = re.sub(r'(?m)^[ \t]*[>❯›]?[ \t]*((?:Yes|No|Trust|Don.t trust|Do not trust|Exit)\b[^?\n]*)$', r'\1', full_text)
@@ -292,7 +294,12 @@ def approval(screen):
             'actionable': sum(c[1] for c in choices) == 1 and numbers == list(range(1, len(numbers) + 1)), 'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': next(i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2]))}
+            '_reject': next(i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])),
+            # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
+            # trust option. The question names files the agent chose, so its words alone never decide this.
+            '_trust': trust and not any(
+                NUMBERED_ITEM.match(lines[c[0]]) for c in choices) and any(
+                re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')
@@ -1563,27 +1570,42 @@ def _screen_tasks(screen):
 
 
 def live_status(entry, run=subprocess.run, *, on_screen=None):
-    if not entry.get('owner_pid') or not entry.get('writable'):
-        return {'state': 'Unavailable', 'approval': None}
-    if not detection_rules.available(entry['agent']):
-        return {'state': 'Unknown', 'approval': None}
-    styled_screen = capture(entry, run, styled=True)
-    # Memoize pure parsers. Live reads, side effects, and clock checks must run
-    # on every sample, even while the visible frame holds still.
-    parse_screen = _status_screen(entry, styled_screen).parse
-    screen = parse_screen(prompt_actions.plain, styled_screen)
-    if on_screen is not None:
-        on_screen(screen)
-    login_screen = login_capture(entry, screen, run, parse_screen=parse_screen)
-    status = _live_status(entry, run, screen, login_screen=login_screen, styled_screen=styled_screen, parse_screen=parse_screen)
+    styled_screen = None
+    text_id = None
+    trust = False
+    try:
+        if not entry.get('owner_pid') or not entry.get('writable'):
+            status = {'state': 'Unavailable', 'approval': None}
+        elif not detection_rules.available(entry['agent']):
+            status = {'state': 'Unknown', 'approval': None}
+        else:
+            styled_screen = capture(entry, run, styled=True)
+            # Memoize pure parsers. Live reads, side effects, and clock checks must run
+            # on every sample, even while the visible frame holds still.
+            parse_screen = _status_screen(entry, styled_screen).parse
+            screen = parse_screen(prompt_actions.plain, styled_screen)
+            if on_screen is not None:
+                on_screen(screen)
+            login_screen = login_capture(entry, screen, run, parse_screen=parse_screen)
+            status = _live_status(entry, run, screen, login_screen=login_screen, styled_screen=styled_screen, parse_screen=parse_screen)
+            if entry['agent'] == 'claude':
+                import ask_bridge
+                status = ask_bridge.overlay(entry, status)
+        text_id = (status.get('approval') or {}).get('id')
+        if text_id and styled_screen is not None:
+            trust = bool((parse_screen(approval, screen) or {}).get('_trust'))
+    finally:
+        identifier = approval_identity.observe(entry, text_id or None, anchored=not trust)
+    if styled_screen is None:
+        return status
     # Callers can edit cards. Keep the memo's nested parser results private.
     if status.get('approval'):
         status['approval'] = deepcopy(status['approval'])
+    if text_id:
+        status['approval']['id'] = identifier
+        status['approval']['text_id'] = text_id
     if status.get('attention'):
         status['attention'] = deepcopy(status['attention'])
-    if entry['agent'] == 'claude':
-        import ask_bridge
-        status = ask_bridge.overlay(entry, status)
     if (status.get('attention') or {}).get('reason') != 'command-center':
         if progress := login_progress(entry, login_screen, parse_screen=parse_screen):
             status['login_result'] = progress
@@ -2849,10 +2871,20 @@ def rename_agent(entry, name, run=subprocess.run):
 
 
 def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
+    def capture_approval():
+        pending = None
+        try:
+            screen = capture(entry, run)
+            pending = approval(screen)
+        finally:
+            instance = approval_identity.observe(entry, pending['id'] if pending else None,
+                                                 anchored=not (pending or {}).get('_trust'))
+        return screen, dict(pending, id=instance) if pending else None
+
     if choice is None and action not in ('approve', 'reject'):
         raise ValueError('Invalid approval action.')
     verify(entry, run)
-    pending = approval(capture(entry, run))
+    _, pending = capture_approval()
     if not pending or pending['id'] != identifier or not pending['actionable']:
         raise RuntimeError('The approval changed. Reload and review it again.')
     if choice is not None:
@@ -2873,14 +2905,14 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     expected = pending['_selected']
     for _ in range(abs(delta)):
         verify(entry, run)
-        current = approval(capture(entry, run))
+        _, current = capture_approval()
         if not current or current['id'] != identifier:
             raise RuntimeError('The approval changed. Review it again.')
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Down' if delta > 0 else 'Up'], check=True, capture_output=True, timeout=5)
         expected += 1 if delta > 0 else -1
         deadline = time.monotonic() + .5
         while True:
-            current = approval(capture(entry, run))
+            _, current = capture_approval()
             if not current or current['id'] != identifier:
                 raise RuntimeError('The approval changed. Review it again.')
             if current['_selected'] == expected:
@@ -2889,10 +2921,13 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 raise RuntimeError('Could not confirm the approval selection. Check Termius.')
             time.sleep(.03)
     verify(entry, run)
-    current = approval(capture(entry, run))
+    _, current = capture_approval()
     if not current or current['id'] != identifier or current['_selected'] != target:
         raise RuntimeError('Could not confirm the selected approval choice. Review it in Termius.')
-    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+    try:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+    finally:
+        approval_identity.answered(entry)  # The key may reach the pane even if the send times out.
     if on_answer is not None:
         label = pending['options'][target]['text']
         if APPROVAL_REJECT.match(label) or (plan_menu(pending) and PLAN_MENU_OPTION.search(label)):
@@ -2903,8 +2938,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         deadline = time.monotonic() + 2
         while True:
             verify(entry, run)
-            screen = capture(entry, run)
-            if not approval(screen) and not menu_question(screen.splitlines()[-30:]):
+            screen, current = capture_approval()
+            if not current and not menu_question(screen.splitlines()[-30:]):
                 try:
                     empty_prompt(entry, run)
                     break
