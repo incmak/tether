@@ -1,6 +1,10 @@
 // Run against ui/dist or DIST=<build>. Every terminal write and attachment stays in the browser fixture.
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const { readFileSync } = require('node:fs')
 const path = require('node:path')
+const { runInNewContext } = require('node:vm')
+const ts = require('typescript')
 const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
@@ -211,7 +215,30 @@ async function addMention(page, surface) {
   return filePath
 }
 
+function checkAnswerSize() {
+  const source = readFileSync(path.join(__dirname, 'src/askAnswerSize.ts'), 'utf8')
+  const exports = {}
+  runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports })
+  const cases = [
+    {},
+    { ['a'.repeat(14378)]: 'x'.repeat(1998) },
+    { First: '界'.repeat(1500), Second: '界'.repeat(1500) },
+    { 'How? 🦮': ['"\\\n\t\r\b\f', '\x01\x7f', '🦮', '\ud800'] },
+    { 'Empty array': [], 'Typed and selected': 'Counts, Dates' },
+  ]
+  const [limit, sizes] = JSON.parse(execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from ask_bridge import MAX_ANSWER
+print(json.dumps([MAX_ANSWER, [len(json.dumps(answers).encode()) for answers in json.load(sys.stdin)]]))
+`, path.join(__dirname, '../server')], { input: JSON.stringify(cases), encoding: 'utf8' }))
+  assert.equal(exports.MAX_ANSWER, limit)
+  assert.deepEqual(cases.map(exports.pythonJsonLength), sizes)
+  console.log(`React ask answer size: ${cases.length} maps match Python.`)
+}
+
 async function main() {
+  checkAnswerSize()
   const browser = await getBrowser()
   const context = browser.contexts()[0]
   const failures = []
@@ -253,6 +280,45 @@ async function main() {
         assert.equal(await status.textContent(), updating)
         assert.equal(await dock.locator('button, input, textarea').count(), 0)
         assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
+      })
+    }
+    for (const width of [320, 1280]) {
+      const askBridge = { ...base, kind: 'ask', questions: [
+        questions[0], { question: 'Which details?', header: 'Details', options: [{ label: 'Counts' }], multiSelect: true },
+      ] }
+      const initial = { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', text: 'Waiting', askBridge } }
+      await run('Dock applies answer rules and shows the server 400 text', width, { initial }, async ({ page, hold }) => {
+        const dock = page.locator('.bridge-dock')
+        const send = dock.getByRole('button', { name: 'Send answers', exact: true })
+        const hint = dock.locator('p.ask-form-hint')
+        const first = dock.getByRole('textbox', { name: 'Or write your own answer' })
+        const second = dock.getByRole('textbox', { name: 'Add your own answer' })
+        const cjk = '界'.repeat(1500)
+        await first.fill(cjk)
+        await second.fill(cjk)
+        assert.equal(await send.isDisabled(), true)
+        assert.equal(await hint.isVisible(), true)
+        assert.equal(await hint.textContent(), 'Your answers are too long to send. Shorten your own answer.')
+        assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
+
+        await second.fill(' (notes only) ')
+        assert.equal(await send.isDisabled(), true)
+        assert.equal(await hint.isVisible(), true)
+        assert.equal(await hint.textContent(), 'Answer question 2 to send.')
+
+        await second.fill('Dates')
+        assert.equal(await send.isEnabled(), true)
+        assert.equal(await hint.count(), 0)
+        const error = 'The server refused these answers.'
+        const submit = () => width === 320 ? second.press('Enter') : send.click()
+        const request = await refuse(page, hold, 'ask-answer', submit, { error }, 400)
+        assert.deepEqual(request.answers, { 'Which layout?': cjk, 'Which details?': 'Dates' })
+        const alert = dock.getByRole('alert')
+        await alert.waitFor()
+        assert.equal(await alert.textContent(), error)
+        assert.equal(await second.inputValue(), 'Dates')
+        await send.waitFor()
+        assert.equal(await send.isEnabled(), true)
       })
     }
     await run('Quick Reply handles an old question payload', 1280,
