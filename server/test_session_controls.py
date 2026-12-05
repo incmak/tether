@@ -2165,7 +2165,7 @@ class ModelPickerTests(unittest.TestCase):
 
     """The parsers read screens captured from the three real agents (test_fixtures/pickers)."""
     FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
-    CLAUDE_HINT = 'Enter to set as default · s to use this session only · Esc to cancel\n'
+    CLAUDE_HINT = '\nEnter to set as default · s to use this session only · Esc to cancel\n'
     CLAUDE_MODEL = 'claude_2.1.332_model_row_120x40.txt'
     CLAUDE_MORE = 'claude_2.1.332_more_models_selected_120x40.txt'
     CODEX_MENUS = Path(__file__).parent / 'fixtures' / 'codex_0.170.0_menus'
@@ -2874,19 +2874,19 @@ class ModelPickerTests(unittest.TestCase):
         entry = {'id': '%1', 'agent': 'claude'}
         model_menu = self.screen('claude_models.txt')
         self.assertTrue(model_picker.picker_open('claude', model_menu))
-        self.assertTrue(model_picker.picker_open('claude', '\n'.join(model_menu.splitlines()[-10:])))
+        self.assertTrue(model_picker.picker_open('claude', model_menu.split('\n\n', 1)[1]))
         for name in ('claude_rewind_150x39.txt', 'claude_2.1.325_external_imports_60x40.txt'):
             with self.subTest(dialog=name):
                 dialog = self.screen(name)
                 # An earlier model-picker footer can still be visible above the current dialog.
-                dialog = self.CLAUDE_HINT + dialog
+                dialog = model_menu + '\n' + dialog
                 run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=dialog))
                 model_picker.close(entry, run, lambda _: None)
                 self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
 
     def test_claude_save_hint_needs_the_active_model_heading(self):
         import model_picker
-        hint = 's to use this session only · Enter to save · Esc to cancel\n'
+        hint = '\ns to use this session only · Enter to save · Esc to cancel\n'
         picker = 'Select model\n❯ 1. Sonnet 5.5 ✔\n' + hint
         effort_dialog = '──────────────\nAdjust effort\n' + hint
         self.assertTrue(model_picker.picker_open('claude', picker))
@@ -3059,8 +3059,9 @@ class ModelPickerTests(unittest.TestCase):
                     last = max(2, selected)
                     rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
                     heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
-                    overflow = f'… +{reported - last} models\n' if last < reported else ''
-                    text = heading + rows + overflow + self.CLAUDE_HINT
+                    above = f'↑ {last - 2} more\n' if last > 2 else ''
+                    below = f'↓ {reported - last} more\n' if last < reported else ''
+                    text = heading + above + rows + below + self.CLAUDE_HINT
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 if reported == actual:
@@ -3109,7 +3110,7 @@ class ModelPickerTests(unittest.TestCase):
                             text += '\nEnter to expand · Esc to cancel\n'
                         else:
                             text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
-                            text += 's to use this session only · Enter to save · Esc to cancel\n'
+                            text += '\ns to use this session only · Enter to save · Esc to cancel\n'
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 with patch.object(model_picker, 'open_picker'):
@@ -3759,7 +3760,7 @@ class ModelPickerTests(unittest.TestCase):
 
                     with patch.object(model_picker, 'open_picker'):
                         error = r'^Could not confirm the model change\. Check the terminal view\.'
-                        suffix = r' .*Claude Code.*2\.1\.336\.$' if agent == 'claude' else '$'
+                        suffix = r' .*Claude Code.*2\.1\.337\.$' if agent == 'claude' else '$'
                         with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
                             model_picker.apply(entry, model, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])

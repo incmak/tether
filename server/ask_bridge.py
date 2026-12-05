@@ -26,9 +26,12 @@ HOOK_PATH = '/mobile/api/ask-hook'
 ANSWER_PATH = '/mobile/api/ask-answer'
 HOOK_TIMEOUT = 43200
 MAX_WAIT = HOOK_TIMEOUT - 60
-LEASE_SECONDS = 5
+# A held hook can ride out a server stall (10.5 s observed in B546). Stay well under auth.HOOK_WINDOW (30 s).
+STALL_SECONDS = 15
+# The server lease must outlast the hook's poll window so the server never closes a hold the hook still keeps.
+LEASE_SECONDS = STALL_SECONDS + 5
 POLL_INTERVAL = .5
-POLL_RETRY_SECONDS = 4
+POLL_RETRY_SECONDS = STALL_SECONDS
 LIFECYCLE_MAX_AGE = 900
 MAX_PER_PANE = 8
 # Claude Code 2.1.332 redraws about 80 ms after the hook exits. Keep the pane reserved for that redraw.
@@ -919,7 +922,7 @@ def hook_request(settings, wall_clock=time.time):
         if listener_failed:
             raise ValueError('Unauthenticated hook listener.')
         challenge = secrets.token_urlsafe(24)
-        connection = HTTPConnection('127.0.0.1', port, timeout=2)
+        connection = HTTPConnection('127.0.0.1', port, timeout=STALL_SECONDS)
         try:
             # A local relay can read, delay or drop plaintext. MACs and one-time challenges prevent forgery,
             # alteration and replay, and the relay receives no reusable credential.
