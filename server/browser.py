@@ -372,6 +372,7 @@ class Tab:
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
         self.parked = False  # the tab's window is minimized because nobody watches it
+        self.window_id = None  # Chromium window, from Browser.getWindowForTarget (container only)
 
     def row(self):
         preset = PRESETS[self.preset]
@@ -681,6 +682,7 @@ class Browser:
         window = self.conn.call('Browser.getWindowForTarget', {'targetId': tab.target})
         if 'windowId' not in window:
             raise BrowserError('That tab has no browser window.')
+        tab.window_id = window['windowId']
         current = window.get('bounds', {}).get('windowState')
         wanted = 'maximized' if window_view else 'fullscreen'
         if current == wanted:
@@ -815,7 +817,8 @@ class Browser:
             removed_cover = tab.target in self.covers
             if removed_cover:
                 self.covers.remove(tab.target)
-            covered = bool(self.covers)
+            # Only adopted pages count: a page that closed before adoption never reaches _forget.
+            covered = any(target in self.tabs for target in self.covers)
             self.by_session.pop(tab.session, None)
             if tab.popup_timer:
                 tab.popup_timer.cancel()
@@ -836,37 +839,40 @@ class Browser:
                         front = opener.target
                     except BrowserError:
                         pass  # The opener may have closed too.
-                if front is None:
+                if front is None and covered:
                     front = self._read_front()
             self._set_front(front)
+            if front is None and not covered and self.running():
+                self._shown_after_close(tab)  # sets front or a cover when it can tell
         elif removed_cover and not covered and self.running():
-            sibling = None
-            if not self.signed and tab.context is not None:
-                sibling = self._cover_sibling(tab)
-            front = None if sibling is not None else self._read_front()
-            if self.signed and front is None:
-                sibling = self._cover_sibling(tab)
-            with self.popup_lock:
-                # A newer agent reply may have recorded a foreground change during the focus read.
-                if not self.covers:
-                    if front is not None:
-                        self._set_front(front)
-                    elif sibling is not None:
-                        self.covers.append(sibling)
-        if removed_cover:
-            with self.popup_lock:
-                if self._cover() != before:
-                    self._bump_popup()
+            self._shown_after_close(tab)
+        with self.popup_lock:
+            if self._cover() != before:
+                self._bump_popup()
         self._popup_log(tab.target, 'closed')
         self._bump()
 
-    def _cover_sibling(self, closed):
-        for target in reversed(self.order):
-            tab = self.tabs[target]
-            if (tab.mode == 'agent' and tab.agent_client is closed.agent_client
-                    and (self.signed or tab.context == closed.context)):
-                return target
-        return None
+    def _shown_after_close(self, closed):
+        """The page on top closed: report what Chromium shows now. Closing a tab never moves its window in the stack,
+        so while that window holds only agent tabs, one of them is on top: the opener first, else the newest. The
+        window id comes from Browser.getWindowForTarget, and focus is read in user tabs only: no script runs in agent
+        pages. Focus is unreliable on the Selkies compositor right after a close, so it decides only when the window
+        is gone or also holds user tabs (signed: one window). Leave front and cover alone when nothing settles it."""
+        same = [] if closed.window_id is None else [
+            target for target in self.order if target in self.tabs and target != closed.target
+            and self.tabs[target].window_id == closed.window_id]
+        shown = (closed.opener if closed.opener in same else same[-1]) if same else None
+        if same and all(self.tabs[target].mode == 'agent' for target in same):
+            front = None
+        else:
+            front = self._read_front()
+        with self.popup_lock:
+            if self.covers:
+                return  # A newer agent reply recorded a foreground change during the focus read.
+            if front is not None:
+                self._set_front(front)
+            elif shown is not None and self.tabs[shown].mode == 'agent':
+                self.covers.append(shown)
 
     def _forget_locked(self, tab):
         with self.lock:

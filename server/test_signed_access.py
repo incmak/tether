@@ -618,7 +618,9 @@ class AccessTests(Requests, unittest.TestCase):
         with patch.object(self.real, '_read_front', return_value=None) as read_front:
             state = self.real.close_tab(extra)
         read_front.assert_called_once_with()
-        self.assertEqual((state['front'], state['cover']), (front, original))
+        # The fake gives no window ids: Tether cannot tell which tab Chromium shows, so it does not guess.
+        self.assertEqual((state['front'], state['cover']), (front, None))
+        self.assertNotEqual(original, front)
 
         other_user = self.real.order[0]
         self.real._set_front(front)

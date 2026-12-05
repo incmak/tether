@@ -300,13 +300,14 @@ class WindowChrome(FakeChrome):
     window_state = 'normal'
     screen_size = None
     window_size = None
+    windows = {}  # target -> Chromium window id; tests that need separate windows set their own dict
 
     def answer(self, message):
         if message['method'] == 'Browser.getWindowForTarget':
             bounds = {'windowState': self.window_state}
             if self.window_size:
                 bounds.update(zip(('width', 'height'), self.window_size))
-            return {'windowId': 7, 'bounds': bounds}
+            return {'windowId': self.windows.get(message['params'].get('targetId'), 7), 'bounds': bounds}
         if message['method'] == 'Emulation.getScreenInfos' and self.screen_size:
             width, height = self.screen_size
             return {'screenInfos': [{'isPrimary': True, 'width': width, 'height': height, 'devicePixelRatio': 2}]}
@@ -562,26 +563,75 @@ class BrowserInContainerTests(unittest.TestCase):
         self.assertEqual(self.browser.covers, [])
         self.assertIsNone(self.browser.state()['cover'])
 
-    def test_close_cover_keeps_the_newest_sibling_of_its_window(self):
+    def test_close_cover_keeps_the_newest_agent_tab_of_its_window(self):
         front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'agent-1': 7, 'agent-2': 7, 'closing': 7, 'other-window': 8, 'other-client': 9}
         client = object()
         first = self.agent_tab('agent-1', client=client)
         sibling = self.agent_tab('agent-2', client=client)
-        self.agent_tab('other-context', 'other', client)
+        self.agent_tab('other-window', 'other', client)
         self.agent_tab('other-client', client=object())
         closing = self.agent_tab('closing', client=client)
         self.browser.agent_front(closing.target)
         version = self.browser.popup_version
-        with mock.patch.object(self.browser, '_read_front') as read_front:
+        # Focus can read wrong right after a close; the window still holds agent tabs, so it is not consulted.
+        with mock.patch.object(self.browser, '_read_front', return_value=front) as read_front:
             state = self.browser.close_tab(closing.target)
             self.assertEqual((state['front'], state['cover']), (front, sibling.target))
             self.assertGreater(self.browser.popup_version, version)
             self.assertEqual(self.browser.close_tab(sibling.target)['cover'], first.target)
         read_front.assert_not_called()
 
+    def test_closed_popup_tab_shows_its_opener(self):
+        # Review P1a: a plain window.open from Y adds a tab to Y's window and raises it over the user's tab.
+        front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'Y': 7, 'later': 7, 'pop': 7}
+        opener = self.agent_tab('Y')
+        self.agent_tab('later')
+        popup = self.agent_tab('pop', opener='Y')
+        self.browser.agent_front(popup.target)
+        with mock.patch.object(self.browser, '_read_front', return_value=None):
+            state = self.browser.close_tab(popup.target)
+        self.assertEqual((state['front'], state['cover']), (front, opener.target))
+
+    def test_closed_cover_in_its_own_window_leaves_no_agent_cover(self):
+        # Review P1b and P1c: a pop-up window or a newWindow page has its own window; Y's window stays below.
+        front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'Y': 7, 'own': 8}
+        self.agent_tab('Y')
+        own = self.agent_tab('own', opener='Y')
+        self.browser.agent_front(own.target)
+        for focused in (front, None):
+            with self.subTest(focused=focused):
+                self.browser.agent_front(own.target)
+                with mock.patch.object(self.browser, '_read_front', return_value=focused):
+                    with self.browser.lock:
+                        self.browser._forget(own)
+                state = self.browser.state()
+                self.assertEqual((state['front'], state['cover']), (front, None))
+                with self.browser.lock:
+                    self.browser.tabs[own.target] = own
+                    self.browser.order.append(own.target)
+
+    def test_closing_an_agent_front_reports_the_tab_its_window_shows(self):
+        # Review P2: the panel shows agent tab Y; the agent closes Y and Chromium shows B of the same window.
+        self.browser.tab(self.browser.list_tabs()['front']).window_id = 1
+        self.fake.windows = {'B': 7, 'Y': 7}
+        sibling = self.agent_tab('B')
+        shown = self.agent_tab('Y')
+        self.browser.show(shown.target)
+        with mock.patch.object(self.browser, '_read_front', return_value=None):
+            state = self.browser.close_tab(shown.target)
+        self.assertEqual((state['front'], state['cover']), (None, sibling.target))
+
     def test_close_last_cover_reads_only_user_tabs_and_keeps_front_if_focus_is_unknown(self):
         first = self.browser.list_tabs()['front']
         second = self.browser.new_tab()['id']
+        self.browser.tab(first).window_id, self.browser.tab(second).window_id = 1, 2
+        self.fake.windows = {'unrelated': 8, 'cover': 9}
         unrelated = self.agent_tab('unrelated', 'other')
         answer = self.fake.answer
         for focused in (unrelated.target, second):
