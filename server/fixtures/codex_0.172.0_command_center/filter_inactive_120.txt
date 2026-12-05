@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 10   Needs you 0   Working 0   Ready 1   Inactive 9                                        tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │
+  ~/apps/tether  9                                                            │
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive       27s ago  │
+    ○ Build iPad tab row                              Inactive       28s ago  │
+    ○ Read and implement the spec in /srv/work/apps…  Inactive       33s ago  │
+    ○ Build B774 auto-grant cap                       Inactive       35s ago  │
+    ○ Review Antigravity task launch                  Inactive        2m ago  │
+    ○ Review B774 and B672                            Inactive        4m ago  │
+    ○ Review B507 round 7                             Inactive        4m ago  │
+    ○ Review evidence and decide                      Inactive        5m ago  │
+    ○ Assess agent decision evidence                  Inactive        5m ago  │
+                                                                              │
+  ›   Show more                                                               │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

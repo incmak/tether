@@ -2011,6 +2011,25 @@ class ReviewLinksTests(unittest.TestCase):
                 review_links.FILE.write_text(json.dumps(rows))
                 self.assertEqual(any(row.get('grant_pending') for row in review_links._read()), kept)
 
+    def test_link_refusal_offers_the_grant_only_when_grant_accepts_it(self):
+        # B629: a stale-approval cap refuses a link, and grant() refuses it too, so the error must not offer it.
+        cases = (('round cap', dict(rounds=5), True),
+                 ('stale approvals', dict(rounds=0, stale_rounds=review_links.MAX_ROUNDS), False))
+        for label, counts, offered in cases:
+            with self.subTest(cap=label):
+                review_links.FILE.unlink(missing_ok=True)
+                self.capped_worker(rounds=0)
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                self.set_counts(cap, '%12', **counts)
+                cap['paused'] = True
+                self.file.write_text(json.dumps(rows))
+                review_links.close('%12')
+                with self.assertRaisesRegex(ValueError, 'reached the review round cap') as caught:
+                    self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+                self.assertEqual('2 more rounds' in str(caught.exception), offered)
+                self.assertEqual('%13' in review_links.grantable(), offered)
+
     def test_saved_cap_can_receive_prompt_and_relink_after_grant(self):
         self.capped_worker(rounds=8, limit=5, grant_rounds=3, paused=True)
         review_links.close('%12')
@@ -11124,10 +11143,6 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.assertEqual(self.send.call_count, 2)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class CapAlertGrantTextTests(unittest.TestCase):
     """B627: the alert offers Allow 2 more rounds only for a pause that grant() accepts."""
 
@@ -11148,3 +11163,30 @@ class CapAlertGrantTextTests(unittest.TestCase):
                     self.assertIsNotNone(alert)
                     self.assertNotIn('Allow 2 more rounds', alert[1])
                     self.assertIn('restart reviews', alert[1])
+
+    def test_alert_offers_the_grant_only_when_grant_accepts_it(self):
+        # B629: one reviewer's unverified approvals block grant() even when another reviewer's findings hit the cap.
+        caps = {
+            'round cap': self.cap(),
+            'stale approvals': self.cap(counts={'%2': {'stale_rounds': 3}}),
+            'stale beside findings': self.cap(counts={'%2': {'rounds': 3}, '%3': {'stale_rounds': 3}}),
+            'unreadable': self.cap(unreadable=True),
+            'upgrade': self.cap(paused=review_links.UPGRADE_PAUSE),
+        }
+        for label, cap in caps.items():
+            cap.update(worker='%9', worker_thread='thread', paused=cap.get('paused', True))
+            try:
+                review_links._grant_state(cap)
+                accepted = True
+            except ValueError:
+                accepted = False
+            for preview in (None, 'A lock is missing.'):
+                with self.subTest(cap=label, preview=preview):
+                    alert = review_links._cap_alert(cap, preview, 3)
+                    self.assertIsNotNone(alert)
+                    self.assertEqual('Allow 2 more rounds' in alert[1], accepted)
+                    self.assertIn('restart reviews', alert[1])
+
+
+if __name__ == '__main__':
+    unittest.main()

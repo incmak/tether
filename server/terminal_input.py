@@ -600,6 +600,9 @@ class MenuChanged(RuntimeError):
 def _agent_version(entry):
     version = entry.get('agent_version')
     if entry['agent'] == 'codex' and not version:
+        # The running binary drew the screen. Codex keeps the first version's session_meta on resume (review 19).
+        version = _codex_package_version(entry)
+    if entry['agent'] == 'codex' and not version:
         try:
             with open(entry['transcript'], 'rb') as stream:
                 first = json.loads(stream.readline(65536))
@@ -610,6 +613,34 @@ def _agent_version(entry):
     if isinstance(version, str) and re.fullmatch(r'v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?', version):
         return version
     return None
+
+
+_package_versions = {}
+
+
+def _codex_package_version(entry):
+    """The version in the package.json of the running Codex binary (npm ships it as @openai/codex, with a platform
+    suffix such as 0.172.0-linux-x64). None when the binary on disk was replaced since the process started."""
+    key = (entry.get('owner_pid'), entry.get('process_start'))
+    if key in _package_versions:
+        return _package_versions[key]
+    version = None
+    try:
+        exe = os.readlink(os.path.join(procinfo.ROOT, str(entry['owner_pid']), 'exe'))
+        if not exe.endswith(' (deleted)'):
+            for folder in list(Path(exe).parents)[:6]:
+                package = folder / 'package.json'
+                if package.is_file():
+                    data = json.loads(package.read_text())
+                    if data.get('name') == '@openai/codex' and isinstance(data.get('version'), str):
+                        version = re.sub(r'-(?:linux|darwin|win32)-[\w-]+$', '', data['version'])
+                    break
+    except (KeyError, OSError, TypeError, ValueError):
+        version = None
+    if len(_package_versions) > 64:
+        _package_versions.clear()
+    _package_versions[key] = version
+    return version
 
 
 def menu_refusal(entry, *, helper=False, check=False):
@@ -1158,7 +1189,8 @@ def _has_input_hint(lines, agent):
     return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
 
 
-def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, parse_screen=None):
+def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
+              center_unread=None, parse_screen=None):
     """Catch-all for any screen that waits on the user but is not a recognized approval.
 
     Returns the visible screen once the same situation has lasted ATTENTION_DELAY seconds, so redraws and
@@ -1174,10 +1206,14 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     current = None
     menu = revision = None
     menu_fingerprint = None
-    link = parse_screen(_screen_login_link, login_screen, entry['agent']) if login_screen is not None else parse_screen(login_link, lines, entry['agent'])
+    link = None
     tabs = parse_screen(_settings_row, lines) if entry['agent'] == 'claude' else None
     permissions = parse_screen(permissions_dialog.parse, screen, styled_screen) if entry['agent'] == 'claude' else None
-    if link:
+    if center is not None or center_unread:
+        # A layout the reader refused still belongs to navigation. Show its screen without controls.
+        reason, tail = 'command-center', lines
+    elif (link := (parse_screen(_screen_login_link, login_screen, entry['agent']) if login_screen is not None
+                   else parse_screen(login_link, lines, entry['agent']))):
         reason = 'prompt'
     elif permissions is not None:
         tab_row = max(index for index, line in enumerate(lines) if permissions_dialog.TAB_ROW.match(line))
@@ -1222,11 +1258,14 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     text = '\n'.join(tail).strip('\n')
     fingerprint = menu_fingerprint or hashlib.sha256(
         ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         'command-center\0' + (center['state'] if center is not None else 'unread' if center_unread['kind'] == 'list'
+                               else 'unread\0' + center_unread['kind']) if reason == 'command-center' else
          reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
     # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
-    immediate = reason == 'dialog' or menu_fingerprint is not None
+    immediate = reason in ('dialog', 'command-center') or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
-    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint and (not seen['shown'] or reason == 'dialog')):
+    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint
+            and (not seen['shown'] or reason in ('dialog', 'command-center'))):
         seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason, 'shown': False, 'id': fingerprint}
         if not immediate:
             return None
@@ -1249,6 +1288,12 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif reason == 'dialog':
         found['requiresResponse'] = False
         found['dialog'] = dialog
+    elif reason == 'command-center':
+        found['requiresResponse'] = False
+        if center is not None:
+            found['center'] = center
+        else:
+            found['unread'] = center_unread  # {kind, message}: the refusal names the Codex version
     elif reason == 'permissions':
         found['requiresResponse'] = False
         found['permissions'] = permissions
@@ -1537,9 +1582,9 @@ def live_status(entry, run=subprocess.run, *, on_screen=None):
     if entry['agent'] == 'claude':
         import ask_bridge
         status = ask_bridge.overlay(entry, status)
-    progress = login_progress(entry, login_screen, parse_screen=parse_screen)
-    if progress:
-        status['login_result'] = progress
+    if (status.get('attention') or {}).get('reason') != 'command-center':
+        if progress := login_progress(entry, login_screen, parse_screen=parse_screen):
+            status['login_result'] = progress
     if entry['agent'] == 'claude':
         # Background work from Claude's footer line ("1 shell", "2 local agents"), so the session list can show it.
         status['tasks'] = list(parse_screen(_screen_tasks, screen))
@@ -1646,17 +1691,24 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if entry['agent'] == 'antigravity':
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         return {'state': 'Approval', 'approval': {k: v for k, v in pending.items() if not k.startswith('_')}}
+    center = None
+    center_unread = None
+    if entry['agent'] == 'codex':
+        import codex_command_center
+        center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
+        center_unread = codex_command_center.unread(entry, styled_screen) if center is None else None
+    in_center = center is not None or bool(center_unread)
     live = claude_hooks.codex_live(entry, parse_screen=parse_screen) if entry['agent'] == 'codex' else None
-    if live is not None and live['waiting'] and parse_screen(codex_composer_ready, screen):
-        # The composer replaces the approval card, so the card is closed. Busy only while the rollout still
-        # has an open turn: a recorded abort or completion wins over a stale hook report (B559).
-        live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
-    if live is not None and live['waiting']:
-        prompt_actions.ledger.forget(entry['id'])
-        detail = live.get('approval') or {}
-        text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
-                          detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
-        return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+    if live is not None and live['waiting'] and not in_center:
+        if parse_screen(codex_composer_ready, screen):
+            # The composer replaces the approval card. A recorded abort or completion also ends the turn (B559).
+            live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
+        else:
+            prompt_actions.ledger.forget(entry['id'])
+            detail = live.get('approval') or {}
+            text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
+                              detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     registry = {}
     if entry['agent'] == 'claude':
         registry = claude_registry(entry)
@@ -1678,7 +1730,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     info = None
     # Check chrome before any extra tmux call. The action route brackets its
     # single fresh styled capture with metadata reads under SEND_LOCK.
-    if parse_screen(_report_chrome, entry['agent'], styled_screen):
+    if not in_center and parse_screen(_report_chrome, entry['agent'], styled_screen):
         info = prompt_actions.ledger.observe(entry, styled_screen, prompt_actions.metadata(entry, run))
     else:
         prompt_actions.ledger.forget(entry['id'])
@@ -1687,7 +1739,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         import claude_dialog
         dialog = claude_dialog.read(entry, styled_screen, run, parse_screen=parse_screen)
     needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
-                               dialog=dialog, parse_screen=parse_screen)
+                               dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen)
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
         return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': needed}
     if needed:
@@ -2448,13 +2500,15 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         raise ValueError('Enter up to 500 characters of text.')
     verify(entry, run)
     if login_url is not None:
+        if entry['agent'] != 'claude':
+            raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         screen = capture(entry, run)
         if login_code_draft(screen):
             raise DraftError('The sign-in field has text. Check the terminal before sending.')
         screen = login_capture(entry, screen, run)
         lines = screen.splitlines()
         link = login_link(lines, entry['agent'])
-        if entry['agent'] != 'claude' or not link or not link['code'] or link['url'] != login_url:
+        if not link or not link['code'] or link['url'] != login_url:
             raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         if login_code_draft(screen) != '':
             raise DraftError('The sign-in field has text or is not visible. Check the terminal before sending.')

@@ -48,8 +48,8 @@ UNOWNED = ''  # B268 saved records can predate reviewer identity.
 SAVED_CAP_TTL = 24 * 60 * 60
 # A Mak grant keeps a saved cap until the worker's next turn takes it. Drop it if that turn never comes.
 GRANT_PENDING_TTL = 7 * 24 * 3600
-CAP_ERROR = ('This worker reached the review round cap. Mak or the parent must decide before linking a reviewer. '
-             'Mak can allow 2 more rounds from the paused review in Tether.')
+CAP_BLOCKED = 'This worker reached the review round cap. Mak or the parent must decide before linking a reviewer.'
+CAP_ERROR = f'{CAP_BLOCKED} Mak can allow 2 more rounds from the paused review in Tether.'
 UPGRADE_PAUSE = 'upgrade'
 UPGRADE_ERROR = 'The review state from the upgrade needs attention. Stop any existing review link, then link the tabs again in the browser.'
 DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
@@ -424,8 +424,9 @@ def _check_cap(rows, worker, thread):
     caps = [row for row in rows if _is_cap(row) and _matches(row, worker, thread)]
     if any(cap.get('paused') == UPGRADE_PAUSE for cap in caps):
         raise ValueError(UPGRADE_ERROR)
-    if any(_at_cap(cap) for cap in caps):
-        raise ValueError(CAP_ERROR)
+    blocked = [cap for cap in caps if _at_cap(cap)]
+    if blocked:
+        raise ValueError(CAP_ERROR if all(map(_grant_offered, blocked)) else CAP_BLOCKED)
     _check_delivery(worker, thread)
 
 
@@ -452,6 +453,11 @@ def _grant_state(cap):
     failed = _failed_rounds(cap)
     token = f"{cap.get('cap_reset', '')}:{cap.get('mak_grants', 0)}:{failed}"
     return dict(rounds=failed, limit=_round_limit(cap), token=token, thread=cap.get('worker_thread'))
+
+
+def _grant_offered(cap):
+    """Offer Allow 2 more rounds only for a pause that _grant_state accepts (delivery aside, which clears itself)."""
+    return not cap.get('unreadable') and cap.get('paused') != UPGRADE_PAUSE and not _stale_limit(cap)
 
 
 def grant(worker, worker_thread, expect):
@@ -2521,8 +2527,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
 
 
 def _cap_alert(cap, preview=None, limit=None, *, unreadable=False):
-    # grant() refuses an unreadable or upgrade pause, so do not offer the button for one.
-    tap = not cap.get('unreadable') and cap.get('paused') != UPGRADE_PAUSE
+    tap = _grant_offered(cap)
     if preview is not None:
         restart = ('Link the tabs again from Tether to restart reviews.' if _saved(cap)
                    else 'Answer in that tab to restart reviews.')

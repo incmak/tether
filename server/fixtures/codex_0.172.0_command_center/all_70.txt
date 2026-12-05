@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 20   Needs you 0   Working 0   Ready 1   Inactive 19
+  ──────────────────────────────────────────────────────────────────
+      Tasks                                  Status         Updated
+  ~/apps/tether  17
+    ○ Build B824 top row                     Inactive        8s ago
+    ○ Implement the spec in /srv/work/apps…  Inactive       45s ago
+    ○ Build iPad tab row                     Inactive       46s ago
+    ○ Read and implement the spec in /srv/…  Inactive       51s ago
+    ○ Build B774 auto-grant cap              Inactive       53s ago
+    ○ Review Antigravity task launch         Inactive        2m ago
+    ○ Review B774 and B672                   Inactive        4m ago
+    ○ Review B507 round 7                    Inactive        5m ago
+    ○ Review evidence and decide             Inactive        5m ago
+    ○ Assess agent decision evidence         Inactive        6m ago
+    ● Implement /srv/work/apps/tether-note…  Inactive       12m ago
+    ○ Review B506 Friday consent words       Inactive       25m ago
+    ● Read and implement the spec in /srv/…  Inactive       33m ago
+    ○ Review B805 Claude canary              Inactive       44m ago
+    ● Implement /srv/work/apps/tether/.rel…  Inactive       51m ago
+    ● Read and implement the spec at /srv/…  Inactive       54m ago
+    ● Implement /srv/work/apps/tether-note…  Inactive        1h ago
+
+  ~/apps/tether/ui  1
+    ○ Review B649 offline outbox             Inactive        1h ago
+
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1
+    ○ Reply ready                            Ready          53s ago
+
+  /tmp/agent-00000/s/923261210346/scratchpad  1
+    ○ Run live input test                    Inactive       18m ago
+
+  ›   Show more
+
+
+
+
+
+
+  ? help  esc back  ↑/↓ move  enter open  n new

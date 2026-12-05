@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 10   Needs you 0   Working 0   Ready 1   Inactive 9                                        tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │ Task details
+  ~/apps/tether  9                                                            │
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive           now  │ Reply ready
+    ○ Build iPad tab row                              Inactive        1s ago  │ ○ Ready
+    ○ Read and implement the spec in /srv/work/apps…  Inactive        6s ago  │
+    ○ Build B774 auto-grant cap                       Inactive        8s ago  │ Model: gpt-6.2-sol
+    ○ Review Antigravity task launch                  Inactive        2m ago  │ Reasoning: max
+    ○ Review B774 and B672                            Inactive        3m ago  │
+    ○ Review B507 round 7                             Inactive        4m ago  │ Project
+    ○ Review evidence and decide                      Inactive        5m ago  │ /tmp/agent-00000/s/000000000000/
+    ○ Assess agent decision evidence                  Inactive        5m ago  │ scratchpad/b832-codex
+                                                                              │ Tokens: 30.6K in · 110 out
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1                   │
+  › ○ Reply ready                                     Ready           8s ago  │ Last message
+                                                                              │ ready
+      Show more                                                               │
+                                                                              │ Prompt
+                                                                              │ Reply with the single word ready and
+                                                                              │ do nothing else.
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new
