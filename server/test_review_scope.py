@@ -137,9 +137,39 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertEqual(server.review_commit(self.entry), head)
                     record_landed.assert_not_called()
 
-    def test_tool_row_is_skipped_where_the_commit_msg_hook_writes_rows(self):
-        self.log.write_bytes(self.line(**self.start_check) + self.tool_line())
+    def test_hooked_repo_writes_no_binding_and_commit_msg_rows_still_decide(self):
+        # B688 review 1: the landed row must not change a result in a repository where the hook writes rows.
+        self.git('config', 'commit.gpgsign', 'false')
+        work = shlex.quote(str(self.work))
+        # --no-verify keeps the hook from running, so the call is not deferred to it and writes a landed row.
+        row = self.tool_commit(f'cd {work} && git commit --no-verify --allow-empty -qm Hooked', 102)
+        self.assertTrue(server.commit_gate.hook_writes_rows(str(self.work)))
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
+        self.log.write_bytes(self.line() + (json.dumps(row) + '\n').encode())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.git('worktree', 'remove', '--force', str(self.work))
+        self.assert_unconfirmed_target()
+
+    def test_landed_row_has_no_binding_when_git_cannot_tell_about_the_hook(self):
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
+            row = self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Unknown', 102)
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
         self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_command_that_turns_its_folder_into_a_worktree_writes_no_binding(self):
+        # B688 review 1: PreToolUse saw the folder inside the main checkout; the commit landed in a new worktree.
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Real', 101)
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        inner = self.start / 'wt' / 'x'
+        inner.mkdir(parents=True)
+        row = self.tool_commit(f'cd {shlex.quote(str(inner))} && git worktree add -q . -b feat && '
+                               'git commit --allow-empty -qm Inner', 103)
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
 
     def test_newest_eligible_row_wins_across_both_hook_kinds(self):
         self.git('config', 'extensions.worktreeConfig', 'true')
@@ -150,10 +180,12 @@ class ReviewFolderTests(unittest.TestCase):
             stream.write(self.line(at=103, **self.start_check))
         self.assertEqual(server.review_folder(self.entry), str(self.start))
 
-    def test_tool_row_holds_when_git_cannot_check_the_hook(self):
+    def test_tool_row_binds_without_a_git_call(self):
+        self.remove_commit_msg_hook()
         self.log.write_bytes(self.tool_line())
-        with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
-            self.assert_unconfirmed_target()
+        with patch.object(server.commit_gate, '_git') as git, patch.object(server.review_scope, 'head', return_value='x'):
+            self.assertEqual(server.review_folder(self.entry), str(self.work))
+            git.assert_not_called()
 
     def test_tool_row_holds_when_the_worktree_is_replaced(self):
         self.remove_commit_msg_hook()

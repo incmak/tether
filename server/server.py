@@ -542,11 +542,9 @@ def _review_target(entry):
                     break
                 candidate = record['folder']
                 if record['kind'] == 'tool':
-                    writes_rows = commit_gate.hook_writes_rows(candidate, deadline=deadline)
-                    if writes_rows is True:
-                        continue
-                    landed = writes_rows is False and commit_gate.cached_git_dir_matches(
-                        candidate, commit_gate.git_dir_key(record['git_dir']))
+                    # commit_gate.landed() names the worktree only where the commit-msg hook wrote no row, so the
+                    # row decides without a Git call. Its Git directory must still be the one the commit landed in.
+                    landed = commit_gate.cached_git_dir_matches(candidate, commit_gate.git_dir_key(record['git_dir']))
                     if not landed:
                         try:
                             os.stat(candidate)
