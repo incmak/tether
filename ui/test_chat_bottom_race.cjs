@@ -256,6 +256,31 @@ const cases = [
     const now = await state(page)
     assert.ok(Math.abs(now.top - reading) <= 1 && now.jump, `Expected the wheel position to stay: ${JSON.stringify({ reading, now })}`)
   }],
+  ['back from the terminal view opens at the bottom', async page => {
+    const panel = page.locator(chat(alpha.id))
+    await panel.getByRole('button', { name: 'Open terminal', exact: true }).first().click()
+    await page.locator(scroll).waitFor({ state: 'detached' })
+    await panel.getByRole('button', { name: 'Back to chat', exact: true }).first().click()
+    await page.locator(`${scroll} [data-msg-id="${messages.at(-1).id}"]`).waitFor()
+    await frames(page)
+    await atBottom(page)
+  }],
+  ['a scroll after a re-stick short of the bottom still leaves it', async (page, holdPoll) => {
+    const to = (page, gap) => page.locator(scroll).evaluate((view, gap) => {
+      view.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -1 }))
+      view.scrollTop = view.scrollHeight - view.clientHeight - gap
+      view.dispatchEvent(new Event('scroll'))
+    }, gap)
+    for (const gap of [400, 80, 0, 120]) { await to(page, gap); await frames(page) }
+    const reading = await state(page)
+    assert.ok(reading.jump && Math.abs(reading.gap - 120) <= 1, `A 120px scroll leaves the bottom: ${JSON.stringify(reading)}`)
+    const release = await holdPoll(true)
+    release()
+    await page.locator(`${scroll} [data-msg-id="${newMessage.id}"]`).waitFor()
+    await frames(page)
+    const now = await state(page)
+    assert.ok(Math.abs(now.top - reading.top) <= 1 && now.jump, `The poll keeps the reading position: ${JSON.stringify({ reading, now })}`)
+  }],
   ['tab switch after a clamp restores the bottom', async (page, holdPoll) => {
     const release = await holdPoll(true)
     await layoutScroll(page, 'small')
