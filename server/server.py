@@ -4331,7 +4331,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/unqueue':
                 try:
                     with SEND_LOCK:
-                        text = unqueue(config)
+                        if config['agent'] == 'codex':
+                            text = codex_queue.pull_back(config, body.get('expect'), body.get('count'))
+                        else:
+                            text = unqueue(config)
                 except DraftKept as exc:
                     self.respond(200, {'text': '', 'kept': str(exc)})
                 else:

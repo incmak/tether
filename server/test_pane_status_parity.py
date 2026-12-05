@@ -31,6 +31,9 @@ def fingerprints():
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
             continue
+        # B637's queue captures also postdate the baseline. test_codex_queue checks them.
+        if path.parent.name == 'codex_0.172.0_queue':
+            continue
         frame = path.read_text(encoding='utf-8')
 
         def capture(command, **_):

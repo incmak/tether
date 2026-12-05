@@ -1,20 +1,23 @@
 """Codex queued prompt captures and chat payload coverage."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from collections import deque
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import codex_queue
 import paths
 import prompt_actions
 import server
 import terminal_input
+from own_time import own_time
 
 
 FIXTURES = Path(__file__).parent / 'fixtures/codex_0.170.0_queue'
+PULL_FIXTURES = FIXTURES.with_name('codex_0.172.0_queue')
 LONG_ROWS = [
     'This is a long queued follow-up message that should wrap across more than one row in the preview',
     'because the pane is only one hundred columns wide, and it keeps going so that it needs a third',
@@ -24,11 +27,21 @@ LONG_60 = ('This is a long queued follow-up message that should wrap across more
            'because the pane is only one hundred columns wide, and it keeps going so…')
 URL = 'https://example.com/some/very/long/path/that/keeps/going/and/going/for/a/while/until/it/is/longe'
 HINT = '    shift+← edit last queued message'
+WRAPPED = ('second queued message that is long enough to wrap across more than one row in the preview because '
+           'the pane is one hundred twenty columns wide')
+MULTILINE = 'line one\nline two'
+PASTE = ' '.join(f'word{i:03d} alpha beta gamma' for i in range(60))
+PASTE_PREVIEW = PASTE.split('word013 alpha', 1)[0] + 'word013 alpha…'
+NEAR_EDGE = 'narrow pane words wrap here narrow pane words wrap here'
+TAIL = 'tail line'
 
 
-def frame(name):
-    styled = (FIXTURES / (name + '.ansi')).read_text()
-    return prompt_actions.plain(terminal_input.OSC.sub('', styled))
+def styled_frame(name, fixtures=FIXTURES):
+    return (fixtures / (name + '.ansi')).read_text()
+
+
+def frame(name, fixtures=FIXTURES):
+    return prompt_actions.plain(styled_frame(name, fixtures))
 
 
 def entries(*items, start=0):
@@ -60,6 +73,23 @@ class QueueScreenTests(unittest.TestCase):
 
     def test_without_width_keeps_rows(self):
         self.assertEqual(codex_queue.parse(frame('queued_four')), four('\n'.join(LONG_ROWS) + '…'))
+
+    def test_captures_with_edit_hint_in_0_172(self):
+        short_and_wrapped = entries(('say hi', False), (WRAPPED, False))
+        three = short_and_wrapped + entries((MULTILINE, False), start=2)
+        cases = (
+            ('queued_three', 120, three),
+            ('queued_three_60col', 60, three),
+            ('queued_two', 120, short_and_wrapped),
+            ('queued_paste', 120, entries(('say hi', False), (PASTE_PREVIEW, True))),
+            ('working_empty_queue_after_key', 120, []),
+        )
+        for name, width, expected in cases:
+            with self.subTest(frame=name):
+                screen = frame(name, PULL_FIXTURES)
+                self.assertEqual(codex_queue.parse(screen, width), expected)
+                self.assertEqual(codex_queue._parse_with_key(screen, width),
+                                 (expected, 'shift+←' if expected else None))
 
     def test_unknown_rows_and_missing_hint_refuse_the_entire_queue(self):
         screen = frame('queued_four')
@@ -138,6 +168,308 @@ class QueueScreenTests(unittest.TestCase):
         body = ''.join(f'  ↳ prompt {i}\n' for i in range(52))
         self.assertEqual(codex_queue.parse(screen.replace(block, body), 100),
                          entries(*[(f'prompt {i}', False) for i in range(2, 52)], start=2))
+
+
+class PullBackTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = {'id': '%42', 'agent': 'codex', 'agent_version': '0.172.0', 'thread': 'queue-fixture'}
+        self.verify = self.enterContext(patch.object(terminal_input, 'verify'))
+        self.enterContext(own_time(terminal_input, sleep=Mock()))
+
+    def run_tmux(self, *frames, width=120, cursor=36, probe=None):
+        screens = deque(frames)
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], paths.TMUX)
+            self.assertIn(self.entry['id'], argv)
+            if argv[1] == 'capture-pane':
+                self.assertIn('-e', argv)
+                stdout = screens.popleft()
+            elif argv[1] == 'display':
+                if argv[-1] == '#{cursor_x} #{cursor_y}':
+                    stdout = '{} {}\n'.format(*probe())
+                else:
+                    stdout = str({'#{pane_width}': width, '#{cursor_y}': cursor}[argv[-1]]) + '\n'
+            elif argv[1] == 'send-keys':
+                self.assertIn(argv[-1], ('S-Left', 'M-Up', 'Home', 'Left', 'End', 'Right', 'C-e', 'C-u', 'BSpace'))
+                if probe is not None and argv[-1] in ('Home', 'Left', 'End', 'Right'):
+                    probe(argv[-1])
+                stdout = ''
+            else:
+                self.fail(f'Unexpected tmux command: {argv}')
+            return subprocess.CompletedProcess(argv, 0, stdout, '')
+
+        return Mock(side_effect=run)
+
+    def send_keys(self, run):
+        return [args[0][-1] for args, _ in run.call_args_list if args[0][1] == 'send-keys']
+
+    def cursor_model(self, start, rows, logical_starts, *, override=None):
+        row_ends = [(2 + terminal_input._terminal_columns(row), start + index) for index, row in enumerate(rows)]
+        position = row_ends[-1]
+        key_count = 0
+
+        def cursor(key=None):
+            nonlocal position, key_count
+            if key is None:
+                return position
+            _, y = position
+            row = y - start
+            logical_start = max(index for index in logical_starts if index <= row)
+            next_start = next((index for index in logical_starts if index > row), len(rows))
+            destinations = dict(Home=(2, start + logical_start), Left=row_ends[logical_start - 1],
+                                End=row_ends[next_start - 1], Right=(2, start + next_start))
+            key_count += 1
+            destination = destinations[key]
+            position = override(key_count, position, destination) if override else destination
+
+        return cursor
+
+    def synthetic_pull(self, rows, *, edit_hint='shift+←'):
+        before = (f'• Queued follow-up inputs\n  ↳ {rows[0]}\n'
+                  + ''.join(f'    {row}\n' for row in rows[1:])
+                  + f'    {edit_hint} edit last queued message\n\n› \n\n  ? for shortcuts\n')
+        start = 4
+        after = ('\n' * start + f'› {rows[0]}\n' + ''.join(f'  {row}\n' for row in rows[1:])
+                 + '\n  tab to queue message\n')
+        empty = '\n' * start + '› \n\n  ? for shortcuts\n'
+        return before, after, empty, start
+
+    def test_recovers_typed_break_and_soft_wrap_from_identical_rows(self):
+        # 'a ' * 58 + 'z' fills the composer row (117 of 120): short words at the break still mean a wrap at a space.
+        for width, upper in ((60, NEAR_EDGE), (120, 'a ' * 56 + 'xx'), (120, 'a ' * 58 + 'z')):
+            for starts, separator in (((0, 1), '\n'), ((0,), ' ')):
+                with self.subTest(width=width, separator=separator):
+                    rows = [upper, TAIL]
+                    before, after, empty, start = self.synthetic_pull(rows)
+                    keys = ['Home', 'Left', 'Home', 'End', 'Right', 'End'] if separator == '\n' else ['Home', 'End']
+                    cursor = self.cursor_model(start, rows, starts)
+                    run = self.run_tmux(before, *([after] * (len(keys) + 2)), empty,
+                                        width=width, probe=cursor)
+                    expect = upper + ' ' + TAIL
+                    self.assertEqual(codex_queue.pull_back(self.entry, expect, 1, run, Mock()),
+                                     upper + separator + TAIL)
+                    self.assertEqual(self.send_keys(run), ['S-Left', *keys, 'C-e', 'C-u'])
+
+    def test_checks_each_key_and_restores_a_draft_with_mixed_breaks(self):
+        rows = [NEAR_EDGE, TAIL, 'last line']
+        before, after, empty, start = self.synthetic_pull(rows)
+        keys = ['Home', 'Left', 'Home', 'End', 'Right', 'End']
+        cursor = self.cursor_model(start, rows, (0, 2))
+        run = self.run_tmux(before, *([after] * (len(keys) + 2)), empty, width=60, probe=cursor)
+        expect = NEAR_EDGE + ' ' + TAIL + '\nlast line'
+        self.assertEqual(codex_queue.pull_back(dict(self.entry, agent_version='0.173.0'),
+                                               expect, 1, run, Mock()), expect)
+        self.assertEqual(self.send_keys(run), ['S-Left', *keys, 'C-e', 'C-u'])
+        self.assertEqual(cursor(), (11, start + 2))
+        commands = [args[0] for args, _ in run.call_args_list]
+        for index, command in enumerate(commands):
+            if command[1] == 'send-keys' and command[-1] in keys:
+                self.assertEqual(commands[index - 2][1:3], ['capture-pane', '-e'])
+                self.assertEqual(commands[index - 1][-1], '#{cursor_x} #{cursor_y}')
+
+    def test_keeps_draft_if_cursor_motion_disagrees_with_the_probe(self):
+        rows = [NEAR_EDGE, TAIL]
+        before, after, _, start = self.synthetic_pull(rows)
+        cases = (
+            ('no movement', 1, lambda before, _: before, ['Home']),
+            ('Home lands below the draft', 1, lambda _, after: (2, after[1] + 1), ['Home']),
+            ('Left misses the previous line end', 2, lambda _, after: (after[0] - 1, after[1]), ['Home', 'Left']),
+            ('final End misses the end', 6, lambda _, after: (after[0] - 1, after[1]),
+             ['Home', 'Left', 'Home', 'End', 'Right', 'End']),
+        )
+        for name, key_number, wrong_move, keys in cases:
+            with self.subTest(name=name):
+                def override(number, current, destination):
+                    return wrong_move(current, destination) if number == key_number else destination
+
+                cursor = self.cursor_model(start, rows, (0, 1), override=override)
+                run = self.run_tmux(before, *([after] * (len(keys) + 1)), width=60, probe=cursor)
+                sleep = Mock()
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, NEAR_EDGE + ' ' + TAIL, 1, run, sleep)
+                self.assertEqual(self.send_keys(run), ['S-Left', *keys])
+                if name == 'no movement':
+                    self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.03)] * 20)
+
+    def test_keeps_draft_if_the_screen_changes_between_probe_keys(self):
+        rows = [NEAR_EDGE, TAIL]
+        before, after, _, start = self.synthetic_pull(rows)
+        approval = 'Would you like to run the following command?\n\n  1. Yes, proceed\n  2. No, cancel\n'
+        screens = (after.replace(TAIL, 'changed line'), '\n' + after, approval + after[start:])
+        for changed in screens:
+            with self.subTest(screen=changed):
+                cursor = self.cursor_model(start, rows, (0, 1))
+                run = self.run_tmux(before, after, after, changed, width=60, probe=cursor)
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, NEAR_EDGE + ' ' + TAIL, 1, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left', 'Home'])
+
+    def test_keeps_draft_without_probing_a_bare_edit_key_large_draft_or_full_upper_row(self):
+        cases = (
+            (60, [NEAR_EDGE, TAIL], '←', 'Left'),
+            (60, [NEAR_EDGE] * 31, 'shift+←', 'S-Left'),
+            (120, ['a ' + 'b' * 115, 'bbb'], 'shift+←', 'S-Left'),  # a word longer than the row may be split
+        )
+        for width, rows, hint, key in cases:
+            with self.subTest(width=width, rows=len(rows), hint=hint):
+                before, after, _, _ = self.synthetic_pull(rows, edit_hint=hint)
+                run = self.run_tmux(before, after, width=width)
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, ' '.join(rows), 1, run, Mock())
+                self.assertEqual(self.send_keys(run), [key])
+
+    def test_keeps_draft_if_probe_claims_a_wrap_where_the_next_word_fits(self):
+        rows = ['short', NEAR_EDGE, TAIL]
+        before, after, _, start = self.synthetic_pull(rows)
+        cursor = self.cursor_model(start, rows, (0,))
+        run = self.run_tmux(before, after, after, after, width=60, probe=cursor)
+        with self.assertRaises(terminal_input.DraftKept):
+            codex_queue.pull_back(self.entry, 'short\n' + NEAR_EDGE + ' ' + TAIL, 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'End'])
+        self.assertEqual(cursor(), (11, start + 2))
+
+    def test_keeps_draft_if_no_home_changes_rows_on_an_unverified_version(self):
+        rows = [NEAR_EDGE, TAIL]
+        before, after, _, start = self.synthetic_pull(rows)
+        cursor = self.cursor_model(start, rows, (0, 1))
+        run = self.run_tmux(before, *([after] * 7), width=60, probe=cursor)
+        with self.assertRaisesRegex(terminal_input.DraftKept, r'Codex 0\.173\.0'):
+            codex_queue.pull_back(dict(self.entry, agent_version='0.173.0'),
+                                  NEAR_EDGE + ' ' + TAIL, 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'Left', 'Home', 'End', 'Right', 'End'])
+        self.assertEqual(cursor(), (11, start + 1))
+
+    def test_edit_key_only_accepts_arrows_and_distinct_modifiers(self):
+        cases = {'shift+←': 'S-Left', 'alt+↑': 'M-Up', 'ctrl+shift+→': 'C-S-Right',
+                 'shift+ctrl+→': 'S-C-Right', '↓': 'Down', 'shift+x': None, '⌥+↑': None,
+                 'f2': None, '': None, 'shift+shift+←': None, 'ctrl++↓': None}
+        for hint, key in cases.items():
+            with self.subTest(hint=hint):
+                self.assertEqual(codex_queue.edit_key(hint), key)
+
+    def test_recovers_multiline_wrapped_and_partial_text_and_clears_draft(self):
+        self.assertEqual(len(PASTE), 1499)
+        captures = (
+            ('queued_three_60col', 'after_pull_multiline_60col', 60, 3, MULTILINE, MULTILINE, None),
+            ('queued_two', 'after_pull_wrapped', 120, 2, WRAPPED, WRAPPED, 35),
+            ('queued_paste', 'after_pull_paste', 120, 2, PASTE_PREVIEW, PASTE, 23),
+        )
+        for before, after, width, count, expect, recovered, first_probe_row in captures:
+            with self.subTest(frame=before):
+                self.verify.reset_mock()
+                queued = styled_frame(before, PULL_FIXTURES)
+                draft = styled_frame(after, PULL_FIXTURES)
+                empty = styled_frame('working_empty_queue_after_key', PULL_FIXTURES)
+                cursor = None
+                keys = []
+                if first_probe_row is not None:
+                    rows = [row[2:] for row in frame(after, PULL_FIXTURES).splitlines()[first_probe_row:37]]
+                    cursor = self.cursor_model(first_probe_row, rows, (0,))
+                    keys = ['Home', 'End']
+                run = self.run_tmux(queued, queued, draft, *([draft] * len(keys)), draft, empty,
+                                    width=width, probe=cursor)
+                sleep = Mock()
+                self.assertEqual(codex_queue.pull_back(self.entry, expect, count, run, sleep), recovered)
+                self.assertEqual(self.send_keys(run), ['S-Left', *keys, 'C-e', 'C-u'])
+                self.assertEqual(sleep.call_args_list, [call(.15)] * 2 + [call(.03)] * len(keys))
+                self.assertEqual(self.verify.call_args_list,
+                                 [call(self.entry, run, leave_copy_mode=True), call(self.entry, run)])
+
+    def test_uses_a_remapped_edit_key(self):
+        queued = styled_frame('queued_two', PULL_FIXTURES).replace('shift+←', 'alt+↑')
+        draft = styled_frame('after_pull_wrapped', PULL_FIXTURES)
+        empty = styled_frame('working_empty_queue_after_key', PULL_FIXTURES)
+        rows = [row[2:] for row in frame('after_pull_wrapped', PULL_FIXTURES).splitlines()[35:37]]
+        cursor = self.cursor_model(35, rows, (0,))
+        run = self.run_tmux(queued, draft, draft, draft, draft, empty, probe=cursor)
+        self.assertEqual(codex_queue.pull_back(self.entry, WRAPPED, 2, run, Mock()), WRAPPED)
+        self.assertEqual(self.send_keys(run), ['M-Up', 'Home', 'End', 'C-e', 'C-u'])
+
+    def test_invalid_request_is_rejected_before_touching_the_pane(self):
+        for agent, expect, count in (('claude', 'say hi', 1), ('codex', None, 1), ('codex', '', 1),
+                                     ('codex', 'say hi', None), ('codex', 'say hi', 0), ('codex', 'say hi', True),
+                                     ('codex', 'say hi', 1.0)):
+            with self.subTest(agent=agent, expect=expect, count=count):
+                run = Mock()
+                with self.assertRaises(ValueError):
+                    codex_queue.pull_back(dict(self.entry, agent=agent), expect, count, run, Mock())
+                run.assert_not_called()
+                self.verify.assert_not_called()
+
+    def test_refuses_unverified_or_stale_queue_before_sending_keys(self):
+        queued = styled_frame('queued_two', PULL_FIXTURES)
+        with_draft = styled_frame('queued_with_draft', PULL_FIXTURES)
+        approval = '\nWould you like to run the following command?\n\n› 1. Yes, proceed\n  2. No, cancel\n'
+        cases = (
+            (with_draft, 'say hi', 1, terminal_input.DraftError, 'because Codex replaces the draft'),
+            (with_draft.replace('my draft', 'Ask Codex to do anything'), 'say hi', 1,
+             terminal_input.DraftError, 'unsent draft'),
+            (styled_frame('working_empty_queue_after_key', PULL_FIXTURES), 'say hi', 1, RuntimeError,
+             'Nothing is queued'),
+            (queued, 'say hi', 2, RuntimeError, 'The Codex queue changed'),
+            (queued, WRAPPED, 1, RuntimeError, 'The Codex queue changed'),
+            (styled_frame('queued_many_20rows'), 'say hi', 1, RuntimeError, r'Codex 0\.172\.0 .*\(clipped\)'),
+            (queued.replace('shift+←', 'shift+x'), WRAPPED, 2, RuntimeError,
+             r'Codex 0\.172\.0 .*editing queued messages \(shift\+x\)'),
+            (queued + approval, WRAPPED, 2, RuntimeError, 'Respond to the pending approval'),
+            (queued.replace('for shortcuts', 'unknown footer'), WRAPPED, 2, RuntimeError,
+             r'Codex 0\.172\.0 .*\(unverified composer\)'),
+        )
+        for screen, expect, count, error, message in cases:
+            with self.subTest(message=message):
+                run = self.run_tmux(screen)
+                with self.assertRaisesRegex(error, message):
+                    codex_queue.pull_back(self.entry, expect, count, run, Mock())
+                self.assertEqual(self.send_keys(run), [])
+
+    def test_keeps_draft_when_text_or_cursor_cannot_be_confirmed(self):
+        queued = styled_frame('queued_three_60col', PULL_FIXTURES)
+        draft = styled_frame('after_pull_multiline_60col', PULL_FIXTURES)
+        queued_paste = styled_frame('queued_paste', PULL_FIXTURES)
+        pasted = styled_frame('after_pull_paste', PULL_FIXTURES)
+        cases = (
+            (queued, draft.replace('  line two', '  different'), 60, MULTILINE, 3, 36),
+            (queued_paste, pasted.replace('word000', 'word999'), 120, PASTE_PREVIEW, 2, 36),
+            (queued_paste, pasted, 120, PASTE_PREVIEW, 2, 35),
+        )
+        for before, after, width, expect, count, cursor in cases:
+            with self.subTest(width=width, cursor=cursor):
+                run = self.run_tmux(before, after, after, width=width, cursor=cursor, probe=lambda: (37, cursor))
+                with self.assertRaisesRegex(terminal_input.DraftKept, r'could not copy it exactly.*Codex 0\.172\.0'):
+                    codex_queue.pull_back(self.entry, expect, count, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_keeps_attachment_placeholders_even_if_the_preview_matches(self):
+        for placeholder in ('[Pasted Content 1499 chars]', '[Image #1]'):
+            with self.subTest(placeholder=placeholder):
+                queued = styled_frame('queued_with_draft', PULL_FIXTURES).replace('say hi', placeholder)
+                before = queued.replace('my draft', '\x1b[2mAsk Codex to do anything\x1b[0m')
+                draft = queued.replace('my draft', placeholder)
+                run = self.run_tmux(before, draft)
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, placeholder, 1, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_keeps_draft_if_it_changes_before_clear(self):
+        queued = styled_frame('queued_three_60col', PULL_FIXTURES)
+        draft = styled_frame('after_pull_multiline_60col', PULL_FIXTURES)
+        run = self.run_tmux(queued, draft, draft.replace('  line two', '  line three'), width=60)
+        with self.assertRaises(terminal_input.DraftKept):
+            codex_queue.pull_back(self.entry, MULTILINE, 3, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_stops_polling_after_ten_reads_of_an_empty_or_unreadable_composer(self):
+        queued, draft, empty, _ = self.synthetic_pull(['before', '', 'after'])
+        for screen in (empty, draft):
+            with self.subTest(screen=screen):
+                run = self.run_tmux(queued, *([screen] * 10))
+                sleep = Mock()
+                with self.assertRaisesRegex(RuntimeError, 'The queued text may be in Codex’s input box; '
+                                            'check the terminal'):
+                    codex_queue.pull_back(self.entry, 'before\n\nafter', 1, run, sleep)
+                self.assertEqual(sleep.call_args_list, [call(.15)] * 10)
+                self.assertEqual(self.send_keys(run), ['S-Left'])
 
 
 class QueuePayloadTests(unittest.TestCase):

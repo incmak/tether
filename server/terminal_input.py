@@ -1634,12 +1634,16 @@ CODEX_QUEUE_HINT = re.compile(r'^  tab to queue message(?=\s{2,}⚠|$)')
 CODEX_PLAN_MODE = re.compile(r'^  Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)| · Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)')
 
 
+def _codex_composer_end(lines, start):
+    return next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+
+
 def codex_composer_row(lines):
     """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it."""
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
     if start is None:  # a menu ("› 1. Yes") has its own footer, so codex_input_box refuses it
         return None
-    end = next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+    end = _codex_composer_end(lines, start)
     last = next((i for i in range(len(lines) - 1, end, -1) if lines[i].strip()), None)
     if last is not None:
         # Map the queue hint and the Plan mode label to the usual hint, then check the footer as usual.
@@ -2113,7 +2117,6 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
             raise RuntimeError('Cannot verify the Antigravity input box on screen. '
                                'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
         start, end = box
-    marker = lines[start][0]
     claude_box = agent == 'claude' and claude_input_box(lines, start)
     if (agent != 'antigravity' and not claude_box
             and (re.match(r'\s*\d+[.)]\s', lines[start][1:]) and menu_question(lines[start:])
@@ -2127,23 +2130,37 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         # A draft row that starts with a box character would otherwise end the draft early (B572).
         raise UnverifiedBox('Cannot verify the Claude input box on screen. '
                             'Open the pane in Terminals to see what it shows.')
-    if agent != 'antigravity':
+    if verified_box and agent == 'codex':
+        if codex_composer_row(lines) != start:
+            raise _unverified_restart_prompt(entry)
+        end = _codex_composer_end(lines, start)
+    elif agent != 'antigravity':
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
+    if read_only and agent == 'codex' and not codex_input_box(lines, start, end):
+        raise _unverified_restart_prompt(entry)
+    return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+
+
+def codex_draft_rows(entry, styled, lines, start):
+    """Read draft rows from a frame whose composer was verified by codex_composer_row."""
+    return _prompt_draft_rows(entry, styled, lines, start, _codex_composer_end(lines, start))
+
+
+def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
+    agent = entry['agent']
     draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
     colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
-    if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, start, end):
-        raise _unverified_restart_prompt(entry)
-    if has_text and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None:
+    if has_text and placeholder_text(styled, lines[start][0], start=start, end=end, colour=colour) is not None:
         return []
-    if read_only and entry['agent'] != 'claude':
+    if read_only and agent != 'claude':
         if not has_text:
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
-    if not ANSI_SGR.search(styled) and ((entry['agent'] == 'codex' and draft == ['Ask Codex to do anything'])
-                                      or (entry['agent'] == 'claude' and draft == ['Press up to edit queued messages'])):
+    if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
+                                      or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
         return []
     return draft
 
