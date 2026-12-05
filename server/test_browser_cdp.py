@@ -319,6 +319,10 @@ class ProxyTests(unittest.TestCase):
         self.client = self.connect('%12')
         self.ident = 0
 
+    def test_default_caller_check_is_the_pane_verifier(self):
+        # Production builds the proxy without caller_check; the browser ask gate depends on this default (B678).
+        self.assertIs(self.proxy.caller_check, caller_pane.verify)
+
     def tearDown(self):
         for client in list(self.proxy.clients):
             client.cleanup()

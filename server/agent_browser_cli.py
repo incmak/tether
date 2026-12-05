@@ -31,6 +31,8 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Use signed-in access only for a task Mak asked for.
 - Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes: send, post or reply as Mak; pay or buy; delete; change account, security or sharing settings; accept terms. You decide what else is risky. When unsure, ask.
 - "reason":"busy" means other chats hold all signed-in tabs. Tell Mak, or ask again later.
+- "reason":"refused" means Tether could not prove the ask came from this tab; "error" says why.
+  Run the command in this tab, not from a detached background process.
 - If the signed CDP URL returns 410 or its socket closes with "Access ended":
   when the time ran out, ask again if the task still needs it.
   When Mak ended it, tell Mak and do not ask again unless Mak says so.
