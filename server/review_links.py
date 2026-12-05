@@ -1182,17 +1182,21 @@ def _remember_findings(cap, link, worker, reviewer, live_scope, reply, *, empty=
     return progress
 
 
-def _peer_progress(cap, link, entries, review_reply):
+def _peer_links(rows, link):
+    """Include links still waiting for the worker's conversation to bind."""
+    worker, thread = _cap_key(link)
+    return [row for row in rows if _is_link(row) and _matches(row, worker, thread)
+            and row['reviewer'] != link['reviewer']]
+
+
+def _peer_progress(cap, binding, peers, entries, review_reply):
     """Check each peer's progress or approval on this commit. None means a peer still owes its verdict."""
-    binding = _finding_binding(link)
-    with _lock:
-        peers = [row for row in _read() if _is_link(row) and _cap_key(row) == _cap_key(cap)
-                 and row['reviewer'] != link['reviewer']]
     waiting = False
     for peer in peers:
         entry = entries.get(peer['reviewer'])
         thread = peer['reviewer_thread']
-        if thread is None or helper_tabs.verified_thread(entry) != thread or _finding_binding(peer) != binding:
+        if (peer.get('worker_thread') != cap.get('worker_thread') or thread is None
+                or helper_tabs.verified_thread(entry) != thread or _finding_binding(peer) != binding):
             return False
         request = peer.get('request_id') or peer.get('last_review_request')
         if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{8}', request):
@@ -1438,7 +1442,7 @@ def _binding_pending(rows, key, entries):
         _is_link(row) and _cap_key(row) == (worker, None) and _reviewer_ready(row, entries) for row in rows))
 
 
-def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction=None):
+def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction=None, peer_links=None):
     """Check the link and decision again after the transcript reads and before terminal I/O."""
     with _lock:
         rows = _read()
@@ -1452,6 +1456,9 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction
         if blocking is not None and _at_cap(blocking):
             return False
         if delivery is not None:
+            # An automatic grant reserves delivery against the same peers it checked.
+            if peer_links is not None and _peer_links(rows, link) != peer_links:
+                return False
             # A competing tick may have consumed or replaced this request while its reply was read.
             if correction is not None:
                 if stored.get('stale_correction') != correction:
@@ -1586,10 +1593,10 @@ def _send_message(entry, text, state, send, clear):
 
 
 def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries, delivery,
-                 *, summary=False, blocking=False, correction=None):
+                 *, summary=False, blocking=False, correction=None, peer_links=None):
     if not (_can_send(worker, state, clear)
             and _linked(link, snapshot, entries, delivery=delivery, blocking=cap if blocking else None,
-                        correction=correction)):
+                        correction=correction, peer_links=peer_links)):
         return False
     key = _cap_key(link)
     sent_at = time.time()
@@ -2368,6 +2375,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                                      live_scope if same_target else None, reply,
                                                      empty=count != 'rounds')
                         automatic = automatic and progress
+                        peer_links = None
                         if automatic:
                             version = _transcript_version(worker)
                             live = _call(fresh or status, worker)
@@ -2375,10 +2383,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             state = observed or state
                             automatic = observed == 'Idle' and review_progress.ready(_call(worker_reply, worker))
                             if automatic:
-                                peers = _peer_progress(cap, link, entries, review_reply)
-                                if peers is None:
+                                with _lock:
+                                    peer_links = _peer_links(_read(), link)
+                                automatic = _peer_progress(cap, binding, peer_links, entries, review_reply)
+                                if automatic is None:
                                     return link  # The existing request stays open while a peer finishes.
-                                automatic = peers
                             if automatic:
                                 # The worker can change its worktree while its state and reply are read.
                                 clean = _verified_finding_scope(binding, _call(scope, worker))
@@ -2406,7 +2415,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             text = (f"[Tether review] Feedback from the reviewer tab ({link['reviewer']}):\n\n"
                                     f'{findings}\n\nFix what it raises, then stop and wait.')
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
-                                            entries, delivery, summary=stage is not None, blocking=True):
+                                            entries, delivery, summary=stage is not None, blocking=True,
+                                            peer_links=peer_links if automatic else None):
                             return link
                         forwarded = True
                         for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):

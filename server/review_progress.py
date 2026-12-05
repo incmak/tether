@@ -5,10 +5,9 @@ from notification_priority import status_line
 
 FINDING = re.compile(r'[a-z][a-z0-9-]{0,39}')
 GRANT = re.compile(r'(?:please\s+)?(?:tap\s+)?[“"]?allow 2 more rounds[”"]?(?: in tether)?\.?', re.I)
-HEADING = re.compile(r'^(?:(#{1,6})[ \t]+)?[*_]*What I need from you[*_]*:[*_]*[ \t]*(.*)$', re.I)
-END_ASK = re.compile(r'^(?:(#{1,6})[ \t]+|Next:)', re.I)
+HEADING = re.compile(r'^(?:#{1,6}[ \t]+)?[*_]*What I need from you[*_]*:[*_]*[ \t]*(.*)$', re.I)
+NEXT = re.compile(r'^Next:[ \t]*', re.I)
 ITEM = re.compile(r'^(?:[0-9]+[.)]|[-*+•])[ \t]+(\S.*)$')
-FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 NEEDS_MAK = re.compile(r'^Needs Mak:[ \t]*yes\.?[ \t]*$', re.I)
 MAX_IDS = 16
 
@@ -53,47 +52,28 @@ def parse(reply):
 
 
 def ready(reply):
-    """An explicit request for Mak blocks a grant, except a plain request for more rounds."""
+    """A reply asking Mak for input can qualify only if its entire request is the plain grant."""
     if not isinstance(reply, str) or not reply.strip():
         return False
     status, lines = status_line(reply)
     if status != 'yes':
         return True
-    if GRANT.fullmatch('\n'.join(lines).strip()):
-        return True
-    items, block_start, fence = [], None, ''
-    section_depth = ask_depth = 0
+    grant = False
     for line in lines:
-        if match := FENCE.match(line):
-            if not fence:
-                fence = match[1]
-            elif match[1].startswith(fence) and not match[2].strip():
-                fence = ''
-            continue
-        if fence:
+        if not line.strip():
             continue
         plain = line.replace('**', '').replace('`', '').strip()
-        if plain.lower().startswith('urgent:'):
-            return False
         if heading := HEADING.fullmatch(plain):
-            if heading[1]:
-                section_depth = len(heading[1])
-            block_start, ask_depth, plain = len(items), section_depth, heading[2].strip()
-        elif heading := END_ASK.match(plain):
-            if heading[1]:
-                section_depth = len(heading[1])
-            if not heading[1] or section_depth <= ask_depth:
-                block_start = None
-            continue
-        if block_start is None or not plain:
-            continue
+            plain = heading[1].strip()
+            if not plain:
+                continue
+        plain = NEXT.sub('', plain, count=1)
         if item := ITEM.fullmatch(plain):
-            items.append(item[1].strip('*_'))
-        elif len(items) > block_start and line[:1].isspace():
-            items[-1] += ' ' + plain
-        else:
-            items.append(plain)
-    return bool(items) and not fence and all(GRANT.fullmatch(item) for item in items)
+            plain = item[1]
+        if not GRANT.fullmatch(plain.strip('*_').strip()):
+            return False
+        grant = True
+    return grant
 
 
 def advance(previous, binding, report, empty):
