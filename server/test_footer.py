@@ -688,6 +688,11 @@ class ModeTests(unittest.TestCase):
              '^Tether cannot verify the Claude input box. Claude Code 2.1.340 may have changed it'),
             (manual.replace('  ⏸ manual mode on', '  Enter to select · Esc to cancel\n  ⏸ manual mode on'),
              '^Tether cannot verify the Claude input box.'),
+            # Review of 3a4cf20d: an unindented row inside the box, alone or after a wrapped draft row.
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\nunindented row\n'),
+             '^Tether cannot verify the Claude input box.'),
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0a draft that wraps\n  onto a second row\nunindented row\n'),
+             '^Tether cannot verify the Claude input box.'),
             # A draft row that quotes the bottom border (draft rows are indented).
             (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n  ' + '─' * 118 + '\n'),
              '^Tether cannot verify the Claude input box.'),
@@ -704,6 +709,12 @@ class ModeTests(unittest.TestCase):
                         footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
                                         version='2.1.340')
                     press.assert_not_called()
+        # A wrapped draft (indented rows) is accepted; the footer under the box decides.
+        wrapped = manual.replace('\n❯\xa0\n', '\n❯\xa0a draft that wraps\n  onto a second row\n\n  and a third\n')
+        self.assertNotEqual(wrapped, manual)
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(wrapped), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
         # The input row itself may quote a border: it is the draft, and the footer under the box still decides.
         quoted = manual.replace('\n❯\xa0\n', '\n❯\xa0' + '─' * 50 + '\n')
         self.assertNotEqual(quoted, manual)
@@ -716,6 +727,20 @@ class ModeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '^Unknown mode.'):
                     footer.set_mode(lambda: footer.mode_screen(manual), press, target)
                 press.assert_not_called()
+
+    def test_unindented_row_in_the_box_never_presses(self):
+        # Review of 3a4cf20d, at both captured widths: the box holds only draft rows (empty or indented two spaces).
+        for width in (60, 120):
+            manual = (MODE_SCREENS / f'idle_manual_{width}col.txt').read_text()
+            for inside in ('unindented row', 'a draft\n  wrapped row\nunindented row', ' one space'):
+                frame = manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n' + inside + '\n')
+                self.assertNotEqual(frame, manual)
+                for target in ('default', 'accept', 'plan', 'auto'):
+                    with self.subTest(width=width, inside=inside, target=target):
+                        press = Mock()
+                        with self.assertRaisesRegex(RuntimeError, '^Tether cannot verify the Claude input box.'):
+                            footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None)
+                        press.assert_not_called()
 
     def test_set_mode_accepts_every_captured_suffix(self):
         # The forms seen after a mode label in server/fixtures (counts with real numbers).
@@ -763,7 +788,7 @@ class ModeTests(unittest.TestCase):
             result = footer.mode_screen(text)
             if result['observed'] and result['mode']:
                 plain = [terminal_input.ANSI_SGR.sub('', line).rstrip() for line in text.splitlines()]
-                box = terminal_input.claude_input_box(plain, footer.input_anchor(plain))
+                box = terminal_input.claude_input_box_bottom(plain, footer.input_anchor(plain), draft_layout=True) is not None
                 checked += box
                 # The mode switch trusts the shared input box check: a box it refuses (such as 2.1.325's usage limit
                 # countdown with 'Esc to cancel' under the box) is refused here too.

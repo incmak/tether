@@ -280,8 +280,9 @@ def mode_screen(styled):
     plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
     at = input_anchor(plain)
     # The shared input box check (terminal_input.claude_input_box): a top rule, a closing rule as wide, no input or
-    # menu hint inside or under the box. parse() must have read the footer under the same closing rule.
-    bottom = claude_input_box_bottom(plain, at)
+    # menu hint inside or under the box, and only captured draft rows (empty or indented) inside it. parse() must have
+    # read the footer under the same closing rule.
+    bottom = claude_input_box_bottom(plain, at, draft_layout=True)
     loose = next((index for index in range(at + 1, len(plain)) if RULE.match(plain[index].strip())), None)
     if bottom is None or loose != bottom:
         result['mode_problem'] = 'Tether cannot verify the Claude input box.'

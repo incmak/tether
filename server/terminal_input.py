@@ -962,8 +962,10 @@ def claude_input_box(lines, row):
     return claude_input_box_bottom(lines, row) is not None
 
 
-def claude_input_box_bottom(lines, row):
-    """The index of the verified input box's closing rule, or None (see claude_input_box)."""
+def claude_input_box_bottom(lines, row, *, draft_layout=False):
+    """The index of the verified input box's closing rule, or None (see claude_input_box).
+    draft_layout: each row between the input row and the closing rule must be empty or indented two spaces, as every
+    captured draft continuation row is. The mode switch uses it before it presses a key."""
     if row is None or row < 0:
         return None
     above = next((line for line in reversed(lines[:row]) if line.strip()), '')
@@ -972,6 +974,8 @@ def claude_input_box_bottom(lines, row):
     for index in range(row + 1, len(lines)):
         line = lines[index]
         if INPUT_HINT.search(line) or MENU_HINT_START.match(line):
+            return None
+        if draft_layout and line and not line.startswith(('  ', '─')):
             return None
         if line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')):
             closing = line.rstrip()  # no indent: spaces must not make up for missing dashes
