@@ -373,14 +373,22 @@ class ReviewFolderTests(unittest.TestCase):
         message = 'Same commit'
         old_at = int(time.time()) - 120
         previous = {**os.environ, 'GIT_COMMITTER_DATE': f'{old_at} +0000'}
+        for reset_at in (old_at, old_at - 1):
+            with self.subTest(reset_at=reset_at):
+                self.git('commit', '--allow-empty', '-qm', message, env=previous)
+                self.git('reset', '--hard', 'HEAD^',
+                         env={**previous, 'GIT_COMMITTER_DATE': f'{reset_at} +0000'})
+                row = dict(self.gate_fields(self.start, message), at=old_at + 0.5)
+                self.assertIs(server.commit_gate.record_landed(row), False)
+                self.rewrite_reflog(row, '--expire=never')
+                self.assertIsNone(server.commit_gate.record_landed(row))
+                self.assertIsNone(server.commit_gate.record_landed(dict(row, at=old_at + 1.5)))
+
+        # A landing after the last return to HEAD can still be confirmed within the hook's second.
+        row = dict(self.gate_fields(self.start, message), at=old_at + 0.5)
         self.git('commit', '--allow-empty', '-qm', message, env=previous)
-        self.git('reset', '--hard', 'HEAD^')
-        row = dict(self.gate_fields(self.start, message), at=old_at + 1.5)
-        self.assertIs(server.commit_gate.record_landed(row), False)
         self.rewrite_reflog(row, '--expire=never')
-        self.assertIsNone(server.commit_gate.record_landed(row))
-        # Git records whole seconds. A reflog entry in the hook's second can confirm a landing.
-        self.assertIs(server.commit_gate.record_landed(dict(row, at=old_at + 0.5)), True)
+        self.assertIs(server.commit_gate.record_landed(row), True)
 
     def test_replaced_reflog_needs_a_usable_hook_time_and_ident_timestamp(self):
         row = self.work_check

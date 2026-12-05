@@ -1271,12 +1271,11 @@ def reflog_position_key(start):
     return offset, ino, dev
 
 
-def _head_reflog_entries(path, start, *, replaced_since=None):
-    """Read (old, new, message) HEAD entries since start, or since the hook time in a replaced reflog."""
+def _head_reflog_entries(path, start, *, replacement=False):
+    """Read (old, new, message) HEAD entries since start. In a replaced reflog, read the bounded tail with timestamps."""
     if path is None or (position := reflog_position_key(start)) is None:
         return None
     offset, ino, dev = position
-    replacement = replaced_since is not None
     try:
         if not stat_module.S_ISREG(path.lstat().st_mode):
             return None
@@ -1315,9 +1314,8 @@ def _head_reflog_entries(path, start, *, replaced_since=None):
             parsed = re.fullmatch(rb'[^<>\0]* <[^<>\0]*> (\d+) [+-]\d{4}(?:\t([^\0]*))?', ident)
             if parsed is None:
                 return None
-            if replacement and int(parsed[1]) < replaced_since:
-                continue
-            entries.append((old, new, parsed[2] or b''))
+            entry = (old, new, parsed[2] or b'')
+            entries.append(entry + (int(parsed[1]),) if replacement else entry)
         return entries
     except (OSError, ValueError):
         return None
@@ -1382,11 +1380,22 @@ def _confirm_landing(row, *, deadline):
     path, start = git_dir / 'logs' / 'HEAD', row.get('reflog')
     entries = _head_reflog_entries(path, start)
     replacement = entries is None
-    if replacement and time.monotonic() < deadline:
+    if replacement:
         at = row.get('at')
-        if type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at < 0:
+        if (time.monotonic() >= deadline or type(at) not in (int, float)
+                or type(at) is float and not math.isfinite(at) or at < 0):
             return None
-        entries = _head_reflog_entries(path, start, replaced_since=math.floor(at))
+        tail = _head_reflog_entries(path, start, replacement=True)
+        if tail is None:
+            return None
+        earliest = math.floor(at)
+        entries = []
+        for old, new, message, timestamp in tail:
+            # A return to the hook's HEAD could precede this attempt, even in the same second or after clock rollback.
+            if head is not None and new == head:
+                entries.clear()
+            if timestamp >= earliest:
+                entries.append((old, new, message))
     if entries is None or time.monotonic() >= deadline:
         return None
     # Check non-commit moves in the same batch. A matching tree on one of those makes the result uncertain.

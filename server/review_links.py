@@ -577,6 +577,7 @@ def _bind_worker(rows, worker, thread):
         return False
     bound = _cap_for(rows, (worker, thread))
     pending_reset = unbound.pop('pending_reset', False)
+    recovery = None
     if bound is None or pending_reset:
         if bound is not None:
             unbound.update({field: bound[field] for field in AUTO_TASK_FIELDS if field in bound})
@@ -612,9 +613,12 @@ def _bind_worker(rows, worker, thread):
             bound['restart'] = {**_restart_state(bound), 'agent': True}
         if unbound.get('pending_adoption'):
             bound['pending_adoption'] = True
+        recovery = bound.get('scope_recovery')
     for link in rows:
         if not _is_link(link) or not _matches(link, worker, thread):
             continue
+        if recovery is not None and link.get('worker_thread') is None:
+            link['scope_recovery_sent'] = recovery['token']
         link['worker_thread'] = thread
     return True
 
@@ -693,6 +697,8 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
             rows.append(cap)
         if reviewer_thread is not None:
             _adopt_counts(cap, link)  # this reviewer's own counts from before its thread was known
+        if (recovery := cap.get('scope_recovery')) is not None:
+            link['scope_recovery_sent'] = recovery['token']
         links = [row for row in rows if _is_link(row)]
         remaining = [row for row in links if (row['worker'], row['reviewer']) != (worker, reviewer)]
         remaining = (remaining + [link])[-MAX_LINKS:]
@@ -1611,6 +1617,15 @@ def _clear_unreadable_scope(cap):
         cap.pop('scope_recovery', None)
 
 
+def _drop_scope_recovery(cap):
+    if cap.pop('scope_recovery', None) is not None:
+        cap['scope_reset'] = secrets.token_hex(8)  # Retry timers for the old completion must expire with it.
+
+
+def _expected_repository(link, worker):
+    return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
+
+
 def _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at):
     """A completed turn can establish a review target by naming its repository's clean HEAD."""
     seen = link.get('scope_retry_seen')
@@ -1632,18 +1647,23 @@ def _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at):
             or target.get('dirty') is not False or not isinstance(target.get('folder'), str)):
         return None
     repo = review_scope.repo_identity(target['folder'])
-    expected = link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
+    expected = _expected_repository(link, worker)
     return {**target, 'repo': repo} if repo is not None and repo == expected else None
 
 
 def _read_scope_recovery(link, worker, scope, recovery):
-    """Recheck the stored target without asking the commit gate to select a worktree again."""
+    """Recheck the stored worktree. Return SCOPE_UNREADABLE for a failed read or None for a mismatch."""
     folder, repo = recovery['folder'], recovery['repo']
     target = _call(scope, _review_entry(worker, folder))
-    expected = link.get('review_repo') or link.get('approved_repo')
-    if (isinstance(target, dict) and target.get('commit') == recovery['commit'] and target.get('dirty') is False
-            and target.get('folder') == folder and review_scope.repo_identity(folder) == repo
-            and expected in (None, repo)):
+    if (not isinstance(target, dict) or not isinstance(target.get('commit'), str)
+            or not isinstance(target.get('folder'), str) or type(target.get('dirty')) is not bool):
+        return SCOPE_UNREADABLE
+    actual = review_scope.repo_identity(target['folder'])
+    expected = _expected_repository(link, worker)
+    if actual is None or expected is None:
+        return SCOPE_UNREADABLE
+    if target['commit'] == recovery['commit'] and not target['dirty'] and target['folder'] == folder \
+            and actual == expected == repo:
         return {**target, 'repo': repo}
     return None
 
@@ -2249,6 +2269,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
+            _drop_scope_recovery(cap)
             user_started = started_at if turn_reads[key][0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
             cap.pop('agent_prompt', None)
@@ -2290,6 +2311,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
             cap['agent_prompt'] = time.time()
     if state == 'Working':
+        _drop_scope_recovery(cap)
         feedback = cap.get('feedback_turn')
         if feedback is not None:
             if feedback['phase'] == 'pending':
@@ -2629,7 +2651,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         recovery = cap.get('scope_recovery')
         if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
             recovery = None
-        if ((turn_trigger or can_probe) and recovery is None and not cap.get('unreadable')
+        if ((turn_trigger or can_probe or recovery is not None) and not cap.get('unreadable')
                 and 'scope_retry_at' in link and link.get('scope_reset') == cap.get('scope_reset')):
             now = time.time()
             # A clock rollback can put the saved retry farther away than any backoff we set.
@@ -2706,6 +2728,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             was_bound = probe_folder is not None or 'review_commit' in link or 'follow_up_folder' in link
             if recovery is not None:
                 target = _read_scope_recovery(link, worker, scope, recovery)
+                if target is SCOPE_UNREADABLE:
+                    return _wait_for_scope(link, cap, reply_effect)
                 if target is None:
                     link['scope_recovery_sent'] = recovery['token']
                     link['seen_working'] = False

@@ -9370,6 +9370,27 @@ class ReviewLinksTests(unittest.TestCase):
         self.folder.assert_not_called()
         self.alert.assert_not_called()
 
+    def test_agent_scope_recovery_checks_the_pane_repository_for_an_unbound_peer(self):
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.add(reviewer='%21', reset=False)
+        self.unreadable_review()
+        self.worker['cwd'] = '/other'
+        self.repos['/other'] = {**self.REPO, 'ino': self.REPO['ino'] + 1}
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12')['review_repo'] = self.REPO
+        self.file.write_text(json.dumps(rows))
+
+        self.request_review()
+        self.observe()
+
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
+        peer = next(link for link in self.links() if link['reviewer'] == '%21')
+        self.assertNotIn('review_commit', peer)
+        self.alert.assert_not_called()
+
     def test_named_scope_recovery_waits_for_the_reviewer(self):
         self.unreadable_review()
         live = self.scope.return_value
@@ -9411,6 +9432,70 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertTrue(link['awaiting'])
         self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
 
+    def test_named_scope_recovery_retries_unreadable_rechecks(self):
+        self.unreadable_review()
+        pane_folder = self.worker['cwd']
+        candidate = '/work/sibling'
+        live = dict(self.scope.return_value, folder=candidate)
+        self.repos[candidate] = self.REPO
+        self.scope.return_value = live
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        token = self.links()[0]['scope_recovery']['token']
+        self.scope.reset_mock()
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            for now, reading, unreadable_repo in (
+                    (1000, None, None),
+                    (1002, review_links.ScopeUnconfirmed('unconfirmed'), None),
+                    (1006, dict(live, dirty=None), None),
+                    (1014, live, candidate),
+                    (1029, live, pane_folder)):
+                with self.subTest(now=now):
+                    clock.return_value = now
+                    self.scope.return_value = reading
+                    if unreadable_repo is not None:
+                        self.repos.pop(unreadable_repo)
+                    self.observe(**{'%12': 'Idle'})
+                    if unreadable_repo is not None:
+                        self.repos[unreadable_repo] = self.REPO
+                    self.send.assert_not_called()
+                    link, = self.links()
+                    self.assertEqual(link['scope_recovery']['token'], token)
+                    self.assertNotIn('scope_recovery_sent', link)
+                    self.assertEqual(link['scope_since'], 1000)
+            self.assertEqual(self.scope.call_count, 5)
+            clock.return_value = 1043
+            self.observe()
+            self.assertEqual(self.scope.call_count, 5)
+            self.scope.return_value = live
+            clock.return_value = 1044
+            self.observe()
+            self.observe()
+
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.NEXT} in {candidate}', self.send.call_args.args[1])
+        self.assertEqual(self.links()[0]['scope_recovery_sent'], token)
+        self.alert.assert_not_called()
+
+    def test_named_scope_recovery_pauses_after_the_scope_wait(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        self.scope.return_value = None
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.observe(**{'%12': 'Idle'})
+            clock.return_value += review_links.SCOPE_WAIT
+            self.observe()
+
+        link, = self.links()
+        self.assertTrue(link['unreadable'])
+        self.assertNotIn('scope_recovery', link)
+        self.assertNotIn('scope_recovery_sent', link)
+        self.send.assert_not_called()
+        self.alert.assert_called_once()
+
     def test_named_scope_recovery_drops_a_target_that_changes_before_delivery(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
@@ -9427,6 +9512,70 @@ class ReviewLinksTests(unittest.TestCase):
         link, = self.links()
         self.assertNotIn('unreadable', link)
         self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+
+    def test_new_working_turn_replaces_pending_scope_recovery(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        old = self.scope.return_value
+        new = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[new['folder']] = self.REPO
+        self.scope.side_effect = lambda entry: old if entry.get('review_folder') == old['folder'] else new
+
+        self.observe(**{'%13': 'Working'})
+        self.observe(**{'%13': 'Idle', '%12': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.send.call_args.args[1])
+        self.assertNotIn('scope_recovery', self.links()[0])
+
+    def test_user_turn_between_ticks_replaces_pending_scope_recovery(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        old = self.scope.return_value
+        new = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[new['folder']] = self.REPO
+        self.scope.side_effect = lambda entry: old if entry.get('review_folder') == old['folder'] else new
+        # A user turn after queued feedback can finish without the watcher seeing Working.
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        cap['feedback_turn'] = dict(sent_at=100, phase='pending')
+        reset = cap['cap_reset']
+        self.file.write_text(json.dumps(rows))
+        self.turn_source = lambda entry: ('user', 101, 102)
+
+        self.observe(**{'%12': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.send.call_args.args[1])
+        link, = self.links()
+        self.assertNotIn('scope_recovery', link)
+        self.assertNotEqual(link['cap_reset'], reset)
+
+    def test_reviewer_linked_after_scope_recovery_does_not_inherit_it(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        token = self.links()[0]['scope_recovery']['token']
+        for pane, worker_thread in (('%21', WORKER_THREAD), ('%22', None)):
+            late = dict(self.reviewer, id=pane, thread=str(uuid4()))
+            self.entries.append(late)
+            self.states[pane] = 'Idle'
+            self.add(reviewer=pane, reviewer_thread=late['thread'], worker_thread=worker_thread, reset=False)
+
+        self.scope.reset_mock()
+        self.observe()
+
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+        for peer in (link for link in self.links() if link['reviewer'] != '%12'):
+            self.assertEqual(peer['worker_thread'], WORKER_THREAD)
+            self.assertEqual(peer['scope_recovery_sent'], token)
+        self.observe(**{'%12': 'Idle'})
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
 
     def test_agent_scope_recovery_preserves_a_rejected_held_completion(self):
         self.unreadable_review()
