@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { readFile } = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures, clickClosingPage } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
@@ -266,8 +266,11 @@ async function run() {
         console.log('Browser pop-out OK: ' + name)
       } catch (error) {
         console.error('Browser pop-out FAILED: ' + name)
+        // Keep this error when the close also fails: a close error in finally would replace it (B725).
+        await context.close().catch(closeError => console.error('Close after the failure also failed: ' + closeError.message.split('\n', 1)[0]))
         throw error
-      } finally { await context.close() }
+      }
+      await context.close()
     }
 
     await scenario('reload does not mount a browser in either main window', async ({ main, openDock, pop }) => {
@@ -690,7 +693,7 @@ async function run() {
       await popup.getByText('Fixture chat', { exact: true }).waitFor()
       await dockPanel(page).getByRole('button', { name: 'Close browser', exact: true }).click()
       await dockPanel(page).waitFor({ state: 'detached' })
-      await Promise.all([popup.waitForEvent('close'), popup.getByRole('button', { name: 'Put back in Tether' }).click()])
+      await Promise.all([popup.waitForEvent('close'), clickClosingPage(popup.getByRole('button', { name: 'Put back in Tether' }))])
       await returned(page)
 
       popup = await pop(page)
