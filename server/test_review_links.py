@@ -58,6 +58,7 @@ CLAUDE_DONE = {'type': 'system', 'subtype': 'turn_duration'}
 LONG_REVIEW_OUTPUT = 300 * 1024
 CLIPPED_REVIEW_OUTPUT = 9 * 1024 * 1024
 REVIEW_TRANSCRIPT_AGENTS = ('claude', 'codex', 'antigravity')
+MAX_APPROVAL_AGE = 24 * 3600
 
 
 def claude_final(text):
@@ -8103,7 +8104,10 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_review()
         self.finish_review(f'APPROVED {self.HASH}')
         old = review_links.approved_commits()['%13']['%12']
-        self.assertTrue(review_links.claim_approval('%13', '%12', {k: v for k, v in old.items() if k != 'used'}))
+        claimed_at = old['at'] + 1
+        with own_time(review_links, time=lambda: claimed_at):
+            self.assertTrue(review_links.claim_approval(
+                '%13', '%12', {k: v for k, v in old.items() if k != 'used'}, MAX_APPROVAL_AGE))
         self.assertEqual(json.loads(self.file.read_text())[0]['approved_folder'], '/work/my tree')
         # A second approval whose clean read names no folder must not keep the old folder.
         self.bind(self.NEXT)
@@ -8113,7 +8117,45 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(f'APPROVED {self.NEXT}')
         self.assertEqual(review_links.approved_commits()['%13']['%12'],
                          {'commit': self.NEXT, 'at': ANY, 'folder': None, 'repo': None, 'request': request, 'used': False})
-        self.assertEqual(json.loads(self.used_file.read_text()), [[old['commit'], old['at'], old['request']]])
+        self.assertEqual(json.loads(self.used_file.read_text()), [[old['commit'], old['request'], claimed_at]])
+
+    def test_undo_of_an_awaiting_review_cannot_reuse_the_same_anchored_approval(self):
+        self.bind()
+        self.request_review()
+        link = self.links()[0]
+        self.assertTrue(link['awaiting'])
+        request = link['request_id']
+        snapshot = review_links.capture_close('%13')
+        self.review_reply = Mock(side_effect=lambda entry, request_id: (
+            self.anchored_reply if request_id == request else None))
+        first_at = 1_800_000_000
+        with own_time(review_links, time=lambda: first_at):
+            self.finish_review(f'APPROVED {self.HASH}')
+            approval = review_links.approved_commits()['%13']['%12']
+            self.assertEqual((approval['request'], approval['at'], approval['used']), (request, first_at, False))
+            self.assertTrue(review_links.claim_approval(
+                '%13', '%12', {k: v for k, v in approval.items() if k != 'used'}, MAX_APPROVAL_AGE))
+            review_links.close('%13')
+        ledger = self.used_file.read_bytes()
+
+        self.anchored_reply = None
+        self.send.reset_mock()
+        self.review_reply.reset_mock()
+        self.worker['id'] = '%14'
+        self.states['%14'] = 'Idle'
+        self.assertTrue(review_links.restore_close([snapshot], {'%13': ('%14', WORKER_THREAD)}, {'%12': THREAD}))
+        self.assertTrue(self.links()[0]['awaiting'])
+        forwarded_at = first_at + 10
+        with own_time(review_links, time=lambda: forwarded_at):
+            self.finish_review(f'APPROVED {self.HASH}')
+            self.review_reply.assert_called_with(self.reviewer, request)
+            self.send.assert_called_once()
+            self.assertEqual(self.send.call_args.args[0], self.worker)
+            restored = review_links.approved_commits()['%14']['%12']
+            self.assertEqual(restored, dict(approval, at=forwarded_at, used=True))
+            self.assertFalse(review_links.claim_approval(
+                '%14', '%12', {k: v for k, v in restored.items() if k != 'used'}, MAX_APPROVAL_AGE))
+        self.assertEqual(self.used_file.read_bytes(), ledger)
 
     def test_approved_folder_is_saved_only_when_the_clean_read_names_the_requested_worktree(self):
         self.bind()
@@ -8240,7 +8282,8 @@ class ReviewLinksTests(unittest.TestCase):
                 self.finish_review(f'APPROVED {self.HASH}')
                 approved = review_links.approved_commits()['%13']['%12']
                 self.assertEqual(approved['commit'], self.HASH)
-                self.assertTrue(review_links.claim_approval('%13', '%12', {k: v for k, v in approved.items() if k != 'used'}))
+                self.assertTrue(review_links.claim_approval(
+                    '%13', '%12', {k: v for k, v in approved.items() if k != 'used'}, MAX_APPROVAL_AGE))
                 self.assertIn('approved_folder', self.links()[0])
 
                 self.bind(self.NEXT)
@@ -8261,17 +8304,19 @@ class ReviewLinksTests(unittest.TestCase):
         self.bind(self.NEXT)
         self.request_review()
         claim = Mock(wraps=review_links.claim_approval)
+        claimed_at = expected['at'] + 1
 
         def send(entry, text, state):
             if entry is self.worker:
-                self.assertTrue(claim('%13', '%12', expected))
+                with own_time(review_links, time=lambda: claimed_at):
+                    self.assertTrue(claim('%13', '%12', expected, MAX_APPROVAL_AGE))
 
         self.send.side_effect = send
         self.finish_review(FINDINGS)
         claim.assert_called_once()
         self.assertFalse(set(review_links.APPROVAL_FIELDS) & self.links()[0].keys())
         self.assertEqual(json.loads(self.used_file.read_text()),
-                         [[expected['commit'], expected['at'], expected['request']]])
+                         [[expected['commit'], expected['request'], claimed_at]])
 
     def test_approval_that_names_another_commit_is_not_forwarded(self):
         self.bind()
@@ -9580,17 +9625,21 @@ class ApprovalClaimTests(unittest.TestCase):
     def used(self):
         return json.loads(self.used_file.read_text())
 
+    def claim(self, reviewer='%2', expected=None, *, worker='%1'):
+        return review_links.claim_approval(worker, reviewer, self.expected if expected is None else expected,
+                                           MAX_APPROVAL_AGE)
+
     def test_one_claim_consumes_both_reviewers_even_if_one_is_held(self):
         other_worker = dict(self.first, worker='%4', approved_request='abcdef34')
         self.store(self.first, dict(self.second, held=True), other_worker)
         before = self.file.read_bytes()
         with patch.object(review_links.os, 'replace', wraps=os.replace) as replace:
-            self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
-            self.assertFalse(review_links.claim_approval('%1', '%3', dict(self.expected, request='12345678')))
+            self.assertTrue(self.claim())
+            self.assertFalse(self.claim('%3', dict(self.expected, request='12345678')))
             replace.assert_called_once()
             self.assertEqual(replace.call_args.args[1], self.used_file)
         self.assertEqual(self.file.read_bytes(), before)
-        self.assertEqual(self.used(), [[self.expected['commit'], self.expected['at'], request]
+        self.assertEqual(self.used(), [[self.expected['commit'], request, self.now]
                                       for request in ('abcdef12', '12345678')])
         with patch.object(review_links, '_read_used', wraps=review_links._read_used) as read:
             reloaded = review_links.approved_commits()
@@ -9606,7 +9655,7 @@ class ApprovalClaimTests(unittest.TestCase):
             with self.subTest(links=links):
                 self.store(*links)
                 before = self.file.read_bytes()
-                self.assertFalse(review_links.claim_approval('%1', '%2', self.expected))
+                self.assertFalse(self.claim())
                 self.assertEqual(before, self.file.read_bytes())
                 self.assertFalse(self.used_file.exists())
 
@@ -9616,45 +9665,69 @@ class ApprovalClaimTests(unittest.TestCase):
         for change in ({'at': self.now - 11}, {'folder': '/work/two'}, {'repo': dict(self.expected['repo'], ino=3)},
                        {'request': '87654321'}):
             with self.subTest(change=change):
-                self.assertFalse(review_links.claim_approval('%1', '%2', {**self.expected, **change}))
+                self.assertFalse(self.claim(expected={**self.expected, **change}))
                 self.assertEqual(before, self.file.read_bytes())
                 self.assertFalse(self.used_file.exists())
 
     def test_a_new_approval_for_the_same_commit_can_be_claimed(self):
         self.store(self.first)
-        self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
+        first_claimed_at = self.now
+        self.assertTrue(self.claim())
+        self.now += 10
         self.store(dict(self.first, approved_at=self.now, approved_request='87654321'))
         self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
-        self.assertFalse(review_links.claim_approval('%1', '%2', self.expected))
-        self.assertTrue(review_links.claim_approval('%1', '%2', dict(self.expected, at=self.now, request='87654321')))
+        self.assertFalse(self.claim())
+        self.assertTrue(self.claim(expected=dict(self.expected, at=self.now, request='87654321')))
         self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
-        self.assertEqual(self.used(), [[self.expected['commit'], self.expected['at'], 'abcdef12'],
-                                       [self.expected['commit'], self.now, '87654321']])
+        self.assertEqual(self.used(), [[self.expected['commit'], 'abcdef12', first_claimed_at],
+                                       [self.expected['commit'], '87654321', self.now]])
 
-    def test_a_legacy_approval_without_a_request_stays_consumed(self):
+    def test_a_legacy_approval_without_a_request_cannot_be_claimed(self):
         legacy = dict(self.first)
         legacy.pop('approved_request')
-        self.store(legacy)
-        expected = dict(self.expected, request=None)
-        self.assertTrue(review_links.claim_approval('%1', '%2', expected))
-        self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
-        self.assertFalse(review_links.claim_approval('%1', '%2', expected))
-        self.assertEqual(self.used(), [[expected['commit'], expected['at'], None]])
-        self.store(dict(legacy, approved_at=self.now))
-        self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
-        self.assertTrue(review_links.claim_approval('%1', '%2', dict(expected, at=self.now)))
+        for at in (self.expected['at'], self.now):
+            with self.subTest(at=at):
+                self.store(dict(legacy, approved_at=at), self.second)
+                before = self.file.read_bytes()
+                self.assertIsNone(review_links.approved_commits()['%1']['%2']['request'])
+                self.assertFalse(self.claim(expected=dict(self.expected, request=None, at=at)))
+                self.assertFalse(self.claim('%3', dict(self.expected, request='12345678')))
+                self.assertEqual(self.file.read_bytes(), before)
+                self.assertFalse(self.used_file.exists())
+
+    def test_claim_requires_every_approval_to_be_fresh(self):
+        oldest = self.now - MAX_APPROVAL_AGE
+        stale = oldest - 1
+        cases = ((self.first, dict(self.second, approved_at=stale), self.expected),
+                 (dict(self.first, approved_at=stale), self.second, dict(self.expected, at=stale)))
+        for first, second, expected in cases:
+            with self.subTest(first=first, second=second):
+                self.store(first, second)
+                self.assertFalse(self.claim(expected=expected))
+                self.assertFalse(self.used_file.exists())
+        self.store(self.first, dict(self.second, approved_at=oldest))
+        self.assertTrue(self.claim())
+
+    def test_claim_refuses_a_store_that_the_review_gate_rejects(self):
+        for invalid in (None, dict(self.second, worker='%4', approved_commit='invalid')):
+            with self.subTest(invalid=invalid):
+                self.store(self.first, invalid)
+                before = self.file.read_bytes()
+                self.assertFalse(self.claim())
+                self.assertFalse(self.used_file.exists())
+                self.assertEqual(self.file.read_bytes(), before)
 
     def test_undo_restores_links_with_their_approvals_still_used(self):
         self.store(self.first, dict(self.second, reviewer_thread=PARENT_THREAD))
         snapshot = review_links.capture_close('%1')
-        self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
+        self.assertTrue(self.claim())
         review_links.close('%1')
         self.assertTrue(review_links.restore_close([snapshot], {'%1': ('%4', WORKER_THREAD)},
                                                    {'%2': THREAD, '%3': PARENT_THREAD}))
         restored = review_links.approved_commits()['%4']
         self.assertTrue(restored['%2']['used'])
         self.assertTrue(restored['%3']['used'])
-        self.assertFalse(review_links.claim_approval('%4', '%2', self.expected))
+        self.assertFalse(self.claim(worker='%4'))
 
     def test_delayed_step_restores_an_approval_that_stays_used(self):
         # A tick prepares an approval while another tick publishes it. Findings then clear the published approval.
@@ -9663,20 +9736,21 @@ class ApprovalClaimTests(unittest.TestCase):
         old, cap = review_links._read()
         updated = dict(old, **self.first)
         self.store(self.first, cap)
-        self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
+        self.assertTrue(self.claim())
         current, cap = review_links._read()
         cleared = {key: value for key, value in current.items() if key not in review_links.APPROVAL_FIELDS}
         self.assertTrue(review_links._apply_step(current, cleared, cap, cap, {}, object())[0])
         self.assertTrue(review_links._apply_step(old, updated, cap, cap, {}, object())[0])
         restored = review_links.approved_commits()['%1']['%2']
         self.assertEqual(restored, dict(self.expected, used=True))
-        self.assertFalse(review_links.claim_approval('%1', '%2', self.expected))
+        self.assertFalse(self.claim())
 
     def test_unreadable_or_malformed_ledger_fails_closed_for_every_approval(self):
         self.store(self.first, self.second)
         with patch.object(Path, 'read_text', autospec=True, side_effect=self.read_without_ledger):
             self.assert_ledger_blocks_claims()
-        for invalid in ('[', '{}', '[["too short"]]', json.dumps([['a' * 40, [], None]])):
+        for invalid in ('[', '{}', '[["too short"]]', json.dumps([['a' * 40, [], self.now]]),
+                        json.dumps([['a' * 40, 'abcdef12', None]])):
             with self.subTest(invalid=invalid):
                 self.used_file.write_text(invalid)
                 self.assert_ledger_blocks_claims()
@@ -9688,19 +9762,31 @@ class ApprovalClaimTests(unittest.TestCase):
         return path.read_bytes().decode(encoding)
 
     def assert_ledger_blocks_claims(self):
-        self.assertFalse(review_links.claim_approval('%1', '%2', self.expected))
+        self.assertFalse(self.claim())
         approvals = review_links.approved_commits()['%1']
         self.assertTrue(approvals['%2']['used'])
         self.assertTrue(approvals['%3']['used'])
 
-    def test_claim_prunes_ledger_by_age_and_count(self):
+    def test_claim_prunes_expired_ledger_entries_without_evicting_young_ones(self):
         self.store(self.first)
-        cutoff = self.now - 7 * 24 * 3600
-        recent = [['b' * 40, cutoff + 1, f'{i:08x}'] for i in range(2000)]
-        expired = [['c' * 40, cutoff - 1, None], ['c' * 40, cutoff, None]]
+        cutoff = self.now - review_links.USED_APPROVAL_TTL
+        recent = [['b' * 40, f'{i:08x}', cutoff + 1] for i in range(review_links.MAX_USED_APPROVALS - 1)]
+        expired = [['c' * 40, '13572468', cutoff - 1], ['c' * 40, '24681357', cutoff]]
         self.used_file.write_text(json.dumps(recent + expired))
-        self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
-        self.assertEqual(self.used(), recent[1:] + [[self.expected['commit'], self.expected['at'], 'abcdef12']])
+        self.assertTrue(self.claim())
+        self.assertEqual(self.used(), recent + [[self.expected['commit'], 'abcdef12', self.now]])
+
+    def test_claim_leaves_the_ledger_unchanged_if_young_entries_fill_it(self):
+        limit = review_links.MAX_USED_APPROVALS
+        for count, group in ((limit, (self.first,)), (limit - 1, (self.first, self.second))):
+            with self.subTest(count=count, reviewers=len(group)):
+                self.store(*group)
+                recent = [['b' * 40, f'{i:08x}', self.now - 1] for i in range(count)]
+                self.used_file.write_text(json.dumps(recent))
+                before = self.used_file.read_bytes()
+                self.assertFalse(self.claim())
+                self.assertEqual(self.used_file.read_bytes(), before)
+                self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
 
     def test_only_claim_syncs_the_ledger_file_and_directory_in_order(self):
         self.store(self.first)
@@ -9719,7 +9805,7 @@ class ApprovalClaimTests(unittest.TestCase):
             review_links._write([self.first])
             self.assertEqual(events, [('replace', self.file)])
             events.clear()
-            self.assertTrue(review_links.claim_approval('%1', '%2', self.expected))
+            self.assertTrue(self.claim())
             self.assertEqual(events, ['file', ('replace', self.used_file), 'directory'])
 
 

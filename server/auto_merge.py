@@ -440,12 +440,15 @@ def _check_push_url(snapshot, url):
     if not url or url.startswith(('-', '+')) or '\n' in url:
         raise GitError(f'{REMOTE} does not have a usable push URL.')
     config = _run_git((), 'config', '--file', snapshot, '--null', '--get-regexp',
-                      r'^(remote\..*|url\..*\.(insteadof|pushinsteadof))$', check=False)
+                      r'^(remote\..*|url\..*\.(insteadof|pushinsteadof)|include\..*|includeif\..*)$', check=False)
     if config.returncode not in (0, 1):
         raise GitError('Could not check Git URL rewrites.')
     for item in config.stdout.split('\0')[:-1]:
         key, _, prefix = item.partition('\n')
         section, name = key.split('.', 1)
+        if section in ('include', 'includeif'):
+            # The snapshot holds one file. An included file could rewrite the push URL, and Tether does not read it.
+            raise GitError('The local Git config includes another file, so Tether cannot confirm where a push goes.')
         name = name.rpartition('.')[0]
         if section == 'remote' and name == url:
             raise GitError(f'The push URL for {REMOTE} must name a repository directly.')
@@ -1482,7 +1485,8 @@ def _fast_forward_push(scratch, url, checked, made, env, confirm, before_push):
             fields = line.split('\t', 2)
             if len(fields) != 3 or fields[1].partition(':')[2] != TARGET_REF:
                 continue
-            if fields[0] == '!':
+            # "!" also marks "[remote failure]": the remote may have taken the push. Only a rejection is definite.
+            if fields[0] == '!' and fields[2].startswith(('[rejected]', '[remote rejected]')):
                 raise MainMoved(f'{REMOTE}/{TARGET} did not accept a plain push, so it moved or refused it. Nothing is forced.')
             if result.returncode == 0 and fields[0] in (' ', '*'):
                 return
