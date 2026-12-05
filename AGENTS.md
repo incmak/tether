@@ -31,6 +31,8 @@ Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for
 - Input checks live in `terminal_input.py`, `terminal_replies.py`, `model_picker.py`, and `shortcuts.py`, under `server/`.
 - For agent parser changes, inspect record types and check behavior across all three agents.
 - Tests use fixtures and isolated or mocked processes. Use mocks for UI writes; they control real terminals.
+- A test or a one-off live probe that starts a real agent in tmux uses `private_tmux` from `server/test_tmux_isolation.py`.
+  A raw `tmux -S ... kill-server` leaves the Codex app-server daemon running: it leaves the pane's process tree (B632).
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
 
 ## Flaky tests

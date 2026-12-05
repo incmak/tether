@@ -664,6 +664,19 @@ def reviewed_by():
     return _reviewers()
 
 
+def link_states():
+    """{worker: {reviewer: 'held' or 'linked'}} from one read, so the links and their hold state agree."""
+    with _lock:
+        result = {}
+        for link in _read():
+            if not _is_link(link) or not all(re.fullmatch(r'%[0-9]+', link[key]) for key in ('worker', 'reviewer')):
+                continue
+            states = result.setdefault(link['worker'], {})
+            if states.get(link['reviewer']) != 'held':
+                states[link['reviewer']] = 'held' if link.get('held') else 'linked'
+        return result
+
+
 def linked_worker_threads(worker, reviewer, reviewer_thread):
     """The worker conversations this reviewer conversation's links are bound to (None: not bound yet)."""
     if reviewer_thread is None:
