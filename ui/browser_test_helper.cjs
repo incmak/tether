@@ -122,11 +122,12 @@ async function serveLocal(route) {
   try {
     response = await route.fetch({ headers: { ...route.request().headers(), connection: 'close' } })
   } catch (error) {
-    // Closing the browser context can cancel an in-flight asset fetch after the page closes.
-    if (/^route\.fetch: Request context disposed\.(?:\n|$)/.test(error?.message)) return route.abort()
     // Teardown closes the page, then the test's server resets open sockets. A fetch still in flight (often a
     // prefetch) then fails after the test is over: that is teardown, not a failure. An open page still fails.
-    if (pageClosed(route)) return route.abort().catch(() => {})
+    // context.close() disposes the request context before it closes the pages, so a fetch cancelled in that gap
+    // fails with one of these messages while page.isClosed() is still false (B705).
+    const fetchClosed = /^route\.fetch: (?:Request context disposed\.|Target page, context or browser has been closed)(?:\n|$)/.test(error?.message)
+    if (fetchClosed || pageClosed(route)) return route.abort().catch(() => {})
     throw error
   }
   if (response.url() !== route.request().url()) throw new Error(`serveLocal: ${route.request().url()} redirects to ${response.url()}; serve the final URL directly`)
