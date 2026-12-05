@@ -295,7 +295,11 @@ def approval(screen):
             '_numbers': numbers,
             '_selected': selected, '_once': once,
             '_reject': next(i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])),
-            '_trust': trust}
+            # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
+            # trust option. The question names files the agent chose, so its words alone never decide this.
+            '_trust': trust and not any(
+                NUMBERED_ITEM.match(lines[c[0]]) for c in choices) and any(
+                re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')

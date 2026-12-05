@@ -156,6 +156,30 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.assertEqual(self.keys[-1], 'Enter')
         self.assertNotEqual(self.identifier(), original)  # answered: the same screen gets a new id
 
+    def test_trust_words_in_a_tool_request_keep_the_hook_anchor(self):
+        """The question names the file, which the agent controls (review 2). Only the trust prompt's own shape,
+        unnumbered rows and a fixed trust option, turns the anchor off."""
+        import re
+        import prompt_actions
+        plain = prompt_actions.plain((FIXTURES / 'claude_2.1.332_narrow_menus' / 'write-40.ansi').read_text())
+        for name in ('project_trust.md', 'trust/folder.md', 'trust-this-folder.md'):
+            with self.subTest(name=name):
+                self.screen = re.sub(r'(Do you want to \w+ )\S+\?', lambda m: m[1] + name + '?', plain)
+                card = terminal.approval(self.screen)
+                self.assertTrue(card['actionable'])
+                self.assertFalse(card['_trust'])
+                self.feed()
+                first = self.identifier()
+                self.feed()  # a new PermissionRequest for the same text
+                self.assertNotEqual(self.identifier(), first)
+
+    def test_trust_prompt_shapes(self):
+        for path in ('claude_2.1.330_trust/narrow_50.txt', 'claude_2.1.330_trust/home_folder.txt',
+                     'antigravity_1.5.24_trust/trust_50.txt'):
+            with self.subTest(path=path):
+                card = terminal.approval((FIXTURES / path).read_text())
+                self.assertTrue(card['_trust'])
+
     def test_fallback_changes_id_after_gap_and_after_enter(self):
         for fallback in ('missing', 'session mismatch', 'ambiguous', 'invalid JSON'):
             with self.subTest(fallback=fallback):

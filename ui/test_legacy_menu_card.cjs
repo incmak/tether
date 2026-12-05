@@ -29,7 +29,7 @@ async function main() {
     const page = await browser.contexts()[0].newPage()
     page.setDefaultTimeout(4000)
     const errors = [], writes = []
-    let current
+    let current, approval = null
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     await page.route('**/*', async route => {
@@ -41,9 +41,9 @@ async function main() {
           writes.push({ endpoint, body: request.postDataJSON() })
           return route.fulfill({ json: { accepted: true } })
         }
-        const attention = attentionFor(current)
-        if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [{ ...pane, attention }], default_thread: pane.thread } })
-        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: [], busy: false, earlier: 0, attention } })
+        const shown = approval ? { ...pane, state: 'Approval', approval, attention: null } : { ...pane, attention: attentionFor(current) }
+        if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [shown], default_thread: pane.thread } })
+        if (endpoint === 'chat') return route.fulfill({ json: { ...shown, session: pane.id, messages: [], busy: false, earlier: 0 } })
         return route.fulfill({ json: {} })
       }
       if (url.pathname === '/mobile/chat/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(server, 'index.html')) })
@@ -118,6 +118,30 @@ async function main() {
     ])
     assert.equal(keyed.postDataJSON().session, pane.id)
     await page.locator('#close-model').click()
+
+    // Keep the selected option through a new instance of the same prompt, then send the new instance ID.
+    const update = async value => {
+      approval = value
+      await page.evaluate(value => updateApproval(value), approval)
+    }
+    await update({ id: 'instance-1', text_id: 'text-1', text: 'Bash command\n  git status --short\nDo you want to proceed?', actionable: true,
+      options: [{ id: 1, text: 'Yes' }, { id: 2, text: 'No' }] })
+    const no = page.locator('#approval').getByRole('radio', { name: '2. No' })
+    const submit = page.locator('#approval-submit')
+    await no.check()
+    await update({ ...approval, id: 'instance-2' })
+    assert.equal(await no.isChecked(), true, 'same approval text keeps the chosen option')
+    const [approved] = await Promise.all([
+      page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/mobile/api/approval'),
+      submit.click(),
+    ])
+    assert.deepEqual(approved.postDataJSON(), { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 2 })
+    await page.locator('#approval-submit:enabled').waitFor()
+    assert.equal(await no.isChecked(), true)
+    await update({ ...approval, id: 'instance-3', text_id: 'text-2', text: 'Bash command\n  git diff --stat\nDo you want to proceed?' })
+    assert.equal(await no.isChecked(), false, 'different approval text clears the choice')
+    assert.equal(await submit.isDisabled(), true)
+    console.log('Legacy approval card: same text keeps the selection and posts the new instance; different text clears the selection.')
     assert.deepEqual(errors, [])
     console.log('Legacy card: verified one-choice answers post /menu with the revision; unverified and multi-select offer only the terminal, at 320 px and 1280 px.')
   } finally { await browser.close() }
