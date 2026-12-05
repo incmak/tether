@@ -5,6 +5,8 @@ discovery, terminal commands, transcript reads and sleeps run outside it.
 One exception: _keys covers the last ownership check and the resume keys, and a close
 (_forget) takes it too. So a close either runs before that check, and no keys go, or waits
 until the keys are in and then removes the tab. Lock order: _keys, then _lock.
+A restored shell that a tab claimed is not the chat until its keys are in: a close of it before then sends
+the tab back to pending for a new pane (_detach).
 Every close of a tab runs in the server process, so a thread lock is enough.
 """
 import json
@@ -78,6 +80,7 @@ def _valid_tab(thread, tab):
             and (tab.get('missing_since') is None or _number(tab['missing_since']))
             and type(tab.get('offset')) is int and tab['offset'] >= 0
             and type(tab.get('reused', False)) is bool
+            and type(tab.get('claimed', False)) is bool
             and all(isinstance(tab.get(key), dict) and all(
                 opt in allowed and isinstance(value, str) and value
                 for opt, value in tab[key].items())
@@ -136,7 +139,7 @@ def saved_tab(pane):
     if not isinstance(pane, str) or not pane:
         return None
     with _lock:
-        return next((dict(tab) for tab in _read()['tabs'].values() if tab['pane'] == pane), None)
+        return next((dict(tab) for tab in _read()['tabs'].values() if tab['pane'] == pane and not tab.get('claimed')), None)
 
 
 def _update(thread, **fields):
@@ -257,8 +260,7 @@ def _restored_shell(tab, *, run):
     RESTORE_SECS, or a host without /proc (macOS), falls back to a new window and keeps the duplicate. A draft
     typed in the instant between the last check and the keys still gets Enter. When _ours refuses after the
     option writes, the tab ends as failed and Retry opens a new window. Output paused with Ctrl+S does not
-    update window_activity, so a draft typed then also gets Enter. A close of the shell right after _claim
-    reads as a close of the agent tab and drops its resume record.
+    update window_activity, so a draft typed then also gets Enter.
     B615 tracks an older launch race that also applies here: a replaced tmux server can reuse a pane id."""
     result = _tmux(run, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', _RESTORED)
     restore = _tmux(run, 'show-options', '-gqv', '@continuum-restore')
@@ -314,9 +316,15 @@ def _claim(thread, pane, *, now):
         if (tab is None or tab['state'] != 'resuming' or pane in _tombstones
                 or any(other['pane'] == pane for other in saved['tabs'].values())):
             return False
-        tab.update(pane=pane, reused=True)
+        tab.update(pane=pane, reused=True, claimed=True)  # claimed until the keys go (launch, under _keys)
         return True
     return _edit(change)
+
+
+def _detach(tab):
+    """Send a tab back to pending when the restored shell it claimed closes or ends before the keys. That shell never
+    ran the chat, whatever the tab's state (resuming, or failed before the keys), so the chat waits for a new pane."""
+    tab.update(state='pending', error='', pane='', reused=False, claimed=False)
 
 
 def _record(thread, pane, *, now):
@@ -331,20 +339,25 @@ def _record(thread, pane, *, now):
             del saved['tabs'][thread]
             _tombstones.update({key: now + 30 for key in (thread, pane)})
             return False
-        tab.update(pane=pane, reused=False)
+        tab.update(pane=pane, reused=False, claimed=False)
         return True
     return _edit(change)
 
 
-def _drop_closed(thread, pane, *, now):
+def _drop_closed(thread, pane, *, now, error=None):
     """True when the tab is gone. A close that named its pane, session or thread during the launch drops it here,
-    so the person sees no failure for a tab they closed."""
+    so the person sees no failure for a tab they closed. With error, a tab that no close named fails with it in the
+    same edit, so a close between the check and the failure cannot be overwritten."""
     def change(saved):
         _prune(now)
         tab = saved['tabs'].get(thread)
         if tab is None:
             return True
+        if tab['state'] == 'pending' and pane and tab['pane'] != pane:
+            return True  # A close of the claimed shell sent the tab back to wait for a new pane (_detach).
         if not any(key in _tombstones for key in (pane, thread, tab['pane'], tab['session_id']) if key):
+            if error is not None:
+                tab.update(state='failed', error=error)
             return False
         del saved['tabs'][thread]
         _tombstones.update({key: now + 30 for key in (thread, pane) if key})
@@ -374,8 +387,7 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                 saved['tabs'].clear()
             else:
                 for thread, tab in list(saved['tabs'].items()):
-                    tab['pane'] = ''
-                    tab['session_id'] = ''
+                    tab.update(pane='', session_id='', claimed=False)
                     if (tab['state'] == 'open' and tab['missing_since'] is not None
                             and stamp - tab['missing_since'] > CLOSE_AFTER):
                         del saved['tabs'][thread]
@@ -428,13 +440,18 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
 
         # Terminal probes and cleanup must stay outside the snapshot lock.
         with _lock:
-            verifying = [tab for tab in _read()['tabs'].values() if tab['state'] == 'resuming'
-                         and tab['thread'] not in refreshed]
+            tabs = _read()['tabs'].values()
+            verifying = [tab for tab in tabs if tab['state'] == 'resuming' and tab['thread'] not in refreshed]
+            # A claimed shell that ended before any keys never ran the chat: it waits for a new pane (_detach).
+            ended = {tab['thread']: tab['pane'] for tab in tabs if tab.get('claimed')
+                     and tab['state'] in ('resuming', 'failed') and tab['pane'] not in rows}
         failed = {}
         for tab in verifying:
             pane = tab['pane']
             age = stamp - tab['started']
-            if pane not in rows:
+            if tab['thread'] in ended:
+                continue
+            elif pane not in rows:
                 failed[tab['thread']] = 'The resumed pane has ended.'
             elif age >= VERIFY_SECS:
                 entry = next((entry for entry in live if entry['id'] == pane), None)
@@ -474,6 +491,10 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                         del saved['tabs'][thread]
                 elif tab['state'] == 'resuming' and thread in failed:
                     tab.update(state='failed', error=failed[thread])
+            for thread, pane in ended.items():
+                tab = saved['tabs'].get(thread)
+                if tab and tab.get('claimed') and tab['pane'] == pane and tab['state'] in ('resuming', 'failed'):
+                    _detach(tab)
         _edit(sync)
 
     if active and launch(entries=entries, run=run, now=now, sleep=sleep):
@@ -536,13 +557,13 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             # discover reports a 'saved' row with no pane when tmux is down: that is not an open tab.
             live = next((entry for entry in listed if entry.get('thread') == thread and entry.get('id') != 'saved'), None)
             if live is not None:
-                _update(thread, state='open', error='', missing_since=None, pane=live['id'],
+                _update(thread, state='open', error='', missing_since=None, pane=live['id'], claimed=False,
                         session=_session(live), session_id=live.get('tmux_session', tab['session_id']))
                 continue
             if tab['pane'] and tab['pane'] in _pane_rows(run=run):
                 entry = next((entry for entry in listed if entry.get('id') == tab['pane']), None)
                 if entry is None or entry.get('agent') != 'shell':
-                    _update(thread, state='resuming', started=now(), error='')
+                    _update(thread, state='resuming', started=now(), error='', claimed=False)  # it runs something
                     continue
             if not os.path.isdir(tab['folder']):
                 raise ValueError('Folder not found: ' + tab['folder'])
@@ -586,9 +607,15 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                         if not _ours(thread, pane, shell_pid, run=run, now=now()):
                             _drop_closed(thread, pane, now=now())  # A changed shell has no tombstone: it fails later.
                             continue  # Closed or replaced since the claim: leave the pane alone.
+                        if not _update(thread, claimed=False):  # From here a close of this pane closes the chat.
+                            continue
                         # One tmux command list, so no other client command runs between the text and Enter.
-                        _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',
-                              check=True)
+                        try:
+                            _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',
+                                  check=True)
+                        except BaseException:
+                            _update(thread, claimed=True)  # Before _keys ends: a waiting close finds no chat ran.
+                            raise
                     elif not _owns(thread, pane, reused=False, now=now()):
                         _tmux(run, 'kill-pane', '-t', pane)  # Closed since the window opened.
                         _drop_closed(thread, pane, now=now())
@@ -606,8 +633,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             launched = True
         except Exception as exc:
             try:
-                if not _drop_closed(thread, pane, now=now()):  # A close during the launch is not a failure.
-                    _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
+                # A close during the launch is not a failure.
+                _drop_closed(thread, pane, now=now(), error=(str(exc).strip() or type(exc).__name__)[:160])
             except Exception:
                 pass  # A failed save must not start the command or stop other tabs.
             if cleanup and pane:
@@ -637,6 +664,9 @@ def _forget(*, pane=None, session_id=None, session_name=None, panes=(), now):
         if session_name is not None:
             sessions.add(session_name)
         for thread, tab in list(saved['tabs'].items()):
+            if pane and tab['pane'] == pane and tab.get('claimed'):
+                _detach(tab)  # The person closed a restored shell that never got the keys, not the chat.
+                continue
             if ((pane and tab['pane'] == pane)
                     or session_id is not None and tab['session_id'] == session_id
                     or tab['state'] == 'pending' and tab['session'] in sessions):

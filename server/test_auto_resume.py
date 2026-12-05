@@ -588,6 +588,275 @@ class AutoResumeTests(unittest.TestCase):
         self.assertNotEqual(tab['pane'], '%7')
         self.assertTrue(all(call[3] != '%7' for call in self.sends()))
 
+    def _bystander(self):
+        """A pane in another session, so tmux still lists panes after the test closes the tab's only pane."""
+        self.tmux.add(dict(self.entry, id='%3', tmux_session='$9', label='other', thread=None))
+
+    def typed(self):
+        """The panes that got the resume command, one per resume (Enter can go as a second send-keys)."""
+        return [call[3] for call in self.sends() if '-l' in call]
+
+    def _close(self, pane):
+        """A Tether close (helper_close.close_pane): forget the resume record, then end the pane."""
+        self._bystander()
+        auto_resume.forget_pane(pane, run=self.tmux, now=lambda: self.clock)
+        self.tmux.panes.pop(pane, None)
+
+    def _close_after_claim(self, close, when=lambda argv: argv[1] == 'set-option' and '@chat_name' in argv):
+        """Resume beside a restored shell; close runs once, at the first tmux command that when picks."""
+        done = []
+        def act(argv):
+            if not done and when(argv):
+                done.append(argv)
+                close()
+        self.tmux.before = act
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        self.assertTrue(done)
+
+    def test_close_of_the_claimed_shell_before_the_keys_keeps_the_chat_for_a_new_pane(self):
+        points = {'before the session lookup': lambda argv: argv[1] == 'display-message' and '#{session_id}' in argv,
+                  'during the options': lambda argv: argv[1] == 'set-option' and '@chat_name' in argv}
+        for point, when in points.items():
+            with self.subTest(point):
+                self.setUp()
+                self._close_after_claim(lambda: self._close('%7'), when)
+                self.assertEqual(self.sends(), [])
+                tab = self.saved()['tabs'][THREAD]
+                self.assertEqual((tab['state'], tab['pane'], tab['reused'], tab['error']), ('pending', '', False, ''))
+                self.assertEqual(auto_resume.notice()['failed'], 0)
+                self.tick()
+                tab = self.saved()['tabs'][THREAD]
+                self.assertEqual(tab['state'], 'resuming')
+                self.assertNotIn(tab['pane'], ('', '%7'))
+                self.assertEqual(self.typed(), [tab['pane']])
+
+    def test_claimed_shell_ended_before_its_forget_keeps_the_chat(self):
+        # A guarded close ends the pane first and forgets the record after (helper_close.close_pane).
+        self._close_after_claim(lambda: self.tmux.panes.pop('%7'))
+        self._bystander()
+        auto_resume.forget_pane('%7', run=self.tmux, now=lambda: self.clock)
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane']), ('pending', ''))
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual(tab['state'], 'resuming')
+        self.assertEqual(self.typed(), [tab['pane']])
+        self.assertNotEqual(tab['pane'], '%7')
+
+    def test_claimed_shell_that_exits_by_itself_before_the_keys_waits_for_a_new_pane(self):
+        points = {'before the session lookup': lambda argv: argv[1] == 'display-message' and '#{session_id}' in argv,
+                  'during the options': lambda argv: argv[1] == 'set-option' and '@chat_name' in argv,
+                  'at the last check': lambda argv: argv[1] == 'display-message' and '#{pane_pid}' in argv[-1]
+                  and '%7' in argv}
+        for point, when in points.items():
+            with self.subTest(point):
+                self.setUp()
+                self._close_after_claim(lambda: self.tmux.panes.pop('%7'), when)  # no close follows
+                self.assertEqual(self.sends(), [])
+                self._bystander()
+                self.tick()  # the claimed shell is gone: no keys ever went, so the chat resumes in a new pane
+                tab = self.saved()['tabs'][THREAD]
+                self.assertEqual(auto_resume.notice()['failed'], 0)
+                self.assertEqual(tab['state'], 'resuming')
+                self.assertEqual(self.typed(), [tab['pane']])
+                self.assertNotEqual(tab['pane'], '%7')
+
+    def test_claimed_shell_that_stays_after_a_failed_launch_keeps_the_failure(self):
+        def refuse(argv):  # the shell lives, but a write to it fails
+            if argv[1] == 'set-option' and '@chat_name' in argv:
+                raise subprocess.CalledProcessError(1, argv)
+        self.tmux.before = refuse
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        self._bystander()
+        self.tick()
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'failed')
+        self.assertEqual(self.sends(), [])
+
+    def _failed_before_the_keys(self):
+        """A draft typed after the claim makes the last check refuse; verify then fails the claimed tab."""
+        def type_draft(argv):
+            if argv[1] == 'set-option' and '@chat_name' in argv and '%7' in argv:
+                self.tmux.panes['%7']['window_activity'] = '9000'
+        self.tmux.before = type_draft
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        self.entries = [dict(self.entry, id='%7', agent='shell', writable=False, thread=None)]
+        self.clock += auto_resume.VERIFY_SECS
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane'], tab['claimed']), ('failed', '%7', True))
+
+    def test_server_loss_keeps_a_failure_from_before_the_keys(self):
+        self._failed_before_the_keys()
+        self.tmux.lose('40:400')
+        self._bystander()
+        self.entries = []
+        self.tick()
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane'], tab['claimed']), ('failed', '', False))
+        self.assertEqual(auto_resume.notice()['failed'], 1)
+        self.assertEqual(self.sends(), [])
+
+    def test_retried_tab_whose_shell_now_runs_a_program_closes_with_it(self):
+        self._failed_before_the_keys()
+        self.assertEqual(auto_resume.retry(), 1)
+        self.entries = [dict(self.entry, id='%7', thread=None, pending_conversation=True)]
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane'], tab['claimed']), ('resuming', '%7', False))
+        self._close('%7')
+        self.assertEqual(self.saved()['tabs'], {})
+
+    def test_retried_tab_found_open_elsewhere_closes_with_that_tab(self):
+        self._failed_before_the_keys()
+        self.assertEqual(auto_resume.retry(), 1)
+        self._bystander()
+        auto_resume.launch(entries=lambda: [dict(self.entry, id='%3', tmux_session='$9', label='other')],
+                           run=self.tmux, now=lambda: self.clock, sleep=self.sleeps.append)
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane'], tab['claimed']), ('open', '%3', False))
+        self._close('%3')
+        self.assertEqual(self.saved()['tabs'], {})
+
+    def test_close_right_after_the_launch_checks_for_one_still_counts(self):
+        def fail_keys(argv):
+            if argv[1] == 'send-keys' and '%7' in argv:
+                raise subprocess.CalledProcessError(1, argv, '', 'send failed')
+        real = auto_resume._drop_closed
+        def close_after_check(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self._close('%7')  # the close lands right after the launch looked for one
+            return result
+        self.tmux.before = fail_keys
+        with patch.object(auto_resume, '_drop_closed', side_effect=close_after_check):
+            self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane']), ('pending', ''))
+        self.assertEqual(auto_resume.notice()['failed'], 0)
+
+    def test_shell_that_ends_when_the_keys_fail_keeps_the_chat_from_a_waiting_close(self):
+        closer = []
+        def end_at_keys(argv):
+            if argv[1] == 'send-keys' and '%7' in argv and not closer:
+                self.tmux.panes.pop('%7')  # a guarded close ends the pane first
+                self._bystander()
+                closer.append(threading.Thread(target=auto_resume.forget_pane, args=('%7',),
+                                               kwargs=dict(run=self.tmux, now=lambda: self.clock)))
+                closer[0].start()  # its forget waits on _keys
+                raise subprocess.CalledProcessError(1, argv, '', "can't find pane: %7")
+        self.tmux.before = end_at_keys
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        closer[0].join(5)
+        self.assertFalse(closer[0].is_alive())
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane']), ('pending', ''))
+        self.assertEqual(auto_resume.notice()['failed'], 0)
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual(tab['state'], 'resuming')
+        self.assertNotEqual(tab['pane'], '%7')
+
+    def test_close_of_the_reused_pane_after_the_keys_still_closes_the_chat(self):
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.assertEqual(len(self.sends()), 1)
+        self._close('%7')
+        self.assertEqual(self.saved()['tabs'], {})
+        self.tick()
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_close_that_waits_on_the_keys_still_closes_the_chat(self):
+        closer = []
+        def close_during_keys(argv):
+            if argv[1] == 'send-keys' and not closer:
+                closer.append(threading.Thread(target=self._close, args=('%7',)))
+                closer[0].start()  # blocks on _keys until the keys are in
+        self.tmux.before = close_during_keys
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        closer[0].join(5)
+        self.assertFalse(closer[0].is_alive())
+        self.assertEqual(self.saved()['tabs'], {})
+        self.tick()
+        self.assertEqual(len(self.sends()), 1)
+
+    def test_session_close_after_the_claim_still_closes_the_chat(self):
+        def close_session():
+            session = self.tmux.panes['%7']['session_id']
+            auto_resume.forget_session(session, run=self.tmux, now=lambda: self.clock)
+            self.tmux.panes = {pane: row for pane, row in self.tmux.panes.items() if row['session_id'] != session}
+            self._bystander()
+        self._close_after_claim(close_session)
+        self.assertEqual(self.saved()['tabs'], {})
+        self.tick()
+        self.assertEqual(self.sends(), [])
+
+    def test_claimed_shell_is_not_saved_as_the_chat_for_undo(self):
+        seen = []
+        self._close_after_claim(lambda: seen.append(auto_resume.saved_tab('%7')))
+        self.assertEqual(seen, [None])
+        self.assertEqual(auto_resume.saved_tab('%7')['thread'], THREAD)  # after the keys it is the chat
+
+    def test_close_of_a_reused_pane_after_a_failed_resume_with_keys_closes_the_chat(self):
+        cases = {'resume command exited': dict(agent='shell', writable=False, thread=None),
+                 'agent never named its thread': dict(agent='claude', thread=None)}
+        for case, entry in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                self._resume_beside_restored_pane(pane_current_command='zsh')
+                self.entries = [dict(self.entry, id='%7', **entry)]
+                self.clock += 5 * auto_resume.VERIFY_SECS
+                self.tick()
+                self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'failed')
+                self.assertEqual(auto_resume.saved_tab('%7')['thread'], THREAD)
+                self._close('%7')
+                self.assertEqual(self.saved()['tabs'], {})
+
+    def test_close_of_a_claimed_shell_after_a_failure_before_the_keys_resumes_in_a_new_pane(self):
+        def type_draft(argv):  # a draft typed after the claim: the last check refuses the shell
+            if argv[1] == 'set-option' and '@chat_name' in argv and '%7' in argv:
+                self.tmux.panes['%7']['window_activity'] = '9000'
+        self.tmux.before = type_draft
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        self.entries = [dict(self.entry, id='%7', agent='shell', writable=False, thread=None)]
+        self.clock += auto_resume.VERIFY_SECS
+        self.tick()
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'failed')
+        self.assertIsNone(auto_resume.saved_tab('%7'))  # Undo of the close reopens a shell, not the chat
+        self._close('%7')  # the shell never got the keys, so its failure was the shell's, not the chat's
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['pane']), ('pending', ''))
+        self.entries = []
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual(tab['state'], 'resuming')
+        self.assertEqual(self.typed(), [tab['pane']])
+        self.assertNotEqual(tab['pane'], '%7')
+
+    def test_retry_after_a_refused_claim_closes_the_chat_with_its_new_pane(self):
+        def type_draft(argv):  # a draft typed after the claim: the last check refuses the shell
+            if argv[1] == 'set-option' and '@chat_name' in argv and '%7' in argv:
+                self.tmux.panes['%7']['window_activity'] = '9000'
+        self.tmux.before = type_draft
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.tmux.before = lambda argv: None
+        self.assertEqual(self.typed(), [])
+        self.entries = [dict(self.entry, id='%7', agent='shell', writable=False, thread=None)]
+        self.clock += auto_resume.VERIFY_SECS
+        self.tick()
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'failed')
+        self.assertEqual(auto_resume.retry(), 1)
+        self.tick()
+        pane = self.saved()['tabs'][THREAD]['pane']
+        self.assertEqual(self.typed(), [pane])
+        self.assertNotEqual(pane, '%7')
+        self._close(pane)  # the new window runs the chat: closing it closes the chat
+        self.assertEqual(self.saved()['tabs'], {})
+
     def test_same_server_after_tether_reload_does_not_resume(self):
         self.tick()
         importlib.reload(auto_resume)

@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 31   Needs you 0   Working 0   Ready 1   Inactive 30                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↑   Tasks                                           Status         Updated  │ Task details
+  › ○ Build iPad tab row                              Inactive       56m ago  │
+    ● Implement the spec in /srv/work/apps/tether/.…  Inactive        1h ago  │ Build iPad tab row
+    ○ Build B824 top row                              Inactive        1h ago  │ ○ Inactive
+    ○ Review Antigravity task launch                  Inactive        1h ago  │
+    ○ Review B507 round 7                             Inactive        1h ago  │ Model: gpt-6.2-sol
+    ○ Review evidence and decide                      Inactive        1h ago  │ Reasoning: max
+    ○ Assess agent decision evidence                  Inactive        1h ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        1h ago  │ Project
+    ○ Review B506 Friday consent words                Inactive        1h ago  │ /srv/work/apps/tether-wt/ipad-tab-row
+    ● Read and implement the spec in /srv/work/apps…  Inactive        1h ago  │
+    ○ Review B805 Claude canary                       Inactive        1h ago  │ Branch
+    ○ Start B556 responsive tools CI                  Inactive        1h ago  │ ipad-tab-row
+    ● Implement /srv/work/apps/tether/.release-work…  Inactive        2h ago  │
+    ● Read and implement the spec at /srv/work/apps…  Inactive        2h ago  │ Last message
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        2h ago  │ B806 is live on Tether at a6761890. /
+    ○ Review B515 history delete UI                   Inactive        2h ago  │ chat/ serves index-BNpSr5aC.js. The
+    ● Implement /srv/work/apps/tether/.release-work…  Inactive        2h ago  │ page, JavaScript, and CSS returned
+    ○ Review B542 untracked gate                      Inactive        2h ago  │ HTTP 200 and matched the clean build
+    ● Read and do /srv/work/apps/tether/.release-wo…  Inactive        2h ago  │ byte for byte. Release evidence (/
+    ○ Review hook-first prompts                       Inactive        2h ago  │ home/mak/apps/tether/.release-
+    ● Read /srv/work/apps/tether-notes/2026-12-02-b…  Inactive        2h ago  │ work/2026-12-03/ipad-tab-row/release-
+    ○ Review B524 binding identity                    Inactive        2h ago  │ integration-5cba8a43dbbd/RELEASE.md)
+    ○ Start B532 fixture task                         Inactive        2h ago  │
+    ● Read /srv/work/apps/tether-notes/2026-12-03-b…  Inactive        2h ago  │  Requirement       Result
+                                                                              │ ━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━
+  ~/apps/tether/ui  1                                                         │  Tablet layout     Verified.
+    ○ Review B649 offline outbox                      Inactive        2h ago  │                    Landscape and
+                                                                              │                    portrait tablets
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  2                   │                    use the shared tab
+    ○ Run sleep command                               Ready           1h ago  │                    row. The 932×430
+    ○ Reply ready                                     Inactive        1h ago  │ …
+                                                                              │
+  /tmp/agent-00000/s/000000000000/scratchpad  1                               │ Prompt
+    ○ Run live input test                             Inactive        1h ago  │ [Tether review] Approved by the
+  ↓                                                                           │ …
+  ? help  esc back  ↑/↓ move  enter open  n new

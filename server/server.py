@@ -2679,6 +2679,7 @@ class Handler(BaseHTTPRequestHandler):
         """Answer and return True when the request is not signed in."""
         if (command_history.FRIDAY_HEADER in self.headers
                 and self.path.split('?', 1)[0] in (command_history.PATH, command_history.DELETE_PATH,
+                                                  command_history.COUNT_PATH,
                                                   '/mobile/api/message', friday_notes.TARGET_PATH)):
             self.respond(403, {'error': 'Friday access refused.'})
             return True
@@ -4628,6 +4629,8 @@ if __name__ == '__main__':
     audit.prune()
     import share_api
     share_api.get_store()  # Reconcile private storage before accepting requests.
+    # Staging copies that a stopped delete left can hold private words.
+    command_history.clear_leftovers()
     import atexit
     import browser
     import pane_view

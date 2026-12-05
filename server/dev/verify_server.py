@@ -55,9 +55,11 @@ ALLOWED = {
         # Settings and local capability summaries. Update checks are seeded off; the browser never starts.
         'update', 'prefs', 'layouts', 'app-identity', 'push/config', 'shortcuts',
         'browser/agents', 'browser/signed/access', 'ui-usage',
+        # Settings › Command history reads the fixture's own command store (CONFIG is inside the fixture root).
+        'command-history',
     },
-    # Edits to the fixture's preferences, backlog, Factory history and UI usage log.
-    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage'},
+    # Edits to the fixture's preferences, backlog, Factory history, UI usage log and command history.
+    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete'},
 }
 def factory_fixture(_pane):
     import factory_history
