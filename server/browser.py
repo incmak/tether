@@ -366,6 +366,8 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.input_lock = threading.Lock()
+        self.input_scale = 1  # the last successful layout lookup's scale times zoom
         self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
@@ -985,23 +987,37 @@ class Browser:
             raise ValueError('Invalid input.')
         self.ensure()
         tab = self.tab(target)
-        tab.last_input = self.clock()
         conn = self.conn
-        commands = [input_command(event) for event in events]
-        scale = 1
-        if any('x' in params for _, params in commands):
-            metrics = conn.call('Page.getLayoutMetrics', session=tab.session, timeout=5)
-            viewport = metrics.get('cssVisualViewport') or {}
-            scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
-        touch = PRESETS[tab.preset]['mobile']
-        for method, params in commands:
-            if 'x' in params:
-                params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], scale)
-            if touch:
-                method, params = as_touch(method, params)
-                if method is None:
+        with tab.input_lock:
+            tab.last_input = self.clock()
+            commands = [input_command(event) for event in events]
+            layout_error = None
+            if any('x' in params for _, params in commands):
+                try:
+                    metrics = conn.call('Page.getLayoutMetrics', session=tab.session, timeout=5)
+                except BrowserError as exc:
+                    layout_error = exc
+                else:
+                    viewport = metrics.get('cssVisualViewport') or {}
+                    tab.input_scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
+            touch = PRESETS[tab.preset]['mobile']
+            for method, params in commands:
+                if layout_error is not None and params.get('type') not in ('mouseReleased', 'keyUp'):
                     continue
-            conn.call(method, params, tab.session, timeout=5)
+                if 'x' in params:
+                    params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], tab.input_scale)
+                if touch:
+                    method, params = as_touch(method, params)
+                    if method is None:
+                        continue
+                try:
+                    conn.call(method, params, tab.session, timeout=5)
+                except BrowserError:
+                    if layout_error is None:
+                        raise
+                    # Try the rest of the releases and report the original lookup error.
+            if layout_error is not None:
+                raise layout_error
         return {'ok': True}
 
     # screencast ------------------------------------------------------------------------------------------------

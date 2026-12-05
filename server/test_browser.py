@@ -24,6 +24,7 @@ class FakeChrome:
         self.from_chrome_r, self.from_chrome_w = os.pipe()
         self.commands = []
         self.layout_metrics = {}
+        self.layout_error = None
         self.targets = ['T0']  # the hidden start-up page
         self.lock = threading.Lock()
         self.handed_out = False  # the launcher gave our Connection ends to a Browser, which closes them
@@ -52,7 +53,13 @@ class FakeChrome:
                 raw, buffer = buffer.split(b'\0', 1)
                 message = json.loads(raw)
                 self.commands.append(message)
-                self.emit({'id': message['id'], 'result': self.answer(message)})
+                self.reply(message)
+
+    def reply(self, message):
+        if message['method'] == 'Page.getLayoutMetrics' and self.layout_error:
+            self.emit({'id': message['id'], 'error': {'code': -32000, 'message': self.layout_error}})
+        else:
+            self.emit({'id': message['id'], 'result': self.answer(message)})
 
     def answer(self, message):
         method, params = message['method'], message.get('params', {})
@@ -648,20 +655,126 @@ class FakePipeTests(unittest.TestCase):
                                  browser.input_command(wheel)[1])
                 self.assertEqual(len(self.fake.sent('Page.getLayoutMetrics')), index)
 
-    def test_input_layout_error_stops_whole_batch(self):
+    def test_input_batches_wait_for_the_same_tab_only(self):
         self.browser.list_tabs()
-        conn = self.browser.conn
-        call = conn.call
+        tab = self.browser.tab('T1')
+        other = self.browser.tab(self.browser.new_tab()['id'])
+        lookup_received, resume = threading.Event(), threading.Event()
+        release_reached, other_done = threading.Event(), threading.Event()
+        errors = []
+        reply = self.fake.reply
+        lock = getattr(tab, 'input_lock', None)  # absent on the baseline that allows the release through
 
-        def fail_layout(method, *args, **kwargs):
-            if method == 'Page.getLayoutMetrics':
-                raise browser.BrowserError('layout failed')
-            return call(method, *args, **kwargs)
+        class ObservedLock:
+            def __enter__(self):
+                if lock.locked():
+                    release_reached.set()
+                lock.acquire()
 
-        with patch.object(conn, 'call', side_effect=fail_layout):
-            with self.assertRaisesRegex(browser.BrowserError, 'layout failed'):
-                self.browser.input('T1', [{'type': 'text', 'text': 'hi'},
-                                          {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 0, 'dy': 30}])
+            def __exit__(self, *exc):
+                lock.release()
+
+        def reply_after_pause(message):
+            if resume.wait(5):
+                reply(message)
+
+        def pause_first_lookup(message):
+            nonlocal deferred_reply
+            if (message['method'] == 'Page.getLayoutMetrics' and message['sessionId'] == tab.session
+                    and not lookup_received.is_set()):
+                deferred_reply = threading.Thread(target=reply_after_pause, args=(message,))
+                deferred_reply.start()
+                lookup_received.set()
+            else:
+                reply(message)
+
+        def send(target, kind, finished=None):
+            try:
+                self.browser.input(target, [{'type': kind, 'x': 10, 'y': 20}])
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if finished is not None:
+                    finished.set()
+
+        deferred_reply = None
+        press = threading.Thread(target=send, args=(tab.target, 'down'))
+        release = threading.Thread(target=send, args=(tab.target, 'up', release_reached))
+        other_press = threading.Thread(target=send, args=(other.target, 'down', other_done))
+        with patch.object(self.fake, 'reply', pause_first_lookup), \
+                patch.object(tab, 'input_lock', ObservedLock(), create=True):
+            try:
+                press.start()
+                self.assertTrue(lookup_received.wait(2), 'first tab did not ask for layout')
+                release.start()
+                self.assertTrue(release_reached.wait(2), 'release did not reach the lock or complete')
+                other_press.start()
+                self.assertTrue(other_done.wait(2), 'other tab waited for the first tab')
+                self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')
+                                  if command['sessionId'] == other.session], ['mousePressed'])
+            finally:
+                resume.set()
+                workers = [worker for worker in (deferred_reply, press, release, other_press)
+                           if worker is not None and worker.ident is not None]
+                for worker in workers:
+                    worker.join(5)
+                self.assertFalse([worker.name for worker in workers if worker.is_alive()])
+        self.assertEqual(errors, [])
+        self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')
+                          if command['sessionId'] == tab.session], ['mousePressed', 'mouseReleased'])
+
+    def test_input_layout_error_sends_only_releases_with_last_scale(self):
+        self.browser.list_tabs()
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2, 'zoom': 1.5}}
+        self.browser.input('T1', [{'type': 'down', 'x': 30, 'y': 60}, {'type': 'keydown', 'key': 'Enter'}])
+        start = len(self.fake.commands)
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'up', 'x': 33, 'y': 63}, {'type': 'keyup', 'key': 'Enter'},
+                                      {'type': 'move', 'x': 36, 'y': 66}, {'type': 'keydown', 'key': 'Escape'}])
+        sent = self.fake.commands[start:]
+        self.assertEqual([(command['sessionId'], command['method'], command['params'].get('type')) for command in sent],
+                         [('S-T1', 'Page.getLayoutMetrics', None), ('S-T1', 'Input.dispatchMouseEvent', 'mouseReleased'),
+                          ('S-T1', 'Input.dispatchKeyEvent', 'keyUp')])
+        self.assertEqual((sent[1]['params']['x'], sent[1]['params']['y']), (11, 21))
+        self.assertEqual(sent[2]['params']['key'], 'Enter')
+
+    def test_input_layout_error_reports_original_error_and_attempts_all_releases(self):
+        self.browser.list_tabs()
+        self.fake.layout_error = 'layout failed'
+        reply = self.fake.reply
+
+        def fail_mouse_release(message):
+            if message['method'] == 'Input.dispatchMouseEvent':
+                self.fake.emit({'id': message['id'], 'error': {'code': -32000, 'message': 'release refused'}})
+            else:
+                reply(message)
+
+        with patch.object(self.fake, 'reply', fail_mouse_release):
+            with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+                self.browser.input('T1', [{'type': 'up', 'x': 33, 'y': 63}, {'type': 'keyup', 'key': 'Enter'}])
+        release, = self.fake.sent('Input.dispatchMouseEvent')
+        self.assertEqual((release['params']['x'], release['params']['y']), (33, 63))
+        self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchKeyEvent')], ['keyUp'])
+
+    def test_input_layout_error_sends_touch_end(self):
+        self.browser.list_tabs()
+        self.browser.set_device('T1', 'pixel')
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 0.5}}
+        self.browser.input('T1', [{'type': 'down', 'x': 10, 'y': 20}])
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'up', 'x': 11, 'y': 21}])
+        self.assertEqual([(command['sessionId'], command['params']) for command in self.fake.sent('Input.dispatchTouchEvent')],
+                         [('S-T1', {'type': 'touchStart', 'touchPoints': [{'x': 20, 'y': 40}], 'modifiers': 0}),
+                          ('S-T1', {'type': 'touchEnd', 'touchPoints': [], 'modifiers': 0})])
+
+    def test_input_layout_error_skips_non_releases(self):
+        self.browser.list_tabs()
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'text', 'text': 'hi'}, {'type': 'down', 'x': 10, 'y': 20},
+                                      {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 0, 'dy': 30}])
         self.assertFalse([command for command in self.fake.commands if command['method'].startswith('Input.')])
 
     def test_device_preset_mobile(self):
