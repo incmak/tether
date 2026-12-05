@@ -563,7 +563,7 @@ class HookTests(unittest.TestCase):
 
     def test_set_mode_keeps_instant_screen_reads(self):
         self.feed('Stop', permission_mode='plan')
-        screen = dict(self.screen, mode='')
+        screen = dict(self.screen, mode='⏸ manual mode on')
         presses = []
         def press():
             presses.append('BTab')

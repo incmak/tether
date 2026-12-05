@@ -220,6 +220,32 @@ def parse(styled, *, visible_keys=False):
     return result
 
 
+def _mode_like(stripped):
+    return stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped)
+
+
+def mode_screen(styled):
+    """parse() for the mode switch, which presses Shift+Tab. Under the bottom rule every capture has the status rows
+    (any number, a custom status line can use several), then exactly one mode row, then only agent rows. Any other
+    shape sets 'mode_problem', and set_mode refuses it."""
+    result = parse(styled)
+    if not result['observed']:
+        return result
+    plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
+    below = plain[input_anchor(plain) + 1:]
+    while below and not RULE.match(below[0].strip()):
+        below = below[1:]
+    rows = [line for line in below[1:] if line.strip() and not re.search(r'paste again to expand', line, re.I)]
+    agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
+    modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
+    if len(modes) > 1:
+        result['mode_problem'] = 'The footer shows more than one permission mode row.'
+    elif modes and not all(agent[modes[0] + 1:]):
+        extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
+        result['mode_problem'] = f'Unknown row under the permission mode: {extra!r}.'
+    return result
+
+
 MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
 # The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'.
 # Captures: server/fixtures/claude_2.1.337_modes and older claude_* folders. Bypass is the label claude_hooks.MODES uses.
@@ -237,14 +263,41 @@ def mode_key(mode):
     return MODE_LABELS.get(mode)
 
 
-def unknown_mode(mode, version=None):
+# What Claude prints after the mode label, each part after ' · ' (captures in server/fixtures). parse() has dropped
+# the cycle hint and put the IDE part (⧉ …) in 'ide'. The last part can be clipped with '…' at the pane edge.
+MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks')
+MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
+MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
+
+
+def known_mode_suffix(part, last):
+    if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
+        return True
+    stem = part.removesuffix('…').rstrip()
+    if not last or stem == part or not stem:
+        return False
+    # A clipped last part: the start of a known action, or whole counts then the start of one more.
+    if any(action.startswith(stem) for action in MODE_SUFFIX_ACTIONS):
+        return True
+    count = re.fullmatch(rf'(?:{MODE_SUFFIX_COUNT}, )*\d+(?: (.+))?', stem)
+    return count is not None and (count[1] is None or any(
+        word.startswith(count[1]) for word in ('shells', 'monitors', 'agents', 'local agents', 'background agents')))
+
+
+def _changed(version, what):
     if version and version != CHECKED_MODES:
-        detail = f'Claude Code {version} may have changed it; Tether checked the modes on {CHECKED_MODES}.'
-    elif version:
-        detail = f'Tether does not know this label on Claude Code {version}.'
-    else:
-        detail = f'A newer Claude Code version may have changed it; Tether checked the modes on {CHECKED_MODES}.'
-    return f'Unknown permission mode {mode!r}. {detail} Use the terminal view.'
+        return f'Claude Code {version} may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+    if version:
+        return f'Tether does not know {what} on Claude Code {version}.'
+    return f'A newer Claude Code version may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+
+
+def unknown_mode(mode, version=None):
+    return f'Unknown permission mode {mode!r}. {_changed(version, "this label")} Use the terminal view.'
+
+
+def unknown_mode_suffix(part, version=None):
+    return f'Unknown text after the permission mode: {part!r}. {_changed(version, "this text")} Use the terminal view.'
 
 
 def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
@@ -255,12 +308,20 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
         raise ValueError('Unknown mode.')
     def current_mode():
         result = read()
-        if result.get('observed') is False:
-            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
         mode = result.get('mode')
-        current = mode_key(mode)
+        # Keys go only to a screen with an exact mode line. No line can be a dialog, an agent bar or a clipped
+        # footer: no capture shows a current Claude Code without one.
+        if result.get('observed') is False or not mode:
+            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
+        if result.get('mode_problem'):
+            raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
+        current = MODE_LABELS.get(mode)
         if current is None:
             raise RuntimeError(unknown_mode(mode, version))
+        tasks = result.get('tasks') or []
+        for index, part in enumerate(tasks):
+            if not known_mode_suffix(part, index == len(tasks) - 1):
+                raise RuntimeError(unknown_mode_suffix(part, version))
         return current
 
     current = current_mode()

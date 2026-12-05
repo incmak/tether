@@ -4730,7 +4730,7 @@ class Handler(BaseHTTPRequestHandler):
                     pane_transition.check(config['id'])
                     verify(config)
                     def read_mode():
-                        return footer.parse(capture(config, styled=True))
+                        return footer.mode_screen(capture(config, styled=True))
                     result = footer.set_mode(read_mode,
                                              lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'], check=True, capture_output=True, timeout=5),
                                              body.get('mode'), version=agent_version(config))

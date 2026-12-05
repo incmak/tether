@@ -1443,16 +1443,16 @@ cwd = "worker"
             attention = (status.get('attention') or {}).get('reason')
             working = status['state'] == 'Working' or file.stem.startswith('working') or file.stem in (
                 'claude_stream_spinner', 'claude_stream_no_spinner')
+            # B695's live 2.1.337 idle captures end with '⏸ manual mode on', which Sleep does not know yet (B1010):
+            # it must refuse them, never read them as Idle.
+            manual_mode = source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle')
             facts = None
             if source == 'claude_2.1.337_modes':
-                width = 60 if '60col' in file.stem else 120
-                facts = ('~/workspace/probe-00/xxxxxxxxxxxxxxxxxxxxxxxxxxprobe-repo', 'probe-repo', 'master', width)
-            elif source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle'):
-                facts = ('/workspace/probe-00/work', 'work', 'master', 120)
-            # The Advisor Tool notice above the startup composer is not recognized as idle chrome.
-            startup_notice = source == 'claude_2.1.337_screen_keys' and file.stem == 'idle'
-            plan_mode = source == 'claude_2.1.337_modes' and file.stem.startswith('idle_plan_')
-            if working or startup_notice or plan_mode or status.get('approval') or attention not in (None, 'no-input-box'):
+                # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
+                # mode), plan mode, and the 60-column status line clipped to '| probe-repo |…'.
+                facts = ('~/workspace/probe-00/probe-repo', 'probe-repo', 'master', 60 if '60col' in file.stem else 120)
+                manual_mode = '_manual_' in file.stem or '_plan_' in file.stem or '60col' in file.stem
+            if working or manual_mode or status.get('approval') or attention not in (None, 'no-input-box'):
                 blocked.append(file)
                 for case, variant in enumerate(variants(frame)):
                     with self.subTest(file=file.relative_to(FIXTURES), case=case), \
@@ -1486,31 +1486,6 @@ cwd = "worker"
                              ('codex', '› Ask Codex to do anything\n\n  Unrecognised\n')):
             with self.subTest(agent=agent), patch.object(terminal_input, 'capture', return_value=frame):
                 self.assertEqual(STATUS_AND_DRAFT(dict(self.entry, agent=agent), self.run)[0]['state'], 'Unknown')
-
-    def test_claude_337_clipped_branch_requires_verified_status_line(self):
-        frame = (FIXTURES / 'claude_2.1.337_modes/idle_manual_60col.txt').read_text()
-        for changed, repo, branch, width in (
-            (frame.replace('─' * 60, '─' * 120), 'probe-repo', 'master', 120),
-            (frame, 'other-repo', 'master', 60),
-            (frame, 'probe-repo', '', 60),
-        ):
-            with self.subTest(repo=repo, branch=branch, width=width), \
-                    self.idle_screen_facts('~/workspace/probe-00/probe-repo', repo, branch, width), \
-                    patch.object(terminal_input, 'capture', return_value=changed):
-                self.assertEqual(STATUS_AND_DRAFT(self.entry, self.run)[0]['state'], 'Unknown')
-
-    def test_claude_337_manual_idle_mode_suffixes(self):
-        frame = (FIXTURES / 'claude_2.1.337_modes/idle_manual_120col.txt').read_text().rstrip()
-        for suffix, state in (
-            (' · ← for agents', 'Idle'),
-            (' · ← for …', 'Idle'),
-            (' · esc to interrupt', 'Working'),
-            (' (shift+tab to cycle)', 'Unknown'),
-        ):
-            with self.subTest(suffix=suffix), \
-                    self.idle_screen_facts('~/workspace/probe-00/probe-repo', 'probe-repo', 'master', 120), \
-                    patch.object(terminal_input, 'capture', return_value=frame + suffix):
-                self.assertEqual(STATUS_AND_DRAFT(self.entry, self.run)[0]['state'], state)
 
     def test_claude_337_draft_at_60_columns_is_read_and_refuses_sleep(self):
         # R8: a live 2.1.337 capture at 60 columns with unsent text. The read returns the text, so Sleep refuses.
