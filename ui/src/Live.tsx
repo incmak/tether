@@ -4,7 +4,7 @@ import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, typ
 import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, FridayRefused, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
@@ -792,13 +792,15 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
         go('listening')
       } catch (failure) {
         reportVoice({ kind: 'friday', event: 'start-failed', detail: errorText(failure) })
-        if (gone || agent.current !== friday) return  // onClosed already fell back
+        if (gone || agent.current !== friday) return
         agent.current = null
         setAgentOn(false)
         friday.close('start-failed')
         if (blocked(failure)) { setProblem('The microphone is blocked. Allow it in the browser, then start Live mode again.'); go('idle'); return }
         console.error('Friday could not start', failure)
-        setProblem(`Friday could not start: ${errorText(failure)} Using the basic voice instead.`)
+        setProblem(failure instanceof FridayRefused
+          ? `${failure.message} Using the basic voice instead.`
+          : `Friday could not start: ${errorText(failure)} Using the basic voice instead.`)
         classic()
       }
     })

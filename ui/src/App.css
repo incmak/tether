@@ -1331,6 +1331,11 @@ button.live-chip:active { background: var(--line); }
 .settings-group .choice { margin-bottom: 10px; }
 .settings-group .choice:not(.schemes):not(.codex-run-options) legend { float: left; width: 80px; margin: 8px 0; font-size: 13px; }
 .settings-group .choice:not(.schemes) .segmented { margin-left: 84px; }
+/* Phones: the legend sits above the control. An 84px legend column leaves a stepper too little room at 320px (B732). */
+@media (max-width: 600px) {
+  .settings-group .choice:not(.schemes):not(.codex-run-options) legend { float: none; width: auto; margin: 0 0 6px; }
+  .settings-group .choice:not(.schemes) .segmented { margin-left: 0; }
+}
 .codex-run-options { margin-top: 18px; }
 .codex-run-options legend { font-size: 13px; margin-bottom: 4px; }
 .codex-run-options .project-size-row { margin: 8px 0; }
