@@ -632,6 +632,66 @@ def _monitor_footer(path):
     return state, match[1]
 
 
+# Claude Code (2.1.332 to 2.1.337 checked) appends "\n[exited with code N]\n" or "\n[killed]\n" to a
+# shell's output file when the shell ends, on every path: natural exit, TaskStop, x in /tasks, owner
+# agent stop and Claude exit. The last three write no completion record. Claude appends "[killed]"
+# when it asks for the kill, before the process exits, and a dying process can print after the
+# footer. So the last footer in the tail counts only once no child of Claude holds the file.
+_SHELL_FOOTER = re.compile(rb'\n\[(?:exited with code (-?\d+)|killed)\]\n')
+_FOOTER_OVERLAP, _FOOTER_CHUNK = 64, 1 << 16
+SHELL_KILLED = 'Stopped before it finished.'
+_ended_shells = OrderedDict()
+
+
+def _shell_footer(path, previous=None):
+    """Find the last exit footer, scanning only bytes appended since the previous scan.
+
+    A process that logs while it dies can write any amount after the footer, so a fixed tail is not enough."""
+    end, offset = None, 0
+    if previous is not None and path.stat().st_size >= previous[0][1]:
+        end, offset = previous[1], previous[0][1]
+    with path.open('rb') as stream:
+        stream.seek(max(0, offset - _FOOTER_OVERLAP))
+        buffer = b''
+        while chunk := stream.read(_FOOTER_CHUNK):
+            buffer = buffer[-_FOOTER_OVERLAP:] + chunk
+            match = None
+            for match in _SHELL_FOOTER.finditer(buffer):
+                pass
+            if match is not None:
+                code = None if match[1] is None else int(match[1])
+                end = (('stopped', SHELL_KILLED) if code is None else ('finished', None) if code == 0
+                       else ('failed', f'Exited with code {code}.'))
+    return end
+
+
+def _shell_end(config, path, info, pids):
+    """Read a shell's exit from Claude's output footer, confirmed by no child of Claude holding the file.
+
+    Returns ((state, summary, ended), pids) or (None, pids) while the shell may still run. pids holds the
+    owner's children, read once per listing. A confirmed end is final: output a dying process writes
+    later does not bring the shell back."""
+    key = str(path)
+    with _lock:
+        if key in _ended_shells:
+            return _ended_shells[key], pids
+    end, _ = _cached(path, _shell_footer, incremental=True, namespace='shell-footer')
+    if end is None:
+        return None, pids
+    if pids is None:
+        try:
+            pids = task_process.children(config['owner_pid'])
+        except (OSError, ValueError, KeyError):
+            return None, pids
+    if task_process.holds(config['owner_pid'], key, pids=pids) is not False:
+        return None, pids
+    with _lock:
+        _ended_shells[key] = (*end, info.st_mtime)
+        while len(_ended_shells) > CACHE_LIMIT:
+            _ended_shells.popitem(last=False)
+        return _ended_shells[key], pids
+
+
 def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
     if tasks_dir is None:
         return []
@@ -676,7 +736,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
             call = next((calls[key] for key in start['_call_ids'] if key in calls), {})
             starts[identifier] = dict(start, **call, parent=parent,
                                       _scope=in_scope or starts.get(identifier, {}).get('_scope', False))
-    result, seen = [], set()
+    result, seen, pids = [], set(), None
     ledger = task_process.stopped()
     for candidate in tasks_dir.glob('*.output'):
         try:
@@ -709,6 +769,12 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
                     state, summary, ended = 'stopped', 'Stopped by Claude.', claude_stop
                 if state == 'running' and isinstance(stop_record, dict):
                     state, summary, ended = 'stopped', STOPPED_BY_TETHER, stop_record['ended']
+                if state == 'running':
+                    end, pids = _shell_end(config, path, info, pids)
+                    if end is not None:
+                        state, summary, ended = end
+                        if state == 'stopped' and stop_record is not None:
+                            summary = STOPPED_BY_TETHER
             if state == 'failed' and stop_record is not None:
                 # Claude can record a signal from Tether as a failed exit, even on an older stop entry.
                 state, summary = 'stopped', STOPPED_BY_TETHER
