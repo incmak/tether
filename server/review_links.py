@@ -40,12 +40,13 @@ MAX_AUTO_ROUNDS = 11
 # Counts that pause a review at MAX_ROUNDS: failed reviews, reviews of turns that changed nothing, and approvals
 # that could not be verified for the current commit.
 COUNTS = ('rounds', 'empty_rounds', 'stale_rounds')
-CAP_DECISION = ('counts', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending', 'paused', 'unreadable',
-                'parent_stage', 'parent_missing', 'escalate', 'cap_reset', 'scope_recovery')
+LEGACY_CAP_DECISION = ('counts', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending', 'paused', 'unreadable',
+                       'parent_stage', 'parent_missing', 'escalate', 'cap_reset', 'scope_recovery')
+CAP_DECISION = (*LEGACY_CAP_DECISION, 'stale_paused')
 AUTO_TASK_FIELDS = ('auto_started', 'auto_rounds', 'auto_findings')
 # Parent evidence: the marker after delivery, the stamp before delivery, and the window renewed after an earlier turn.
 PARENT_FIELDS = ('agent_prompt', 'parent_send_at', 'parent_window_at')
-CAP_FIELDS = (*CAP_DECISION, 'restart', 'review_prompts', 'review_turn_at', *PARENT_FIELDS, 'feedback_turn')
+CAP_FIELDS = (*LEGACY_CAP_DECISION, 'restart', 'review_prompts', 'review_turn_at', *PARENT_FIELDS, 'feedback_turn')
 LEGACY_COUNTS = (*COUNTS, 'round_sources')
 UNOWNED = ''  # B268 saved records can predate reviewer identity.
 SAVED_CAP_TTL = 24 * 60 * 60
@@ -184,6 +185,9 @@ def _sanitize(row):
     paused = row.get('paused')
     if type(paused) is not bool and not (_is_cap(row) and paused == UPGRADE_PAUSE):
         row.pop('paused', None)
+    for field in ('stale_paused', 'pause_alert_pending'):
+        if not _is_cap(row) or row.get(field) is not True:
+            row.pop(field, None)
     if _is_link(row) or _is_cap(row):
         row.setdefault('name', row['worker'])
     if _is_link(row):
@@ -492,7 +496,7 @@ def _grant_offered(cap):
 def _allow_more(cap, rounds, *, delivered=False):
     limit = rounds + EXTRA_ROUNDS
     cap.update(limit=limit, grant_rounds=rounds, mak_grants=cap.get('mak_grants', 0) + 1, grant_pending=True)
-    for field in ('paused', 'parent_stage', 'parent_missing', 'escalate'):
+    for field in ('paused', 'pause_alert_pending', 'parent_stage', 'parent_missing', 'escalate'):
         cap.pop(field, None)
     if delivered:
         cap.pop('grant_pending')
@@ -599,13 +603,15 @@ def _bind_worker(rows, worker, thread):
                 first_counts = _reviewer_counts_since(first_counts, first.get('counts', {}))
             if not second.get('agent'):
                 second_counts = _reviewer_counts_since(second_counts, second.get('counts', {}))
-            for field in (*CAP_DECISION, 'restart', 'auto_until'):
+            for field in (*CAP_DECISION, 'pause_alert_pending', 'restart', 'auto_until'):
                 bound.pop(field, None)
             bound['paused'] = UPGRADE_PAUSE
             for field in PARENT_FIELDS:
                 _keep_latest_time(bound, field, (bound, unbound))
         else:
             _merge_turn_tracking(bound, unbound)
+            if unbound.get('pause_alert_pending'):
+                bound['pause_alert_pending'] = True
         if bound.get('paused') == UPGRADE_PAUSE:
             bound['upgrade_at'] = min((cap['upgrade_at'] for cap in (bound, unbound) if 'upgrade_at' in cap),
                                       default=time.time())
@@ -654,20 +660,35 @@ def _adopt_orphaned_counts(cap, links):
     cap.pop('pending_adoption', None)
     if len(links) != 1:
         return
-    reviewer = _reviewer_key(links[0])
-    counts = cap.get('counts', {})
-    if reviewer in counts:
-        return
     if _cap_key(cap) in _feedback_in_flight:
         # The departing reviewer can still record a round under its old key.
         cap['pending_adoption'] = True
-    elif counts:
-        def severity(owner):
-            entry = counts[owner]
-            rounds = entry.get('rounds', 0)
-            return max(rounds + entry.get('empty_rounds', 0), entry.get('stale_rounds', 0)), rounds
+        return
 
-        _move_counts(cap, max(counts, key=severity), reviewer)
+    link, = links
+    reviewer = _reviewer_key(link)
+    counts = cap.get('counts', {})
+    restart = cap.get('restart', {})
+    baseline = restart.get('counts', {})
+    if (counts.keys() | baseline.keys()) <= {reviewer}:
+        return
+    stale_owner = reviewer if reviewer in counts else max(
+        counts, key=lambda owner: counts[owner].get('stale_rounds', 0), default=reviewer)
+
+    def fold(entries):
+        total = {field: sum(own.get(field, 0) for own in entries.values()) for field in ('rounds', 'empty_rounds')}
+        total['stale_rounds'] = entries.get(stale_owner, {}).get('stale_rounds', 0)
+        return {reviewer: total} if (total := _clean_counts(total)) else {}
+
+    stale_limited = _stale_limit(cap)
+    cap['counts'] = fold(counts)
+    if 'counts' in restart:
+        cap['restart'] = {**restart, 'counts': fold(baseline)}
+    if stale_limited and not _stale_limit(cap):
+        # Keep the pause reason when the surviving reviewer's own stale run replaces the exhausted run.
+        cap['stale_paused'] = True
+    if _pause_at_limit(cap, link):
+        cap['pause_alert_pending'] = True
 
 
 def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False,
@@ -990,7 +1011,7 @@ def restore_close(snapshots, reopened, live_threads):
         return True
 
     def decision(row):
-        return {field: value for field, value in row.items() if field != 'saved_at'}
+        return {field: value for field, value in row.items() if field not in ('saved_at', 'pause_alert_pending')}
 
     complete = True
     with _lock:
@@ -1225,7 +1246,7 @@ def _task_allowance_spent(cap):
 
 
 def _at_round_limit(cap):
-    return _task_allowance_spent(cap) or any(
+    return cap.get('stale_paused', False) or _task_allowance_spent(cap) or any(
         _counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values())
 
 
@@ -1235,7 +1256,8 @@ def _waiting_at_round_limit(cap):
 
 
 def _stale_limit(cap):
-    return any(counts.get('stale_rounds', 0) >= MAX_ROUNDS for counts in cap.get('counts', {}).values())
+    return cap.get('stale_paused', False) or any(
+        counts.get('stale_rounds', 0) >= MAX_ROUNDS for counts in cap.get('counts', {}).values())
 
 
 def _at_cap(cap):
@@ -2341,8 +2363,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('auto_rounds', None)
                 cap.pop('auto_findings', None)
             cap['counts'] = _reviewer_counts_since(cap.get('counts', {}), start.get('counts', {}))
+            cap.pop('stale_paused', None)
             if start.get('paused') or not _at_round_limit(cap):
                 cap.pop('paused', None)
+                cap.pop('pause_alert_pending', None)
                 _clear_unreadable_scope(cap)
                 cap.pop('upgrade_alerted', None)
                 cap.pop('upgrade_alert_deferred', None)
@@ -3180,7 +3204,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 print(f"review link removed: worker={key[0]} reviewer={link['reviewer']} name={name} reason={reason}",
                       file=sys.stderr, flush=True)
                 notify(key, ('Review link lost', f'“{name}”: {reason}. Tether no longer reviews this tab.'))
-            elif merged.get('paused') and (not snapshot.get('paused') or 'alert' in reply_effect):
+            elif (merged.get('paused') and not merged.get('pause_alert_pending')
+                  and (not snapshot.get('paused') or 'alert' in reply_effect)):
                 notify(key, _cap_alert(merged, *reply_effect.get('alert', ()),
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
@@ -3213,8 +3238,14 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             rows = _read()
             caps = [row for row in rows if _is_cap(row)]
             upgrade_alerts, deferred = _claim_upgrade_alerts(rows, by_pane, unavailable) if alert is not None else ([], False)
-            if deferred or upgrade_alerts:
+            # A fold can pause the cap outside a link step. Let any possible Mak restart settle before alerting.
+            pause_alerts = [cap for cap in caps if alert is not None and 'restart' not in cap
+                            and _cap_key(cap) not in unavailable and cap.pop('pause_alert_pending', False)]
+            if deferred or upgrade_alerts or pause_alerts:
                 _write(rows)
+        for cap in pause_alerts:
+            if cap.get('paused') is True:
+                notify(_cap_key(cap), _cap_alert(cap))
         for key, upgrade_at, message in upgrade_alerts:
             # Success means the callback returned. Push delivery runs in a daemon thread and is not tracked here.
             if notify(key, message):
