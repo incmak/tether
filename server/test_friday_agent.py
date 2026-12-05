@@ -5468,6 +5468,63 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], text)
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], speak)
 
+    async def test_refused_reminder_claim_is_replaced(self):
+        call = ('reminder_add', {'reminders': [{'text': 'Send it', 'when': '13:00'}]}, {'ok': True})
+        honest = 'api-server is done, but I did not set a reminder.'
+        for reply, spoken in (("I have set a reminder for you at one o'clock.", ['I did not add that reminder.']),
+                              ("I'll remind you at one.", ['I did not add that reminder.']),
+                              ("You're all set for one o'clock.", ['I did not add that reminder.']),
+                              ('Done.', ['That did not go through.']),  # false_success runs first
+                              # Another chat's state is not a claim: a generic "done" needs Friday's subject.
+                              (honest, [honest])):
+            with self.subTest(reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow('not yet, send it to api-server after lunch',
+                                                 [('', 1, [call]), (reply, 1, [])])
+                self.assertNotIn(('dispatch', 'reminder_add'), frames)
+                self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame,
+                                                                           self.rt.TTSSpeakFrame))], spoken)
+
+    async def test_failed_note_actions_replace_claims_and_keep_questions(self):
+        error = 'The notes could not be changed.'
+        hold = ('hold_note', {'topic': 'Auth', 'notes': ['Keep the route.']}, {'error': error})
+        drop = ('drop_notes', {'topic': 'Auth', 'note': 1}, {'error': error})
+        topics = [{'id': 'T1', 'title': 'Auth', 'state': 'open', 'notes': [{'text': 'Keep the route.'}]}]
+        heard = replace(friday.drop_readback_proposal(drop[1], 0, topics), heard=True)
+        yes = [{'role': 'assistant', 'content': friday.send_readback(heard)}, {'role': 'user', 'content': 'Yes'}]
+        for call, reply, expected in (
+                (hold, 'Noted.', [error]),
+                (drop, 'Dropped the note.', [error]),
+                (hold, 'I saved it under Auth. Anything else?', [error, 'Anything else?']),
+                (hold, 'I saved it under Auth, anything else?', [error]),
+                (drop, 'I deleted the Auth note — what next?', [error]),
+                (drop, 'I deleted the Auth note – what next?', [error]),
+                (hold, 'I saved it under Auth, but it was not sent.', [error]),
+                (drop, 'No notes were deleted.', ['No notes were deleted.']),
+                (hold, 'Nothing was saved.', ['Nothing was saved.']),
+                (drop, 'No matching notes were deleted.', ['No matching notes were deleted.']),
+                (drop, 'I deleted absolutely nothing.', ['I deleted absolutely nothing.']),
+                (drop, 'Nothing was saved or deleted.', ['Nothing was saved or deleted.']),
+                (hold, 'The existing notes are saved under Auth v2.1 and Auth v3.1. Which note?', ['Which note?']),
+                (hold, 'You have notes saved under Auth v2.1 and v3.1. Which one?', ['Which one?'])):
+            with self.subTest(call=call[0], reply=reply), patch('sys.stderr'), patch.object(
+                    friday.friday_notes, 'listing', return_value={'topics': topics}):
+                user, proposal = (yes, heard) if call == drop else ('Save a note for Auth.', None)
+                _, frames = await self.tool_flow(user, [('', 1, [call]), (reply, 1, [])], proposal)
+                self.assertIn(('dispatch', call[0]), frames)
+                spoken = [f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame, self.rt.TTSSpeakFrame))]
+                if reply.startswith(('The existing notes', 'You have notes')):
+                    self.assertTrue(' '.join(spoken).endswith(expected[-1]), spoken)
+                else:
+                    self.assertEqual(spoken, expected)
+
+    async def test_failed_draft_send_never_claims_delivery(self):
+        error = 'The draft could not be read.'
+        with patch.object(friday, 'load_prompt_readback', side_effect=friday.friday_notes.NotesError(error)):
+            _, frames = await self.tool_flow('Send the Auth prompt to Docs.', [
+                ('', 1, [('send_prompt', {'topic': 'Auth'}, {})]), ('Sent the prompt to Docs.', 1, [])])
+        self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame, self.rt.TTSSpeakFrame))],
+                         ['That did not go through. ' + error])
+
     async def test_false_success_replaces_complete_reply_after_failed_or_blocked_action(self):
         failed_send = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Fix docs'}, {'error': 'Missing chat'})
         proposal, confirmation = self.send_confirmation(failed_send[1])
@@ -5787,6 +5844,33 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
         self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
                          ['Sent to Docs.', 'One attempt did not go through.'])
+
+    async def test_event_replaces_claim_of_refused_or_failed_action(self):
+        refused = ('backlog_add', {'text': 'Fix docs'}, {'ok': True})
+        opened = ('open_panel', {'open': True}, {'ok': True})
+        failed = ('open_panel', {'open': True}, {'error': 'Panel unavailable.'})
+        for calls, reply, correction in (
+                ([refused], 'I added Fix docs to the backlog.', 'I did not add that to the backlog.'),
+                ([opened, refused], 'I added Fix docs to the backlog.', 'I did not add that to the backlog.'),
+                ([refused], 'Done.', 'I did not add that to the backlog.'),
+                ([failed], 'The panel is open now.', 'Panel unavailable.')):
+            with self.subTest(calls=calls, reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow(friday.EVENT_PREFIX + 'Codex finished B318.',
+                                                 [('', 1, calls), (reply, 1, [])])
+                self.assertNotIn(('dispatch', 'backlog_add'), frames)
+                if any(name == 'open_panel' for name, _, _ in calls):
+                    self.assertIn(('dispatch', 'open_panel'), frames)
+                self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
+                self.assertIn(correction, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+
+    async def test_event_drops_claim_beside_refused_call(self):
+        refused = ('backlog_add', {'text': 'Fix docs'}, {'ok': True})
+        with patch('sys.stderr'):
+            _, frames = await self.tool_flow(friday.EVENT_PREFIX + 'Codex finished B318.', [
+                ('I added it to the backlog.', 1, [refused]), ('Codex is done with B318.', 1, [])])
+        self.assertNotIn(('dispatch', 'backlog_add'), frames)
+        self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame, self.rt.TTSSpeakFrame))],
+                         ['Codex is done with B318.'])
 
     async def test_event_news_survives_blocked_or_failed_action(self):
         cases = (

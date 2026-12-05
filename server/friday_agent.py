@@ -894,7 +894,7 @@ def spoken_failure(reason):
     return 'That did not go through. ' + reason if reason else 'That did not go through.'
 
 
-# Names for B481's branch, which uses the same table and helpers.
+# Spoken fallback for each failed or refused action when the call has no usable error.
 REFUSED_ACTION_REPLY = {
     'send_to_chat': 'I did not send that.', 'backlog_send': 'I did not send that backlog item.',
     'send_prompt': 'I did not send that prompt.', 'drop_notes': 'I did not delete those notes.',
@@ -909,7 +909,7 @@ REFUSED_ACTION_REPLY = {
 
 
 def failed_call_sentences(failed_calls, succeeded_tools):
-    """One sentence for each failed (tool, error) call in a turn where an action succeeded. A success of the same
+    """One sentence for each failed (tool, error) call. A success of the same
     tool may be another request, so it never cancels a failure; the call's own error names what failed."""
     return list(dict.fromkeys(
         failure_reason(reason) or ('One attempt did not go through.' if name in succeeded_tools
@@ -940,18 +940,43 @@ DONE_WORDS = 'done|all set|went through|gone through|taken care of|handled|finis
 CLAIM_NEGATION = re.compile(r"\b(?:not|never|no|nothing|none|neither|nor|unable|cannot|failed)\b|n['’]t\b", re.I)
 
 
-def mixed_claim(text, failed_tools):
+def reply_sentences(text):
+    return re.split(r'(?<=[.!?])\s+', text.strip())
+
+
+def mixed_claim(text, failed_tools, *, subject_done=False):
     """True when a clause of the reply reports a failed tool's action as done. A clause with a negation or a
     question mark reports or asks; a question with no clause break ("Should I set it and switch?") asks."""
-    words = '|'.join([DONE_WORDS, *(CLAIM_WORDS[name] for name in sorted(failed_tools))])
+    # With subject_done, a generic completion counts only when it opens the clause or Friday, "it", "that" or
+    # "you" is its subject ("Done.", "I handled it.", "You're all set."). A reply with no action success may
+    # report that another chat is done ("api-server is done."), which is not a claim.
+    done = (rf"(?:^|\b(?:I|it|that|you)(?:['’]s|['’]ve|['’]re|\s+is|\s+are|\s+have|\s+was)?\s+)(?:{DONE_WORDS})"
+            if subject_done else DONE_WORDS)
+    words = '|'.join([done, *(CLAIM_WORDS[name] for name in sorted(failed_tools))])
     claim = re.compile(rf'\b(?:{words})\b', re.I)
-    for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
-        if QUESTION_MARK.search(sentence) and not re.search(r'[,;:]', sentence):
+    for sentence in reply_sentences(text):
+        if QUESTION_MARK.search(sentence) and not re.search(r'[,;:—–]', sentence):
             continue
-        for clause in re.split(r'[,;:]|\b(?:and|but|so|then)\b', sentence, flags=re.I):
-            if claim.search(clause) and not CLAIM_NEGATION.search(clause) and not QUESTION_MARK.search(clause):
+        for clause in re.split(r'[,;:—–]|\b(?:and|but|so|then)\b', sentence, flags=re.I):
+            if claim.search(clause.strip()) and not CLAIM_NEGATION.search(clause) and not QUESTION_MARK.search(clause):
                 return True
     return False
+
+
+def failed_reply_correction(run, spoken):
+    """The sentences to speak in place of a reply that claims a failed or refused call, in a run with no
+    action success that counts (an event asks for no action), or []. Questions that claim nothing stay last."""
+    if run.source == 'speech' and run.succeeded_action:
+        return []
+    failed = run.failed_calls[run.failed_named:]
+    if not failed:
+        return []
+    tools = {name for name, _ in failed}
+    if not mixed_claim(spoken, tools, subject_done=True):
+        return []
+    questions = [s for s in reply_sentences(spoken)
+                 if QUESTION_MARK.search(s) and not mixed_claim(s, tools, subject_done=True)]
+    return failed_call_sentences(failed, set()) + questions
 
 
 def mixed_failures(run):
@@ -3068,7 +3093,7 @@ def runtime_types():
                 else:
                     # A partial reminder batch: no ack says what was saved, so the reply must stay.
                     run.unacked_success = True
-            elif run.source == 'speech':
+            else:
                 reason = result.get('error') if isinstance(result, dict) else None
                 record_failure(run, call.name, reason if isinstance(reason, str) else None)
             if (call.name == 'answer_approval' and run.proposal is not None
@@ -3674,7 +3699,7 @@ def runtime_types():
                     reason = READBACK_REQUIRED
             if reason:
                 readback = reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED)
-                if run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
+                if run and params.function_name in ACTION_TOOLS:
                     if readback:
                         # A spoken read-back asks for a yes: the call waits, it has not failed (B635).
                         # It joins failed_calls below only when no read-back is spoken.
@@ -3689,7 +3714,7 @@ def runtime_types():
                     async def answer(result, **kwargs):
                         # Recorded before the result goes out: the last result of a batch releases a held
                         # read-back, and every failure is named before it.
-                        if not offered and run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
+                        if not offered and run and params.function_name in ACTION_TOOLS:
                             run.failed_calls.append((params.function_name, failure))
                         await params.result_callback(result, **kwargs)
 
@@ -3905,6 +3930,7 @@ def runtime_types():
                 self.session.llm_calls += 1
             declined_approval = bool(run and run.declined and run.proposal.name == 'answer_approval')
             if response and run and (((run.failed_action or declined_approval) and not run.succeeded_action)
+                                     or (run.source == 'event' and run.failed_calls)
                                      or mixed_failures(run) or after_readback_failures(run)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
                 response.correct_text = True
@@ -3976,19 +4002,14 @@ def runtime_types():
                             run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
                             print(f'Friday dropped a reply after a read-back ({len(failed)} failed)',
                                   file=sys.stderr, flush=True)
-                        elif run.failed_action and not run.succeeded_action and false_success(spoken):
+                        elif (run.source == 'speech' and run.failed_action and not run.succeeded_action
+                              and false_success(spoken)):
                             print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
-                        elif (run.failed_action and not run.succeeded_action
-                              and any(name == 'hold_note' for name, _ in run.failed_calls)
-                              and mixed_claim(spoken, {name for name, _ in run.failed_calls})):
-                            # B636: the note intent check refuses hold_note on a deferred send, where Gemini
-                            # then claims "I saved that note" or a refused reminder ("set"), words false_success
-                            # lacks. Only runs with a refused hold_note; B481 owns the general refused-only guard.
-                            print('Friday corrected a refused note claim', file=sys.stderr, flush=True)
-                            failed = run.failed_calls[run.failed_named:]
+                        elif correction := failed_reply_correction(run, spoken):
+                            print('Friday corrected a failed action claim', file=sys.stderr, flush=True)
                             run.failed_named = len(run.failed_calls)
-                            for sentence in failed_call_sentences(failed, set()):
+                            for sentence in correction:
                                 await self.push_frame(TTSSpeakFrame(sentence))
                         elif failed := mixed_failures(run):
                             # One action succeeded and another failed or was refused (B635). The reply may not
