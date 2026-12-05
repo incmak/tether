@@ -95,8 +95,8 @@ diff is ignored.
 ## R14: Tests stop their private tmux servers
 - Paths: `^server/test_.*\.py$`
 - Text: `new-session`
-- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process.
-- Incident: B465; note test-tmux-leak.md
+- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process. It also stops processes that leave the pane tree, such as the Codex app-server daemon: the server is their subreaper on Linux, and the `TMUX_TMPDIR` tag finds them after the server exits.
+- Incident: B465; note test-tmux-leak.md. B632, 2026-11-28: live probes left 28 Codex app-server daemons running.
 
 ## R15: Files claims the final name without replacing it
 - Paths: `^server/files\.py$`
