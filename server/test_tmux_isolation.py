@@ -782,6 +782,8 @@ while True:
     def test_signal_checks_identity_before_it_signals(self):
         for darwin in (False, True):
             with self.subTest(darwin=darwin):
+                if not darwin and not hasattr(os, 'pidfd_open'):
+                    self.skipTest('pidfd needs Linux 5.3')
                 child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
                 self.addCleanup(child.wait, 5)
                 self.addCleanup(child.kill)
@@ -790,15 +792,16 @@ while True:
                 with mock.patch.object(procinfo, 'DARWIN', darwin), \
                         mock.patch.object(procinfo, 'start_ticks', return_value=ticks), \
                         mock.patch.object(os, 'kill', wraps=os.kill) as kill, \
-                        mock.patch.object(signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as send:
+                        mock.patch.object(signal, 'pidfd_send_signal', create=True,
+                                          wraps=getattr(signal, 'pidfd_send_signal', None)) as send:
                     _signal_process(child.pid, ticks + '0', signal.SIGTERM)
                     self.assertFalse(kill.called or send.called, 'A pid with other start ticks got a signal.')
                     self.assertIsNone(child.poll())
                     _signal_process(child.pid, ticks, signal.SIGTERM)
                     self.assertTrue(send.called != darwin and kill.called == darwin)
-                self.assertEqual(child.wait(5), -signal.SIGTERM)
-                # A gone pid is not an error.
-                _signal_process(child.pid, ticks, signal.SIGTERM)
+                    self.assertEqual(child.wait(5), -signal.SIGTERM)
+                    # A gone pid is not an error.
+                    _signal_process(child.pid, ticks, signal.SIGTERM)
 
     def test_tag_scan_matches_exact_entries_and_skips_unreadable_pids(self):
         env = {10: [b'TMUX_TMPDIR=/private'], 11: [b'TMUX=/private/tmux.sock,11,0'],
