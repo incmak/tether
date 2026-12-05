@@ -114,8 +114,8 @@ def find(owner_pid, task, output, started, pids=None):
 def holds(owner_pid, output, pids=None):
     """True while a child of owner_pid has output open, False when none has, None when a child cannot be read.
 
-    Claude Code appends its exit footer after the shell exits. A live holder means the footer text
-    came from the command itself, so the listing keeps the shell running."""
+    Claude Code appends "[killed]" when it asks for the kill, before the shell exits, and a command
+    can print footer-shaped text itself. So a footer counts only once no child holds the file."""
     try:
         candidates = children(owner_pid) if pids is None else pids
     except (OSError, ValueError):
