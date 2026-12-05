@@ -1,7 +1,10 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import datetime, timezone
 import json
 from itertools import product
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -123,7 +126,7 @@ class CloserTests(unittest.TestCase):
         self.assertNotIn('pending', step['actions'][0])
         self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its owner tab is gone',
                                            actor={'source': 'server'}, pane='%2', condition='owner-gone',
-                                           role='reviewer', owner='%9', worker='%9', link='held')
+                                           role='reviewer', owner='%9', workers=['%9'], link='held')
 
     def test_busy_waiting_or_viewed_tab_stays_and_its_timer_restarts(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record()), '%4': ('advisor', record())})
@@ -181,10 +184,10 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.audit.call_args_list, [
             call('tab.close', 'Closed helper tab Review B621: its owner tab is gone',
                  actor={'source': 'server'}, pane='%2', condition='owner-gone', role='reviewer',
-                 owner='%9', worker='%9', link='held'),
+                 owner='%9', workers=['%9'], link='held'),
             call('tab.close', 'Closed helper tab %3: its owner tab is gone',
                  actor={'source': 'server'}, pane='%3', condition='owner-gone', role='reviewer',
-                 owner='%9', worker='%9', link='linked'),
+                 owner='%9', workers=['%9'], link='linked'),
         ])
 
     def test_owner_changed_conversation_closes_stale_helper(self):
@@ -271,7 +274,7 @@ class CloserTests(unittest.TestCase):
         # A legacy record with no kind or tmux role: the live link names it a reviewer.
         self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: the review has been idle for 30 minutes',
                                                actor={'source': 'server'}, pane='%2', condition='idle',
-                                               role='reviewer', owner='%1', worker='%1', link='linked')
+                                               role='reviewer', owner='%1', workers=['%1'], link='linked')
 
     def test_idle_reviewer_uses_the_verdict_folder(self):
         self.links = {'%1': ['%2']}
@@ -403,18 +406,53 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.audit.call_count, 2)
         self.assertEqual(sum('audit store unavailable' in event.args[0] for event in stderr.write.call_args_list), 2)
 
+    def test_day_log_fifo_does_not_hold_up_the_sweep(self):
+        audit = helper_close.audit
+        at = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record())})
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(audit, '_folder', return_value=Path(temporary)),
+              patch.object(audit.time, 'time', return_value=at.timestamp()),
+              patch.object(audit, 'record_soon', self.record_soon),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            day_log = Path(temporary) / f'{at.date()}.jsonl'
+            os.mkfifo(day_log)
+
+            def observe_both():
+                return self.sweep(tmux), self.sweep(tmux, after=helper_close.IDLE)
+
+            observed = pool.submit(observe_both)
+            try:
+                first, closed = observed.result(timeout=3)
+            finally:
+                if not observed.done():
+                    # Release a regressed writer so the test can report the timeout.
+                    fd = os.open(day_log, os.O_RDWR | os.O_NONBLOCK)
+                    try:
+                        observed.result(timeout=3)
+                    finally:
+                        os.close(fd)
+            self.assertEqual(first, [])
+            self.assertEqual([pane for pane, _ in closed], ['%2', '%3'])
+            self.assertEqual(tmux.killed, ['%2', '%3'])
+            self.assertEqual(len(list((Path(temporary) / '.spool').glob('*.json'))), 2)
+            day_log.unlink()
+            audit.prune()
+            self.assertCountEqual([entry['detail']['pane'] for entry in audit._entries(day_log)], ['%2', '%3'])
+            self.assertEqual(list((Path(temporary) / '.spool').iterdir()), [])
+
     @unittest.skipIf(helper_close.audit.fcntl is None, 'requires flock')
     def test_stalled_audit_writer_does_not_hold_up_the_sweep(self):
         audit = helper_close.audit
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record())})
-        self.sweep(tmux)
-        self.audit.side_effect = self.record_soon
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             spool = folder / '.spool'
-            with patch.object(audit, '_folder', return_value=folder):
+            with (patch.object(audit, '_folder', return_value=folder),
+                  patch.object(audit, 'record_soon', self.record_soon)):
                 with (folder / '.writer.lock').open('wb') as held:
                     audit.fcntl.flock(held, audit.fcntl.LOCK_EX)
+                    self.assertEqual(self.sweep(tmux), [])
                     closed = self.sweep(tmux, after=helper_close.IDLE)
                     self.assertEqual([pane for pane, _ in closed], ['%2', '%3'])
                     self.assertEqual(tmux.killed, ['%2', '%3'])
@@ -441,14 +479,42 @@ class CloserTests(unittest.TestCase):
                     self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its owner tab is gone')])
                     entry, = audit.query()['entries']
                 self.audit.assert_called_once()
-                detail = dict(pane='%2', condition='owner-gone', role='reviewer', owner='%9', worker='%1 %3', link=state)
+                detail = dict(pane='%2', condition='owner-gone', role='reviewer', owner='%9',
+                              workers=['%1', '%3'], link=state)
                 if state == 'partly held':
-                    detail['held'] = '%1'
+                    detail['held'] = ['%1']
                 self.assertEqual(entry, {
                     'id': entry['id'], 'at': entry['at'], 'kind': 'tab.close',
                     'summary': 'Closed helper tab %2: its owner tab is gone',
                     'actor': {'source': 'server'}, 'detail': detail,
                 })
+
+    def test_reviewer_close_saves_all_50_worker_panes_to_the_day_log(self):
+        audit = helper_close.audit
+        workers = [f'%{pane}' for pane in range(1000, 1050)]
+        for held, state in ((workers[::2], 'partly held'), (workers, 'held')):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                tmux = Tmux({'%2': ('reviewer', record(owner='%9')),
+                             **{pane: ('', '') for pane in reversed(workers)}})
+                self.links = {worker: ['%2'] for worker in reversed(workers)}
+                self.rows = [dict(worker=worker, reviewer='%2', held=worker in held) for worker in self.links]
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                with (patch.object(audit, '_folder', return_value=folder),
+                      patch.object(audit, 'record_soon', self.record_soon)):
+                    self.assertEqual(self.sweep(tmux), [])
+                    self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its owner tab is gone')])
+                    audit.prune()
+                    self.assertEqual(list((folder / '.spool').iterdir()), [])
+                    entry, = audit.query()['entries']
+
+                self.assertEqual(entry['detail']['workers'], workers)
+                self.assertEqual(entry['detail']['link'], state)
+                self.assertLessEqual(len(entry['detail']), 8)
+                if state == 'partly held':
+                    self.assertEqual(entry['detail']['held'], held)
+                else:
+                    self.assertNotIn('held', entry['detail'])
 
     def test_audit_keeps_the_link_state_from_before_an_earlier_close_in_the_sweep(self):
         tmux = Tmux({'%3': ('', record(owner='%9', kind='helper')), '%2': ('reviewer', record(owner='%9'))})
@@ -466,7 +532,7 @@ class CloserTests(unittest.TestCase):
         self.assertEqual([pane for pane, _ in closed], ['%3', '%2'])
         self.assertEqual(self.audit.call_args_list[1],
                          call('tab.close', 'Closed helper tab %2: its owner tab is gone', actor={'source': 'server'},
-                              pane='%2', condition='owner-gone', role='reviewer', owner='%9', worker='%3', link='held'))
+                              pane='%2', condition='owner-gone', role='reviewer', owner='%9', workers=['%3'], link='held'))
 
     def test_unreadable_review_links_close_nothing(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})

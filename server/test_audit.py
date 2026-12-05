@@ -16,6 +16,7 @@ from unittest import mock
 
 import audit
 import paths
+import review_links
 
 
 TODAY = date(2026, 11, 18)
@@ -185,6 +186,28 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(self.today.exists())
         self.assertFalse(self.pending.exists())
 
+    def test_record_soon_spools_without_opening_the_day_log_fifo(self):
+        self.folder.mkdir()
+        os.mkfifo(self.today)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            write = pool.submit(audit.record_soon, 'tab.close', 'Closed tab')
+            try:
+                entry = write.result(timeout=3)
+            finally:
+                if not write.done():
+                    # Release a regressed writer so the test can report the timeout.
+                    fd = os.open(self.today, os.O_RDWR | os.O_NONBLOCK)
+                    try:
+                        write.result(timeout=3)
+                    finally:
+                        os.close(fd)
+            self.assertEqual(list(self.spool.iterdir()), [self.spool / (entry['id'] + '.json')])
+
+        self.today.unlink()
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+        self.assertEqual(list(self.spool.iterdir()), [])
+
     @unittest.skipIf(audit.fcntl is None, 'requires flock')
     def test_record_soon_spools_when_writer_lock_is_held(self):
         self.folder.mkdir()
@@ -192,7 +215,8 @@ class AuditTests(unittest.TestCase):
         writer = self.folder / '.writer.lock'
         with writer.open('wb') as held:
             audit.fcntl.flock(held, audit.fcntl.LOCK_EX)
-            entry = audit.record_soon('tab.close', 'Closed tab', project='Tether', actor={'source': 'server'})
+            with mock.patch.object(audit, '_locked', wraps=audit._locked) as locked:
+                entry = audit.record_soon('tab.close', 'Closed tab', project='Tether', actor={'source': 'server'})
             path, = self.spool.iterdir()
             self.assertEqual(path.name, entry['id'] + '.json')
             self.assertEqual([json.loads(line) for line in path.read_bytes().splitlines()], [entry])
@@ -206,21 +230,23 @@ class AuditTests(unittest.TestCase):
                 'projects': ['Tether'], 'actors': ['server'],
             })
 
-        for _ in range(2):
-            audit.prune()
-            self.assertEqual(list(audit._entries(self.today)), [entry])
-            self.assertEqual(list(self.spool.iterdir()), [])
-            self.assertEqual(audit.facets()['kinds'][0]['count'], 1)
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+        self.assertEqual(list(self.spool.iterdir()), [])
+        self.assertEqual(audit.facets()['kinds'][0]['count'], 1)
+        locked.assert_not_called()
 
     def test_record_soon_spools_when_process_lock_is_held(self):
-        with audit._LOCK:
+        with audit._LOCK, mock.patch.object(audit, '_locked', wraps=audit._locked) as locked:
             entry = audit.record_soon('tab.close', 'Closed tab')
+            self.assertEqual(list(self.spool.iterdir()), [self.spool / (entry['id'] + '.json')])
             self.assertEqual(audit.query()['entries'], [entry])
             self.assertFalse(self.today.exists())
 
         audit.prune()
         self.assertEqual(list(audit._entries(self.today)), [entry])
         self.assertEqual(list(self.spool.iterdir()), [])
+        locked.assert_not_called()
 
     @unittest.skipIf(audit.fcntl is None, 'requires flock')
     def test_record_soon_spools_without_waiting_on_legacy_lock(self):
@@ -234,17 +260,109 @@ class AuditTests(unittest.TestCase):
         audit.prune()
         self.assertEqual(list(audit._entries(self.today)), [entry])
 
-    def test_replay_unlinks_a_spool_file_already_appended_to_the_day(self):
-        entry = audit.record('tab.close', 'Already appended')
-        self.spool.mkdir()
-        path = self.spool / (entry['id'] + '.json')
-        path.write_text(json.dumps(entry) + '\n')
-        self.assertEqual(audit.query()['entries'], [entry])
-        self.assertEqual(audit.facets()['kinds'][0]['count'], 1)
+    def test_record_soon_and_fresh_replay_do_not_read_a_large_day_log(self):
+        self.folder.mkdir()
+        sample = {'kind': 'tab.start', 'summary': 'Started tab', 'actor': {'source': 'server'}}
+        with self.today.open('w') as stream:
+            for offset in range(1, 5001):
+                at = AT + offset
+                last = dict(sample, at=at, id=f'{int(at * 1000):016d}-000000')
+                stream.write(json.dumps(last) + '\n')
+        with mock.patch.object(audit, '_entries', wraps=audit._entries) as entries:
+            entry = audit.record_soon('tab.close', 'Closed tab')
+        self.assertFalse(any(call.args[0] == self.today for call in entries.call_args_list), entries.call_args_list)
+        with mock.patch.object(audit.json, 'loads', wraps=json.loads) as parsed:
+            audit.prune()
+        self.assertLessEqual(parsed.call_count, 2)  # the day log's last line for the order check, not 5,000 entries
+        saved = list(audit._entries(self.today))
+        self.assertEqual((len(saved), saved[-1]), (5001, entry))
+        self.assertEqual(list(self.spool.iterdir()), [])
+        self.assertEqual(audit.query(limit=1)['entries'], [last])  # The delayed append is the oldest entry.
 
+    def test_record_soon_publishes_while_replay_waits_to_claim(self):
+        with audit._LOCK:
+            first = audit.record_soon('tab.close', 'First close')
+        claimed, release = threading.Event(), threading.Event()
+        replace = os.replace
+        worker = threading.Thread(target=audit.prune, daemon=True)
+
+        def wait_before_claim(source, destination):
+            if destination == self.spool / (first['id'] + '.landing'):
+                self.assertEqual(source, self.spool / (first['id'] + '.json'))
+                claimed.set()
+                if not release.wait(10):
+                    raise TimeoutError('Test did not release the spool claim.')
+            return replace(source, destination)
+
+        with mock.patch.object(audit.os, 'replace', side_effect=wait_before_claim):
+            worker.start()
+            try:
+                self.assertTrue(claimed.wait(3), 'Replay did not claim the spool file.')
+                second = audit.record_soon('tab.close', 'Second close')
+                third = audit.record_soon('tab.close', 'Third close')
+                for entry in (second, third):
+                    self.assertTrue((self.spool / (entry['id'] + '.json')).is_file())
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(list(audit._entries(self.today)), [first])
         audit.prune()
-        self.assertEqual(list(audit._entries(self.today)), [entry])
-        self.assertFalse(path.exists())
+        self.assertCountEqual(audit._entries(self.today), [first, second, third])
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_replay_checks_the_day_once_for_leftover_landing_files(self):
+        appended = audit.record('tab.close', 'Already appended')
+        self.clock.return_value += 1
+        with audit._LOCK:
+            missing = audit.record_soon('tab.close', 'Interrupted before append')
+        (self.spool / (appended['id'] + '.landing')).write_text(json.dumps(appended) + '\n')
+        (self.spool / (missing['id'] + '.json')).rename(self.spool / (missing['id'] + '.landing'))
+
+        with mock.patch.object(audit, '_entries', wraps=audit._entries) as entries:
+            audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [appended, missing])
+        self.assertEqual(list(self.spool.iterdir()), [])
+        full_reads = [call for call in entries.call_args_list
+                      if call.args[0] == self.today and not call.kwargs.get('newest_first')]
+        self.assertEqual(full_reads, [mock.call(self.today)])  # one full read for the leftovers; tail reads are cheap
+
+    def test_readers_include_spool_and_landing_files_without_double_counting(self):
+        appended = audit.record('tab.close', 'Already appended')
+        self.clock.return_value += 1
+        with audit._LOCK:
+            landing = audit.record_soon('tab.close', 'Claimed')
+            self.clock.return_value += 1
+            queued = audit.record_soon('tab.close', 'Queued')
+        (self.spool / (appended['id'] + '.landing')).write_text(json.dumps(appended) + '\n')
+        (self.spool / (landing['id'] + '.json')).rename(self.spool / (landing['id'] + '.landing'))
+
+        for replayed in (False, True):
+            with self.subTest(replayed=replayed):
+                if replayed:
+                    audit.prune()
+                self.assertEqual(audit.query()['entries'], [queued, landing, appended])
+                self.assertEqual(audit.facets()['kinds'][0]['count'], 3)
+
+    def test_readers_follow_a_spool_file_claimed_after_listing(self):
+        for read in (audit.query, audit.facets):
+            with self.subTest(reader=read.__name__), audit._LOCK:
+                self.clock.return_value += 1
+                entry = audit.record_soon('tab.close', 'Closed tab', project=read.__name__)
+                path = self.spool / (entry['id'] + '.json')
+                files = audit._spool_files
+
+                def claim_after_listing(folder):
+                    listed = files(folder)
+                    path.rename(path.with_suffix('.landing'))
+                    return listed
+
+                with mock.patch.object(audit, '_spool_files', side_effect=claim_after_listing):
+                    result = read()
+                if read is audit.query:
+                    self.assertEqual(result['entries'], [entry])
+                else:
+                    self.assertIn('facets', result['projects'])
 
     def test_replay_leaves_bad_spool_files_and_replays_valid_ones(self):
         with audit._LOCK:
@@ -256,9 +374,12 @@ class AuditTests(unittest.TestCase):
         warnings = StringIO()
         with redirect_stderr(warnings):
             audit.prune()
+            audit.prune()
+            audit.query()
+            audit.facets()
 
-        self.assertIn(corrupt.name, warnings.getvalue())
-        self.assertIn(unreadable.name, warnings.getvalue())
+        self.assertEqual(warnings.getvalue().count(corrupt.name), 1)
+        self.assertEqual(warnings.getvalue().count(unreadable.name), 1)
         self.assertEqual(list(audit._entries(self.today)), [entry])
         self.assertEqual(set(self.spool.iterdir()), {corrupt, unreadable})
 
@@ -460,7 +581,7 @@ class AuditTests(unittest.TestCase):
     def test_caps_and_secret_keys(self):
         secrets = dict.fromkeys(('token_hint', 'client_secret', 'Password', 'credentials', 'assertion', 'approval_action',
                                  'signature', 'public_key', 'cookie', 'key_material'), 'sensitive')
-        good = {'list_value': ['body'], 'payload': {'value': 'body'}, 'not_finite': float('inf'),
+        good = {'list_value': [object()], 'payload': {'value': 'body'}, 'not_finite': float('inf'),
                 'message': 'm' * 250, 'result': True, 'none': None, **{f'field{i}': i for i in range(10)}}
         entry = audit.record('setting.reviewers', 'A' * 250, old='o' * 130, new='n' * 131, **secrets, **good)
         self.assertEqual(entry['summary'], 'A' * 199 + '…')
@@ -468,6 +589,17 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(entry['detail'], {'message': 'm' * 199 + '…', 'result': True, 'none': None,
                                            **{f'field{i}': i for i in range(5)}})
         self.assertNotIn('sensitive', self.folder.joinpath('2026-11-18.jsonl').read_text())
+
+    def test_detail_lists_are_saved_whole_and_each_item_is_searchable(self):
+        workers = [f'%{pane}' for pane in range(1000, 1050)]
+        entry = audit.record('tab.close', 'Closed reviewer', workers=workers, too_many=workers + ['%1050'],
+                             non_string=['%1', 2], too_long=['X' * 65], empty_item=[''])
+        self.assertEqual(entry.get('detail'), {'workers': workers})
+        self.assertTrue(audit._valid(entry))
+        self.assertEqual(audit.query(text='%1000 %1049')['entries'], [entry])
+
+    def test_detail_list_limit_matches_review_links(self):
+        self.assertEqual(audit.DETAIL_LIST_MAX, review_links.MAX_LINKS)
 
     def test_summary_clips_at_a_word_break_and_preserves_exact_limit(self):
         words = 'change ' * 26 + 'recorded'

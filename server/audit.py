@@ -26,6 +26,7 @@ import paths
 
 PATH = '/mobile/api/audit'
 RETENTION_DAYS = 90
+DETAIL_LIST_MAX = 50  # Matches review_links.MAX_LINKS. Importing review_links here would create a cycle.
 KINDS = {
     'setting.codex_level': 'settings', 'setting.codex_run': 'settings',
     'setting.autonomy_level': 'settings', 'setting.reviewers': 'settings',
@@ -57,6 +58,8 @@ _LEGACY_TIMED_OUT = False
 _LEGACY_WARNED = False
 _PENDING = '.pending.jsonl'
 _SPOOL = '.spool'
+_SPOOL_WARN_LOCK = threading.Lock()
+_SPOOL_WARNED = set()
 _TAB_LOCK = threading.Lock()
 _TABS = {}
 _PRUNED = set()
@@ -211,11 +214,8 @@ def _take_legacy_lock(fd):
 
 
 @contextlib.contextmanager
-def _locked(folder, *, blocking=True):
-    if not _LOCK.acquire(blocking=blocking):
-        yield None
-        return
-    try:
+def _locked(folder):
+    with _LOCK:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if fcntl is None:
             with _legacy_fd(folder) as fd:
@@ -230,18 +230,11 @@ def _locked(folder, *, blocking=True):
                 raise OSError('Invalid audit writer lock.')
             if stat.S_IMODE(info.st_mode) != 0o200:
                 os.fchmod(writer, 0o200)
-            if blocking:
-                fcntl.flock(writer, fcntl.LOCK_EX)
-            elif not _try_flock(writer):
-                yield None
-                return
+            fcntl.flock(writer, fcntl.LOCK_EX)
             with _legacy_fd(folder) as fd:
-                held = _take_legacy_lock(fd) if blocking else _try_flock(fd)
-                yield fd if held else None
+                yield fd if _take_legacy_lock(fd) else None
         finally:
             os.close(writer)
-    finally:
-        _LOCK.release()
 
 
 @contextlib.contextmanager
@@ -304,6 +297,11 @@ def _scalar(value):
     return type(value) in (str, int, bool, type(None)) or (type(value) is float and math.isfinite(value))
 
 
+def _detail_value(value):
+    return _scalar(value) or (type(value) is list and len(value) <= DETAIL_LIST_MAX
+                              and all(isinstance(item, str) and 1 <= len(item) <= 64 for item in value))
+
+
 def clip(text, limit):
     """Shorten audit text to its cap, preserving a word break if it fits."""
     if not isinstance(text, str) or len(text) <= limit:
@@ -328,7 +326,12 @@ def _mark_clock_reversal(lock, path, entry):
     # Use the lock file to flag days whose writes are out of timestamp order.
     with contextlib.closing(_entries(path, newest_first=True)) as entries:
         previous = next(entries, None)
-    if previous and previous['id'][:16] > entry['id'][:16] and not _unordered(path):
+    if previous and previous['id'][:16] > entry['id'][:16]:
+        _mark_unordered(lock, path)
+
+
+def _mark_unordered(lock, path):
+    if not _unordered(path):
         marker = (path.stem + '\n').encode()
         written = os.write(lock, marker)
         if written != len(marker):
@@ -371,10 +374,10 @@ def _pending_stamp(folder):
 
 
 def _spool_files(folder):
-    return sorted((folder / _SPOOL).glob('*.json'))
+    return sorted(path for path in (folder / _SPOOL).glob('*') if path.suffix in ('.json', '.landing'))
 
 
-def _spool_entry(path):
+def _spool_entry(path, *, follow_claim=False):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -384,12 +387,19 @@ def _spool_entry(path):
                 entry = json.load(stream)
         finally:
             os.close(fd)
-        if _valid(entry):
+        if _valid(entry) and entry['id'] == path.stem:
             return entry
-    except FileNotFoundError:  # Replay can remove the file after a reader lists it.
+    except FileNotFoundError:
+        # Replay may have claimed the file after the reader listed it, but not appended it yet.
+        if follow_claim and path.suffix == '.json':
+            return _spool_entry(path.with_suffix('.landing'))
         return None
     except (OSError, ValueError, RecursionError):
         pass
+    with _SPOOL_WARN_LOCK:
+        if path.name in _SPOOL_WARNED:
+            return None
+        _SPOOL_WARNED.add(path.name)
     _warn(f'could not read spool file {path.name}.')
     return None
 
@@ -398,7 +408,7 @@ def _queued_entries(folder, pending_stamp, spool_files):
     if pending_stamp:
         yield from _entries(folder / _PENDING)
     for path in spool_files:
-        entry = _spool_entry(path)
+        entry = _spool_entry(path, follow_claim=True)
         if entry is not None:
             yield entry
 
@@ -430,11 +440,37 @@ def _replay(folder, lock, today):
         finally:
             os.close(fd)
 
-    for path in _spool_files(folder):
+    _replay_spool(folder, lock, cutoff, ids_by_day)
+
+
+def _replay_spool(folder, lock, cutoff, ids_by_day):
+    files = _spool_files(folder)
+    leftover_ids = {path.stem for path in files if path.suffix == '.landing'}
+    for path in files:
         entry = _spool_entry(path)
-        if entry is not None:
-            append_once(entry)
+        if entry is None:
+            continue
+        day = _utc_day(entry['at'])
+        if day < cutoff:
             path.unlink()
+            continue
+        day_log = folder / f'{day}.jsonl'
+        if path.suffix == '.landing':
+            if day not in ids_by_day:
+                ids_by_day[day] = {row['id'] for row in _entries(day_log) if row['id'] in leftover_ids}
+            if entry['id'] in ids_by_day[day]:
+                path.unlink()
+                continue
+        else:
+            if path.stem in leftover_ids:
+                continue  # Preserve a leftover file with the same id for recovery.
+            landing = path.with_suffix('.landing')
+            os.replace(path, landing)
+            path = landing
+
+        _mark_clock_reversal(lock, day_log, entry)  # reads the last line only: a spooled entry may predate it
+        _append(day_log, (json.dumps(entry) + '\n').encode('utf-8'))
+        path.unlink()
 
 
 def _build_entry(kind, summary, *, project, actor, detail, old=MISSING, new=MISSING, undo=False):
@@ -455,7 +491,7 @@ def _build_entry(kind, summary, *, project, actor, detail, old=MISSING, new=MISS
         entry['undo'] = True
     safe = {}
     for key, value in detail.items():
-        if not _scalar(value) or any(word in key.casefold() for word in _SECRET_KEYS):
+        if not _detail_value(value) or any(word in key.casefold() for word in _SECRET_KEYS):
             continue
         safe[key] = clip(value, 200)
         if len(safe) == 8:
@@ -493,7 +529,7 @@ def record(kind, summary, *, old=MISSING, new=MISSING, project=None, actor=None,
 
 
 def record_soon(kind, summary, *, project=None, actor=None, **detail):
-    """Publish a record to disk before trying to replay it without waiting for audit locks."""
+    """Publish a spool file for a later writer to replay."""
     try:
         entry = _build_entry(kind, summary, project=project, actor=actor, detail=detail)
         if entry is None:
@@ -511,15 +547,10 @@ def record_soon(kind, summary, *, project=None, actor=None, **detail):
         try:
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(line)
-            os.rename(temp, spool / name)
+            os.replace(temp, spool / name)
         except Exception:
             temp.unlink(missing_ok=True)
             raise
-        with _locked(folder, blocking=False) as lock:
-            if lock is not None:
-                today = _utc_day(at)
-                _replay(folder, lock, today)
-                _prune(folder, today)
         return entry
     except Exception as exc:
         _warn(f'could not record ({type(exc).__name__}).')
@@ -540,7 +571,7 @@ def _valid(entry):
             and all(isinstance(value, str) for value in actor.values())
             and isinstance(entry.get('project', ''), str)
             and _scalar(entry.get('old')) and _scalar(entry.get('new'))
-            and isinstance(detail, dict) and all(_scalar(value) for value in detail.values()))
+            and isinstance(detail, dict) and all(_detail_value(value) for value in detail.values()))
 
 
 def _reverse_lines(stream):
@@ -594,9 +625,13 @@ def _newest_entries(path, pending=()):
 
 
 def _text_values(entry):
-    return (entry['summary'], entry['kind'], entry.get('project', ''), *entry['actor'].values(),
-            *(str(entry[key]) for key in ('old', 'new') if key in entry),
-            *(str(value) for value in entry.get('detail', {}).values()))
+    yield from (entry['summary'], entry['kind'], entry.get('project', ''), *entry['actor'].values())
+    yield from (str(entry[key]) for key in ('old', 'new') if key in entry)
+    for value in entry.get('detail', {}).values():
+        if isinstance(value, list):
+            yield from value
+        else:
+            yield str(value)
 
 
 def query(text=None, kinds=None, project=None, actor=None, since=None, until=None, limit=50, before=None):

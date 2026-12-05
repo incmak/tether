@@ -201,13 +201,13 @@ class Closer:
             if isinstance(owner, str):
                 detail['owner'] = owner
             if workers:
-                detail['worker'] = ' '.join(sorted(workers))
+                detail['workers'] = sorted(workers)
                 held = sorted(worker for worker, state in workers.items() if state == 'held')
                 if len(held) == len(workers):
                     detail['link'] = 'held'
                 elif held:
                     detail['link'] = 'partly held'
-                    detail['held'] = ' '.join(held)
+                    detail['held'] = held
                 else:
                     detail['link'] = 'linked'
             elif audit_role == 'reviewer':
