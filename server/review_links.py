@@ -2673,6 +2673,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if on_hold:
             return link  # Keep the completed turn and any follow-up or deferral for resume.
         probe_folder, target = None, None
+        recovery = cap.get('scope_recovery')
+        if recovery is not None and link.get('scope_recovery_sent') != recovery['token'] \
+                and _scope_recovery_expired(cap):
+            # The limit covers the whole recovery: a busy reviewer, a failed recheck and a refused send. Past it,
+            # this completion takes the normal path in this tick, never the saved target.
+            _drop_scope_recovery(cap)
+            link['seen_working'] = True
         turn_trigger = resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn'))
         recovery = cap.get('scope_recovery')
         if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:

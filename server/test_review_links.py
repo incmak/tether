@@ -9425,6 +9425,30 @@ class ReviewLinksTests(unittest.TestCase):
         self.scope.assert_called_once_with(dict(self.worker, review_folder=candidate))
         self.alert.assert_not_called()
 
+    def test_busy_reviewer_uses_normal_scope_when_ready_after_recovery_deadline(self):
+        self.unreadable_review()
+        recovered = self.scope.return_value
+        current = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[current['folder']] = self.REPO
+        self.states['%12'] = 'Waiting'
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.request_review()
+            self.scope.side_effect = lambda entry: recovered if entry.get('review_folder') else current
+            clock.return_value = 1059
+            self.observe()
+            self.assertIn('scope_recovery', self.links()[0])
+            self.send.assert_not_called()
+
+            self.scope.reset_mock()
+            clock.return_value = 1061
+            self.observe(**{'%12': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.send.call_args.args[1])
+        self.scope.assert_called_once_with(self.worker)
+        self.assertNotIn('scope_recovery', self.links()[0])
+
     def test_named_scope_recovery_retries_failed_delivery(self):
         self.unreadable_review()
         live = self.scope.return_value
@@ -9446,7 +9470,32 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertTrue(link['awaiting'])
         self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
 
-    def test_refused_scope_recovery_send_expires_and_next_tick_reads_normal_scope(self):
+    def test_refused_recovery_send_uses_normal_scope_when_delivery_resumes_after_deadline(self):
+        self.unreadable_review()
+        recovered = self.scope.return_value
+        current = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[current['folder']] = self.REPO
+        self.request_send = Mock(return_value=False)
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.request_review()
+            self.request_send.assert_called_once()
+            self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.request_send.call_args.args[1])
+            self.assertIn('scope_recovery', self.links()[0])
+            self.assertFalse(self.links()[0].get('awaiting'))
+
+            self.scope.side_effect = lambda entry: recovered if entry.get('review_folder') else current
+            self.request_send.return_value = True
+            clock.return_value = 1061
+            self.observe()
+
+        self.assertEqual(self.request_send.call_count, 2)
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.request_send.call_args.args[1])
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertNotIn('scope_recovery', link)
+
+    def test_refused_scope_recovery_send_retries_normal_scope_after_expiry(self):
         self.unreadable_review()
         recovered = self.scope.return_value
         current = dict(commit=self.HASH, dirty=False, folder='/work/next')
@@ -9461,7 +9510,7 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe()
 
             self.assertEqual(self.request_send.call_count, 2)
-            self.assertIn(f'Commit under review: {self.NEXT}', self.request_send.call_args.args[1])
+            self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.request_send.call_args.args[1])
             link, = self.links()
             self.assertNotIn('scope_recovery', link)
             self.assertFalse(link.get('awaiting'))
@@ -9543,20 +9592,59 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['scope_recovery_sent'], token)
         self.alert.assert_not_called()
 
-    def test_named_scope_recovery_pauses_after_the_scope_wait(self):
+    def test_unreadable_recovery_recheck_uses_normal_scope_at_deadline(self):
         self.unreadable_review()
+        recovered = self.scope.return_value
+        recheck = Mock(return_value=None)
+        current = dict(commit=self.HASH, dirty=False, folder='/work/next')
+        self.repos[current['folder']] = self.REPO
         self.states['%12'] = 'Waiting'
-        self.request_review()
-        self.scope.return_value = None
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.request_review()
+            self.scope.side_effect = lambda entry: recheck() if entry.get('review_folder') else current
+            clock.return_value = 1001  # The first failed recheck cannot start a new recovery deadline.
             self.observe(**{'%12': 'Idle'})
+            self.scope.assert_called_with(dict(self.worker, review_folder='/work/my tree'))
+            clock.return_value = 1059
+            self.observe()
+            self.assertIn('scope_recovery', self.links()[0])
+            self.send.assert_not_called()
+
+            self.scope.reset_mock()
+            clock.return_value = 1060
+            self.observe()
+            self.assertNotIn('scope_recovery', self.links()[0])
+
+            recheck.return_value = recovered
+            clock.return_value = 1061
+            self.observe()
+
+        self.scope.assert_called_once_with(self.worker)
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.HASH} in /work/next', self.send.call_args.args[1])
+
+    def test_expired_recovery_starts_a_fresh_wait_when_normal_scope_is_unconfirmed(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.request_review()
+            unconfirmed = review_links.ScopeUnconfirmed('normal attempt', folder='/work/next')
+            self.scope.side_effect = lambda entry: None if entry.get('review_folder') else unconfirmed
+            self.observe(**{'%12': 'Idle'})
+            clock.return_value += review_links.SCOPE_WAIT
+            self.observe()
+            link, = self.links()
+            self.assertNotIn('scope_recovery', link)
+            self.assertEqual(link['scope_since'], clock.return_value)
+            self.alert.assert_not_called()
+
             clock.return_value += review_links.SCOPE_WAIT
             self.observe()
 
         link, = self.links()
         self.assertTrue(link['unreadable'])
-        self.assertNotIn('scope_recovery', link)
         self.assertNotIn('scope_recovery_sent', link)
         self.send.assert_not_called()
         self.alert.assert_called_once()
