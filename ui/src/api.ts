@@ -1,3 +1,4 @@
+import type { Sleeping } from './sleep'
 import { fmtDate, fmtTime, sameDay } from './zone'
 import type { StackColor } from './groups'
 import type { QueueEntry } from './queueMatch'
@@ -121,6 +122,8 @@ export interface Pane {
   moved_by?: 'user'
   escalated?: boolean  // its owner sent a paused review to you (agent_tab_cli.py escalate)
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)
+  sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
+  keep_awake?: boolean  // the user said never to put this tab to sleep
 }
 /** A session cron job. every: the schedule in words; next: the next run in Unix seconds, approximate (Claude Code adds jitter). */
 export interface PaneCron { id: string; label: string; every: string; next?: number }
@@ -308,6 +311,7 @@ export interface ChatData {
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]
+  sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
 export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }

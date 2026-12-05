@@ -18,6 +18,7 @@ import helper_tabs
 import injected_prompts
 import paths
 import server
+import sleep_state
 import task_tree
 import task_tree_api
 import task_tree_close
@@ -185,7 +186,8 @@ class Routes(unittest.TestCase):
         self.enterContext(patch.object(helper_close.review_links, 'close'))
 
     def capture(self, pane, run, entry):
-        return dict(pane=pane, thread=entry['thread'], agent=entry['agent'], folder=str(self.folder),
+        agent, thread = sleep_state.identity(entry)
+        return dict(pane=pane, thread=thread, agent=agent, folder=str(self.folder),
                     transcript=str(self.trace), server='10:20', name=entry['pane_name'], session='Fixture')
 
     def seed_claims(self):
@@ -356,6 +358,16 @@ class Routes(unittest.TestCase):
         self.assertNotIn('- Doing:', backlog.show('B1'))
         self.assertNotIn('- Doing:', backlog.show('B2'))
         self.assertIn(f'chat {self.review["thread"]}', backlog.show('B3'))
+
+    def test_close_task_counts_and_closes_a_sleeping_member_as_idle(self):
+        thread = self.review['thread']
+        self.review.update(agent='shell', thread=None, writable=False, sleeping={'agent': 'codex', 'thread': thread})
+        self.states['%3'] = 'Sleeping'
+        plan = task_tree_api.close_plan('%1', self.tree())
+        sleeper = next(child for child in plan['idle'] if child['pane'] == '%3')
+        self.assertEqual((sleeper['thread'], sleeper['undo']), (thread, True))
+        self.assertEqual(self.request('close', self.close_request()), (200, {'ok': True, 'closed': ['%3', '%2', '%1'], 'kept': []}))
+        self.assertEqual(self.run.writes, [['kill-pane', '-t', pane] for pane in ('%3', '%2', '%1')])
 
     def test_close_checks_all_selected_threads_before_mutation(self):
         self.states['%3'] = 'Working'

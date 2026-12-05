@@ -20,6 +20,15 @@ _pending = set()
 _lock = threading.Lock()
 
 
+def pending(pane, *, nonblocking=False):
+    if not _lock.acquire(blocking=not nonblocking):
+        raise RuntimeError('Tether could not check whether this tab is set to close. Try again.')
+    try:
+        return pane in _pending
+    finally:
+        _lock.release()
+
+
 def schedule(entry, run, status, *, sessions, lock, fresh, start=None, sleep=time.sleep, now=time.monotonic):
     pane = entry['id']
     with _lock:

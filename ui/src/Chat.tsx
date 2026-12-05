@@ -13,7 +13,7 @@ import { shellCommand } from './shellCommand'
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
 import type { ReactNode } from 'react'
 import { useWords } from './words'
-import { ArrowDown, Ban, CalendarClock, Paperclip, ArrowLeftRight, Blocks, GitFork, Check, ChevronDown, ChevronRight, Clock3, Columns2, CornerDownRight, Gauge, Info, Layers, Maximize2, Menu, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Redo2, RefreshCw, RotateCcw, Rows2, Search, Server, Settings2, Shield, ShieldAlert, SquareTerminal, Target, Terminal, TriangleAlert, Undo2, WifiOff, X, Zap } from 'lucide-react'
+import { ArrowDown, Ban, CalendarClock, Paperclip, ArrowLeftRight, Blocks, GitFork, Check, ChevronDown, ChevronRight, Clock3, Columns2, CornerDownRight, Gauge, Info, Layers, Maximize2, Menu, MessageSquare, Minimize2, Moon, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Redo2, RefreshCw, RotateCcw, Rows2, Search, Server, Settings2, Shield, ShieldAlert, SquareTerminal, Target, Terminal, TriangleAlert, Undo2, WifiOff, X, Zap } from 'lucide-react'
 import { requestUndo, useUndoNext } from './undoState'
 import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
@@ -27,6 +27,7 @@ import type { DraftEdit, Drafts } from './chatDrafts'
 import { useBackStep } from './backNav'
 import type { Anchor } from './hooks'
 import { AgentIcon, PlanUsage, agentNames, chatTitle } from './Sidebar'
+import { ASLEEP, freedLabel, sleptFor, wakeNotice, wakeTab } from './sleep'
 import { GroupBar } from './Groups'
 import { useFollowStack } from './stackOpen'
 import type { GroupHooks } from './Groups'
@@ -806,7 +807,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const keysRef = useRef<HTMLDivElement>(null)
   // Menus opened from ⋯ hang below it, right-aligned (a popover is 288px wide).
   const menuAnchor = (): Anchor | undefined => { const box = keysRef.current?.getBoundingClientRect(); return box && { x: box.right - 288, y: box.bottom + 4 } }
-  const state = data?.state ?? pane.state
+  // A sleeping tab (sleep.ts): the history is read-only; a send or Wake starts the agent again first.
+  const sleeping = data ? data.sleeping ?? null : pane.sleeping ?? null
+  const [waking, setWaking] = useState(false)
+  const state = sleeping ? ASLEEP : data?.state ?? pane.state
   const writable = data?.writable ?? false
   const activePane = { ...pane, agent: data?.agent ?? pane.agent, holdEpoch: data ? data.holdEpoch : pane.holdEpoch }
   const dockAttention = data?.attention
@@ -1173,9 +1177,32 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [replyNotice, term, menuBlocksComposer, writable])
   const menuRevision = data?.attention?.menu_verified || undefined
   const ownAnswer = !bridge && !menuBlocksComposer && !data?.approval && data?.attention?.reason === 'menu' ? data.attention.options?.find(option => option.free) : undefined
+  // Wake the sleeping agent and wait until it holds this chat again. Returns the chat id to send to, or null when the
+  // agent is not ready for a message yet: then the message stays in the box and a notice says why.
+  async function wake(): Promise<string | null> {
+    if (!sleeping || waking) return null
+    const agent = agentNames[sleeping.agent]
+    setWaking(true); setSendError(''); setDraftBlocked(false)
+    try {
+      const result = await wakeTab(api, { id: pane.id, sleeping })
+      await refresh(); onUpdate()
+      const notice = wakeNotice(result, agent)
+      if (notice) setToast(notice)
+      if (result.state !== 'awake') return null
+      const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=1`)
+      if (fresh.writable && fresh.thread === sleeping.thread) return fresh.thread
+      setToast(`${agent} is awake, but Tether cannot confirm the chat yet. Check the chat, then send again.`)
+      return null
+    } catch (failure) {
+      setSendError(`${agent} did not wake: ${errorText(failure)}`)
+      return null
+    } finally { setWaking(false) }
+  }
   async function send(text: string, retryOf?: Pending) {
     setBridgeNotice(null)
     text = terminalText(text)
+    let woke: string | null = null
+    if (sleeping && !retryOf) { woke = await wake(); if (!woke) return false }
     setPending(list => list.some(item => item.terminal) ? list.filter(item => !item.terminal) : list)
     // Claude shows these as a terminal panel that a phone sees only a slice of. Show Tether's own sheet instead, as T3 Code does.
     if (!retryOf && activePane.agent === 'claude' && /^\/(usage|cost|stats|status)$/.test(text.trim())) { setPlanSheet(true); return true }
@@ -1185,7 +1212,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     let images: ReturnType<typeof codexSendEvidence>
     try { images = codexSendEvidence(data, text) } catch { images = undefined }
     const seen = retryOf?.seen ?? images?.complete ?? matches(messages, key, imagesOnly(text))
-    const thread = retryOf?.thread ?? data?.thread ?? null
+    const thread = retryOf?.thread ?? woke ?? data?.thread ?? null
     const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent !== 'antigravity' || !failure ? undefined
@@ -1597,7 +1624,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       onOpen={() => setTerm(false)} onTerminal={() => askAnswer(bridge, { choice: 'handoff' })} />}
     {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)} /> : <>
     {(offline || (error && data)) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
-    {activePane.agent === 'shell' && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
+    {activePane.agent === 'shell' && !sleeping && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
     <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
@@ -1685,7 +1712,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
-      ...(data && !writable ? [{ id: 'read-only', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />, title: 'This pane is read-only.' }] : []),
+      // A sleeping tab: the agent ended to free memory. A send or Wake starts it again (sleep.ts).
+      ...(sleeping ? [{ id: 'asleep', group: 'environment' as const, variant: 'info' as const, icon: <Moon size={15} />, live: true,
+        title: waking ? `Waking ${agentNames[sleeping.agent]}…` : `Asleep ${sleptFor(sleeping.slept_at)}`,
+        detail: waking ? 'About 2 seconds.' : `${sleeping.freed_mb > 0 ? `${freedLabel(sleeping.freed_mb)} freed. ` : ''}Send a message to wake ${agentNames[sleeping.agent]}.`,
+        action: { label: waking ? 'Waking…' : 'Wake now', disabled: waking, onClick: () => void wake() } }]
+      : data && !writable ? [{ id: 'read-only', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />, title: 'This pane is read-only.' }] : []),
       ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
         live: true, wrap: typeof toast !== 'string' }] : []),
       ...(replyNotice ? [{ id: `bridge:${replyNotice.id}`, icon: <Info size={15} />, title: replyNotice.text, live: true, wrap: true }] : []),
@@ -1741,7 +1773,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       {activePane.agent === 'codex' && (footer.context || !!footer.windows?.length || creditsLabel(footer.credits)) && <button type="button" className="pill" aria-label="Usage and credits" aria-haspopup="dialog" onClick={() => setUsageSheet(true)}><Gauge size={13} />Usage</button>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}
-    </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || !writable || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={state === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? `Answer ${agentNames[activePane.agent]}’s question` : undefined} />
+    </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || (!writable && !sleeping) || waking || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={state === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? `Answer ${agentNames[activePane.agent]}’s question` : sleeping ? `Message wakes ${agentNames[sleeping.agent]}` : undefined} />
     </div>{nextPane && <ChatPeek id={nextPane.id} data={chatCache.get(nextPane.id)} api={api} side={1} peekRef={peekNext} />}{previousPane && <ChatPeek id={previousPane.id} data={chatCache.get(previousPane.id)} api={api} side={-1} peekRef={peekPrevious} />}</div>
     </>}
     <ImageViewer image={opened} close={() => setOpened(null)} onShow={showInFiles(opened && !opened.error ? opened.name : null, () => setOpened(null))} />

@@ -123,8 +123,37 @@ class ProcinfoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             procinfo.start_ms('12345', self.proc, now=2000)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process tree and tty')
+    def test_pane_processes_include_the_tree_session_and_scope(self):
+        self.fields[3], self.fields[4] = '42', '34817'
+        (self.pid / 'stat').write_text('42 (root) ' + ' '.join(self.fields))
+        # 45 is a reparented job in the pane session. 47 has the same tty number in another devpts (a container).
+        for pid, parent, session, tty in ((43, 42, 43, 0), (44, 43, 43, 0), (45, 1, 42, 34817), (46, 1, 46, 0),
+                                          (47, 1, 47, 34817)):
+            directory = self.proc / str(pid)
+            directory.mkdir()
+            fields = ['S', str(parent), str(pid), str(session), str(tty)] + ['0'] * 14 + [str(pid)]
+            (directory / 'stat').write_text(f'{pid} (name) ' + ' '.join(fields))
+        (self.proc / '48').mkdir()  # Exited after the PID listing.
+        with patch.object(procinfo, 'ROOT', self.proc):
+            processes, tree = procinfo.pane_processes(42, {42, 46}, check_time=lambda: None)
+            self.assertEqual(tree, {42, 43, 44})
+            self.assertEqual(processes, {42: (7, '12345'), 43: (42, '43'), 44: (43, '44'),
+                                         45: (1, '45'), 46: (1, '46')})
+            self.assertTrue(procinfo.has_child(42))
+            self.assertFalse(procinfo.has_child(44))
+
 
 class ProcessTableTests(unittest.TestCase):
+    def test_recorded_unix_sock_diag_peers(self):
+        fixture = Path(__file__).with_name('fixtures') / 'idle_tabs' / 'unix_peer.hex'
+        first, second, end = map(bytes.fromhex, fixture.read_text().splitlines())
+        self.assertEqual(procinfo._unix_peer_records(first + second), ({401: 402, 402: 401}, False))
+        self.assertEqual(procinfo._unix_peer_records(end), ({}, True))
+        for broken in (first[:-1], b'\0' * 16, end[:4] + b'\x02\0' + end[6:]):
+            with self.subTest(record=broken), self.assertRaises(OSError):
+                procinfo._unix_peer_records(broken)
+
     def test_failed_linux_process_table_aborts_discovery(self):
         import agents
 

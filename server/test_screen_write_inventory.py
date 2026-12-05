@@ -8,7 +8,6 @@ import unittest
 WRITES = {
     'codex_queue:_logical_line_starts.move': ('A', '/unqueue on a Codex pane, inside pull_back.'),
     'codex_queue:pull_back': ('A', '/unqueue on a Codex pane. Runs under SEND_LOCK and screen_write.'),
-    'auto_resume:launch': ('C', 'Keys target the new shell of a bound tmux server, in a new session or owned window.'),
     'claude_dialog:act.press': ('A', '/dialog'),
     'claude_dialog:act.type_text': ('A', '/dialog'),
     'continuations:start': ('C', 'Starts a continuation in a new shell pane.'),
@@ -18,10 +17,13 @@ WRITES = {
     'model_picker:press': ('A', '/model, /model-options, /subagent-stop'),
     'pane_view:key_commands': ('C', 'The live terminal passes through the user’s own typed bytes.'),
     'prompt_actions:Ledger.perform': ('A', '/prompt-action through PANEL_WRITE'),
-    'restart_tab:restart': ('C', 'Respawns the pane as a shell before it launches the agent.'),
     'server:Handler.do_POST': ('A', '/key and /mode'),
-    'server:resume_in_new_window': ('C', 'Starts a saved conversation in a new shell pane.'),
     'server:review_send': ('B', 'review_send reserves through stash, delivery and restore.'),
+    'sleep_state:send_resume': ('C', 'Types a literal resume command into a shell under the chat\'s resume reservation. '
+                                  'Callers: auto_resume.launch (the new shell of a bound tmux server, in a new session '
+                                  'or owned window), restart_tab.restart (after it respawns the pane as a shell), '
+                                  'server.resume_in_new_window and terminal_input.resume_session (a saved conversation '
+                                  'from a shell), undo._reopen (the recorded agent in a new shell).'),
     'side_question:copy_answer': ('B', 'Automatic copy, verified on a fresh screen under the reservation.'),
     'terminal_input:antigravity_submit': ('C', 'Antigravity only.'),
     'terminal_input:answer_program': ('B', 'The shell message route reserves before refreshing shell identity.'),
@@ -36,7 +38,6 @@ WRITES = {
     'terminal_input:card_key.press': ('A', '/key, /subagent-stop and task-tree/answer'),
     'terminal_input:respond_approval': ('A', '/approval'),
     'terminal_input:restore_check': ('B', 'review_send through restore'),
-    'terminal_input:resume_session': ('C', 'Launches a saved conversation from a shell.'),
     'terminal_input:shell_submit': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:stash_quiet_draft': ('B', 'review_send before delivery'),
     'terminal_input:start_agent': ('C', 'Requires a shell entry and checks it before launch.'),
@@ -44,7 +45,6 @@ WRITES = {
     'terminal_input:submit': ('B', 'submit_locked. The rename routes use an A reservation around the same primitive.'),
     'terminal_input:type_text': ('A', '/type'),
     'terminal_input:unqueue': ('A', '/unqueue'),
-    'undo:_reopen': ('C', 'Launches the recorded agent in a new shell.'),
 }
 
 # Routes that select a pane but do not use the Claude conversation screen.

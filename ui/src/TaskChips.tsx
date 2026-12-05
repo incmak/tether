@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { moveTabFocus, openFromTab, restoreTabFocus } from './tabsKeyboard'
-import { Check, Eye, Lightbulb, MessageSquare, Wrench } from 'lucide-react'
+import { Check, Eye, Lightbulb, MessageSquare, Moon, Wrench } from 'lucide-react'
 import type { Pane } from './api'
 import type { Anchor } from './hooks'
 import { anchorOf } from './hooks'
@@ -12,6 +12,7 @@ import './HelperTabs.css'
 
 export function TaskDot({ state, label, title }: { state: ReturnType<typeof taskState>; label?: string; title?: string }) {
   return state === 'done' ? <Check className="task-check" size={13} aria-hidden="true">{title && <title>{title}</title>}</Check>
+    : state === 'asleep' ? <Moon className="task-asleep" size={12} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : true} />
     : <span className={`task-dot ${state}`} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : true} />
 }
 
@@ -59,7 +60,7 @@ export function TaskChips({ task, children, pane, panelId, onOpen, onActions }: 
       const Icon = main ? MessageSquare : advisor ? Lightbulb : /review/i.test(role) ? Eye : Wrench
       const state = taskState(item)
       const advising = advisor && state === 'working'
-      const dotLabel = state === 'needs' ? 'Needs you' : state === 'working' ? advising ? 'Advising' : 'Working' : undefined
+      const dotLabel = state === 'needs' ? 'Needs you' : state === 'working' ? advising ? 'Advising' : 'Working' : state === 'asleep' ? 'Asleep' : undefined
       const label = main ? `${paneTitle(task)}, Main, ${taskStateLabel[state]}` : helperLabel(item)
       return <button key={item.id} type="button" role="tab" aria-controls={panelId} data-chip={item.id} aria-label={label} title={label} className={advising ? 'advising' : undefined}
         aria-selected={item.id === pane.id} tabIndex={item.id === (items.some(tab => tab.id === focus) ? focus : pane.id) ? 0 : -1}

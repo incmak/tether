@@ -961,6 +961,10 @@ class InjectedPromptTests(unittest.TestCase):
             self.assertEqual(history.find_chat(CHAT_ID)['title'], 'My report')
 
     def test_codex_past_chat_title_and_preview_use_first_unbound_rollout_record(self):
+        def tmux(argv, **kwargs):
+            output = {'list-panes': '%2\t100\t0\t\n', 'display-message': '$1\n'}.get(argv[1], '')
+            return subprocess.CompletedProcess(argv, 0, stdout=output)
+
         entry = self.entry('codex')
         self.send(entry, 'Relay started this chat')
         self.append(entry, 'Actual user request')
@@ -975,11 +979,14 @@ class InjectedPromptTests(unittest.TestCase):
                 with patch.object(server, 'sessions', return_value=[{'id': '%2', 'agent': 'shell'}]), \
                         patch.object(server, 'new_window_after', return_value='%3'), \
                         patch.object(server.codex_provider, 'launch_profile', return_value=None), \
-                        patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='$1\n')) as run:
+                        patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)), \
+                        patch.object(server.subprocess, 'run', side_effect=tmux) as run:
                     status, resumed = test_delegate.EndpointTests.request(
                         self, {'id': CHAT_ID, 'agent': 'codex', 'after': '%2'}, path='/mobile/api/resume')
-                    self.assertEqual((status, resumed['name']), (201, 'Actual user request'))
-                    self.assertEqual(run.call_args_list[0].args[0][5:7], ['@chat_name', 'Actual user request'])
+                    self.assertEqual(status, 201, resumed)
+                    self.assertEqual(resumed['name'], 'Actual user request')
+                    [set_options] = [call.args[0] for call in run.call_args_list if call.args[0][1] == 'set-option']
+                    self.assertEqual(set_options[5:7], ['@chat_name', 'Actual user request'])
                 db.execute("UPDATE threads SET name='My report'")
                 db.commit()
                 self.assertEqual(history.find_chat(CHAT_ID, 'codex')['title'], 'My report')

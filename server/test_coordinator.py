@@ -1941,7 +1941,7 @@ class HookRouteTests(unittest.TestCase):
         self.assertEqual({entry['pane'] for entry in body['tabs']}, {'%2', '%3'})
 
     def test_send_records_the_verified_actor(self):
-        def send(entry, message, state, *, held):
+        def send(entry, message, state, *, held, resume_check=None):  # B577: a resume command checks Sleep first.
             audit.record('test.send', 'Sent a coordinator message', pane=entry['id'])
             return self.world.send(entry, message, state)
 

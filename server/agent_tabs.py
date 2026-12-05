@@ -80,7 +80,7 @@ SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
 def _agent_exited(target, run):
     """Two sources agree that no agent runs in the pane: discovery found no agent process, and tmux shows a shell
     as the foreground command. Then no conversation is left to confirm."""
-    if target is None or target.get('agent') != 'shell':
+    if target is None or target.get('agent') != 'shell' or target.get('sleeping'):
         return False
     try:
         result = run([paths.TMUX, 'display-message', '-p', '-t', target['id'], '#{pane_pid}\t#{pane_current_command}'],

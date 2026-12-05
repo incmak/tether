@@ -751,6 +751,24 @@ def in_parent_stage(pane, thread=None):
         return False
 
 
+def blocks_sleep(pane, thread):
+    """Inspect the same persisted rows as the gate, including detached caps and decision parents."""
+    import review_gate
+    # The store publishes by atomic rename. Avoid waiting for a store writer under SEND_LOCK.
+    rows = review_gate.read_rows(FILE, allow_missing=True, limit=2 * 1024 * 1024)
+    for row in rows:
+        if _is_link(row) and pane in (row['worker'], row['reviewer']):
+            return True
+        if not _has_worker(row) or not (_is_cap(row) or _saved(row)):
+            continue
+        stage = row.get('parent_stage')
+        if isinstance(stage, dict) and stage.get('pane') == pane:
+            return True
+        if _matches(row, pane, thread) and (stage or _waits_on_mak(row) or row.get('paused')):
+            return True
+    return False
+
+
 def _reviewers(*, paused_only=False, held_only=False):
     with _lock:
         rows = _read()

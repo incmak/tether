@@ -34,6 +34,7 @@ import needs
 import parser_store
 import paths
 import push
+import sleep_state
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -266,6 +267,8 @@ def browser_role(body, *, fresh, lock, run, status, send):
     with lock:
         entries = fresh()
         target = next((entry for entry in entries if entry['id'] == pane), None)
+        if target is not None:
+            sleep_state.check_thread(target, thread)
         if target is None or not isinstance(thread, str) or not thread or thread != target.get('thread'):
             raise ValueError('That tab started a new chat. Try again.')
         if target.get('agent') not in AGENTS:

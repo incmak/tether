@@ -34,6 +34,7 @@ KINDS = {
     'setting.learning': 'settings', 'setting.automation': 'settings',
     'passkey.add': 'settings', 'passkey.remove': 'settings',
     'tab.start': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
+    'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',
     'review.hold': 'reviews', 'review.resume': 'reviews',
     'backlog.add': 'backlog', 'backlog.start': 'backlog', 'backlog.done': 'backlog',

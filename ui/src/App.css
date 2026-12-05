@@ -472,6 +472,7 @@ button.stop-button:not(:disabled):hover { background: var(--muted); }
 .session-status.approval { color: var(--attention); font-weight: 600; }
 .session-status.done { color: var(--text); }
 .state-background { flex-shrink: 0; color: var(--accent-ink); }
+.state-asleep { flex-shrink: 0; color: var(--muted); }
 .setting-note { margin: -4px 0 8px; font-size: 13px; color: var(--muted); }
 .state-dot.unavailable { background: transparent; border: 1px solid var(--muted); }
 .state-dot.unknown { background: var(--muted); border: 0; width: 8px; height: 8px; animation: none; }

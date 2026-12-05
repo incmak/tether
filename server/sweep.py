@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import paths
+import sleep_state
 
 PERIOD = 30 * 60
 IDLE = 2 * 3600
@@ -144,7 +145,8 @@ def read_tab(entry, folder, working, run=subprocess.run, now=None, checks=failed
 
 
 def swept(entry):
-    return (entry.get('agent') in AGENTS and entry.get('role') != 'advisor' and entry.get('helper') != 'reviewer')
+    return (sleep_state.identity(entry)[0] in AGENTS and entry.get('role') != 'advisor'
+            and entry.get('helper') != 'reviewer')
 
 
 def scan(entries, folder_of, status, run=subprocess.run, now=None, checks=failed_checks, cursor=''):
@@ -168,8 +170,8 @@ def scan(entries, folder_of, status, run=subprocess.run, now=None, checks=failed
             if tree is None:
                 continue  # not a worktree tab: it does not count toward TABS
             read.append(entry['id'])
-            working = (status(entry) or {}).get('state') == 'Working'
-            lines.extend(read_tab(entry, folder, working, run, now, checks, tree))
+            working = not entry.get('sleeping') and (status(entry) or {}).get('state') == 'Working'
+            lines.extend(read_tab(sleep_state.read_entry(entry), folder, working, run, now, checks, tree))
         except Exception:  # noqa: BLE001 - a tab that closes mid-read, or a repository git cannot read
             continue
     return {'lines': lines, 'read': looked, 'cursor': stopped}

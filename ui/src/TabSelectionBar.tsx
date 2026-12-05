@@ -1,15 +1,18 @@
 import { closePlanChanged, closeTask, loadClosePlan, TaskCloseChoices } from './TaskClose'
 import type { ClosePlan } from './TaskClose'
 import { useEffect, useRef, useState } from 'react'
-import { FolderInput, Trash2, X } from 'lucide-react'
+import { FolderInput, Moon, Trash2, X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { errorText } from './api'
 import { useActionsDialog } from './Sheets'
+import { Loading } from './Skeleton'
 import type { MainModel } from './prefs'
 import { NewGroup, TabGroupPicker } from './Groups'
 import { needsYou, paneTitle, shownIndex } from './Sidebar'
 import type { Session } from './Sidebar'
 import { closeTabs } from './tabSelection'
+import { checkSleep, freedLabel, localSleepVeto, sleepTab } from './sleep'
+import type { SleepCheck } from './sleep'
 import { count, useWords } from './words'
 import './TabSelectionBar.css'
 
@@ -20,8 +23,10 @@ const nameOf = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolea
  * Close asks once for all the tabs, then closes them one by one with the single close route, so each close keeps
  * the stale-chat check. A tab that fails stays chosen, with its error.
  */
-export function TabSelectionBar({ api, panes, sessions, ids, threads, choosing, mainModel, onKeep, onClear, onDone }: {
+export function TabSelectionBar({ api, panes, sessions, ids, threads, choosing, mainModel, drafts, onKeep, onClear, onDone }: {
   api: Api
+  /** The page's drafts: Sleep refuses a tab with unsent text before the page saves it. */
+  drafts?: Record<string, { text: string }>
   /** Every live tab, also archived ones: a session ends when all its tabs close. */
   panes: Pane[]
   sessions: Session[]
@@ -36,7 +41,7 @@ export function TabSelectionBar({ api, panes, sessions, ids, threads, choosing, 
   onDone: () => void
 }) {
   const words = useWords()
-  const [ask, setAsk] = useState<'close' | 'group' | null>(null)
+  const [ask, setAsk] = useState<'close' | 'group' | 'sleep' | null>(null)
   const [notice, setNotice] = useState('')
   const bar = useRef<HTMLDivElement>(null)
   const chosen = ids.flatMap(id => panes.find(pane => pane.id === id) ?? [])
@@ -71,11 +76,14 @@ export function TabSelectionBar({ api, panes, sessions, ids, threads, choosing, 
       <span className="tab-select-count" role="status">{status}</span>
       <button type="button" className="secondary" aria-disabled={chosen.length < 1 || !home} title={home ? `Move to a stack` : groupHint}
         onClick={() => { if (!chosen.length) return; if (!home) setNotice(groupHint); else setAsk('group') }}><FolderInput size={16} aria-hidden="true" />Group…</button>
+      <button type="button" className="secondary" aria-disabled={chosen.length < 1} title="End the agents to free memory. The tabs stay; Wake brings each one back." onClick={() => { if (chosen.length) setAsk('sleep') }}><Moon size={16} aria-hidden="true" />Sleep…</button>
       <button type="button" className="secondary danger-text" aria-disabled={chosen.length < 1} onClick={() => { if (chosen.length) setAsk('close') }}><Trash2 size={16} aria-hidden="true" />Close…</button>
       <button type="button" className="icon-button tab-select-done" aria-label={choosing ? 'Done selecting' : 'Clear selection'} title={choosing ? 'Done (Esc)' : 'Clear (Esc)'} onClick={onClear}><X size={18} aria-hidden="true" /></button>
       {notice && <p className="tab-select-notice" role="alert">{notice}</p>}
     </div>
     {ask === 'close' && <CloseTabs api={api} chosen={chosen} threads={threads} panes={panes} sessions={sessions} onClose={() => setAsk(null)}
+      onDone={failed => { setAsk(null); onDone(); if (failed.length) onKeep(failed); else onClear() }} />}
+    {ask === 'sleep' && <SleepTabs api={api} chosen={chosen} threads={threads} drafts={drafts} onClose={() => setAsk(null)}
       onDone={failed => { setAsk(null); onDone(); if (failed.length) onKeep(failed); else onClear() }} />}
     {ask === 'group' && home && <GroupTabs api={api} session={home} chosen={chosen} mainModel={mainModel} onClose={() => setAsk(null)} onDone={() => { setAsk(null); onDone(); onClear() }} />}
   </>
@@ -189,5 +197,80 @@ function GroupTabs({ api, session, chosen, mainModel, onClose, onDone }: { api: 
       ? <NewGroup api={api} session={session} panes={chosen} mainModel={mainModel} onClose={() => setMaking(false)} onDone={onDone} />
       : <TabGroupPicker api={api} session={session} panes={chosen} pending={pending} run={run} onNew={() => setMaking(true)} onBack={onClose} />}
     {error && <p className="error" role="alert">{error}</p>}
+  </dialog>
+}
+
+/**
+ * Put several tabs to sleep (sleep.ts). The server checks each tab first and says why a tab cannot sleep: it works,
+ * waits on you, runs background jobs, or is part of a review. Only the tabs that pass sleep; the rest stay as they are.
+ * Sleep ends no work and keeps each chat, so it asks once and needs no undo: Wake brings a tab back.
+ */
+function SleepTabs({ api, chosen: now, threads, drafts, onClose, onDone }: { api: Api; chosen: Pane[]; threads?: Record<string, string | null>; drafts?: Record<string, { text: string }>; onClose: () => void; onDone: (failed: string[]) => void }) {
+  const words = useWords()
+  const [chosen] = useState(now)
+  const awake = chosen.filter(pane => !pane.sleeping)
+  const already = chosen.length - awake.length
+  const identity = (pane: Pane) => ({ id: pane.id, agent: pane.agent, thread: threads && pane.id in threads ? threads[pane.id] : pane.thread })
+  // Shells, tabs without a chat and tabs with a draft on this page stay awake without a server check.
+  const [local] = useState(() => new Map(awake.flatMap(pane => { const veto = localSleepVeto(identity(pane), drafts); return veto ? [[pane.id, veto] as const] : [] })))
+  const asked = awake.filter(pane => !local.has(pane.id))
+  const [checks, setChecks] = useState<SleepCheck[] | null>(() => asked.length ? null : [])
+  const [checkError, setCheckError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  const [pending, setPending] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [result, setResult] = useState<{ freed: number; slept: number; failed: { pane: Pane; error: string }[]; warnings: { pane: Pane; text: string }[] } | null>(null)
+  useEffect(() => {
+    let live = true
+    if (!asked.length) return
+    checkSleep(api, asked.map(identity)).then(found => { if (live) setChecks(found) }, failure => { if (live) setCheckError(errorText(failure)) })
+    return () => { live = false }
+    // The list is fixed when the dialog opens; Try again runs the check once more.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, attempt])
+  const ok = new Set(checks?.filter(item => item.ok).map(item => item.pane) ?? [])
+  const ready = asked.filter(pane => ok.has(pane.id))
+  const refused = awake.flatMap(pane => { const veto = local.get(pane.id); if (veto) return [{ pane, reason: veto }]; const check = checks?.find(item => item.pane === pane.id); return check && !check.ok ? [{ pane, reason: check.reasons[0] ?? 'It cannot sleep now.' }] : [] })
+  const close = () => { if (pending) return; if (result) onDone([...result.failed.map(item => item.pane.id), ...refused.map(item => item.pane.id)]); else onClose() }
+  const dialog = useActionsDialog(undefined, close)
+  async function sleepAll() {
+    setPending(true)
+    let freed = 0, slept = 0
+    const failed: { pane: Pane; error: string }[] = [], warnings: { pane: Pane; text: string }[] = []
+    for (const [index, pane] of ready.entries()) {
+      setProgress(index + 1)
+      try {
+        const done = await sleepTab(api, identity(pane))
+        freed += done.freed_mb; slept += 1
+        if (done.warning) warnings.push({ pane, text: done.warning })
+      } catch (failure) { failed.push({ pane, error: errorText(failure) }) }
+    }
+    setPending(false)
+    setResult({ freed, slept, failed, warnings })
+  }
+  const n = count(words, ready.length)
+  return <dialog {...dialog} aria-labelledby="sleep-tabs-title">
+    <div className="sheet-heading"><h2 id="sleep-tabs-title">{result ? 'Sleep finished' : `Sleep ${count(words, awake.length)}?`}</h2><button type="button" className="icon-button" aria-label={result ? 'Close' : 'Cancel'} disabled={pending} onClick={close}><X /></button></div>
+    {result
+      ? <div className="confirm-box" role="status">
+          <p><strong>{result.slept ? `${count(words, result.slept)} asleep. About ${freedLabel(result.freed)} freed.` : `No ${words.pane} went to sleep.`}</strong></p>
+          {result.warnings.length > 0 && <><p>Check {result.warnings.length === 1 ? 'this' : 'these'} {result.warnings.length === 1 ? words.pane : words.panes}:</p>
+            <ul className="tab-select-list">{result.warnings.map(item => <li key={item.pane.id}><strong>{nameOf(item.pane)}</strong>: {item.text}</li>)}</ul></>}
+          {(result.failed.length > 0 || refused.length > 0) && <><p>{count(words, result.failed.length + refused.length)} {result.failed.length + refused.length === 1 ? 'stays awake and stays' : 'stay awake and stay'} selected:</p>
+            <ul className="tab-select-list">{[...result.failed.map(item => ({ pane: item.pane, reason: item.error })), ...refused].map(item => <li key={item.pane.id}><strong>{nameOf(item.pane)}</strong>: {item.reason}</li>)}</ul></>}
+          <div className="sheet-buttons"><button type="button" className="primary" onClick={close}>OK</button></div>
+        </div>
+      : <div className="confirm-box" aria-describedby="sleep-tabs-what">
+          <div id="sleep-tabs-what">
+            <p>Sleep ends each agent and frees its memory. The {words.panes} and their chats stay. Open a {words.pane} and send a message, or choose Wake, to start its agent again.</p>
+            {already > 0 && <p className="hint">{count(words, already)} already {already === 1 ? 'sleeps' : 'sleep'}.</p>}
+            {!checks && !checkError && <Loading label={`Checking ${count(words, asked.length)}…`} />}
+            {checkError && <><p className="error" role="alert">{checkError}</p><button type="button" className="secondary" onClick={() => { setCheckError(''); setAttempt(attempt + 1) }}>Try again</button></>}
+            {checks && ready.length > 0 && <><h3 className="tab-select-heading">Can sleep</h3><ul className="tab-select-list">{ready.map(pane => <li key={pane.id}>{nameOf(pane)}</li>)}</ul></>}
+            {checks && refused.length > 0 && <><h3 className="tab-select-heading">Stay awake</h3><ul className="tab-select-list">{refused.map(item => <li key={item.pane.id}>{nameOf(item.pane)}<small> · {item.reason}</small></li>)}</ul></>}
+            {pending && <p role="status">Putting {progress} of {ready.length} to sleep…</p>}
+          </div>
+          <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={onClose}>Cancel</button><button type="button" className="primary" disabled={pending || !ready.length} onClick={() => void sleepAll()}>{pending ? 'Sleeping…' : ready.length ? `Sleep ${n}` : `No ${words.pane} can sleep`}</button></div>
+        </div>}
   </dialog>
 }

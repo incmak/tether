@@ -405,7 +405,7 @@ def search_chats(chats, *, agent='all', q='', dir=None, state='all', live=frozen
     for chat in chats:
         if agent != 'all' and chat['agent'] != agent:
             continue
-        if state != 'all' and (chat['id'] in live) != (state == 'open'):
+        if state != 'all' and ((chat['agent'], chat['id']) in live or chat['id'] in live) != (state == 'open'):
             continue
         if dir is not None and display_dir(chat['cwd']) != dir:
             continue
