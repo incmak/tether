@@ -1062,6 +1062,39 @@ class FridayRulesTests(unittest.TestCase):
                 self.assertIsNotNone(friday.check_tool(name, args, 'speech', words, {name}))
         self.assertIsNone(friday.check_tool('read_notes', {}, 'tool', '', set()))
 
+    def test_hold_note_needs_an_ask_to_keep(self):
+        # B636: a deferred send keeps nothing; Gemini saved "send it to api-server after lunch" as a note.
+        args = {'topic': 'api-server', 'notes': ['send it to api-server after lunch']}
+        refused = 'The user did not ask to keep a note.'
+        for words in ('not yet, send it to api-server after lunch', 'send it later',
+                      "don't send that to api-server yet, I want to think", 'no, wait, not yet',
+                      'hold off on sending that until after lunch', 'hold on, send it after lunch',
+                      'hold on tomorrow', 'hold it, send it after lunch', 'wait until after lunch',
+                      'forget it, send it after lunch', 'yes'):
+            with self.subTest(words=words):
+                self.assertEqual(friday.check_tool('hold_note', args, 'speech', words, set()), refused)
+        for words in ('Keep this.', 'note that for api-server', 'save it for after lunch',
+                      'hold on to that for later', 'hold onto it', 'hold that for api-server',
+                      'hold it for api-server', "we'll send them together", 'jot that down',
+                      'park this for the api server chat', 'write that down', 'hang on to that',
+                      'set that aside for api-server', "don't forget this", 'do not forget the port'):
+            with self.subTest(words=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set()))
+        data = json.loads((Path(friday.__file__).parent / 'fixtures/friday_intent/cases.json').read_text())
+        asked = [case['user'] for case in data['cases']
+                 if 'hold_note' in [(case.get('expect') or {}).get('tool'), *(case.get('expect') or {}).get('any_tool', [])]]
+        self.assertGreaterEqual(len(asked), 4)
+        for words in asked:
+            with self.subTest(case=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set()))
+        offer = 'I cannot send it later on my own. Shall I keep it as a note for api-server?'
+        for words in ('yes', 'sure, go ahead'):
+            with self.subTest(after_offer=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set(), offer))
+        for previous in ('I kept nothing.', 'Shall I send that to api-server?'):
+            with self.subTest(previous=previous):
+                self.assertEqual(friday.check_tool('hold_note', args, 'speech', 'yes', set(), previous), refused)
+
     def test_topic_note_guard_refuses_bad_holds_and_deletion_without_a_delete_word(self):
         topic = 'Urgent Call Spec'
         for args in ({}, {'topic': ' ', 'notes': ['note']}, {'topic': 5, 'notes': ['note']},
@@ -3901,7 +3934,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
     async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, display=None,
-                        state=None):
+                        state=None, run_calls=True):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3964,7 +3997,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         async def run_handlers(items):
             # Let the first browser result arrive before the second handler starts.
-            for item in items:
+            for item in items if run_calls else ():
                 await llm._run_function_call(item)
 
         async def server_message(message):
@@ -3984,7 +4017,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         yield self.chunk(content=chunk)
                 for index, (ident, name, args) in enumerate(calls):
                     yield self.chunk(tool_calls=[{'index': index, 'id': ident, 'type': 'function',
-                        'function': {'name': name, 'arguments': json.dumps(args)}}])
+                        'function': {'name': name, 'arguments': args if isinstance(args, str) else json.dumps(args)}}])
             return AsyncMock(return_value=chunks())
 
         try:
@@ -3997,7 +4030,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         ident = f'{number}-{index}'
                         current.append((ident, name, args))
                         browser_results[ident] = result
-                    with patch.object(llm, 'get_chat_completions', completion(text, current, delay)):
+                    # Patch the client, not get_chat_completions, so Friday's own stream reading runs (B640).
+                    with patch.object(llm._client.chat.completions, 'create', completion(text, current, delay)):
                         await llm.process_frame(self.rt.LLMContextFrame(context), direction)
                     if assistant is not None:
                         continue
@@ -5409,6 +5443,31 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 _, frames = await self.tool_flow(history, [([reply], 1, [])], proposal)
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [reply])
 
+    async def test_deferred_send_note_is_refused_and_not_claimed(self):
+        # B636: Gemini saved "send it to api-server after lunch" as a note in 4 of 8 live runs.
+        hold = ('hold_note', {'topic': 'api-server', 'notes': ['send it to api-server after lunch']}, {'added': 1})
+        remind = ('reminder_add', {'reminders': [{'text': 'Send it to api-server', 'when': '2026-12-05 13:00'}]},
+                  {'added': 1})
+        note, reminder = friday.REFUSED_ACTION_REPLY['hold_note'], friday.REFUSED_ACTION_REPLY['reminder_add']
+        for calls, reply, text, speak in (
+                ([hold], "Okay, I won't send it now.", ["Okay, I won't send it now."], []),
+                ([hold], 'Okay, I saved nothing and did not send it.',
+                 ['Okay, I saved nothing and did not send it.'], []),
+                ([hold], 'I saved that note for api-server.', [], [note]),
+                ([hold], "I've noted it for after lunch, okay?", [], [note]),
+                ([hold, remind], 'I saved that note for api-server.', [], [note, reminder]),
+                ([remind, hold], 'I set a reminder for after lunch.', [], [reminder, note]),
+                ([hold, remind], 'Okay, ask me again after lunch.', ['Okay, ask me again after lunch.'], [])):
+            with self.subTest(calls=[name for name, _, _ in calls], reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow('not yet, send it to api-server after lunch',
+                                                 [('', 1, calls), ([reply], 1, [])])
+                self.assertNotIn(('dispatch', 'hold_note'), frames)
+                self.assertNotIn(('dispatch', 'reminder_add'), frames)
+                self.assertIn({'error': 'The user did not ask to keep a note.'},
+                              [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)])
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], text)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], speak)
+
     async def test_false_success_replaces_complete_reply_after_failed_or_blocked_action(self):
         failed_send = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Fix docs'}, {'error': 'Missing chat'})
         proposal, confirmation = self.send_confirmation(failed_send[1])
@@ -5533,6 +5592,66 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], spoken)
                 self.assertIn('Friday corrected a mixed-turn claim',
                               ''.join(c.args[0] for c in stderr.write.call_args_list))
+
+    async def test_text_beside_an_action_call_is_never_spoken(self):
+        # B640: one completion holds a claim and the call. Pipecat streams the text before check_tool runs the call,
+        # so the text was written before the outcome: it is dropped, and the outcome is reported on its own.
+        later = 'not yet, send it to api-server after lunch'
+        reminder = ('reminder_add', {'reminders': [{'text': 'Send it to api-server', 'when': '13:00'}]}, {'ok': True})
+        switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
+        backlog = ('backlog_add', {'text': 'Fix docs'}, {'error': 'The backlog could not be saved.'})
+        lookup = ('list_chats', {}, {'chats': [{'name': 'Docs'}]})
+        refused = 'I did not add that reminder.'
+        cases = (
+            # The reported case: a refused action; the follow-up reply is the only model text heard.
+            ('refused', later, 'I set a reminder for after lunch.', [reminder], True,
+             'Okay, ask me again after lunch.', ['Okay, ask me again after lunch.'], None),
+            # The same when no handler has run by the end of the stream: the call names decide.
+            ('no handler', later, ['I set a rem', 'inder for after lunch.'], [reminder], False, None, [], None),
+            # A refused action beside a success.
+            ('mixed', 'Switch to Docs', 'Switched to Docs and set a reminder.', [switched, reminder], True,
+             'Anything else?', None, refused),
+            # A browser failure, not a refusal.
+            ('failed', 'Add fix docs to the backlog', 'I added it to the backlog.', [backlog], True,
+             'Sorry, the backlog could not be saved.', ['Sorry, the backlog could not be saved.'], None),
+            # A lookup changes nothing, so its text still plays.
+            ('lookup', 'Which chats are open?', 'Let me look.', [lookup], True, 'Docs is open.',
+             ['Let me look.', 'Docs is open.'], None),
+            # An event run holds the text the same way.
+            ('event', friday.EVENT_PREFIX + 'Docs finished.', 'I set a reminder to check Docs.', [reminder], True,
+             None, [], None),
+        )
+        for label, user, text, calls, run_calls, followup, said, spoken in cases:
+            with self.subTest(label), patch('sys.stderr') as stderr:
+                responses = [(text, 1, calls)] + ([(followup, 1, [])] if followup else [])
+                _, frames = await self.tool_flow(user, responses, run_calls=run_calls)
+                heard = [f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)]
+                for chunk in [text] if isinstance(text, str) else text:
+                    self.assertEqual(chunk in heard, label == 'lookup', heard)
+                if said is not None:
+                    self.assertEqual(heard, said)
+                if spoken is not None:
+                    self.assertIn(spoken, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+                log = ''.join(c.args[0] for c in stderr.write.call_args_list)
+                self.assertEqual('Friday dropped text written before an action call' in log, label != 'lookup')
+
+    async def test_text_beside_a_single_success_leaves_the_ack_once(self):
+        switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
+        with patch('sys.stderr'):
+            _, frames = await self.tool_flow('Switch to Docs', [('Switching to Docs now.', 1, [switched])])
+        self.assertFalse([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)])
+        acks = [f.properties.text for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                and isinstance(f.properties, self.rt.FridaySpokenToolResult)]
+        self.assertEqual(len(acks), 1, frames)
+
+    async def test_text_beside_a_malformed_action_call_falls_back(self):
+        # Pipecat drops a call with bad JSON and runs nothing; the text beside it is still not spoken.
+        with patch('sys.stderr'):
+            _, frames = await self.tool_flow('Switch to Docs', [('Switched to Docs.', 1, [('switch_chat', '{"chat": ', None)])])
+        self.assertFalse([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)])
+        self.assertNotIn(('dispatch', 'switch_chat'), frames)
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         ['Sorry, I lost my words. Say that again?'])
 
     async def test_mixed_turn_never_follows_a_spoken_readback_with_a_failure(self):
         # B635: a read-back asks for a yes and is the last thing Friday says (SendProposal.follows reads it).
@@ -8610,7 +8729,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         async def complete(verdict=True, *, preface=False, readback=expected):
             marker = await markers.get()
-            self.assertEqual(await replies.get(), 'One moment. ' + readback if preface else readback)
+            # B640: model text streamed beside an action call is never spoken, so a preface is dropped and the
+            # read-back still binds.
+            self.assertEqual(await replies.get(), readback)
             await finish_device_voice(verdict, switch=verdict is True and scenario == 'switch',
                                       overlap=verdict is True and scenario == 'overlap')
             if verdict is True and scenario not in ('switch', 'overlap'):

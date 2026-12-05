@@ -124,9 +124,9 @@ SYSTEM_PROMPT = (
     'Read back the dates in the confirmation. '
     'For new_chat, pass project when the user names one; if the tool asks which project, ask the user and do not guess. '
     'When new_chat has a prompt, call the tool first to read it back. On yes, call it again with the same name, agent, project, and prompt. '
-    'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold it, remember this for a topic or chat, don\'t send yet, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
+    'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold on to it, remember this for a topic or chat, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
     'Remember with a date or time is reminder_add, not hold_note. '
-    '"Don\'t send yet" or "not yet, I want to think" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
+    '"Don\'t send yet", "not yet, I want to think" or "send it after lunch" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
     'When the user asks to close chats or tabs, call close_chats first with each chat name; for the done or '
@@ -200,6 +200,12 @@ SUGGESTED_REPLY = re.compile(
     r'\b(?:reply|answer|say|send)\s+(?:"([^"]{1,80})"|“([^”]{1,80})”'
     r"|'((?:[^']|(?<=\w)'(?=\w)){1,80})'(?!\w)|‘((?:[^’]|(?<=\w)’(?=\w)){1,80})’(?!\w))", re.I)
 REMINDER_INTENT = re.compile(r'\b(?:remind(?:er|ers)?|remember)\b', re.I)
+# An ask to keep something. A deferred send ("not yet, send it after lunch", "hold off", "hold on") keeps
+# nothing, so "hold" counts only with an object. A word here only lets hold_note run; it never calls it.
+NOTE_INTENT = re.compile(
+    r"\b(?:keep|keeping|kept|note|notes|noted|jot|remember|save|store|park|together|aside)\b"
+    r"|\b(?:hold|holding|hang|hanging)\s+(?:on\s*to|onto)\b|\bhold(?:ing)?\s+(?:that|this|these|those|them|it\s+for)\b"
+    r"|\bwrite\s+(?:it|that|this|these|those|them)\s+down\b|\bdo(?:n['’]?t|\s+not)\s+forget\b", re.I)
 STT_FIXUPS = {'t third': 'Tether', 'tthird': 'Tether', 'teether': 'Tether',
               'tetter': 'Tether', "tether's": "Tether's",
               'email sessions': 'tmux sessions', 'email session': 'tmux session'}
@@ -1695,6 +1701,11 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         if name in used:
             return 'Only one ' + name + ' is allowed per spoken turn.'
         if name == 'hold_note':
+            # A yes may answer Friday's own offer to keep it ("Shall I keep that as a note?").
+            if not (NOTE_INTENT.search(last_user_text) or (
+                    plain_yes(last_user_text) and QUESTION_MARK.search(previous_assistant)
+                    and NOTE_INTENT.search(previous_assistant))):
+                return 'The user did not ask to keep a note.'
             topic = args.get('topic') if isinstance(args, dict) else None
             notes = args.get('notes') if isinstance(args, dict) else None
             if not isinstance(topic, str) or not topic.strip():
@@ -1891,7 +1902,7 @@ def tool_schemas():
          'or a task at a date. Not the backlog.', {'reminders': reminder_items}, ['reminders']),
         ('reminder_list', "Read the user's upcoming reminders.", {}, []),
         ('hold_note', "Save notes under a topic so Friday keeps them for later: keep this, note that, "
-         "remember this for a topic or chat, hold it, don't send yet, we will send them together. "
+         "remember this for a topic or chat, hold on to it, we will send them together. "
          "Only when the user asks to keep something; never for speech that only reports news. "
          "Not for a date or time (that is reminder_add).",
          {'topic': {'type': 'string', 'description': 'A short name, such as the chat name or subject.'},
@@ -1923,6 +1934,11 @@ def tool_schemas():
     return [{'type': 'function', 'function': {'name': name, 'description': description,
              'parameters': {'type': 'object', 'properties': properties, 'required': required}}}
             for name, description, properties, required in specs]
+
+
+# B640: tools that change nothing. Text in a completion that names any other tool, or a name not listed here, is
+# never spoken: the model wrote it before the call's outcome ("I set the reminder" beside a refused reminder_add).
+LOOKUP_TOOLS = frozenset(spec['function']['name'] for spec in tool_schemas()) - frozenset(ACTION_TOOLS)
 
 
 def is_real_user(message):
@@ -3017,6 +3033,7 @@ def runtime_types():
                     self.session.waiting_for_read = False
                 response = SimpleNamespace(turn=turn, text=False, tool_output=False,
                                            ttfb=None, completed=False, call_count=0, buffered_text=None,
+                                           call_names={}, correct_text=False,
                                            held_text=[], plain_text=False, request_messages=(), context_frame=frame,
                                            timeout_id=timeout_id)
                 token = self._active_response.set(response)
@@ -3437,8 +3454,30 @@ def runtime_types():
             if messages is not None:
                 context = LLMContext(messages, tools=context.tools, tool_choice=context.tool_choice)
             stream = await super().get_chat_completions(context)
+
+            async def named_chunks(chunks):
+                # B640: read the call names from the stream itself. Pipecat drops a call with bad JSON before
+                # run_function_calls, and the handlers run after the stream ends.
+                iterator = chunks.__aiter__()
+                try:
+                    async for chunk in iterator:
+                        for choice in chunk.choices or []:
+                            for call in choice.delta.tool_calls or []:
+                                if response is not None and call.function is not None and call.function.name:
+                                    key = (choice.index, call.index)
+                                    response.call_names[key] = response.call_names.get(key, '') + call.function.name
+                        yield chunk
+                finally:
+                    if hasattr(iterator, 'aclose'):
+                        await iterator.aclose()
+                    if chunks is stream:
+                        if hasattr(stream, 'close'):
+                            await stream.close()
+                        elif hasattr(stream, 'aclose'):
+                            await stream.aclose()
+
             if self.brain.kind != 'gemini':
-                return stream
+                return named_chunks(stream)
 
             async def signed_chunks():
                 # An id and its signature can arrive in separate deltas.
@@ -3469,7 +3508,7 @@ def runtime_types():
                     elif hasattr(stream, 'aclose'):
                         await stream.aclose()
 
-            return signed_chunks()
+            return named_chunks(signed_chunks())
 
         def build_chat_completion_params(self, params_from_context):
             params = super().build_chat_completion_params(params_from_context)
@@ -3868,6 +3907,10 @@ def runtime_types():
             if response and run and (((run.failed_action or declined_approval) and not run.succeeded_action)
                                      or mixed_failures(run) or after_readback_failures(run)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
+                response.correct_text = True
+            if response and run:
+                # B640: hold every reply until the stream ends. Text beside an action call was written before
+                # the call's outcome, and Pipecat streams the text before it runs the call.
                 response.buffered_text = []
             token = self._active_run.set(run)
             # The aggregator can add a reply while Gemini refreshes its credentials.
@@ -3911,7 +3954,16 @@ def runtime_types():
                             print(f'Friday dropped stray text: {chars} chars', file=sys.stderr, flush=True)
                         else:
                             await self.release_text(response, held)  # only punctuation or space: say it as before
-                    if response.text and response.buffered_text is not None:
+                    if response.buffered_text is not None and set(response.call_names.values()) - LOOKUP_TOOLS:
+                        # B640: decided on the call names, not the results: the handlers may not have run yet. The
+                        # ack, read-back, refusal or failure line, or the follow-up reply reports the outcome.
+                        if response.text:
+                            print('Friday dropped text written before an action call', file=sys.stderr, flush=True)
+                        response.buffered_text, response.text = [], False
+                    if response.text and response.buffered_text is not None and not response.correct_text:
+                        for frame in response.buffered_text:
+                            await super().push_frame(frame)
+                    elif response.text and response.buffered_text is not None:
                         spoken = ''.join(frame.text for frame in response.buffered_text)
                         declined_approval = run.declined and run.proposal.name == 'answer_approval'
                         if declined_approval and not run.succeeded_action and declined_claim(spoken):
@@ -3927,6 +3979,17 @@ def runtime_types():
                         elif run.failed_action and not run.succeeded_action and false_success(spoken):
                             print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
+                        elif (run.failed_action and not run.succeeded_action
+                              and any(name == 'hold_note' for name, _ in run.failed_calls)
+                              and mixed_claim(spoken, {name for name, _ in run.failed_calls})):
+                            # B636: the note intent check refuses hold_note on a deferred send, where Gemini
+                            # then claims "I saved that note" or a refused reminder ("set"), words false_success
+                            # lacks. Only runs with a refused hold_note; B481 owns the general refused-only guard.
+                            print('Friday corrected a refused note claim', file=sys.stderr, flush=True)
+                            failed = run.failed_calls[run.failed_named:]
+                            run.failed_named = len(run.failed_calls)
+                            for sentence in failed_call_sentences(failed, set()):
+                                await self.push_frame(TTSSpeakFrame(sentence))
                         elif failed := mixed_failures(run):
                             # One action succeeded and another failed or was refused (B635). The reply may not
                             # claim the failed one; the user always hears what failed.
