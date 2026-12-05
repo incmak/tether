@@ -5535,41 +5535,88 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                               ''.join(c.args[0] for c in stderr.write.call_args_list))
 
     async def test_mixed_turn_never_follows_a_spoken_readback_with_a_failure(self):
-        # B635 review 1: a read-back asks for a yes; the call waits and has not failed. A sentence after it
-        # would deny the request and break the yes (SendProposal.follows reads the last assistant message).
+        # B635: a read-back asks for a yes and is the last thing Friday says (SendProposal.follows reads it).
+        # What the run did and every refused or failed call are said before it; no reply after it claims one.
         self.close_targets()
         notes = friday.friday_notes
         switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
-        cases = (('Switch to Docs and send hello to API',
-                  ('send_to_chat', {'chat': 'API', 'prompt': 'Hello there.'}, {'ok': True, 'chat': 'API'}),
-                  'Not sent yet. Should I send this to API?'),
-                 ('Switch to Docs and drop note 2 from auth',
-                  ('drop_notes', {'topic': 'auth', 'note': 2}, {'dropped': 'note', 'topic': 'Auth', 'left': 1}),
-                  'Not deleted yet. Should I delete note 2 from Auth'),
-                 ('Switch to Docs and close API',
-                  (friday.CLOSE_TOOL, {'chats': ['API']}, {'ok': True, 'closed': ['API'], 'failed': []}),
-                  friday.CLOSE_READBACK_START.strip()))
+        send = ('send_to_chat', {'chat': 'API', 'prompt': 'Hello there.'}, {'ok': True, 'chat': 'API'})
+        drop = ('drop_notes', {'topic': 'auth', 'note': 2}, {'dropped': 'note', 'topic': 'Auth', 'left': 1})
+        close = (friday.CLOSE_TOOL, {'chats': ['API']}, {'ok': True, 'closed': ['API'], 'failed': []})
+        reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]}, {'ok': True})
+        # A second input of the same kind: a browser failure, not a refusal.
+        shown = ('show_chat', {'chat': 'Web'}, {'error': 'No chat called Web. Ask which one.'})
+        send_q = 'Not sent yet. Should I send this to API?'
+        drop_q = 'Not deleted yet. Should I delete note 2 from Auth'
+        close_q = friday.CLOSE_READBACK_START.strip()
+        cases = (
+            # Round 1: the read-back call itself waits for a yes; it has not failed.
+            ([switched, send], send_q, []), ([send, switched], send_q, []),
+            ([switched, drop], drop_q, []), ([drop, switched], drop_q, []),
+            ([switched, close], close_q, []), ([close, switched], close_q, []),
+            # Round 2: a second read-back call is skipped; it is named before the question.
+            ([switched, send, drop], send_q, ['I did not delete those notes.']),
+            ([switched, drop, send], drop_q, ['I did not send that.']),
+            # Round 3: a refused or failed call is named before the question, in any order.
+            ([switched, reminder, send], send_q, ['I did not add that reminder.']),
+            ([send, reminder, switched], send_q, ['I did not add that reminder.']),
+            ([switched, shown, send], send_q, ['No chat called Web.']),
+            ([send, shown, switched], send_q, ['No chat called Web.']),
+        )
+        replies = ('Switched to Docs.', ['Switched to Docs and ', 'set your reminder.'],
+                   'Switched to Docs and opened Web.', 'Done.')
         with TemporaryDirectory() as root, patch.object(notes.paths, 'friday_notes', return_value=Path(root)), \
                 patch('sys.stderr'):
             notes.hold('Auth', ['Keep the route.', 'Rotate the key!'])
-            for user, call, start in cases:
-                for order in ([switched, call], [call, switched]):
-                    with self.subTest(tool=call[0], first=order[0][0]):
-                        _, frames = await self.tool_flow(user, [('', 1, order), ('Switched to Docs.', 1, [])])
-                        self.assertNotIn(('dispatch', call[0]), frames)
+            for order, question, failures in cases:
+                for reply in replies:
+                    names = [name for name, _, _ in order]
+                    with self.subTest(order=names, reply=reply):
+                        _, frames = await self.tool_flow('Switch to Docs, send hello to API, drop note 2 from auth and close API',
+                                                         [('', 1, order), (reply, 1, [])])
+                        dispatched = {f[1] for f in frames if isinstance(f, tuple)}
+                        self.assertFalse(dispatched & {'send_to_chat', 'drop_notes', friday.CLOSE_TOOL, 'reminder_add'})
                         spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
-                        self.assertEqual(len(spoken), 1, spoken)
-                        self.assertTrue(spoken[0].startswith(start), spoken)
-            # Review 2: a second read-back call in the run is skipped, not named after the question.
-            send, drop = cases[0][1], cases[1][1]
-            reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]}, {'ok': True})
-            for order in ([switched, send, drop], [switched, drop, send], [switched, reminder, send]):
-                with self.subTest(order=[name for name, _, _ in order]):
-                    _, frames = await self.tool_flow('Switch to Docs, send hello to API and drop note 2 from auth',
-                                                     [('', 1, order), ('Switched to Docs.', 1, [])])
-                    spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
-                    self.assertEqual(len(spoken), 1, spoken)
-                    self.assertTrue(spoken[0].startswith(('Not sent yet.', 'Not deleted yet.')), spoken)
+                        self.assertEqual(spoken[:-1], ['Switched to Docs.', *failures])
+                        self.assertTrue(spoken[-1].startswith(question), spoken)
+                        if failures:
+                            # The read-back is the last thing said: no reply text follows it.
+                            self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames), reply)
+
+    async def test_browser_timeout_releases_a_held_readback_after_its_line(self):
+        # B635: a read-back waits for its siblings. When the last sibling times out, its line and the run's
+        # failures come first and the read-back is still spoken, last.
+        args = {'chat': 'API', 'prompt': 'Hello there.'}
+        proposal = replace(friday.SendProposal.from_args('send_to_chat', args, 1, target=SEND_TARGET),
+                           marker_id='send')
+        session = SimpleNamespace(turn=2, pending_proposal=proposal, tts=SimpleNamespace(device_timeout_ids=set()))
+        llm = self.rt.FridayLLM(session, friday.brain_config({}))
+        self.addAsyncCleanup(llm._client.close)
+        run = SimpleNamespace(source='speech', readback_spoken=True, failed_calls=[('reminder_add', None)],
+                              failed_named=0, succeeded_tools=set(), acks=[], acks_named=0, browser_timed_out=False)
+        readback = friday.send_readback(proposal)
+        batch = self.rt.ToolBatch({'switch'}, run, {})
+        batch.held.append((self.rt.FridaySpokenToolResult(run_llm=False, text=readback, readback_id='send'), 'send'))
+        llm.tool_batches['switch'] = batch
+        deadline = self.rt.BrowserToolDeadline('switch_chat', 2)
+        llm.browser_deadlines['switch'] = deadline
+        llm.browser_deadline = AsyncMock()
+        spoken = []
+
+        async def broadcast(frame_cls, **kwargs):
+            frame = frame_cls(**kwargs)
+            llm.finish_browser_tool(frame)
+            llm.gate_tool_followup(frame)
+
+        async def collect(frame, direction=None):
+            if isinstance(frame, self.rt.TTSSpeakFrame):
+                spoken.append(frame.text)
+
+        with patch.object(llm, 'broadcast_frame', broadcast), patch.object(llm, 'push_frame', collect), \
+                patch('sys.stderr'):
+            await llm.expire_browser_tool('switch', deadline, run)
+        self.assertEqual(spoken, [friday.BROWSER_TIMEOUT_ACTION, 'I did not add that reminder.', readback])
+        self.assertEqual(batch.held, [])
 
     async def test_mixed_turn_keeps_an_honest_reply_and_adds_the_refused_action(self):
         switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
@@ -8611,13 +8658,18 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         resolvers[requested_chat][1].set()
                     self.assertEqual((await results.get())['error'], binding_error or proposal_error)
                     if resolvers:
-                        await complete()
+                        # B635: the read-back waits for its sibling, so the skipped second send is named
+                        # before the question, never after it. The read-back still ends the turn and is heard.
                         first = session.pending_proposal
                         self.assertEqual((first.chat, first.payload, first.target), (chat, payload, SEND_TARGET))
                         resolvers[second_chat][1].set()
                         self.assertEqual(await results.get(), {'error': friday.READBACK_REQUIRED})
-                        self.assertIs(session.pending_proposal, first)
-                        self.assertEqual(speech, [expected])
+                        self.assertEqual(await replies.get(), 'I did not send that.')
+                        await finish_device_voice()
+                        await complete()
+                        heard = session.pending_proposal
+                        self.assertEqual(heard, replace(first, heard=True, voice_turn=heard.voice_turn))
+                        self.assertEqual(speech, ['I did not send that.', expected])
                         self.assertEqual(sends, [])
                         return
                     if binding_error:

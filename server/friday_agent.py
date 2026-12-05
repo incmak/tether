@@ -21,7 +21,7 @@ from bisect import bisect_right
 from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import errno
 from hashlib import sha256
 from http.client import HTTPException
@@ -949,12 +949,17 @@ def mixed_claim(text, failed_tools):
 
 
 def mixed_failures(run):
-    """The failed calls of a spoken run that also succeeded at an action, not yet named to the user.
-    After a read-back the run names none: the read-back asks for a yes and must be the last thing Friday says
-    (SendProposal.follows reads it). A failure before it goes unnamed, as it did before B635."""
-    if run is None or run.source != 'speech' or not run.succeeded_action or run.readback_spoken:
+    """The failed calls of a spoken run that also succeeded at an action, not yet named to the user."""
+    if run is None or run.source != 'speech' or not run.succeeded_action:
         return []
     return run.failed_calls[run.failed_named:]
+
+
+def after_readback_failures(run):
+    """Every failed call of a spoken run that has spoken a read-back. They were named before it."""
+    if run is None or run.source != 'speech' or not run.readback_spoken:
+        return []
+    return run.failed_calls
 
 
 def record_failure(run, name, reason):
@@ -2879,6 +2884,8 @@ def runtime_types():
         run: SimpleNamespace | None
         acks: dict[str, str]
         needs_followup: bool = False
+        # Read-backs that wait for their siblings: a read-back is the last thing Friday says (B635).
+        held: list = field(default_factory=list)
 
     class FridayLLM(OpenAILLMService):
         supports_developer_role = False
@@ -2978,6 +2985,9 @@ def runtime_types():
                 # for the device to confirm playback after this marker.
                 await self.push_frame(FridayTimeoutLineSpokenFrame(tool_call_id))
                 await self.push_frame(FridayToolSpeechCompleteFrame(tool_call_id))
+            if batch is not None and batch.held and not batch.pending:
+                held, batch.held = batch.held, []
+                await self.release_readbacks(batch.run, held)
 
         def _token_usage(self, usage):
             # Usage is metrics only. A provider may send null counts; that must not fail the reply.
@@ -3114,7 +3124,7 @@ def runtime_types():
                       file=sys.stderr, flush=True)
                 return
             response = self._active_response.get()
-            speech = None
+            speech = batch = None
             if direction == FrameDirection.DOWNSTREAM:
                 if isinstance(frame, FunctionCallsStartedFrame):
                     pending = {call.tool_call_id for call in frame.function_calls}
@@ -3124,6 +3134,7 @@ def runtime_types():
                     if (isinstance(frame, FunctionCallCancelFrame)
                             or frame.properties is None or frame.properties.is_final):
                         self.settle_browser_deadline(frame.tool_call_id)
+                    batch = self.tool_batches.get(frame.tool_call_id)
                     self.finish_browser_tool(frame)
                     self.gate_tool_followup(frame)
                     if (isinstance(frame, FunctionCallResultFrame)
@@ -3146,18 +3157,44 @@ def runtime_types():
                     # Speak the fixed line in the same reply as the sibling result.
                     await super().push_frame(AggregatedTextFrame(line, TextType.SENTENCE))
                     await super().push_frame(FridayTimeoutLineSpokenFrame(response.timeout_id))
-            if speech:
-                if speech.readback_id:
-                    proposal = self.session.pending_proposal
-                    if proposal is not None and speech.readback_id == proposal.marker_id:
-                        await self.speak_readback(speech.text, speech.readback_id, cue=speech.cue)
+            if speech and speech.readback_id:
+                if batch is not None and batch.pending:
+                    # A sibling can still fail. Its sentence must come before the question, so the read-back
+                    # waits until every call of the batch has its final result (or timed out).
+                    batch.held.append((speech, frame.tool_call_id))
                 else:
-                    await self.push_frame(TTSSpeakFrame(speech.text))
+                    await self.release_readbacks(batch.run if batch is not None else self.tool_run,
+                                                 [(speech, frame.tool_call_id)])
+            elif speech:
+                await self.push_frame(TTSSpeakFrame(speech.text))
                 # TTS and the output transport serialize this behind the spoken result.
                 await self.push_frame(FridayToolSpeechCompleteFrame(frame.tool_call_id))
+            elif (direction == FrameDirection.DOWNSTREAM and isinstance(frame, (FunctionCallResultFrame,
+                                                                               FunctionCallCancelFrame))
+                  and batch is not None and batch.held and not batch.pending
+                  and frame.tool_call_id not in self._timed_out_browser_ids):
+                # A timed-out sibling releases them after its own line (expire_browser_tool).
+                held, batch.held = batch.held, []
+                await self.release_readbacks(batch.run, held)
             if (response and direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMFullResponseEndFrame)
                     and getattr(response, 'replay_marker', None)):
                 await self.push_frame(FridayToolSpeechCompleteFrame(response.replay_marker))
+
+        async def release_readbacks(self, run, held):
+            """Speak held read-backs. What the run did and what failed comes first: a read-back asks for a yes
+            and is the last thing Friday says (SendProposal.follows reads it)."""
+            for speech, tool_call_id in held:
+                proposal = self.session.pending_proposal
+                if proposal is not None and speech.readback_id == proposal.marker_id:
+                    if run is not None and run.source == 'speech':
+                        before = list(dict.fromkeys([*run.acks[run.acks_named:], *failed_call_sentences(
+                            run.failed_calls[run.failed_named:], run.succeeded_tools)]))
+                        run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
+                        for sentence in before:
+                            await self.push_frame(TTSSpeakFrame(sentence))
+                    await self.speak_readback(speech.text, speech.readback_id, cue=speech.cue)
+                # TTS and the output transport serialize this behind the spoken result.
+                await self.push_frame(FridayToolSpeechCompleteFrame(tool_call_id))
 
         async def speak_readback(self, text, marker_id, *, cue):
             if cue:
@@ -3609,98 +3646,101 @@ def runtime_types():
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
                 if readback:
                     offered, failure = False, None
-                    try:
-                        speak = (not run.readback_spoken and run is self.tool_run
-                                 and (not response or response.turn == getattr(self.session, 'turn', None)))
-                        status = (APPROVAL_READBACK_START[params.arguments['decision']]
-                                  if reason == APPROVAL_CONFIRM_REQUIRED
-                                  else 'Not deleted yet.' if params.function_name == 'drop_notes'
-                                  else CLOSE_READBACK_START.strip() if params.function_name == CLOSE_TOOL
-                                  else 'Not sent yet.')
-                        properties = FunctionCallResultProperties(run_llm=False)
-                        dropping = name == 'drop_notes'
-                        if speak:
-                            if dropping:
-                                try:
-                                    topics = friday_notes.listing(strict=True)['topics']
-                                    proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
-                                    if reason == DROP_PLAIN_YES_REQUIRED:
-                                        proposal = replace(proposal, ask_plain_yes=True)
-                                except friday_notes.NotesError as exc:
-                                    failure = str(exc)
-                                    await params.result_callback({'error': failure})
-                                    return
-                                except OSError:
-                                    failure = 'Saved topic notes could not be read.'
-                                    await params.result_callback({'error': failure})
-                                    return
-                            elif name == 'send_prompt':
-                                proposal = draft_readback
-                            elif name == CLOSE_TOOL:
-                                chats = close_chat_names(params.arguments)
-                                try:
-                                    if getattr(self.session, 'close_binding', False) is not True:
-                                        raise friday_notes.NotesError(OUTDATED_PAGE)
-                                    targets = await asyncio.to_thread(resolve_close_targets, chats)
-                                    if (run is not self.tool_run
-                                            or (response and response.turn != getattr(self.session, 'turn', None))):
-                                        await params.result_callback({'error': READBACK_REQUIRED})
-                                        return
-                                    proposal = close_proposal(chats, targets, run.user_turn)
-                                except friday_notes.NotesError as exc:
-                                    run.failed_reason = failure = str(exc)
-                                    await params.result_callback({'error': run.failed_reason})
-                                    return
-                                if run.readback_spoken:
-                                    await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
-                                    return
-                            elif name == 'answer_approval':
-                                chat = str(params.arguments['chat'])
-                                target = approval_target(getattr(self.session, 'approvals', None), chat)
-                                if isinstance(target, str):
-                                    run.failed_reason = failure = target
-                                    await params.result_callback({'error': target})
-                                    return
-                                proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
-                            elif name in SEND_TOOLS:
-                                chat = str(params.arguments['chat'])
-                                try:
-                                    if getattr(self.session, 'send_binding', False) is not True:
-                                        raise friday_notes.NotesError(OUTDATED_PAGE)
-                                    dest = await asyncio.to_thread(resolve_friday_target, chat)
-                                    if (run is not self.tool_run
-                                            or (response and response.turn != getattr(self.session, 'turn', None))):
-                                        await params.result_callback({'error': READBACK_REQUIRED})
-                                        return
-                                    if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
-                                        raise friday_notes.NotesError(
-                                            f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
-                                except friday_notes.NotesError as exc:
-                                    run.failed_reason = failure = str(exc)
-                                    await params.result_callback({'error': run.failed_reason})
-                                    return
-                                if run.readback_spoken:
-                                    await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
-                                    return
-                                proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
-                                                                  run.user_turn, requested_chat=chat,
-                                                                  target=(dest['pane'], dest['thread']))
-                            else:
-                                proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
-                            run.readback_spoken = True
-                            offer = await self.offer_readback(proposal, params.tool_call_id)
-                            if offer is None:
-                                await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
-                                return
-                            text, marker_id, cue = offer
-                            properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
-                            offered = True
-                        await params.result_callback({'error': f'{status} Friday asked the user to confirm.'},
-                                                     properties=properties)
-                        return
-                    finally:
+
+                    async def answer(result, **kwargs):
+                        # Recorded before the result goes out: the last result of a batch releases a held
+                        # read-back, and every failure is named before it.
                         if not offered and run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
                             run.failed_calls.append((params.function_name, failure))
+                        await params.result_callback(result, **kwargs)
+
+                    speak = (not run.readback_spoken and run is self.tool_run
+                             and (not response or response.turn == getattr(self.session, 'turn', None)))
+                    status = (APPROVAL_READBACK_START[params.arguments['decision']]
+                              if reason == APPROVAL_CONFIRM_REQUIRED
+                              else 'Not deleted yet.' if params.function_name == 'drop_notes'
+                              else CLOSE_READBACK_START.strip() if params.function_name == CLOSE_TOOL
+                              else 'Not sent yet.')
+                    properties = FunctionCallResultProperties(run_llm=False)
+                    dropping = name == 'drop_notes'
+                    if speak:
+                        if dropping:
+                            try:
+                                topics = friday_notes.listing(strict=True)['topics']
+                                proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
+                                if reason == DROP_PLAIN_YES_REQUIRED:
+                                    proposal = replace(proposal, ask_plain_yes=True)
+                            except friday_notes.NotesError as exc:
+                                failure = str(exc)
+                                await answer({'error': failure})
+                                return
+                            except OSError:
+                                failure = 'Saved topic notes could not be read.'
+                                await answer({'error': failure})
+                                return
+                        elif name == 'send_prompt':
+                            proposal = draft_readback
+                        elif name == CLOSE_TOOL:
+                            chats = close_chat_names(params.arguments)
+                            try:
+                                if getattr(self.session, 'close_binding', False) is not True:
+                                    raise friday_notes.NotesError(OUTDATED_PAGE)
+                                targets = await asyncio.to_thread(resolve_close_targets, chats)
+                                if (run is not self.tool_run
+                                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                                    await answer({'error': READBACK_REQUIRED})
+                                    return
+                                proposal = close_proposal(chats, targets, run.user_turn)
+                            except friday_notes.NotesError as exc:
+                                run.failed_reason = failure = str(exc)
+                                await answer({'error': run.failed_reason})
+                                return
+                            if run.readback_spoken:
+                                await answer({'error': READBACK_REQUIRED}, properties=properties)
+                                return
+                        elif name == 'answer_approval':
+                            chat = str(params.arguments['chat'])
+                            target = approval_target(getattr(self.session, 'approvals', None), chat)
+                            if isinstance(target, str):
+                                run.failed_reason = failure = target
+                                await answer({'error': target})
+                                return
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
+                        elif name in SEND_TOOLS:
+                            chat = str(params.arguments['chat'])
+                            try:
+                                if getattr(self.session, 'send_binding', False) is not True:
+                                    raise friday_notes.NotesError(OUTDATED_PAGE)
+                                dest = await asyncio.to_thread(resolve_friday_target, chat)
+                                if (run is not self.tool_run
+                                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                                    await answer({'error': READBACK_REQUIRED})
+                                    return
+                                if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
+                                    raise friday_notes.NotesError(
+                                        f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
+                            except friday_notes.NotesError as exc:
+                                run.failed_reason = failure = str(exc)
+                                await answer({'error': run.failed_reason})
+                                return
+                            if run.readback_spoken:
+                                await answer({'error': READBACK_REQUIRED}, properties=properties)
+                                return
+                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
+                                                              run.user_turn, requested_chat=chat,
+                                                              target=(dest['pane'], dest['thread']))
+                        else:
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
+                        run.readback_spoken = True
+                        offer = await self.offer_readback(proposal, params.tool_call_id)
+                        if offer is None:
+                            await answer({'error': READBACK_REQUIRED}, properties=properties)
+                            return
+                        text, marker_id, cue = offer
+                        properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
+                        offered = True
+                    await answer({'error': f'{status} Friday asked the user to confirm.'}, properties=properties)
+                    return
                 if reason == APPROVAL_DECLINED:
                     # A fixed reply: the model tends to claim a decision after this refusal ("That's denied").
                     speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))
@@ -3826,7 +3866,7 @@ def runtime_types():
                 self.session.llm_calls += 1
             declined_approval = bool(run and run.declined and run.proposal.name == 'answer_approval')
             if response and run and (((run.failed_action or declined_approval) and not run.succeeded_action)
-                                     or mixed_failures(run)):
+                                     or mixed_failures(run) or after_readback_failures(run)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
                 response.buffered_text = []
             token = self._active_run.set(run)
@@ -3877,6 +3917,13 @@ def runtime_types():
                         if declined_approval and not run.succeeded_action and declined_claim(spoken):
                             print('Friday corrected a decision claim after no', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
+                        elif failed := after_readback_failures(run):
+                            # What the run did and what failed was said before the question. A reply after the
+                            # read-back would push it from last place (SendProposal.follows) and may claim a
+                            # failed call, so it is not spoken.
+                            run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
+                            print(f'Friday dropped a reply after a read-back ({len(failed)} failed)',
+                                  file=sys.stderr, flush=True)
                         elif run.failed_action and not run.succeeded_action and false_success(spoken):
                             print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
