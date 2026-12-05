@@ -4091,6 +4091,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(201, {'pane': new_pane, 'name': name})
                 return
             if self.path == '/mobile/api/restart-tab':
+                # 200 carries either the restart result or {status: 'confirm', reasons, token, changed}.
+                # Refusals keep their error status and do not change the pane.
                 try:
                     with SEND_LOCK:
                         reply = restart_tab.restart(body, sessions=lambda: discover(settings(), subprocess.run, repair_zoom=False),

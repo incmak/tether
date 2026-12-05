@@ -28,7 +28,7 @@ const fixture = {
 
 // A small model of server/undo.py: entries newest last.
 const now = () => Date.now() / 1000
-let entries, posts, restarted, armed = false, delegated = { pane: '%2', name: 'Docs pass' }
+let entries, posts, restarted, restartAnswers = [], armed = false, delegated = { pane: '%2', name: 'Docs pass' }
 function reset() {
   posts = []
   restarted = []
@@ -102,7 +102,8 @@ async function main() {
         if (endpoint === 'undo') { const answer = runUndo(request.postDataJSON()); return route.fulfill({ status: answer.status, json: answer.json }) }
         if (endpoint === 'restart-tab') {
           restarted.push(request.postDataJSON())
-          return route.fulfill({ json: { started: true } })
+          // A queued answer first (a "cannot verify" confirm ask); then the tab restarts.
+          return route.fulfill(restartAnswers.shift() ?? { json: { started: true } })
         }
         if (endpoint === 'prefs') {
           if (request.method() === 'GET') return route.fulfill({ json: prefs.get() })
@@ -441,10 +442,52 @@ async function main() {
 
       await redone.getByRole('button', { name: 'Undo', exact: true }).click()
       const restart = undone.getByRole('button', { name: 'Restart', exact: true })
+      // Cannot verify (server/restart_tab.py): the server asks first and restarts only with the token of a yes.
+      const reasons = ['Codex can run temporary side chats and reviewer threads that leave no history.',
+        'A Codex subagent history has a record that is still being written. Try again.']
+      const moved = { pane: '%2', thread, project: undoOffer.project, session: 'alpha' }
+      restartAnswers = [{ json: { status: 'confirm', reasons, token: 'tok-1' } }]
       await restart.press('Enter')
+      const unverified = toast.filter({ hasText: 'Tether could not fully check this tab.' })
+      await unverified.waitFor({ state: 'visible' })
+      const anyway = unverified.getByRole('button', { name: 'Restart anyway…', exact: true })
+      check(`${width}px: cannot verify shows the first reason and Restart anyway, and nothing restarts`,
+        await unverified.locator('.undo-toast-text').textContent() === `Tether could not fully check this tab. ${reasons[0]} (1 more)`
+        && await anyway.isVisible() && restarted.length === 1 && JSON.stringify(restarted[0]) === JSON.stringify(moved), JSON.stringify(restarted))
+      await anyway.press('Enter')
+      const dialog = page.getByRole('alertdialog', { name: 'Restart without a full check?' })
+      await dialog.waitFor({ state: 'visible' })
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true })
+      const yes = dialog.getByRole('button', { name: 'Restart anyway', exact: true })
+      check(`${width}px: the confirm lists every reason and the warning, with Cancel focused`,
+        (await dialog.locator('#restart-confirm-reasons li').allTextContents()).join('|') === reasons.join('|')
+        && (await dialog.locator('#restart-confirm-warning').textContent()).includes('the restart ends it')
+        && await cancel.evaluate(element => element === document.activeElement))
+      const box = await dialog.boundingBox()
+      check(`${width}px: the confirm fits the screen`, box && box.x >= 0 && box.x + box.width <= width)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      check(`${width}px: Escape closes the confirm without a restart and keeps the offer`, restarted.length === 1 && await anyway.isVisible())
+      await anyway.press('Enter')
+      await dialog.waitFor({ state: 'visible' })
+      await page.keyboard.press('Tab')
+      const ring = await yes.evaluate(element => element === document.activeElement && element.matches(':focus-visible')
+        && getComputedStyle(element).outlineStyle !== 'none' && parseFloat(getComputedStyle(element).outlineWidth) >= 2)
+      check(`${width}px: Tab reaches Restart anyway with a visible focus ring`, ring)
+      await page.screenshot({ path: path.join(SHOTS, `undo-restart-anyway-${width}.png`) })
+      // The tab changed after the yes: the server asks again with new reasons, and the dialog says so.
+      const later = ['A Codex subagent may still work: its history has no end for its last turn.']
+      restartAnswers = [{ json: { status: 'confirm', reasons: later, token: 'tok-2', changed: true } }]
+      await page.keyboard.press('Enter')
+      await dialog.locator('#restart-confirm-changed').waitFor({ state: 'visible' })
+      check(`${width}px: a changed answer keeps the dialog with the new reasons`, restarted.length === 2
+        && JSON.stringify(restarted[1]) === JSON.stringify({ ...moved, confirmed: 'tok-1' })
+        && (await dialog.locator('#restart-confirm-reasons li').allTextContents()).join('|') === later.join('|'), JSON.stringify(restarted))
+      await yes.press('Enter')
       await toast.filter({ hasText: 'Restarted. The tab now loads project Alpha work.' }).waitFor({ state: 'visible' })
-      check(`${width}px: Restart posts the moved pane, thread, project and session`, restarted.length === 1
-        && JSON.stringify(restarted[0]) === JSON.stringify({ pane: '%2', thread, project: undoOffer.project, session: 'alpha' }), JSON.stringify(restarted))
+      check(`${width}px: Restart anyway restarts with the newest token and closes the dialog`, restarted.length === 3
+        && JSON.stringify(restarted[2]) === JSON.stringify({ ...moved, confirmed: 'tok-2' }) && !await dialog.isVisible(), JSON.stringify(restarted))
+      restarted = []
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {

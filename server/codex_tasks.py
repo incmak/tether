@@ -15,10 +15,19 @@ import procinfo
 
 
 class Unchecked(RuntimeError):
-    """The available evidence could not be checked."""
+    """The process or descriptor list needed to check the tab is unavailable."""
 
 
+class _RolloutIssue(ValueError):
+    """A user-readable reason that a rollout could not be verified."""
+
+
+_READ_ERRORS = (OSError, subprocess.SubprocessError, sqlite3.Error, ValueError, LookupError, TypeError,
+                OverflowError, RecursionError)
 _GONE = (FileNotFoundError, ProcessLookupError)
+_PARTIAL_RECORD = 'Codex history has an incomplete record. Try again.'
+_PROCESS_UNREADABLE = 'Tether could not check one or more Codex background processes. Try again.'
+_DAEMON_WRITER_UNREADABLE = 'Tether could not check a Codex app-server history writer. Try again.'
 _TURN_EVENTS = {'task_started', 'task_complete', 'turn_aborted'}
 _OTHER_RECORDS = {'compacted', 'dynamic_tools_updated', 'inter_agent_communication',
                   'inter_agent_communication_metadata', 'realtime_item', 'retained_context',
@@ -48,6 +57,7 @@ class _History:
     closes: dict[str, int]
     targets: dict[str, int]
     last_opaque_call: int
+    problems: list[str]
 
 
 def _process_table():
@@ -61,8 +71,8 @@ def _process_table():
     return table
 
 
-def _daemon_pids(table, owner):
-    for pid, (_, state) in table.items():
+def _daemon_pids(table, owner, uncertain):
+    for pid, (_, state) in sorted(table.items()):
         if pid == owner or state == 'Z':
             continue
         try:
@@ -70,6 +80,8 @@ def _daemon_pids(table, owner):
                 yield pid
         except _GONE:
             continue
+        except _READ_ERRORS:
+            uncertain.append(_PROCESS_UNREADABLE)
 
 
 def _environment(pid):
@@ -96,7 +108,11 @@ def _thread_tree(db, thread):
                              SELECT e.child_thread_id FROM thread_spawn_edges e JOIN tree ON e.parent_thread_id=tree.id)
                          SELECT tree.id, e.parent_thread_id FROM tree
                          LEFT JOIN thread_spawn_edges e ON e.child_thread_id=tree.id""", (thread,))
-    return dict(rows)
+    parents = dict(rows)
+    if any(not isinstance(key, str) or (key != thread and not isinstance(parent, str))
+           for key, parent in parents.items()):
+        raise ValueError('Invalid Codex spawn edges')
+    return parents
 
 
 def _rollout_path(db, thread):
@@ -113,7 +129,7 @@ def _writable_fd(pid, fd):
     return True
 
 
-def _daemon_holds_rollout(pid, user, path):
+def _daemon_holds_rollout(pid, user, path, uncertain):
     try:
         if procinfo.uid(pid) != user:
             return False
@@ -125,6 +141,10 @@ def _daemon_holds_rollout(pid, user, path):
                     return True
             except FileNotFoundError:
                 continue  # Try any remaining matching descriptors.
+            except ProcessLookupError:
+                return False
+            except _READ_ERRORS:
+                uncertain.append(_DAEMON_WRITER_UNREADABLE)
     except _GONE:
         return False
     return False
@@ -149,33 +169,38 @@ def _record(line):
 def _rollout_meta(stream):
     first = stream.readline()
     if not first.endswith(b'\n'):
-        raise Unchecked('Codex history has an incomplete record. Try again.')
+        raise _RolloutIssue(_PARTIAL_RECORD)
     kind, meta, _ = _record(first)
     if kind != 'session_meta':
         raise ValueError('Invalid Codex rollout metadata')
     return _required_text(meta, 'id'), meta
 
 
-def _held_rollouts(owner, stack):
+def _held_rollouts(owner, descriptors, stack, uncertain):
     rollouts, opened = {}, set()
-    for fd, target in sorted(procinfo.fd_targets(owner, strict=True), key=lambda item: item[1]):
+    for fd, target in sorted(descriptors, key=lambda item: item[1]):
         path = Path(target.removesuffix(' (deleted)'))
         if not path.name.startswith('rollout-') or path.suffix != '.jsonl' or target in opened:
             continue
-        if not _writable_fd(owner, fd):
-            continue
-        stream = stack.enter_context(procinfo.open_fd_file(owner, fd))
-        opened.add(target)
-        thread, meta = _rollout_meta(stream)
-        if thread in rollouts:
-            raise ValueError('Invalid Codex rollout metadata')
-        rollouts[thread] = meta, stream
+        try:
+            if not _writable_fd(owner, fd):
+                continue
+            stream = stack.enter_context(procinfo.open_fd_file(owner, fd))
+            opened.add(target)
+            thread, meta = _rollout_meta(stream)
+            if thread in rollouts:
+                uncertain.append('Codex has more than one open history for a chat.')
+            rollouts.setdefault(thread, []).append((meta, stream))
+        except _RolloutIssue as exc:
+            uncertain.append(str(exc))
+        except _READ_ERRORS:
+            uncertain.append('Tether could not read an open Codex history. Try again.')
     return rollouts
 
 
 def _format_changed(reason, meta):
-    return Unchecked(f'Codex history has {reason}. Codex {meta.get("cli_version") or "unknown"} '
-                     'may have changed its format. Open the Codex tab to check its work.')
+    return _RolloutIssue(f'Codex history has {reason}. Codex {meta.get("cli_version") or "unknown"} '
+                        'may have changed its format. Open the Codex tab to check its work.')
 
 
 def _output_text(output):
@@ -257,7 +282,7 @@ def _update_tools(payload, position, meta, calls, answered, cells, uncertain_wai
     terminal = header in _TERMINAL_HEADERS
     if _ABORTED_TOOL.fullmatch(header):
         if key == _EXEC_CALL and header != 'aborted before dispatch':
-            raise Unchecked('Tether cannot verify whether an interrupted Code Mode exec started a cell.')
+            return 'Tether cannot verify whether an interrupted Code Mode exec started a cell.'
         return  # Cancelling wait does not collect a cell.
     if key == _EXEC_CALL:
         if yielded:
@@ -333,89 +358,98 @@ def _history(stream, meta, references=None):
     finished, answered, uncertain_waits = set(), set(), set()
     calls, cells, closes, targets = {}, {}, {}, {}
     last_opaque_call = -1
-    for position, line in enumerate(stream):
-        if not line.endswith(b'\n'):
-            raise Unchecked('Codex history has an incomplete record. Try again.')
-        if line.isspace():
-            continue
-        kind, payload, ordinal = _record(line)
-        if boundary is not None:
-            if type(ordinal) is not int or ordinal < 0:
-                raise ValueError('Missing or invalid Codex rollout ordinal')
-            if ordinal < boundary:
+    problems = []
+    try:
+        for position, line in enumerate(stream):
+            if not line.endswith(b'\n'):
+                raise _RolloutIssue(_PARTIAL_RECORD)
+            if line.isspace():
                 continue
-        if kind == 'event_msg':
-            event = _required_text(payload, 'type')
-            if event in _TURN_EVENTS or 'turn_id' in payload:
-                turn = _required_text(payload, 'turn_id')
-                if event == 'task_started':
-                    active_turn = turn
-                    if review_turn is not None and payload.get('root_turn_id') == review_turn:
-                        review_delegate = turn
+            kind, payload, ordinal = _record(line)
+            if boundary is not None:
+                if type(ordinal) is not int or ordinal < 0:
+                    raise ValueError('Missing or invalid Codex rollout ordinal')
+                if ordinal < boundary:
                     continue
-                item = payload.get('item')
-                item_type = item.get('type') if isinstance(item, dict) else None
-                if references and item_type == 'CollabAgentToolCall':
-                    for token in _target_tokens(item.get('receiver_thread_ids')):
+            if kind == 'event_msg':
+                event = _required_text(payload, 'type')
+                if event in _TURN_EVENTS or 'turn_id' in payload:
+                    turn = _required_text(payload, 'turn_id')
+                    if event == 'task_started':
+                        active_turn = turn
+                        if review_turn is not None and payload.get('root_turn_id') == review_turn:
+                            review_delegate = turn
+                        continue
+                    item = payload.get('item')
+                    item_type = item.get('type') if isinstance(item, dict) else None
+                    if references and item_type == 'CollabAgentToolCall':
+                        for token in _target_tokens(item.get('receiver_thread_ids')):
+                            for target in references.get(token, ()):
+                                targets[target] = position
+                    if event == 'item_completed' and item_type == 'EnteredReviewMode':
+                        # /review starts a parent task without emitting a parent task_started.
+                        review_turn, review_delegate = turn, None
+                    elif turn == active_turn or turn == review_turn:
+                        if event in _TURN_EVENTS:
+                            finished.add(turn)
+                            if turn == review_turn:
+                                review_turn = None
+                                if active_turn == review_delegate:
+                                    if active_turn is not None:
+                                        finished.add(active_turn)
+                                    active_turn = None
+                            if turn == active_turn:
+                                active_turn = None
+                    elif (turn in finished and event == 'item_completed'
+                          and (item_type == 'SubAgentActivity' and item.get('kind') == 'completed'
+                               or item_type == 'CommandExecution' and item.get('source') == 'unified_exec_startup')):
+                        # The async completion retains its original turn ID.
+                        pass
+                    else:
+                        raise _format_changed('events outside a known turn', meta)
+            elif kind == 'response_item':
+                if active_turn is None and review_turn is None and not _out_of_turn_context(payload, meta):
+                    raise _format_changed('records outside a known turn', meta)
+                # A turn abort does not itself prove that a cell ended.
+                issue = _update_tools(payload, position, meta, calls, answered, cells, uncertain_waits, closes)
+                if issue:
+                    problems.append(issue)
+                if references and payload['type'] in _TOOL_CALLS:
+                    for token in set(_tool_targets(payload)):
                         for target in references.get(token, ()):
                             targets[target] = position
-                if event == 'item_completed' and item_type == 'EnteredReviewMode':
-                    # /review starts a parent task without emitting a parent task_started.
-                    review_turn, review_delegate = turn, None
-                elif turn == active_turn or turn == review_turn:
-                    if event in _TURN_EVENTS:
-                        finished.add(turn)
-                        if turn == review_turn:
-                            review_turn = None
-                            if active_turn == review_delegate:
-                                if active_turn is not None:
-                                    finished.add(active_turn)
-                                active_turn = None
-                        if turn == active_turn:
-                            active_turn = None
-                elif (turn in finished and event == 'item_completed'
-                      and (item_type == 'SubAgentActivity' and item.get('kind') == 'completed'
-                           or item_type == 'CommandExecution' and item.get('source') == 'unified_exec_startup')):
-                    # The async completion retains its original turn ID.
-                    pass
-                else:
-                    raise _format_changed('events outside a known turn', meta)
-        elif kind == 'response_item':
-            if active_turn is None and review_turn is None and not _out_of_turn_context(payload, meta):
-                raise _format_changed('records outside a known turn', meta)
-            # A turn abort does not itself prove that a cell ended.
-            _update_tools(payload, position, meta, calls, answered, cells, uncertain_waits, closes)
-            if references and payload['type'] in _TOOL_CALLS:
-                for token in set(_tool_targets(payload)):
-                    for target in references.get(token, ()):
-                        targets[target] = position
-                if _tool_key(payload) in (_EXEC_CALL, _WAIT_CALL) or payload.get('encrypted_function_args'):
-                    # A cell can call an agent tool with a target computed at runtime.
-                    last_opaque_call = position
-        elif kind not in _OTHER_RECORDS:
-            raise _format_changed('an unrecognised record type', meta)
+                    if _tool_key(payload) in (_EXEC_CALL, _WAIT_CALL) or payload.get('encrypted_function_args'):
+                        # A cell can call an agent tool with a target computed at runtime.
+                        last_opaque_call = position
+            elif kind not in _OTHER_RECORDS:
+                raise _format_changed('an unrecognised record type', meta)
 
-    if any(key == _EXEC_CALL and call_id not in answered for call_id, (key, _) in calls.items()):
-        raise _format_changed('a Code Mode exec without a matching output', meta)
+        if any(key == _EXEC_CALL and call_id not in answered for call_id, (key, _) in calls.items()):
+            raise _format_changed('a Code Mode exec without a matching output', meta)
+    except _RolloutIssue as exc:
+        problems.append(str(exc))
+    except _READ_ERRORS:
+        problems.append(str(_format_changed('an unreadable or invalid record', meta)))
     return _History(active_turn is not None or review_turn is not None, cells, uncertain_waits,
-                    closes, targets, last_opaque_call)
+                    closes, targets, last_opaque_call, problems)
 
 
-def _checked_history(history, meta, *, root, held, retired):
+def _checked_history(history, meta, uncertain, *, root, held, retired):
     cells = {} if retired else history.cells
     if history.uncertain_waits.intersection(cells):
-        raise _format_changed('an unrecognised Code Mode wait output for a pending cell', meta)
+        uncertain.append(str(_format_changed('an unrecognised Code Mode wait output for a pending cell', meta)))
     if root and history.active:
-        raise Unchecked('Codex history shows an open turn. Tether cannot verify that it ended.')
+        uncertain.append('Codex history shows an open turn. Tether cannot verify that it ended.')
     source = meta.get('source')
     has_parent = meta.get('parent_thread_id') or (isinstance(source, dict) and 'subagent' in source)
     if not root and meta.get('subagent_history_start_ordinal') is None and has_parent and (history.active or cells):
-        raise Unchecked('Tether cannot tell which thread owns work in this legacy Codex subagent history. '
-                        'Open the Codex tab to check the parent and subagent.')
-    if history.active and not held:
-        raise Unchecked('Codex history shows an open subagent turn without a writer. '
-                        'Ask Codex to check the subagent, then try again.')
-    return history.active, cells
+        uncertain.append('Tether cannot tell which thread owns work in this legacy Codex subagent history. '
+                         'Open the Codex tab to check the parent and subagent.')
+        return False, {}
+    if not root and history.active and not held:
+        uncertain.append('Codex history shows an open subagent turn without a writer. '
+                         'Ask Codex to check the subagent, then try again.')
+    return history.active and not root and held, cells
 
 
 def _subagent_name(meta):
@@ -435,10 +469,9 @@ def _spawn_metadata(meta):
     return spawn if isinstance(spawn, dict) else {}
 
 
-def _agent_references(rollouts, parents, root):
+def _agent_references(rollouts, parents, root, uncertain):
     references = {}
-    for thread in parents.keys() - {root}:
-        meta = rollouts[thread][0]
+    for thread in sorted(parents.keys() - {root}):
         names = {thread}
         try:
             parsed = UUID(thread)
@@ -446,19 +479,22 @@ def _agent_references(rollouts, parents, root):
             pass
         else:
             names.update((str(parsed), parsed.hex))
-        path = meta.get('agent_path') or _spawn_metadata(meta).get('agent_path')
-        if path:
-            names.add(path)
-            # Codex also accepts a path relative to the caller. Include all suffixes,
-            # since the path in the stored metadata can predate a resumed agent.
-            parts = path.strip('/').split('/')
-            names.update('/'.join(parts[i:]) for i in range(1, len(parts)))
+        for meta, _ in rollouts.get(thread, ()):
+            path = meta.get('agent_path') or _spawn_metadata(meta).get('agent_path')
+            if path and not isinstance(path, str):
+                uncertain.append(str(_format_changed('an invalid subagent path', meta)))
+            elif path:
+                names.add(path)
+                # Codex accepts paths relative to the caller. Include all suffixes,
+                # since the stored path can predate a resumed agent.
+                parts = path.strip('/').split('/')
+                names.update('/'.join(parts[i:]) for i in range(1, len(parts)))
         for name in names:
             references.setdefault(name.lower(), set()).add(thread)
     return references
 
 
-def _retired_cells(histories, parents, held, root):
+def _retired_cells(histories, parents, held, root, uncertain):
     trees, ancestors = {}, {}
     for thread in parents.keys() - {root}:
         lineage, member = set(), thread
@@ -476,6 +512,9 @@ def _retired_cells(histories, parents, held, root):
             if caller not in ancestors.get(closed, ()):
                 continue
             tree = trees[closed]
+            candidates = tree - held
+            if not any(member in histories and histories[member].cells for member in candidates):
+                continue
             # V1 resume can also reload open descendants of a named ancestor.
             related = tree | (ancestors[closed] - {root})
             if history.last_opaque_call > position or any(history.targets.get(t, -1) > position for t in related):
@@ -485,8 +524,9 @@ def _retired_cells(histories, parents, held, root):
             if any(related.intersection(other.targets)
                    or (owner not in tree and other.last_opaque_call >= 0)
                    for owner, other in histories.items() if owner != caller):
+                uncertain.append('Tether could not verify the order of Codex subagent work.')
                 continue
-            retired.update(tree - held)
+            retired.update(candidates)
     return retired
 
 
@@ -506,6 +546,16 @@ def _is_turn_inhibitor(args):
         b'--inhibit', b'idle', b'--reason', _INHIBITOR_REASON, b'sleep', b'2147483647']
 
 
+def _work_command(pid, uncertain):
+    try:
+        return procinfo.comm(pid)
+    except _GONE:
+        raise  # A process that exited no longer supplies positive evidence.
+    except OSError:
+        uncertain.append(_PROCESS_UNREADABLE)
+        return 'unknown'
+
+
 def _direct_work(owner, table, work):
     for pid, (parent, state) in table.items():
         if parent != owner or state == 'Z':
@@ -520,32 +570,54 @@ def _direct_work(owner, table, work):
             if _is_turn_inhibitor(procinfo.argv(pid)):
                 work['turn'] = True
             elif sid == pid and not _is_tool_process(_environment(pid)):
-                work['hooks'].append({'pid': pid, 'command': procinfo.comm(pid)})
+                work['hooks'].append({'pid': pid, 'command': _work_command(pid, work['uncertain'])})
         except _GONE:
             continue
+        except _READ_ERRORS:
+            work['uncertain'].append(_PROCESS_UNREADABLE)
 
 
 def _embedded_work(thread, rollouts, held, parents, work):
-    references = _agent_references(rollouts, parents, thread)
-    histories = {thread_id: _history(stream, meta, references) for thread_id, (meta, stream) in rollouts.items()}
-    retired = _retired_cells(histories, parents, held, thread)
-    for thread_id, history in histories.items():
+    uncertain = work['uncertain']
+    references = _agent_references(rollouts, parents, thread, uncertain)
+    histories = []
+    for thread_id, files in rollouts.items():
+        for meta, stream in files:
+            try:
+                history = _history(stream, meta, references)
+            except _READ_ERRORS:
+                uncertain.append(str(_format_changed('invalid subagent fork metadata', meta)))
+                continue
+            uncertain.extend(history.problems)
+            histories.append((thread_id, meta, history))
+    # A missing or incomplete rollout may contain a later reopen. It cannot
+    # prove that a close accounts for a recorded cell.
+    retired = set()
+    if not uncertain:
+        try:
+            retired = _retired_cells({key: history for key, _, history in histories}, parents, held, thread, uncertain)
+        except _READ_ERRORS:
+            uncertain.append('Tether could not verify the order of Codex subagent work.')
+    for thread_id, meta, history in histories:
         root = thread_id == thread
-        meta = rollouts[thread_id][0]
-        active_turn, cells = _checked_history(history, meta, root=root, held=thread_id in held,
+        active_turn, cells = _checked_history(history, meta, uncertain, root=root, held=thread_id in held,
                                               retired=thread_id in retired)
         if active_turn or cells:
-            name = _subagent_name(meta) if thread_id != thread else None
+            try:
+                name = _subagent_name(meta) if not root else None
+            except ValueError:
+                uncertain.append(str(_format_changed('an invalid subagent name', meta)))
+                name = None
             if active_turn:
-                work['subagents'].append({'thread': thread_id, 'name': name})
+                subagent = {'thread': thread_id, 'name': name}
+                if subagent not in work['subagents']:
+                    work['subagents'].append(subagent)
             work['cells'].extend({'thread': thread_id, 'name': name, 'cell': cell} for cell in cells)
 
 
-def _terminal_work(owner, roots, table):
-    scopes, root_env = {}, {}
+def _terminal_work(roots, table, uncertain):
+    scopes = {}
     for root, thread_ids in roots.items():
-        if root != owner:
-            root_env[root] = _environment(root)
         for pid in agents.descendants(root, table) - {root}:
             if table[pid][1] != 'Z':
                 # The owner tree includes embedded subagents with their own thread IDs.
@@ -554,81 +626,107 @@ def _terminal_work(owner, roots, table):
     tagged = {}
     for pid, thread_ids in scopes.items():
         try:
-            env = root_env[pid] if pid in root_env else _environment(pid)
+            env = _environment(pid)
             if _is_tool_process(env) and (thread_ids is None or env.get(b'CODEX_THREAD_ID') in thread_ids):
-                tagged[pid] = procinfo.comm(pid)
+                tagged[pid] = _work_command(pid, uncertain)
         except _GONE:
             continue
+        except _READ_ERRORS:
+            uncertain.append(_PROCESS_UNREADABLE)
     return [{'pid': pid, 'command': tagged[pid]} for pid in sorted(tagged)
             if not _has_tagged_parent(pid, table, tagged)]
 
 
-def _check_untracked(*, daemon):
+def _untracked_reason(*, daemon):
     if daemon:
-        raise Unchecked('Tether cannot verify work in the Codex app-server from its terminal processes.')
+        return 'Tether cannot verify work in the Codex app-server from its terminal processes.'
     # /side can run in the background with no rollout. It can also run Code Mode
     # and invoke agent tools. The TUI inhibitor covers the displayed chat only.
-    raise Unchecked('Tether cannot verify whether temporary Codex chats have active turns or Code Mode cells.')
+    return 'Codex can run temporary side chats and reviewer threads that leave no history.'
+
+
+def _indexed_rollouts(db, parents, thread, rollouts, stack, uncertain):
+    for child_id in sorted(parents.keys() - {thread}):
+        try:
+            path = _rollout_path(db, child_id)
+            if not path:
+                uncertain.append('The Codex index has no subagent history for an indexed child.')
+                continue
+            if child_id in rollouts:
+                os.stat(path)
+                continue
+            stream = stack.enter_context(open(path, 'rb'))
+            recorded_id, meta = _rollout_meta(stream)
+            if recorded_id != child_id:
+                raise _format_changed('a subagent ID that does not match the index', meta)
+            rollouts[child_id] = [(meta, stream)]
+        except FileNotFoundError:
+            uncertain.append('An indexed Codex subagent history file is missing.')
+        except _RolloutIssue as exc:
+            uncertain.append(str(exc))
+        except _READ_ERRORS:
+            uncertain.append('Tether could not read an indexed Codex subagent history. Try again.')
+
+
+def _daemon_roots(db, owner, thread, parents, table, uncertain):
+    path = _rollout_path(db, thread)
+    user = procinfo.uid(owner)
+    threads = {thread_id.encode() for thread_id in parents}
+    roots = {}
+    if path:
+        for pid in _daemon_pids(table, owner, uncertain):
+            try:
+                # Another user's daemon cannot hold this user's rollout.
+                if _daemon_holds_rollout(pid, user, path, uncertain):
+                    roots[pid] = threads
+            except _READ_ERRORS:
+                uncertain.append(_DAEMON_WRITER_UNREADABLE)
+    if not roots:
+        uncertain.append('Tether could not find the Codex history writer. Try again after Codex finishes its work.')
+    return roots
 
 
 def background_work(entry, *, table=None):
     """Check the process tree and embedded rollout writers. Call only when the tab is idle."""
-    work = {'terminals': [], 'subagents': [], 'cells': [], 'hooks': []}
+    work = {'terminals': [], 'subagents': [], 'cells': [], 'hooks': [], 'uncertain': []}
+    uncertain = work['uncertain']
+    owner, thread = entry['owner_pid'], entry['thread']
     try:
-        owner, thread = entry['owner_pid'], entry['thread']
         table = _process_table() if table is None else table
         if owner not in table or table[owner][1] == 'Z':
             raise ProcessLookupError(owner)
         _environment(owner)
-        _direct_work(owner, table, work)
-        if work.get('turn'):
-            return work
-        with ExitStack() as stack:
-            rollouts = _held_rollouts(owner, stack)
-            held = set(rollouts)
-            roots = {owner: None}
-            with closing(agents.codex_database()) as db:
-                if held:
-                    if thread not in held:
-                        raise Unchecked('Codex holds a subagent history but Tether could not find the root history writer. '
-                                        'Try again after Codex finishes its work.')
-                    parents = _thread_tree(db, thread)
-                    for child_id in sorted(parents.keys() - {thread}):
-                        path = _rollout_path(db, child_id)
-                        if not path:
-                            raise Unchecked('The Codex index has no subagent history for an indexed child. '
-                                            'Ask Codex to check the subagent, then try again.')
-                        try:
-                            if child_id in held:
-                                os.stat(path)
-                                continue
-                            stream = stack.enter_context(open(path, 'rb'))
-                        except FileNotFoundError as exc:
-                            raise Unchecked('An indexed Codex subagent history file is missing. '
-                                            'Ask Codex to check the subagent, then try again.') from exc
-                        recorded_id, meta = _rollout_meta(stream)
-                        if recorded_id != child_id:
-                            raise ValueError('Codex subagent rollout does not match its thread')
-                        rollouts[child_id] = meta, stream
-                else:
-                    path = _rollout_path(db, thread)
-                    user = procinfo.uid(owner)
-                    # Another user's daemon cannot hold this user's rollout, and its descriptors are unreadable.
-                    holders = [pid for pid in _daemon_pids(table, owner)
-                               if path and _daemon_holds_rollout(pid, user, path)]
-                    if not holders:
-                        raise Unchecked('Tether could not find the Codex history writer. '
-                                        'Try again after Codex finishes its work.')
-                    threads = {thread_id.encode() for thread_id in _thread_tree(db, thread)}
-                    roots.update((pid, threads) for pid in holders)
-
-            work['terminals'] = _terminal_work(owner, roots, table)
-            if held:
-                _embedded_work(thread, rollouts, held, parents, work)
-            if not any(work.values()):
-                _check_untracked(daemon=not held)
-    except (OSError, subprocess.SubprocessError, sqlite3.Error, ValueError, LookupError, TypeError, OverflowError) as exc:
+        descriptors = procinfo.fd_targets(owner, strict=True)
+    except _READ_ERRORS as exc:
         raise Unchecked('Tether could not read the Codex process or history. Try again.') from exc
+
+    roots = {owner: None}
+    with ExitStack() as stack:
+        rollouts = _held_rollouts(owner, descriptors, stack, uncertain)
+        held = set(rollouts)
+        # Only look for a daemon if the owner could be verified to have no writers.
+        look_for_daemon = not held and not uncertain
+        parents = {thread: None}
+        try:
+            with closing(agents.codex_database()) as db:
+                try:
+                    parents = _thread_tree(db, thread)
+                except _READ_ERRORS:
+                    uncertain.append('Tether could not read the Codex subagent index. Try again.')
+                if held:
+                    _indexed_rollouts(db, parents, thread, rollouts, stack, uncertain)
+                elif look_for_daemon:
+                    roots.update(_daemon_roots(db, owner, thread, parents, table, uncertain))
+        except _READ_ERRORS:
+            uncertain.append('Tether could not read the Codex index. Try again.')
+        if held and thread not in held:
+            uncertain.append('Codex holds a subagent history but Tether could not find the root history writer.')
+        _embedded_work(thread, rollouts, held, parents, work)
+
+    _direct_work(owner, table, work)
+    work['terminals'] = _terminal_work(roots, table, uncertain)
+    uncertain.append(_untracked_reason(daemon=len(roots) > 1))
+    work['uncertain'] = list(dict.fromkeys(uncertain))
     return work
 
 

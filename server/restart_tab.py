@@ -1,8 +1,13 @@
-"""Restart a moved agent in its existing tmux pane."""
+"""Restart a moved agent, or return a confirmation for uncertain Codex background work."""
+import hmac
+import json
 import os
+import re
+import secrets
 import subprocess
+from threading import Lock
 import time
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 import audit
 import auto_resume
@@ -16,10 +21,43 @@ import terminal_input
 import tmux_merge
 
 
+_CONFIRM_SECRET = secrets.token_bytes(32)
+_CONFIRM_LIFETIME_NS = 120 * 10**9
+_CONFIRM_FORMAT = re.compile(r'([0-9a-f]{1,16})-[0-9a-f]{12}\.[0-9a-f]{32}')
+_CONFIRM_LOCK = Lock()
+_USED_CONFIRMS = {}
+
+
 class Refused(RuntimeError):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+def _confirm_token(identity, reasons, issued):
+    payload = json.dumps([*identity, sorted(reasons), issued], separators=(',', ':')).encode()
+    mac = hmac.digest(_CONFIRM_SECRET, payload, 'sha256')[:16].hex()
+    return f'{issued}.{mac}'
+
+
+def _consume_confirm(token, identity, reasons):
+    match = _CONFIRM_FORMAT.fullmatch(token)
+    if not match:
+        return False
+    stamp = int(match[1], 16)
+    issued = token.partition('.')[0]
+    if not hmac.compare_digest(token, _confirm_token(identity, reasons, issued)):
+        return False
+    with _CONFIRM_LOCK:
+        now = monotonic_ns()
+        for used, expires in list(_USED_CONFIRMS.items()):
+            if now >= expires:
+                del _USED_CONFIRMS[used]
+        expires = stamp + _CONFIRM_LIFETIME_NS
+        if not stamp <= now < expires or token in _USED_CONFIRMS:
+            return False
+        _USED_CONFIRMS[token] = expires
+        return True
 
 
 def _pane_format(run, pane, fmt):
@@ -59,6 +97,9 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     if (not isinstance(project, str) or (project and not projects.ID.fullmatch(project))
             or not isinstance(session, str) or not 0 < len(session) <= 200):
         raise ValueError('Choose a valid tab.')
+    confirmed = body.get('confirmed', '')
+    if not isinstance(confirmed, str) or len(confirmed) > 64:
+        raise ValueError('Choose a valid restart confirmation.')
     forget_sessions()
     entry = next((item for item in sessions() if item['id'] == pane), None)
     if entry is None:
@@ -88,6 +129,14 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, 'Stop its background tasks first: a restart ends them.')
     if status.get('crons'):
         raise Refused(409, 'This tab has scheduled jobs. A restart ends them.')
+    try:
+        terminal_input.empty_prompt(entry, run, read_only=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refused(409, str(exc)) from exc
+    if not os.path.isfile(entry.get('transcript') or ''):
+        raise Refused(409, "Tether cannot find this chat's history file.")
+
+    override = False
     if agent == 'codex':
         try:
             work = codex_tasks.background_work(entry)
@@ -119,12 +168,14 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                                f'Ask Codex to wait for cell {cell}, then restart.')
         if work['hooks']:
             raise Refused(409, 'A Codex hook is still running: a restart ends it. Try again when it finishes.')
-    try:
-        terminal_input.empty_prompt(entry, run, read_only=True)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        raise Refused(409, str(exc)) from exc
-    if not os.path.isfile(entry.get('transcript') or ''):
-        raise Refused(409, "Tether cannot find this chat's history file.")
+        if reasons := work['uncertain']:
+            identity = (pane, thread, project, session)
+            override = _consume_confirm(confirmed, identity, reasons)
+            if not override:
+                # Use a nonce so another offer at the same clock tick has a new token.
+                issued = f'{monotonic_ns():x}-{secrets.token_hex(6)}'
+                return {'status': 'confirm', 'reasons': reasons, 'token': _confirm_token(identity, reasons, issued),
+                        'changed': 'confirmed' in body}
 
     try:
         folder = procinfo.cwd(entry['owner_pid'])
@@ -143,7 +194,9 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     if not shell:
         raise RuntimeError('Tether could not find the default shell.')
 
-    audit.record('tab.restart', f'Restarted tab {delegate.source_title(entry, fallback=pane)}', pane=pane)
+    title = delegate.source_title(entry, fallback=pane)
+    suffix = ' without a full background-work check' if override else ''
+    audit.record('tab.restart', f'Restarted tab {title}{suffix}', pane=pane)
     # tmux expands formats in -c. A process working directory is literal.
     run([paths.TMUX, 'respawn-pane', '-k', '-t', pane, '-c', _tmux_literal(folder.replace('#', '##')),
          _tmux_literal(shell), '-l'],
