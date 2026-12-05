@@ -13,7 +13,7 @@ import './ReviewLinks.css'
 const POP_WIDTH = 300
 const plural = (count: number) => `${count} ${count === 1 ? 'tab' : 'tabs'}`
 
-interface Link { worker: string; reviewer: string; other: Pane | undefined; otherId: string; paused: boolean; rounds?: number }
+interface Link { worker: string; reviewer: string; other: Pane | undefined; otherId: string; paused: boolean; held: boolean; rounds?: number }
 
 export function ReviewGrantButton({ api, pane, onChanged, onToast, onGranted }: {
   api: Api; pane: Pane; onChanged: () => void; onToast: (text: string) => void; onGranted?: () => void
@@ -44,8 +44,8 @@ export function ReviewLinks({ api, pane, panes, onOpen, onChanged, onToast }: { 
   const [at, setAt] = useState<Anchor | null>(null)
   const button = useRef<HTMLButtonElement>(null)
   const byId = new Map(panes.map(item => [item.id, item]))
-  const reviewing: Link[] = panes.filter(item => item.reviewers?.includes(pane.id)).map(item => ({ worker: item.id, reviewer: pane.id, other: item, otherId: item.id, paused: !!item.reviewers_paused?.includes(pane.id), rounds: item.review_grant?.rounds }))
-  const reviewers: Link[] = (pane.reviewers ?? []).map(id => ({ worker: pane.id, reviewer: id, other: byId.get(id), otherId: id, paused: !!pane.reviewers_paused?.includes(id) && !pane.review_grant }))
+  const reviewing: Link[] = panes.filter(item => item.reviewers?.includes(pane.id)).map(item => ({ worker: item.id, reviewer: pane.id, other: item, otherId: item.id, paused: !!item.reviewers_paused?.includes(pane.id), held: !!item.reviewers_held?.includes(pane.id), rounds: item.review_grant?.rounds }))
+  const reviewers: Link[] = (pane.reviewers ?? []).map(id => ({ worker: pane.id, reviewer: id, other: byId.get(id), otherId: id, paused: !!pane.reviewers_paused?.includes(id) && !pane.review_grant, held: !!pane.reviewers_held?.includes(id) }))
   const total = reviewing.length + reviewers.length
   if (!total && !pane.review_grant) return null
   const label = [pane.review_grant && 'Paused review', reviewing.length && `Reviewing ${plural(reviewing.length)}`, reviewers.length && `Reviewed by ${plural(reviewers.length)}`].filter(Boolean).join(' · ')
@@ -74,7 +74,7 @@ function ReviewPop({ api, pane, at, reviewing, reviewers, onClose, onOpen, onCha
     return <li key={link.otherId} className="review-row">
       <button type="button" className="review-go" disabled={!link.other} onClick={() => link.other && onOpen(link.other)}>
         {link.other && <AgentIcon agent={link.other.agent} icon={link.other.pane_icon} size={14} />}
-        <span className="review-text"><span className="review-name" title={name}>{name}</span>{link.paused && <small>{link.rounds === undefined ? 'Review paused.' : `Paused after ${link.rounds} review rounds with open findings.`} Your next prompt in the worker tab restarts it.</small>}</span>
+        <span className="review-text"><span className="review-name" title={name}>{name}</span>{link.paused && <small>{link.rounds === undefined ? 'Review paused.' : `Paused after ${link.rounds} review rounds with open findings.`} Your next prompt in the worker tab restarts it.</small>}{link.held && !link.paused && <small>Review on hold. New turns get no review until the worker or reviewer tab resumes it.</small>}</span>
         {state === 'Working' || needsYou(state ?? '') ? <span className={`state-dot ${state === 'Working' ? 'working' : 'approval'}`} aria-label={state === 'Working' ? 'Working' : 'Needs you'} /> : null}
       </button>
       <button type="button" className="review-stop" disabled={stopping === link.otherId} aria-label={`Stop review link with ${name}`} title="Stop this review" onClick={() => void stop(link)}><X size={14} /></button>

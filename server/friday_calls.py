@@ -6,9 +6,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
-import fcntl
 from functools import cached_property
 from itertools import count
+import file_lock
 import json
 import math
 import os
@@ -637,11 +637,12 @@ def scan_locked(directory, since):
 
 
 def scan(directory, since=None):
-    # The directory inode stays stable while state.json is atomically replaced.
+    # A 0200 lock file inside: a sandbox can open the directory itself read-only and flock it (B605). Earlier
+    # versions locked the directory, so it is the legacy lock (its inode stays stable while state.json is replaced).
     descriptor = private_directory(directory, parents=True)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        scan_locked(directory, since)
+        with file_lock.exclusive('.writer.lock', legacy='.', dir_fd=descriptor):
+            scan_locked(directory, since)
     finally:
         os.close(descriptor)
 

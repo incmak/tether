@@ -1,4 +1,5 @@
 import { Loading } from './Skeleton'
+import { showTerminal } from './terminalView'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
 import { ApiError, chatMessages, errorText } from './api'
@@ -119,7 +120,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
         : data.plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
         : <>
           {(approval || attention) && <ChoiceDock key={approval?.id ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={data.plan} agent={agent} disabled={disabled}
-            onChoose={choose} onKey={key => { void write('key', { key }, true) }} onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onAsk={askAnswer} onAskEngage={askEngage} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
+            onChoose={choose} onKey={key => { void write('key', { key }, true) }} onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onAskEngage={askEngage} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
           {reply && <form className="side-pin-reply-field" onSubmit={event => { event.preventDefault(); send() }}>
             <textarea ref={input} rows={1} maxLength={4000} placeholder={`Message ${title}`} aria-label={`Message ${title}`} value={text} disabled={disabled}
               onChange={event => setText(event.target.value)} onKeyDown={event => {

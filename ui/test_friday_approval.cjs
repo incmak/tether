@@ -335,7 +335,7 @@ test('bound send uses the exact pane and thread even when earlier titles match',
   assert.equal(bound.thread, prompt.thread)
 })
 
-test('Friday advertises send binding with and without approval binding', () => {
+test('Friday advertises send and close binding with and without approval binding', () => {
   const agent = Object.create(friday.FridayAgent.prototype)
   const sent = []
   agent.send = (...message) => sent.push(plain(message))
@@ -346,7 +346,7 @@ test('Friday advertises send binding with and without approval binding', () => {
   agent.approvalConnection = { peer: 'peer', channel }
   agent.state(state)
   assert.deepEqual(sent, [
-    ['state', { target: 'Catalog', send_binding: true }],
-    ['state', { ...state, send_binding: true }],
+    ['state', { target: 'Catalog', send_binding: true, close_binding: true }],
+    ['state', { ...state, send_binding: true, close_binding: true }],
   ])
 })

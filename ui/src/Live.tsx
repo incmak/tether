@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
+import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
 import { agentReady, FridayAgent, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type AgentThinking, type ToolHandler } from './fridayAgent'
@@ -16,6 +17,7 @@ import { bloomFromBubble, foldToBubble, openFrom, popBubble, settle } from './li
 import { holdReadAloud, speakable } from './speech'
 import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
+import { closeChats } from './fridayClose'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { LiveRelay } from './LiveRelay'
@@ -668,6 +670,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     edit_prompt: args => startDraft(editPrompt, args),
     send_prompt: args => sendPrompt(live.current.api, args).finally(() => void held.current()),
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
+    close_chats: async ({ targets }) => closeChats(live.current.api, live.current.agents, targets, paneTitle),
     think_start: args => thinkStart(live.current.api, args, watchThink),
     think_say: args => thinkSay(live.current.api, args, watchThink),
     think_close: args => thinkClose(live.current.api, args),
@@ -956,9 +959,10 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       context.restore()
     }
     const draw = (now: number) => {
+      frame = requestAnimationFrame(draw)
       const t = now / 1000
       const state = phaseNow.current
-      const level = agent.current?.level() ?? voice.current?.level() ?? 0
+      const level = audioLevel(agent.current?.level() ?? voice.current?.level() ?? 0)
       let wanted = 0.06
       if (state === 'listening') wanted = Math.max(0.12, level)
       else if (state === 'speaking') wanted = Math.max(0.15, level)
@@ -966,6 +970,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       else if (state === 'paused') wanted = 0.02
       if (state === 'listening' && watches.current.size) wanted = Math.max(wanted, 0.1 + 0.04 * Math.sin(t * 2))
       smooth += (wanted - smooth) * (reduced ? 1 : 0.18)
+      if (!Number.isFinite(smooth)) smooth = 0
       // Set the light's own transform: a CSS variable on an ancestor would restyle the whole Live screen each frame.
       aurora ??= element.closest('.live')?.querySelector<HTMLElement>('.live-aurora') ?? null
       // A slow breath keeps the light alive in silence. It stays still for reduced motion.
@@ -981,7 +986,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       }
       if (stale) { stale = false; size() }
       // The bubble hides the canvas. With no size there is nothing to draw, and a negative radius would throw.
-      if (!width || !height) { frame = requestAnimationFrame(draw); return }
+      if (!width || !height) return
       const [first, next] = state === 'speaking' ? [color.agent, color.you] : live.current.approval ? [color.ask, color.you] : [color.you, color.agent]
       for (let i = 0; i < 3; i++) { current[i] += (first[i] - current[i]) * 0.06; second[i] += (next[i] - second[i]) * 0.06 }
       context.clearRect(0, 0, width, height)
@@ -1005,7 +1010,6 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         context.lineCap = 'round'
         context.beginPath(); context.arc(cx, cy, Math.min(r * 1.3, half - context.lineWidth), t * 4, t * 4 + 1.1); context.stroke()
       }
-      frame = requestAnimationFrame(draw)
     }
     frame = requestAnimationFrame(draw)
     return () => { cancelAnimationFrame(frame); observer.disconnect(); scheme.disconnect() }

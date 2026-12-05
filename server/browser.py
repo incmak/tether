@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+from sys import float_info
 import threading
 import time
 from urllib.parse import urlsplit
@@ -365,6 +366,8 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.input_lock = threading.Lock()
+        self.input_scale = 1  # the last successful layout lookup's scale times zoom
         self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
@@ -395,6 +398,9 @@ class Browser:
         self.profile = profile if profile is not None or signed else PROFILE
         self.signed = signed
         self.window_view = False
+        self.window_watched = 0.0  # Last time Mak's panel showed the whole window, where any tab can be in front.
+        # A toggle is under way or failed: a window may show the tab strip until show() brings a known one to the front.
+        self.window_unsure = False
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
@@ -494,7 +500,7 @@ class Browser:
             self._reset()
 
     def _reset(self):
-        self.window_view = False
+        self.window_view = self.window_unsure = False
         self.front = None
         self.hidden_targets = set()
         with self.popup_lock:
@@ -653,6 +659,9 @@ class Browser:
         self.ensure()
         with self.lock:
             tab = self.tab(target)
+            # Until the window is known to match window_view again, any tab can show: polls count as whole-window.
+            self.window_unsure = True
+            self.mark_window_watched()
             try:
                 if not enabled:
                     self.conn.call('Target.activateTarget', {'targetId': tab.target})
@@ -666,8 +675,12 @@ class Browser:
                         self._apply_preset(tab, tab.preset)
                 except BrowserError:
                     pass  # the window may have closed
+                # A command that timed out can still land after the restore: window_unsure stays until show().
+                self.mark_window_watched()
                 raise
             self.window_view = enabled
+            self.window_unsure = False
+            self.mark_window_watched()
             if not enabled:
                 self._set_front(tab.target)
             self._bump()
@@ -684,6 +697,7 @@ class Browser:
                     self._apply_preset(tab, tab.preset)
             self.conn.call('Target.activateTarget', {'targetId': tab.target})
             self.conn.call('Page.bringToFront', session=tab.session)
+            self.window_unsure = False  # this window is set and on top, so it covers any other
             self._set_front(tab.target)
             tab.last_input = tab.watched = self.clock()
         return {'ok': True}
@@ -691,6 +705,13 @@ class Browser:
     def mark_watched(self, tab):
         """Mak's panel shows this tab now (the live view polls it every 2 s while it is open)."""
         tab.watched = self.clock()
+
+    def mark_window_watched(self):
+        self.window_watched = self.clock()
+
+    def shows_whole_window(self):
+        """The live view may show Chromium's tab strip: the whole-window view is on, or a toggle has not settled."""
+        return self.window_view or self.window_unsure
 
     def tab(self, target):
         tab = self.tabs.get(target)
@@ -961,20 +982,42 @@ class Browser:
 
     # input -----------------------------------------------------------------------------------------------------
     def input(self, target, events):
-        """Replay a batch of panel events. Coordinates are CSS pixels of the page viewport."""
+        """Replay panel events with positions in displayed, device-independent visual viewport pixels."""
         if not isinstance(events, list) or len(events) > 200:
             raise ValueError('Invalid input.')
         self.ensure()
         tab = self.tab(target)
-        tab.last_input = self.clock()
-        touch = PRESETS[tab.preset]['mobile']
-        for event in events:
-            method, params = input_command(event)
-            if touch:
-                method, params = as_touch(method, params)
-                if method is None:
+        conn = self.conn
+        with tab.input_lock:
+            tab.last_input = self.clock()
+            commands = [input_command(event) for event in events]
+            layout_error = None
+            if any('x' in params for _, params in commands):
+                try:
+                    metrics = conn.call('Page.getLayoutMetrics', session=tab.session, timeout=5)
+                except BrowserError as exc:
+                    layout_error = exc
+                else:
+                    viewport = metrics.get('cssVisualViewport') or {}
+                    tab.input_scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
+            touch = PRESETS[tab.preset]['mobile']
+            for method, params in commands:
+                if layout_error is not None and params.get('type') not in ('mouseReleased', 'keyUp'):
                     continue
-            self.conn.call(method, params, tab.session, timeout=5)
+                if 'x' in params:
+                    params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], tab.input_scale)
+                if touch:
+                    method, params = as_touch(method, params)
+                    if method is None:
+                        continue
+                try:
+                    conn.call(method, params, tab.session, timeout=5)
+                except BrowserError:
+                    if layout_error is None:
+                        raise
+                    # Try the rest of the releases and report the original lookup error.
+            if layout_error is not None:
+                raise layout_error
         return {'ok': True}
 
     # screencast ------------------------------------------------------------------------------------------------
@@ -1346,6 +1389,15 @@ def _windows_virtual_key_code(key, code):
     if len(key) == 1 and ('a' <= key <= 'z' or 'A' <= key <= 'Z' or '0' <= key <= '9'):
         return ord(key.upper())
     return PUNCTUATION_VK.get(key, 0)
+
+
+def _positive_scale(value):
+    return value if type(value) in (int, float) and 0 < value <= float_info.max else 1
+
+
+def displayed_to_cdp(x, y, scale):
+    """Undo Chromium's input scaling about the visual viewport origin."""
+    return x / scale, y / scale
 
 
 def as_touch(method, params):

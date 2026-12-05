@@ -1,6 +1,7 @@
 """Signed grant lifecycle and fail-closed CDP scope. No live browser, profile, or tmux writes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +21,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import agent_browser_cli
 import browser
 import browser_api
 import browser_cdp
@@ -542,14 +545,15 @@ class AccessTests(Requests, unittest.TestCase):
     def test_loopback_host_origin_and_cli_intake(self):
         # Start only a private bridge. No real tmux environment update or socket lookup occurs.
         with tempfile.TemporaryDirectory() as folder:
-            proxy = browser_cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), pane_finder=lambda *a: '%12')
+            proxy = browser_cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), caller_check=Mock())
             proxy.signed_access = mac_browser.RoutedAccess(self.access, mac_browser.MacAccess(mac_browser.Broker()))
             proxy.start()
             self.addCleanup(proxy.stop)
             url = proxy.url.replace('ws:', 'http:').replace('/cdp/', '/ask-signed/')
             results = []
             def request():
-                with urlopen(Request(url, data=json.dumps({'text': 'Requested task'}).encode()), timeout=5) as response:
+                body = json.dumps({'text': 'Requested task', 'pane': '%12'}).encode()
+                with urlopen(Request(url, data=body), timeout=5) as response:
                     results.append(json.load(response))
             thread = threading.Thread(target=request, daemon=True)
             self.waiters.append(thread)
@@ -604,17 +608,20 @@ class AutomaticAccessTests(unittest.TestCase):
         return results[0]
 
     def test_verified_auto_reuses_an_active_grant_and_enforces_total_limit(self):
-        result = self.ask(verified=True)
+        result = self.ask(url='https://example.test/first', verified=True)
         self.assertTrue(result['ok'])
+        self.assertNotIn('reused', result)
         tabs = set(self.real.tabs)
         grant, = self.routed.state()['grants']
         self.assertTrue(grant['auto'])
         self.assertTrue(self.routed.state()['auto'])
-        self.assertEqual(self.ask(verified=True), result)
+        self.assertEqual(self.ask(url='https://example.test/next', duration=1, verified=True), {**result, 'reused': True})
+        self.assertEqual(self.real.tab(result['tab']).url, 'https://example.test/first')
         conflict = self.routed.ask('Same task', '%12', browser='chrome', verified=True)
         self.assertFalse(conflict['ok'])
         self.assertEqual(conflict['reason'], 'failed')
-        self.assertIn('Signed-in browser', conflict['error'])
+        self.assertEqual(conflict['error'], 'This chat has a live grant in the Signed-in browser on the Tether server. '
+                         'Use that browser, or ask Mak to end the grant first.')
         self.assertNotIn('cdp', conflict)
         self.assertEqual(set(self.real.tabs), tabs)
         self.assertTrue(self.ask('%13', verified=True)['ok'])
@@ -623,6 +630,24 @@ class AutomaticAccessTests(unittest.TestCase):
         self.assertEqual(len(self.routed.state()['grants']), 2)
         self.assertFalse(self.server.pending)
         self.notifier.assert_not_called()
+
+    def test_live_grant_reuse_reaches_cli_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proxy = browser_cdp.Proxy(browser.Browser(), config_path=Path(folder) / 'config.json', env_runner=Mock(),
+                                      caller_check=Mock())
+            proxy.signed_access = self.routed
+            proxy.start()
+            try:
+                env = dict(os.environ, TETHER_CDP_URL=proxy.url, TMUX_PANE='%12')
+                command = [sys.executable, agent_browser_cli.__file__, 'ask-signed', 'Read the account']
+                first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+                second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            finally:
+                proxy.stop()
+        self.assertEqual((first.returncode, first.stderr, second.returncode, second.stderr), (0, '', 0, ''))
+        fresh = json.loads(first.stdout)
+        self.assertNotIn('reused', fresh)
+        self.assertEqual(json.loads(second.stdout), {**fresh, 'reused': True})
 
     def test_unverified_or_missing_identity_or_disabled_policy_uses_phone(self):
         cases = [(False, True, self.identity), (True, False, self.identity), (True, True, None),
@@ -662,21 +687,144 @@ class AutomaticAccessTests(unittest.TestCase):
         self.notifier.assert_not_called()
 
     def test_user_end_during_tab_creation_prevents_an_automatic_grant(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
         self.assertTrue(self.ask(verified=True)['ok'])
         grant, = self.routed.state()['grants']
+        tabs = set(self.real.tabs)
         self.identity = (*self.identity[:3], 'another-thread')
         new_tab = self.real.new_tab
 
-        def end_before_open(*args):
+        def end_after_open(*args):
+            row = new_tab(*args)
             self.routed.end(grant['id'])
-            return new_tab(*args)
+            return row
 
-        with patch.object(self.real, 'new_tab', side_effect=end_before_open):
-            self.assertEqual(self.ask(verified=True),
-                             {'ok': False, 'reason': 'failed', 'error': 'This chat needs phone approval.'})
+        with patch.object(self.real, 'new_tab', side_effect=end_after_open):
+            self.assertEqual(self.ask(verified=True), {
+                'ok': False, 'reason': 'failed',
+                'error': "Mak ended this chat's signed-in access. Do not ask again unless Mak says so. "
+                         "The next ask waits for Mak's Allow on the phone."})
+        self.assertEqual(set(self.real.tabs), tabs)
         self.assertFalse(self.routed.state()['grants'])
         self.assertFalse(self.server.pending)
         self.assertEqual(self.phone(), {'ok': False, 'reason': 'denied'})
+
+    def test_new_chat_replaces_an_opening_grant_and_closes_its_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        opened, finish_open = threading.Event(), threading.Event()
+        new_tab = self.real.new_tab
+
+        def pause_after_open(*args):
+            row = new_tab(*args)
+            opened.set()
+            self.assertTrue(finish_open.wait(10))
+            return row
+
+        with (patch.object(self.real, 'new_tab', side_effect=pause_after_open),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            original = workers.submit(self.ask, verified=True)
+            try:
+                self.assertTrue(opened.wait(2))
+                self.identity = (*self.identity[:3], 'another-thread')
+                self.auto = False
+                replacement = workers.submit(self.ask, verified=True)
+                self.assertTrue(self.notified.wait(2))
+                row, = self.routed.state()['requests']
+                self.routed.deny(row['id'])
+                self.assertEqual(replacement.result(timeout=2), {'ok': False, 'reason': 'denied'})
+            finally:
+                finish_open.set()
+            self.assertEqual(original.result(timeout=2), {'ok': False, 'reason': 'denied'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
+    def test_deadline_or_stop_after_open_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        new_tab = self.real.new_tab
+        new_tab()
+        tabs = set(self.real.tabs)
+
+        def expire(slot):
+            slot['deadline'] = 0
+
+        def stop(slot):
+            self.server.stopped = True  # Leave the slot unanswered to exercise the independent stop check.
+
+        for interrupt in (expire, stop):
+            with self.subTest(interrupt=interrupt.__name__):
+                def open_then_interrupt(*args):
+                    row = new_tab(*args)
+                    slot, = self.server.pending.values()
+                    interrupt(slot)
+                    return row
+
+                with patch.object(self.real, 'new_tab', side_effect=open_then_interrupt):
+                    self.assertEqual(self.ask(verified=True), {
+                        'ok': False, 'reason': 'failed', 'error': 'That request is no longer pending.'})
+                self.assertEqual(set(self.real.tabs), tabs)
+                self.assertFalse(self.routed.state()['grants'])
+
+    def test_browser_stop_during_open_fails_with_its_cause_and_closes_the_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        new_tab = self.real.new_tab
+        new_tab()
+        tabs = set(self.real.tabs)
+
+        def open_then_stop(*args):
+            row = new_tab(*args)
+            self.server.browser_stopped()  # The pipe reader's path: it answers the slot, not Mak.
+            return row
+
+        with patch.object(self.real, 'new_tab', side_effect=open_then_stop):
+            self.assertEqual(self.ask(verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'The signed-in browser stopped. Ask again.'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
+    def test_navigate_failure_after_create_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        with patch.object(self.real, '_navigate', side_effect=browser.BrowserError('Navigation timed out.')):
+            self.assertEqual(self.ask(url='https://example.test/slow', verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'Navigation timed out.'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
+    def test_grant_setup_exception_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        error = RuntimeError('Grant setup failed.')
+        with patch.object(self.server, '_grant_answer', side_effect=error):
+            self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': str(error)})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.server.grants)
+
+    def test_close_error_preserves_the_original_open_failure(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        for kind in (browser.BrowserError, ValueError):
+            with self.subTest(kind=kind):
+                with (patch.object(self.server, '_check_hold', side_effect=ValueError('Open failed.')),
+                      patch.object(self.real, 'close_tab', side_effect=kind('Close failed.')) as close):
+                    self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': 'Open failed.'})
+                    close.assert_called_once()
+                self.real.close_tab(close.call_args.args[0])
+
+    def test_failed_reuse_leaves_the_saved_tab_open(self):
+        original = self.ask(verified=True)
+        grant, = self.routed.state()['grants']
+        self.server.end(grant['id'], 'expired')
+        tabs = set(self.real.tabs)
+        with (patch.object(self.server, '_check_hold', side_effect=ValueError('Open failed.')),
+              patch.object(self.real, 'new_tab', wraps=self.real.new_tab) as create):
+            self.assertEqual(self.ask(verified=True), {'ok': False, 'reason': 'failed', 'error': 'Open failed.'})
+            create.assert_not_called()
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertEqual(self.real.tab(original['tab']).mode, 'saved')
 
     def test_auto_does_not_reuse_a_tab_that_is_gone_controlled_or_used_by_mak(self):
         # A deferred Target.targetCreated callback can restore a tab after this test removes it from the cache.
@@ -763,6 +911,169 @@ class AutomaticAccessTests(unittest.TestCase):
                     self.real.tabs.pop(target)
                 self.server.last_tab.clear()
                 self.real.tabs.clear()
+
+    def set_up_window_view_reuse(self, *, window_view, poll_before_end=None, after_end=30, before_end=None):
+        from test_browser_container import FakeContainer
+        self.real.stop()
+        self.real = browser.Browser(signed=True, container=FakeContainer(self.fake))
+        self.addCleanup(self.real.stop)
+        self.server.browser = self.real
+        now = self.now = [1000.0]
+        self.real.clock = lambda: now[0]
+        original = self.ask(verified=True)
+        self.assertTrue(original['ok'])
+        panel_tab = self.real.new_tab()['id']
+        self.assertNotEqual(original['tab'], panel_tab)
+        self.real.window_view = window_view
+        if before_end:
+            before_end(panel_tab)  # 60 s before the end: its own stamp is older than the grace
+        if poll_before_end is not None:
+            now[0] += 60 - poll_before_end
+            self.poll_panel_tab(panel_tab)
+            now[0] += poll_before_end
+        else:
+            now[0] += 60
+        grant, = self.routed.state()['grants']
+        self.server.end(grant['id'], 'expired')
+        now[0] += after_end
+        return original['tab'], panel_tab
+
+    def window_calls(self, fail=False, state=None):
+        # The fake Chrome has no window: answer the two window calls so the real _set_window_bounds runs.
+        state = [state or ('maximized' if self.real.window_view else 'fullscreen')]
+        call = self.real.conn.call
+
+        def answer(method, params=None, *args, **kwargs):
+            if method == 'Browser.getWindowForTarget':
+                return {'windowId': 7, 'bounds': {'windowState': state[0]}}
+            if method == 'Browser.setWindowBounds':
+                if fail:
+                    raise browser.BrowserError('Chrome did not answer.')
+                state[0] = params['bounds']['windowState']
+                return {}
+            return call(method, params, *args, **kwargs)
+        return patch.object(self.real.conn, 'call', side_effect=answer)
+
+    def poll_panel_tab(self, target):
+        handler = FakeHandler(f'/mobile/api/browser/tabs?browser=signed&tab={target}')
+        with patch.object(self.real, 'refresh'):
+            browser_api.get(handler, self.real, signed_browser=self.real)
+        self.assertEqual(handler.replies[0][0], 200)
+
+    def assert_window_view_reuse(self, original, *, reused):
+        result = self.ask(verified=True)
+        self.assertTrue(result['ok'])
+        if reused:
+            self.assertEqual(result['tab'], original)
+        else:
+            self.assertNotEqual(result['tab'], original)
+            tab = self.real.tab(original)
+            self.assertEqual((tab.mode, tab.grant), ('saved', None))
+
+    def test_whole_window_poll_of_other_tab_blocks_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=True)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_single_tab_poll_of_other_tab_allows_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=True)
+
+    def test_whole_window_poll_still_blocks_reuse_after_view_turns_off(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=True)
+        self.poll_panel_tab(panel_tab)
+        with patch.object(self.real, '_set_window_bounds'):
+            self.assertEqual(self.real.set_window_view(panel_tab, False), {'window_view': False})
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_whole_window_with_old_poll_allows_reuse(self):
+        original, _ = self.set_up_window_view_reuse(window_view=True, poll_before_end=60)
+        self.assert_window_view_reuse(original, reused=True)
+
+    def test_whole_window_poll_of_closed_tab_blocks_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=True)
+        self.real.close_tab(panel_tab)
+        self.assertNotIn(panel_tab, self.real.tabs)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_turning_off_whole_window_without_a_later_poll_blocks_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=True, poll_before_end=60)
+        with self.window_calls():
+            self.assertEqual(self.real.set_window_view(panel_tab, False), {'window_view': False})
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_whole_window_poll_just_before_the_end_blocks_a_quick_ask(self):
+        # The next 2 s poll has not come yet: only the grace says the panel was open at the end.
+        original, _ = self.set_up_window_view_reuse(window_view=True, poll_before_end=5, after_end=1)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def fail_turn_on(self, panel_tab):
+        with self.window_calls(fail=True), self.assertRaises(browser.BrowserError):
+            self.real.set_window_view(panel_tab, True)
+
+    def test_failed_turn_on_counts_polls_as_whole_window_until_the_window_is_known(self):
+        # A failed toggle (and failed restore) can leave the tab strip on display while window_view stays False.
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=self.fail_turn_on)
+        self.assertFalse(self.real.window_view)
+        self.assertTrue(self.real.shows_whole_window())
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=False)
+
+    def test_failed_turn_on_stops_counting_after_the_window_is_set_again(self):
+        def fail_then_show(panel_tab):
+            self.fail_turn_on(panel_tab)
+            with self.window_calls():
+                self.real.show(panel_tab)
+            self.assertFalse(self.real.shows_whole_window())
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=fail_then_show)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=True)
+
+    def test_failed_turn_on_mark_ends_with_the_browser(self):
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        self.assertTrue(self.real.shows_whole_window())
+        self.real.stop()
+        self.assertFalse(self.real.shows_whole_window())
+
+    def test_failed_turn_on_mark_stays_until_show_also_after_its_tab_closes(self):
+        # Another window call is no proof: only show() puts a known window on top. Closing the tab leaves its window.
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        with self.window_calls(state='maximized'):  # the timed-out command landed late; adoption sets fullscreen
+            other = self.real.new_tab()['id']
+            self.assertTrue(self.real.shows_whole_window())
+            self.real.close_tab(panel_tab)
+            self.assertTrue(self.real.shows_whole_window())
+            self.real.show(other)
+        self.assertFalse(self.real.shows_whole_window())
+
+    def test_successful_toggle_on_and_off_clears_the_mark(self):
+        def toggle(panel_tab):
+            with self.window_calls():
+                self.real.set_window_view(panel_tab, True)
+            with self.window_calls():
+                self.real.set_window_view(panel_tab, False)
+            self.assertFalse(self.real.shows_whole_window())
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=toggle)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=True)
+
+    def test_failed_show_keeps_the_mark(self):
+        # Chromium hangs: the toggle timed out, and the show of Mak's next tab pick times out too.
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        with self.window_calls(fail=True, state='maximized'), self.assertRaises(browser.BrowserError):
+            self.real.show(panel_tab)
+        self.assertTrue(self.real.shows_whole_window())
+
+    def test_turning_on_whole_window_without_poll_blocks_reuse(self):
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        with patch.object(self.real, '_set_window_bounds'):
+            self.assertEqual(self.real.set_window_view(panel_tab, True), {'window_view': True})
+        self.assert_window_view_reuse(original, reused=False)
 
     def test_auto_failure_removes_slot_and_hides_capability_urls_and_paths(self):
         for message, error in [

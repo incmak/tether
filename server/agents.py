@@ -1013,10 +1013,12 @@ def claude_advisor_result(messages, part, ts):
         break
 
 
-def claude_consume(messages, index, record, clean):
+def claude_consume(messages, index, record, clean, *, state=None):
     """Fold one transcript record into the list of chat messages."""
     fire = scheduled_fire(record)
     if fire:
+        if state is not None:
+            state['turn_start'] = index
         # A session cron job (CronCreate) started this turn. Claude Code writes its prompt as a hidden record.
         import session_crons
         messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': 'Scheduled run',
@@ -1025,6 +1027,13 @@ def claude_consume(messages, index, record, clean):
         return
     if record.get('isSidechain') or record.get('isMeta'):
         return
+    if record.get('type') == 'system' and record.get('subtype') == 'turn_duration':
+        activity.mark_worked(messages, record.get('durationMs'), state.get('turn_start', 0) if state is not None else 0)
+        if state is not None:
+            state['turn_start'] = index + 1
+        return
+    if state is not None and (record.get('interruptedMessageId') or record.get('isAbortedMidStream')):
+        state['turn_start'] = index + 1
     if record.get('type') == 'attachment':
         # A message sent while Claude is busy is delivered as an attachment, not as a user record.
         attachment = record.get('attachment') or {}
@@ -1082,10 +1091,13 @@ def claude_consume(messages, index, record, clean):
                                  'text': text, 'time': record.get('timestamp')})
         return
     content = message.get('content', '')
-    notice = task_notice(content if isinstance(content, str) else '\n'.join(
-        part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text'),
-        index, record.get('timestamp')) if role == 'user' and isinstance(content, (str, list)) else None
+    text = content if isinstance(content, str) else '\n'.join(
+        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
+    notice = task_notice(text, index, record.get('timestamp')) if role == 'user' else None
     if notice:
+        # Task notifications can start a turn without adding a user row. Queued attachments can arrive mid-turn.
+        if state is not None and text.lstrip().startswith('<task-notification>'):
+            state['turn_start'] = index
         messages.append(notice)
         return
     if role == 'user' and isinstance(content, str):
@@ -1100,8 +1112,6 @@ def claude_consume(messages, index, record, clean):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'terminal', 'text': result,
                                  'time': record.get('timestamp')})
             return
-    text = content if isinstance(content, str) else '\n'.join(
-        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
     text = clean(text)
     if role == 'user':
         text = tidy_user_text(text)
@@ -1274,7 +1284,7 @@ def claude_report(thread):
 def claude_snapshot(entry, clean):
     def consume(state, index, record):
         claude_queue(state, index, record)
-        claude_consume(state['messages'], index, record, clean)
+        claude_consume(state['messages'], index, record, clean, state=state)
         scheduled_runs(state, index, record)
         if record.get('type') == 'custom-title' and isinstance(record.get('customTitle'), str):
             state['name'] = ' '.join(record['customTitle'].split()) or None  # set by /rename or claude --name

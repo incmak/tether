@@ -224,7 +224,12 @@ label.broadcast-row:hover { background: var(--hover); }
 .keep-choice .hint, .merge-confirm .keep-choice .hint { margin: 8px 0 0; font-size: 13px; }
 .merge-hint { flex: none; margin-right: 8px; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--accent-fill); color: var(--accent-text); font-size: 12px; font-weight: 500; pointer-events: none; }
 .new-session-drop { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 4px 0 8px; padding: 0 10px; border: 1.5px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 13px; }
-.session-list > li.carried > .swipe-row { opacity: .45; }
+.session-list > li.carried > .swipe-row { --carried: .45; }
+/* A carried session row or chat slot dims each part on its own, not as a group: group opacity blends a color dot's fill
+   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength. */
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):not(:has(.tag-dot)),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):has(.tag-dot) > :not(:has(.tag-dot)),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) > :not(:has(.tag-dot), .tag-dot) { opacity: var(--carried); }
 .pane-children button { -webkit-touch-callout: none; user-select: none; }
 .touch-carrying .session-groups { overscroll-behavior-y: contain; }
 .touch-ghost { position: fixed; left: 0; top: 0; z-index: 60; pointer-events: none; transition: none; will-change: transform; }
@@ -323,6 +328,20 @@ label.broadcast-row:hover { background: var(--hover); }
 .pane-tabs { display: flex; gap: 2px; overflow-x: auto; padding: 8px max(10px, env(safe-area-inset-left)) 0; border-bottom: 1px solid var(--line); background: var(--sidebar); scrollbar-width: none; }
 .pane-tabs button { display: flex; align-items: center; gap: 6px; flex-shrink: 0; min-height: var(--control); padding: 0 12px; border-radius: var(--radius) var(--radius) 0 0; font-size: 13px; color: var(--muted); border: 1px solid transparent; }
 .pane-tabs button.active { background: var(--bg); color: var(--text); }
+/* A tab is never wider than its strip. Next to a stack switch on a phone, the open tab's name gives way, so its color dot,
+   marks and close button stay on screen (B860; test_tab_colour_ui.cjs). */
+.pane-tabs [role="tab"] { max-width: 100%; }
+/* On a phone, a "from" chip gives way before the name. It keeps its pill, cut with an ellipsis, while it has 50 px, and
+   hides below that, as in a stack row (CompactChat.css .stack-tab-from). A chip that does not fit wraps to a second line,
+   which .tab-from clips (the + 2px is the chip's border); the ::before spacer holds the first line open. The large shrink
+   weight gives the chip all of the overflow: with 1000, the name still lost a fraction of a pixel and showed "Clau…".
+   Only a plain row has .tab-from; a stack or workspace row puts the chip in .stack-tab-chips (PaneTabs.tsx). */
+.tab-from { display: contents; }
+@media (max-width: 600px) {
+  .pane-tabs [role="tab"] > .tab-from { display: flex; flex-wrap: wrap; flex: 0 1000000 auto; min-width: 0; height: calc(1lh + 2px); overflow: hidden; font-size: 11px; }
+  .pane-tabs [role="tab"] > .tab-from::before { content: ''; height: 100%; }
+  .tab-from > .task-from { flex: 1 0 50px; max-width: max-content; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 .pane-tabs .tab-add { padding: 0 10px; }
 .pane-tabs { position: relative; }
 .pane-tabs button { position: relative; }
@@ -397,7 +416,7 @@ label.broadcast-row:hover { background: var(--hover); }
   .attach-well { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 50%; background: var(--hover); }
 }
 @keyframes attach-up { from { transform: translateY(24px); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .attach-menu { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .attach-menu, .attach-layer > .attach-menu { animation: none; } }
 .attach-menu button:hover { background: var(--hover); }
 .attach-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .stop-button { background: var(--text); color: var(--bg); }
@@ -650,6 +669,7 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
   @media (prefers-reduced-motion: reduce) {
     .sheet:not(.popover, .command-menu, .preview-drawer, .task-pop) { transition: opacity 150ms ease-out; }
     @starting-style { .sheet:not(.popover, .command-menu, .preview-drawer, .task-pop)[open] { scale: none; } }
+    dialog.sheet:not(.popover, .command-menu)::backdrop { transition: opacity 150ms ease-out; }
   }
   .messages { padding: 36px 34px 16px; }
   .chat-header { padding-left: 24px; padding-right: 24px; }
@@ -1545,7 +1565,7 @@ button.live-chip:active { background: var(--line); }
 .drop-hint { position: absolute; inset: 6px; z-index: 5; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: 10px; background: color-mix(in srgb, var(--accent) 10%, transparent); pointer-events: none; }
 .touch-drop-hint { display: none; }
 .slot[data-touch-drop] > .touch-drop-hint { display: flex; }
-.slot[data-carried] { opacity: .6; }
+.slot[data-carried] { --carried: .6; }
 .drop-hint.left { right: 50%; } .drop-hint.right { left: 50%; } .drop-hint.top { bottom: 50%; } .drop-hint.bottom { top: 50%; }
 .drop-hint span { padding: 6px 12px; border-radius: 999px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500; box-shadow: 0 2px 8px #00000026; }
 
@@ -1568,7 +1588,7 @@ button.live-chip:active { background: var(--line); }
 .sheet.popover .action-list button { min-height: var(--control); gap: 10px; padding: 0 8px; border-radius: var(--radius-sm); font-size: 13.5px; }
 .sheet.popover .coordinator-picker .action-list button { padding-block: 6px; }
 .sheet.popover .action-list button svg { width: 16px; height: 16px; flex: none; }
-.sheet.popover .action-list button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--hover); }
+.sheet.popover .action-list button:where(:not(.color-swatch)):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--hover); }
 .sheet.popover .action-list hr { margin: 4px 0; }
 .sheet.popover :is(.rename-form, .confirm-box) { padding: 2px 8px 8px; }
 .sheet.popover :is(.rename-form, .confirm-box), .sheet.task-close-sheet { font-size: 13.5px; }
@@ -2050,7 +2070,7 @@ button.live-chip:active { background: var(--line); }
 .perm-tabs { display: flex; gap: 4px; overflow-x: auto; padding: 0 12px; scrollbar-width: none; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent); }
 .perm-tabs::-webkit-scrollbar { display: none; }
 .perm-tabs button { flex: none; min-height: 28px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font-size: 12.5px; }
-.perm-tabs button[aria-selected="true"] { background: var(--hover); color: var(--text); font-weight: 600; }
+.perm-tabs button[aria-selected="true"], .perm-tabs button[aria-current="true"] { background: var(--hover); color: var(--text); font-weight: 600; }
 @media (pointer: coarse) { .perm-tabs button { min-height: var(--control); } }
 .perm-note { margin: 0 16px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
 .perm-body { list-style: none; margin: 0 12px; padding: 6px 0; max-height: 40vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.55; }
@@ -2130,16 +2150,39 @@ button.live-chip:active { background: var(--line); }
 .header-started svg { width: 12px; height: 12px; }
 @media (max-width: 440px) { .header-started svg { display: none; } }
 
-/* Sidebar colors and groups. Mid-tone colors read on light and dark backgrounds; text never sits on them. */
-:root { --tag-red: #e5484d; --tag-orange: #f76b15; --tag-yellow: #e2a336; --tag-green: #30a46c; --tag-blue: #0090ff; --tag-purple: #8e4ec6; }
-.tag-dot { flex-shrink: 0; display: inline-block; width: 7px; height: 7px; margin-inline: 1px 2px; border-radius: 50%; background: var(--tag); vertical-align: middle; }
+/* Tab and session colors (Organize.tsx): a dot in the sidebar and the tab row, and the swatches in the tab and session menus.
+   Each dot is a mark, so it needs 3:1 against what is next to it: a darker set for light themes, a lighter set for dark
+   ones, each 3:1 on every surface of every scheme (test_contrast.cjs). A dot also has a ring of --bg (.tag-dot), so it
+   reads on grounds no list holds. tones.ts TAG_TONES holds the same sets; a layout theme moves them as far as its own
+   surfaces need (layouts.ts applyLayoutTheme). The swatch tick uses --bg, which is light under the dark set and dark
+   under the light one. */
+:root { --tag-red: #ce2c31; --tag-orange: #cc4e00; --tag-yellow: #ab6400; --tag-green: #218358; --tag-blue: #0d74ce; --tag-purple: #8145b5; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }
+}
+:root[data-theme="dark"] { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }
+/* A ring of --bg around the dot: the fill reads against it at 3:1 or more on any ground (hover, picked tints, layout
+   variants, glass), as the tone reads on --bg (test_contrast.cjs). The margins hold the ring, so it covers no text. */
+.tag-dot { flex-shrink: 0; display: inline-block; width: 7px; height: 7px; margin-inline: 2px; border-radius: 50%; background: var(--tag); box-shadow: 0 0 0 1.5px var(--bg); vertical-align: middle; }
+/* Forced colors: a dot's or swatch's color is its content, so it stays, as the stack colors do (CompactChat.css). The dot
+   keeps its ring. A swatch gets a system border, and system colors mark the chosen one and focus. */
+@media (forced-colors: active) {
+  .tag-dot, .color-swatch:not(.none) { forced-color-adjust: none; }
+  .color-swatch:not(.none) { border-color: ButtonText; }
+  .color-swatch:not(.none)[aria-checked="true"] { outline-color: CanvasText; }
+  .color-swatch:not(.none):focus-visible { outline-color: Highlight; }
+}
 .sidebar-search-row { display: flex; align-items: center; gap: 4px; margin: 4px 8px 10px 12px; }
 .sidebar-search-row .sidebar-search { flex: 1; min-width: 0; margin: 0; }
 .organize-button { flex-shrink: 0; color: var(--muted); }
 .organize-button:hover { color: var(--text); }
 .color-row { display: flex; gap: 8px; padding: 6px 12px 10px; }
-.color-swatch { display: grid; place-items: center; width: 30px; height: 30px; min-height: 0; padding: 0; border-radius: 50%; border: 1px solid transparent; background: var(--tag); color: #fff; }
+.color-swatch { display: grid; place-items: center; width: 30px; height: 30px; min-height: 0; padding: 0; border-radius: 50%; border: 1px solid transparent; background: var(--tag); color: var(--bg); }
 .color-swatch.none { border-color: var(--line); background: transparent; color: var(--muted); }
+/* A swatch keeps its color on hover and focus. The hover and focus rules of buttons and action lists paint --hover, and they
+   outrank .color-swatch: the tick then read at 1.18:1 (test_tab_colour_ui.cjs). This rule outranks button:hover; the
+   popover's focus rule leaves swatches out. */
+.color-row > button.color-swatch:not(.none) { background: var(--tag); }
 .color-swatch[aria-checked="true"] { outline: 2px solid var(--tag, var(--muted)); outline-offset: 2px; }
 .color-swatch:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
 .picker-space { display: inline-block; width: 18px; flex-shrink: 0; }
@@ -2288,7 +2331,7 @@ button.live-chip:active { background: var(--line); }
 .session-groups button.row-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) { .session-groups :is(li.pane-row, .session-row):not(:hover, :focus-within) > .row-close { opacity: 0; } }
 .pane-tabs .visually-hidden, .session-groups .pane-children .visually-hidden, .session-main .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) { .pane-tabs button.tab-close { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .pane-tabs.closable button.tab-close { transition: none; } }
 
 /* A resizable chat can be narrower than a phone. Give its title and pickers their own rows. */
 @container (max-width: 280px) {

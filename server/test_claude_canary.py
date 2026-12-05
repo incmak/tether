@@ -553,6 +553,12 @@ class CanaryTest(unittest.TestCase):
                     self.assertEqual(body['labels'], [f'{option["label"]}\n{option["description"]}'])
                 else:
                     self.assertEqual((endpoint, body['choice'], body['label']), ('menu', 1, option['label']))
+            if width == 47:
+                self.assertEqual(writes, [])
+                self.assertEqual(result['model']['model-47'],
+                                 {'status': 'skipped', 'reason': canary.SKIP['model-47'],
+                                  'seconds': 0, 'from': None, 'to': None})
+                continue
             identity = dict(session=PANE, thread=world.thread)
             self.assertEqual(writes, [
                 ('model-options', identity),
@@ -564,6 +570,8 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(result['model'][f'model-{width}'],
                              {'status': 'pass', 'reason': '', 'seconds': 1, 'from': 'Haiku', 'to': 'Sonnet',
                               'to_confirm': False, 'back_confirm': False})
+        self.assertIn(f'{VERSION} pass 15 cards passed, 1 model checks passed, 2 skipped',
+                      (canary._store() / 'log.txt').read_text())
         self.assertEqual(world.model, '1')
         self.assertEqual(len([cmd for cmd in world.commands if cmd[-1].startswith('kill-pane -t ')]), 3)
         self.assertEqual(len(set(world.split_commands)), 2)
@@ -582,7 +590,7 @@ class CanaryTest(unittest.TestCase):
     def test_model_route_refusals_save_redacted_captures_and_name_the_step(self):
         for failure, width, reason in (
                 ('route refusal', 120, 'Could not confirm the model change'),
-                ('version refusal', 47, f'Claude Code {VERSION} may have changed the model picker.'),
+                ('version refusal', 120, f'Claude Code {VERSION} may have changed the model picker.'),
                 ('other model', 120, 'Claude asked to switch to Opus, not Sonnet. Nothing changed.')):
             with self.subTest(failure=failure), patch.object(paths, 'CACHE', self.root / failure):
                 result, world = self.run_canary(model_failure=failure, model_width=width)
@@ -607,7 +615,7 @@ class CanaryTest(unittest.TestCase):
         # The card is found while waiting for idle, before model-options is asked.
         for failure, width, last_write in (('attention', 120, 'model'),
                                            ('blocked options', 120, 'model'),
-                                           ('approval', 47, 'model')):
+                                           ('approval', 120, 'model')):
             with self.subTest(failure=failure):
                 result, world = self.run_canary(only='model', model_failure=failure, model_width=width)
                 self.assertEqual(result['result'], 'refused')
@@ -625,7 +633,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(result['result'], 'inconclusive')
         self.assertEqual(result['model']['model-120'], {'status': 'inconclusive', 'reason': 'only one model in the picker',
                                                         'seconds': 0, 'from': 'Haiku', 'to': None})
-        self.assertEqual(result['model']['model-47']['status'], 'pass')
+        self.assertEqual(result['model']['model-47']['status'], 'skipped')
         self.assertEqual([endpoint for w, endpoint, _ in world.writes if w == 120 and endpoint.startswith('model')],
                          ['model-options'])
 
@@ -676,17 +684,20 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(canary.main(['run', '--version', VERSION, '--only', 'model']), 0)
         fake_run.assert_called_once_with(VERSION, observed=False, only='model')
         result = json.loads(output.getvalue())
+        self.assertEqual(result['result'], 'pass')
         self.assertEqual(result['asks'], {})
-        self.assertEqual({key: row['status'] for key, row in result['model'].items()}, {'model-120': 'pass', 'model-47': 'pass'})
+        self.assertEqual({key: row['status'] for key, row in result['model'].items()},
+                         {'model-120': 'pass', 'model-47': 'skipped'})
         self.assertEqual([(w, endpoint) for w, endpoint, _ in world.writes],
-                         [(140, 'message')] + [(w, endpoint) for w in canary.WIDTHS
+                         [(140, 'message')] + [(120, endpoint)
                                               for endpoint in ('model-options', 'model', 'model-options', 'model', 'model-options')])
+        self.assertEqual([cmd[cmd.index('-l') + 1] for cmd in world.commands if cmd[0] == 'split-window'], ['19'])
         self.assertEqual(world.writes[0][2]['message'], 'Reply with the single word OK.')
         self.assertEqual(self.state(), state)
         canary.backlog.add.assert_not_called()
         directory = paths.HOME / result['dir'].removeprefix('~/')
         self.assertEqual(json.loads((directory / 'result.json').read_text()), result)
-        self.assertIn(f'{VERSION} pass 2 model checks passed', (canary._store() / 'log.txt').read_text())
+        self.assertIn(f'{VERSION} pass 1 model checks passed, 1 skipped', (canary._store() / 'log.txt').read_text())
 
     def test_interrupted_developer_run_does_not_record_a_failed_attempt(self):
         world = World(self.clock)
@@ -848,6 +859,14 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual({width for width, _, _ in world.writes}, {47})
         self.assertNotIn(VERSION, self.state()['checked'])
 
+    def test_width_mismatch_keeps_the_skipped_model_row(self):
+        result, world = self.run_canary(width=48)
+        self.assertEqual(result['result'], 'inconclusive')
+        self.assertEqual(result['asks']['plain-47']['reason'], 'pane is 48 columns')
+        self.assertEqual(result['model']['model-47']['status'], 'skipped')
+        self.assertEqual(result['model']['model-47']['reason'], canary.SKIP['model-47'])
+        self.assertEqual(world.writes, [])
+
     def test_missing_ask_wrong_result_and_login_are_inconclusive(self):
         for fail, reason in (('no ask', 'Claude did not ask'),
                              ('result', 'Transcript result did not contain the chosen label'),
@@ -889,7 +908,7 @@ class CanaryTest(unittest.TestCase):
                         self.assertEqual(file.read_text(), 'Screen withheld: it looked like a sign-in screen.\n')
                     self.assertEqual(len(list(store.glob('*/startup.txt'))), 1 if fail == 'login' else 2)
                 for file in paths.HOME.rglob('*'):
-                    if file.is_file():
+                    if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                         self.assertNotIn(LOGIN_CODE, file.read_text(), file.name)
 
     def test_skipped_case_is_never_asked_and_raises_no_item(self):
@@ -1122,7 +1141,7 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(list(canary._store().glob('*/startup.ansi')), [])
             self.assertEqual(len(list(canary._store().glob('*/startup.txt'))), 1)
             for file in paths.HOME.rglob('*'):
-                if file.is_file():
+                if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                     self.assertNotIn('123456', file.read_text(), file.name)
 
     def test_recovery_requires_a_unique_exact_pending_split_command(self):

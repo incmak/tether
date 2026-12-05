@@ -1191,6 +1191,351 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(**{'%13': 'Working'})
         self.observe(**{'%13': 'Idle'})
 
+    def test_hold_latches_two_turns_and_resumes_with_one_request(self):
+        self.bind(self.NEXT)
+        self.turn_source = Mock(return_value='background')
+        rows = self.rows()
+        rows[0]['approved_commit'] = self.HASH
+        self.set_counts(rows[1], '%12', rounds=1, empty_rounds=1, stale_rounds=1)
+        self.file.write_text(json.dumps(rows))
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(review_links.hold('%13', '%12'))
+
+        self.observe(**{'%13': 'Idle'})
+        self.reply.return_value = 'The second fix is ready.'
+        self.request_review()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.assertEqual(review_links.paused(), {})
+        cap = self.links()[0]
+        for field in review_links.COUNTS:
+            self.assertEqual(cap[field], 1)
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        recipient, message, _ = self.send.call_args.args
+        self.assertEqual(recipient, self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', message)
+        self.assertIn('The second fix is ready.', message)
+        for field in (*review_links.COUNTS, 'approved_commit'):
+            self.assertEqual(self.links()[0][field], cap[field])
+
+    def test_resume_without_work_waits_for_the_next_turn(self):
+        self.assertTrue(review_links.hold('%13'))
+        self.observe()
+        self.assertTrue(review_links.resume('%13'))
+        self.observe()
+        self.send.assert_not_called()
+        self.request_review()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def assert_resumed_work_after(self, source, *, error=None, hold_during_work=False):
+        self.bind()
+        if error:
+            self.worker['agent'] = 'claude'
+        self.turn_source = Mock(return_value='background')
+        if hold_during_work:
+            self.observe(**{'%13': 'Working'})
+        self.assertTrue(review_links.hold('%13', '%12'))
+        if not hold_during_work:
+            self.request_review()
+        self.turn_source.return_value = source
+        if error:
+            self.end_worker_turn_on(error)
+        self.request_review()
+        self.send.assert_not_called()
+        self.head = self.NEXT
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.observe()
+        self.send.assert_called_once()
+
+    def test_resume_reviews_held_work_after_review_notice(self):
+        self.assert_resumed_work_after('review-notice')
+
+    def test_resume_reviews_held_work_after_review_summary(self):
+        self.assert_resumed_work_after('review-summary')
+
+    def test_resume_reviews_held_work_after_unknown_receipt(self):
+        self.assert_resumed_work_after(injected_prompts.UNKNOWN_RECEIPT)
+
+    def test_resume_reviews_held_work_after_usage_limit(self):
+        self.assert_resumed_work_after('background', error='rate_limit')
+
+    def test_hold_captures_work_already_latched_when_hold_starts(self):
+        self.assert_resumed_work_after('review-notice', hold_during_work=True)
+
+    def test_resume_ignores_non_work_turns_when_no_work_was_held(self):
+        for source in ('review-notice', 'review-summary', injected_prompts.UNKNOWN_RECEIPT):
+            with self.subTest(source=source):
+                self.add()
+                self.turn_source = Mock(return_value=source)
+                self.assertTrue(review_links.hold('%13', '%12'))
+                self.request_review()
+                self.assertTrue(review_links.resume('%13', '%12'))
+                self.observe()
+                self.observe()
+                self.send.assert_not_called()
+
+    def test_resume_does_not_request_review_for_only_a_usage_limit_turn(self):
+        self.worker['agent'] = 'claude'
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.end_worker_turn_on('rate_limit')
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_not_called()
+
+    def test_unheld_link_uses_ordinary_turn_tracking_after_a_refused_request(self):
+        self.turn_source = Mock(return_value='background')
+        self.reviewer['writable'] = False
+        self.request_review()
+        self.send.assert_not_called()
+        self.turn_source.return_value = 'review-summary'
+        self.request_review()
+        self.reviewer['writable'] = True
+
+        self.observe()
+
+        self.send.assert_not_called()
+
+    def test_resume_reviews_work_observed_while_an_earlier_request_is_in_flight(self):
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        self.assertTrue(self.links()[0]['awaiting'])
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        self.send.reset_mock()
+        self.head = self.NEXT
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+
+    def test_resumed_work_is_sent_on_first_idle_with_queued_feedback(self):
+        self.worker['agent'] = 'claude'
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.observe(**{'%13': 'Working'})
+        self.finish_review(FINDINGS)
+        self.assertTrue(self.links()[0]['worker_busy_send'])
+        self.send.reset_mock()
+        self.assertTrue(review_links.resume('%13', '%12'))
+
+        self.observe(**{'%13': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_held_work_keeps_the_reviewer_open_and_retries_until_delivery(self):
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-summary'
+        self.request_review()
+        self.assertTrue(review_links.unreviewed_work(self.worker, self.reviewer, self.scope))
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.send.side_effect = RuntimeError('Reviewer input refused the request')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertFalse(self.links()[0].get('awaiting'))
+        self.send.reset_mock(side_effect=True)
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.finish_review(FINDINGS)
+        self.send.reset_mock()
+        self.observe()
+        self.observe()
+        self.send.assert_not_called()
+
+    def test_resumed_work_waits_to_retry_an_unconfirmed_scope(self):
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        read = self.scope
+        self.scope = Mock(return_value=review_links.SCOPE_UNCONFIRMED)
+
+        with own_time(review_links, time=Mock(return_value=1000)) as wall:
+            self.observe()
+            self.send.assert_not_called()
+            self.observe()
+            self.scope.assert_called_once()
+            wall.return_value = self.links()[0]['scope_retry_at']
+            self.scope.side_effect = read
+            self.observe()
+
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_stopping_a_link_discards_its_pending_work(self):
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.assertTrue(review_links.remove('%13', '%12'))
+        self.add(reset=False)
+
+        self.observe()
+
+        self.send.assert_not_called()
+
+    def test_hold_and_resume_are_idempotent_and_preserve_saved_review_state(self):
+        self.bind()
+        self.request_review()
+        self.finish_review(f'APPROVED {self.HASH}')
+        original = self.rows()
+        with tempfile.TemporaryDirectory() as folder, patch.object(audit.paths, 'CONFIG', Path(folder)):
+            self.assertTrue(review_links.hold('%13'))
+            held = self.rows()
+            self.assertEqual(review_links.held(), {'%13': ['%12']})
+            self.assertIs(review_links._read()[0]['held'], True)
+            self.assertEqual(review_links._read()[0]['held_at'], held[0]['held_at'])
+            self.assertGreaterEqual(held[0]['held_at'], 0)
+            self.assertTrue(review_links.hold('%13'))
+            self.assertEqual(self.rows(), held)
+            self.assertEqual(review_links.reviewed_by(), {'%13': ['%12']})
+            self.assertEqual(review_links.approved_commits()['%13']['%12']['commit'], self.HASH)
+            self.assertEqual(review_links.linked_worker_threads('%13', '%12', THREAD), {WORKER_THREAD})
+            self.assertEqual(review_links.paused(), {})
+            self.assertTrue(review_links.resume('%13', '%12'))
+            self.assertTrue(review_links.resume('%13', '%12'))
+            self.assertEqual(self.rows(), original)
+            self.assertFalse(review_links.hold('%13', '%99'))
+            self.assertFalse(review_links.resume('%99'))
+            events = [(event['kind'], event['detail'])
+                      for event in audit.query(kinds=['review.hold', 'review.resume'])['entries']]
+        self.assertCountEqual(events, [('review.resume', {'worker': '%13', 'reviewer': '%12'}),
+                                       ('review.hold', {'worker': '%13'})])
+
+    def test_hold_sanitizer_drops_invalid_types_and_times(self):
+        link = dict(worker='%13', reviewer='%12')
+        for held, held_at in (('true', '1'), (1, True), (None, -1), ([], float('inf')), ({}, float('nan'))):
+            with self.subTest(held=held, held_at=held_at):
+                clean = review_links._sanitize(dict(link, held=held, held_at=held_at, held_work=held))
+                self.assertNotIn('held', clean)
+                self.assertNotIn('held_at', clean)
+                self.assertNotIn('held_work', clean)
+        clean = review_links._sanitize(dict(link, held=False, held_at=0))
+        self.assertIs(clean['held'], False)
+        self.assertEqual(clean['held_at'], 0)
+
+    def test_hold_forwards_and_counts_in_flight_findings(self):
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        for rounds in range(1, review_links.MAX_ROUNDS + 1):
+            with self.subTest(rounds=rounds):
+                self.assertTrue(review_links.hold('%13', '%12'))
+                self.send.reset_mock()
+                self.finish_review(f'Fix branch {rounds}.')
+                self.observe()
+                self.send.assert_called_once()
+                recipient, message, _ = self.send.call_args.args
+                self.assertEqual(recipient, self.worker)
+                self.assertIn(f'Fix branch {rounds}.', message)
+                at_limit = rounds == review_links.MAX_ROUNDS
+                self.assertEqual('Stopped after' in message, at_limit)
+                link, = self.links()
+                self.assertEqual(link['rounds'], rounds)
+                self.assertEqual(link.get('paused', False), at_limit)
+                self.assertTrue(link['held'])
+                self.assertFalse(link['awaiting'])
+                # A round-limit pause shows while the link is held: Mak must still see it.
+                self.assertEqual(review_links.paused(), {'%13': ['%12']} if at_limit else {})
+                self.assertTrue(review_links.resume('%13', '%12'))
+                self.request_review()
+                self.assertEqual(self.send.call_count, 1 if at_limit else 2)
+        self.assertEqual(review_links.paused(), {'%13': ['%12']})
+
+    def test_hold_forwards_in_flight_approval_and_resets_counts(self):
+        self.bind()
+        self.request_review()
+        rows = self.rows()
+        self.set_counts(rows[1], '%12', rounds=1, empty_rounds=1, stale_rounds=1)
+        self.file.write_text(json.dumps(rows))
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.send.reset_mock()
+
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        self.assertIn(f'APPROVED {self.HASH}', self.send.call_args.args[1])
+        self.assertFalse(self.rows()[1].get('counts'))
+        self.assertTrue(self.links()[0]['held'])
+        self.assertFalse(self.links()[0]['awaiting'])
+        self.assertEqual(review_links.approved_commits()['%13']['%12']['commit'], self.HASH)
+
+    def test_mak_turn_restarts_the_cap_while_held_after_a_background_turn(self):
+        self.bind()
+        self.capped_worker(paused=True, rounds=review_links.MAX_ROUNDS)
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        self.assertTrue(self.links()[0]['paused'])
+        self.assertTrue(self.links()[0]['seen_working'])
+
+        self.turn_source.return_value = 'user'
+        self.request_review()
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertTrue(link['held'])
+        self.assertTrue(link['seen_working'])
+        self.assertNotIn('paused', link)
+        self.assertNotIn('restart', link)
+        self.assertNotIn('rounds', link)
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_resume_during_mak_turn_preserves_the_restart_baseline(self):
+        self.bind()
+        self.capped_worker(paused=True, rounds=review_links.MAX_ROUNDS)
+        self.turn_source = Mock(return_value='user')
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertNotIn('paused', self.links()[0])
+        self.assertNotIn('rounds', self.links()[0])
+
+    def test_held_agent_turn_longer_than_prompt_ttl_preserves_the_cap(self):
+        self.capped_worker(paused=True, rounds=review_links.MAX_ROUNDS)
+        self.turn_source = Mock(return_value='user')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.assertTrue(review_links.agent_prompt('%13'))
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(self.links()[0]['restart']['agent'])
+        later = time.time() + review_links.AGENT_PROMPT_TTL + 60
+        with patch.object(review_links.time, 'time', return_value=later):
+            self.observe(**{'%13': 'Idle'})
+            self.assertTrue(review_links.resume('%13', '%12'))
+            self.observe()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['paused'])
+
     def test_audit_verdict_records_forwarded_reply_once_across_poll_retries(self):
         self.reviewer['pane_name'] = 'Reviewer'
         commit = 'a1b2c3d4' * 5
@@ -1497,6 +1842,31 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(**{'%13': 'Idle'})
         self.assert_grant_review_requested(reviewer)
 
+    def test_grant_turn_finished_between_held_ticks_stays_pending_for_review(self):
+        self.bind()
+        self.capped_worker(limit=5, grant_rounds=3, paused=True)
+        self.assertTrue(review_links.hold('%13', '%12'))
+        token = review_links.grantable()['%13']['token']
+        review_links.grant('%13', WORKER_THREAD, token)
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        sent_at = self.links()[0]['feedback_turn']['sent_at']
+        self.send.reset_mock()
+        self.turn_source = Mock(return_value=('background', sent_at + 1, sent_at + 2))
+
+        self.observe()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.assertNotIn('feedback_turn', self.links()[0])
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
     def test_grant_does_not_review_the_old_commit_without_post_grant_work(self):
         self.worker.update(agent='claude', registry='/r')
         sent, _ = self.send_grant_and_stop_review()
@@ -1640,6 +2010,25 @@ class ReviewLinksTests(unittest.TestCase):
                         row['saved_at'] = time.time() - age
                 review_links.FILE.write_text(json.dumps(rows))
                 self.assertEqual(any(row.get('grant_pending') for row in review_links._read()), kept)
+
+    def test_link_refusal_offers_the_grant_only_when_grant_accepts_it(self):
+        # B629: a stale-approval cap refuses a link, and grant() refuses it too, so the error must not offer it.
+        cases = (('round cap', dict(rounds=5), True),
+                 ('stale approvals', dict(rounds=0, stale_rounds=review_links.MAX_ROUNDS), False))
+        for label, counts, offered in cases:
+            with self.subTest(cap=label):
+                review_links.FILE.unlink(missing_ok=True)
+                self.capped_worker(rounds=0)
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                self.set_counts(cap, '%12', **counts)
+                cap['paused'] = True
+                self.file.write_text(json.dumps(rows))
+                review_links.close('%12')
+                with self.assertRaisesRegex(ValueError, 'reached the review round cap') as caught:
+                    self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+                self.assertEqual('2 more rounds' in str(caught.exception), offered)
+                self.assertEqual('%13' in review_links.grantable(), offered)
 
     def test_saved_cap_can_receive_prompt_and_relink_after_grant(self):
         self.capped_worker(rounds=8, limit=5, grant_rounds=3, paused=True)
@@ -6666,6 +7055,20 @@ class ReviewLinksTests(unittest.TestCase):
         self.folder.assert_called_once_with(self.worker)
         self.assert_deferred_request(self.NEXT)
 
+    def test_hold_does_not_record_a_queued_deferral_notice_as_work(self):
+        self.worker['agent'] = 'claude'
+        self.bind()
+        self.request_review()
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.anchored_reply = 'DEFERRED: waiting for the commit.'
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(self.links()[0]['worker_busy_send'])
+        self.assertIn('deferred', self.links()[0])
+
+        self.observe(**{'%13': 'Idle'})
+
+        self.assertNotIn('held_work', self.links()[0])
+
     def test_seen_working_deferral_probes_when_receipt_does_not_bind(self):
         self.defer_between_polls('claude', 'change')
         self.observe(**{'%13': 'Working'})
@@ -7045,6 +7448,27 @@ class ReviewLinksTests(unittest.TestCase):
                     self.scope.assert_not_called()
                 else:
                     self.assert_deferred_request(self.NEXT if commit_lands else self.HASH)
+
+    def test_hold_preserves_deferral_until_resume(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('codex', wait)
+                self.observe(elapsed=0)  # A pre-hold probe starts the throttle window.
+                self.send.assert_not_called()
+                for lookup in (self.commit, self.scope):
+                    lookup.reset_mock()
+                state = self.links()[0]['deferred']
+                self.assertTrue(review_links.hold('%13', '%12'))
+                self.change_deferred_work(wait)
+                self.observe(elapsed=0)
+                self.observe(elapsed=0)
+                self.send.assert_not_called()
+                self.commit.assert_not_called()
+                self.scope.assert_not_called()
+                self.assertEqual(self.links()[0]['deferred'], state)
+                self.assertTrue(review_links.resume('%13', '%12'))
+                self.observe(elapsed=0)
+                self.assert_deferred_request(self.NEXT if wait == 'commit' else self.HASH)
 
     def test_idle_deferral_probes_only_readable_state_and_recovers(self):
         for lookup, result in (('folder', None), ('commit', None), ('changed_folder_head', None),
@@ -8273,6 +8697,95 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertEqual(self.links(), [])
 
+    def test_hold_during_scope_read_prevents_request_and_keeps_the_turn(self):
+        self.bind(self.NEXT)
+        read = self.scope
+
+        def scope(entry):
+            review_links.hold('%13', '%12')
+            return read(entry)
+
+        self.scope = scope
+        self.request_review()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.assertEqual(review_links.held(), {'%13': ['%12']})
+        self.scope = read
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_hold_preserves_approval_follow_up_until_resume(self):
+        self.bind()
+        self.request_review()
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.anchored_reply = None
+        self.send.reset_mock()
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.head = self.NEXT
+        self.reply.return_value = 'Committed the follow-up.'
+        self.scope = Mock(wraps=self.scope)
+        self.observe()
+        self.observe()
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+        self.assertTrue(self.links()[0]['approved_turn'])
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
+
+    def test_hold_during_approval_follow_up_keeps_the_completion_pending(self):
+        self.bind()
+        self.request_review()
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.send.reset_mock()
+        self.head = self.NEXT
+        self.reply.return_value = 'Committed the follow-up.'
+        read = self.scope
+        self.turn_source = Mock(return_value='review-feedback')
+
+        def scope(entry):
+            review_links.hold('%13', '%12')
+            return read(entry)
+
+        self.scope = scope
+        self.observe()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['approved_turn'])
+        self.scope = read
+        self.turn_source.return_value = 'review-notice'
+        self.reply.return_value = f'APPROVED {self.HASH}'  # The notice supplies no new reply to the follow-up.
+        self.observe()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+
+    def test_hold_after_delivery_does_not_queue_the_delivered_work_again(self):
+        self.turn_source = Mock(return_value='background')
+        apply_step = review_links._apply_step
+
+        def apply_after_hold(*args):
+            self.assertTrue(review_links.hold('%13', '%12'))
+            return apply_step(*args)
+
+        self.observe(**{'%13': 'Working'})
+        with patch.object(review_links, '_apply_step', side_effect=apply_after_hold):
+            self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertTrue(self.links()[0].get('awaiting'))
+        self.assertEqual(review_links.held(), {'%13': ['%12']})
+        self.finish_review(FINDINGS)
+        self.send.reset_mock()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_not_called()
+
     def test_work_approved_while_uncommitted_is_reviewed_again_when_the_tab_commits_it(self):
         # Agents usually commit after the approval. That commit has no approval, so auto-merge finds nothing.
         self.bind(dirty=True)
@@ -9015,6 +9528,18 @@ class ReviewLinksTests(unittest.TestCase):
 
 
 class ServerWatcherTests(unittest.TestCase):
+    def test_review_request_checks_hold_under_the_send_lock(self):
+        entry = {'id': '%12', 'agent': 'codex', 'writable': True}
+        lock = server.send_timing.SendLock()
+        checked = Mock(side_effect=lambda: not lock.locked())
+        with (patch.object(server, 'SEND_LOCK', lock),
+              patch.object(server, 'send_text') as send,
+              patch.object(server.injected_prompts, 'track_send') as prompt):
+            self.assertIsNone(server.review_send(entry, 'Review request', receipt=True, ready=checked))
+        checked.assert_called_once_with()
+        send.assert_not_called()
+        prompt.assert_not_called()
+
     def test_review_level_resolves_worker_project_or_global(self):
         worker = {'id': '%13'}
         pid = 'a1b2c3d4e5f6'
@@ -9121,13 +9646,13 @@ class ServerWatcherTests(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 server.monitor_notices()
         self.assertEqual(observe.call_count, 2)
-        observe.assert_called_with(entries, server.shared_status, ANY, server.last_reply,
+        send = observe.call_args.args[2]
+        observe.assert_called_with(entries, server.shared_status, send, server.last_reply,
                                    alert=server.review_alert, work_mark=server.review_work_mark,
                                    review_reply=server.review_reply, turn_source=server.review_turn_source,
                                    level=server.review_level, parent=ANY,
                                    scope=server.review_scope_of, commit=server.review_commit,
-                                   fresh=server.fresh_status, folder=server.review_folder)
-        send = observe.call_args.args[2]
+                                   fresh=server.fresh_status, folder=server.review_folder, request_send=send)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -9144,12 +9669,13 @@ class ServerWatcherTests(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 server.monitor_notices()
         self.assertEqual(sessions.call_count, 2)
-        observe.assert_called_once_with(entries, server.shared_status, ANY, server.last_reply,
+        send = observe.call_args.args[2]
+        observe.assert_called_once_with(entries, server.shared_status, send, server.last_reply,
                                         alert=server.review_alert, work_mark=server.review_work_mark,
                                         review_reply=server.review_reply, turn_source=server.review_turn_source,
                                         level=server.review_level, parent=ANY,
                                         scope=server.review_scope_of, commit=server.review_commit,
-                                        fresh=server.fresh_status, folder=server.review_folder)
+                                        fresh=server.fresh_status, folder=server.review_folder, request_send=send)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 
@@ -10617,10 +11143,6 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.assertEqual(self.send.call_count, 2)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class CapAlertGrantTextTests(unittest.TestCase):
     """B627: the alert offers Allow 2 more rounds only for a pause that grant() accepts."""
 
@@ -10641,3 +11163,30 @@ class CapAlertGrantTextTests(unittest.TestCase):
                     self.assertIsNotNone(alert)
                     self.assertNotIn('Allow 2 more rounds', alert[1])
                     self.assertIn('restart reviews', alert[1])
+
+    def test_alert_offers_the_grant_only_when_grant_accepts_it(self):
+        # B629: one reviewer's unverified approvals block grant() even when another reviewer's findings hit the cap.
+        caps = {
+            'round cap': self.cap(),
+            'stale approvals': self.cap(counts={'%2': {'stale_rounds': 3}}),
+            'stale beside findings': self.cap(counts={'%2': {'rounds': 3}, '%3': {'stale_rounds': 3}}),
+            'unreadable': self.cap(unreadable=True),
+            'upgrade': self.cap(paused=review_links.UPGRADE_PAUSE),
+        }
+        for label, cap in caps.items():
+            cap.update(worker='%9', worker_thread='thread', paused=cap.get('paused', True))
+            try:
+                review_links._grant_state(cap)
+                accepted = True
+            except ValueError:
+                accepted = False
+            for preview in (None, 'A lock is missing.'):
+                with self.subTest(cap=label, preview=preview):
+                    alert = review_links._cap_alert(cap, preview, 3)
+                    self.assertIsNotNone(alert)
+                    self.assertEqual('Allow 2 more rounds' in alert[1], accepted)
+                    self.assertIn('restart reviews', alert[1])
+
+
+if __name__ == '__main__':
+    unittest.main()

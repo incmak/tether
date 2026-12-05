@@ -397,12 +397,12 @@ class CloseRedoTests(Private):
 
 
 class ApiTests(Private):
-    def call(self, body):
+    def call(self, body, lock=None, **kwargs):
         data = json.dumps(body).encode()
         answers = []
         handler = SimpleNamespace(headers={'Content-Length': str(len(data))}, rfile=io.BytesIO(data),
                                   respond=lambda status, payload: answers.append((status, payload)))
-        undo_api.post(handler, undo.Env(), mock.MagicMock())
+        undo_api.post(handler, undo.Env(), lock if lock is not None else mock.MagicMock(), **kwargs)
         return answers[0]
 
     def test_post_answers(self):
@@ -413,6 +413,42 @@ class ApiTests(Private):
         undo.record_order('order', ['a', 'b'], ['b', 'a'])
         status, payload = self.call({'action': 'undo'})
         self.assertEqual((status, payload['status'], payload['label']), (200, 'done', 'Reordered sessions'))
+
+    def test_post_binds_restart_offer_under_the_lock(self):
+        lock = threading.Lock()
+        offer = {'pane': '%1', 'project': 'a1a1a1a1a1a1', 'name': 'Alpha work', 'session': 'alpha'}
+        thread = '12345678-1234-1234-1234-123456789abc'
+
+        def bind(offer):
+            self.assertTrue(lock.locked())
+            offer['thread'] = thread
+
+        for result in ({'status': 'done', 'restart': offer}, {'status': 'done'}, {'status': 'confirm'}):
+            with self.subTest(result=result), mock.patch.object(undo, 'run', return_value=result):
+                binder = mock.Mock(side_effect=bind)
+                status, payload = self.call({'action': 'undo'}, lock, bind_restart=binder)
+                self.assertEqual(status, 200)
+                if 'restart' in result:
+                    binder.assert_called_once_with(offer)
+                    self.assertEqual(payload['restart']['thread'], thread)
+                else:
+                    binder.assert_not_called()
+                    self.assertNotIn('restart', payload)
+
+    def test_bind_restart_offer_uses_only_the_moved_panes_current_thread(self):
+        import server
+        thread = '12345678-1234-1234-1234-123456789abc'
+        for entries, expected in (
+                ([{'id': '%1', 'thread': thread}], thread),
+                ([{'id': '%1', 'thread': thread, 'pending_conversation': True}], None),
+                ([{'id': '%2', 'thread': thread}], None)):
+            with self.subTest(entries=entries), mock.patch.object(server, 'forget_sessions') as forget, \
+                    mock.patch.object(server, 'current_sessions', return_value=entries) as sessions:
+                offer = {'pane': '%1'}
+                server.bind_restart_offer(offer)
+                forget.assert_called_once()
+                sessions.assert_called_once()
+                self.assertEqual(offer['thread'], expected)
 
     def test_get_lists_newest_first_with_reasons(self):
         prefs_sync.save({'order': ['b', 'a']})
@@ -430,6 +466,38 @@ class ApiTests(Private):
     def test_route_is_a_checked_write(self):
         import server
         self.assertIn(undo_api.PATH, server.TMUX_WRITES)
+
+
+class CaptureTests(Private):
+    def capture(self, pid, process_table):
+        fields = ['alpha', '$1', str(self.temp), '0', '0'] + [''] * (
+            len(auto_resume.OPTIONS) + len(auto_resume.SESSION_OPTIONS))
+        with mock.patch.object(undo, '_show', side_effect=[fields, [pid]]), \
+                mock.patch.object(undo, '_server', return_value='1:2'), \
+                mock.patch.object(auto_resume, 'saved_tab', return_value=None), \
+                mock.patch('procinfo.table', process_table):
+            tab = undo.capture('%1', mock.Mock())
+        return tab
+
+    def test_capture_without_entry_keeps_the_agent_in_the_pane_tree(self):
+        for process, agent in (('agy', 'antigravity'), ('exe', 'antigravity'), ('claude', 'claude'), ('codex', 'codex')):
+            with self.subTest(process=process):
+                table = mock.Mock(return_value={10: (1, 'sh'), 11: (10, process)})
+                tab = self.capture('10', table)
+                table.assert_called_once_with(fresh=True)
+                self.assertEqual(tab['agent'], agent)
+                self.assertEqual(tab['thread'], '')
+
+    def test_capture_with_an_unknown_pane_pid_keeps_the_agent_empty(self):
+        table = mock.Mock(return_value={11: (10, 'sleep')})
+        self.assertEqual(self.capture('', table)['agent'], '')
+        table.assert_not_called()
+        self.assertEqual(self.capture('10', table)['agent'], '')
+
+    def test_capture_with_a_failed_process_table_keeps_the_agent_empty(self):
+        table = mock.Mock(side_effect=subprocess.CalledProcessError(1, 'ps'))
+        self.assertEqual(self.capture('10', table)['agent'], '')
+        table.assert_called_once_with(fresh=True)
 
 
 class TmuxBase(Private):
@@ -688,6 +756,36 @@ class NameTests(TmuxBase):
 
 
 class CloseAndStartTests(TmuxBase):
+    # Job control gives sleep its own foreground process group. The trailing : keeps sh as the pane root.
+    FOREGROUND_SLEEP = ('/bin/sh', '-mc', 'sleep 600; :')
+
+    def wait_for_sleep(self, pane):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.show(pane, '#{pane_current_command}') == 'sleep':
+                return
+        self.fail(f'Sleep did not reach the foreground in pane {pane}')
+
+    def test_close_of_a_shell_running_a_program_reopens_a_shell(self):
+        pane = self.tmux('new-window', '-t', '=alpha:', '-P', '-F', '#{pane_id}', '-c', self.folder,
+                         *self.FOREGROUND_SLEEP).stdout.strip()
+        self.assertTrue(pane)
+        self.wait_for_sleep(pane)
+        self.assertEqual(self.close(pane)['agent'], 'shell')
+        other_panes = self.panes(self.a)
+        self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        reopened, = set(self.panes(self.a)) - set(other_panes)
+        self.assertNotEqual(reopened, pane)
+
+    def test_session_capture_classifies_a_shell_running_a_program(self):
+        pane = self.tmux('new-session', '-d', '-s', 'delta', '-P', '-F', '#{pane_id}', '-c', self.folder,
+                         *self.FOREGROUND_SLEEP).stdout.strip()
+        self.assertTrue(pane)
+        self.wait_for_sleep(pane)
+        session = self.show(pane, '#{session_id}')
+        tab, = undo.capture_session(session, self.run_tmux, [])['tabs']
+        self.assertEqual(tab['agent'], 'shell')
+
     def test_close_of_a_shell_undo_asks_then_reopens_in_place(self):
         run = self.run_tmux
         group = groups.create(self.a, 'Docs', run, pane=self.a2)
@@ -803,6 +901,94 @@ class CloseAndStartTests(TmuxBase):
 
 
 class MergeTests(TmuxBase):
+    def set_projects(self):
+        alpha, beta = 'a1a1a1a1a1a1', 'b2b2b2b2b2b2'
+        for session, project, name in ((self.a, alpha, 'Alpha work'), (self.b, beta, 'Beta work')):
+            self.tmux('set-option', '-t', session, '@project', project)
+            projects.set_instructions(project, 'Project instructions.', 0, archive_name=name)
+        return alpha, beta
+
+    def test_undo_offers_restart_after_the_tab_restarted_in_the_other_project(self):
+        alpha, beta = self.set_projects()
+        run = self.run_tmux
+        noted = undo.record_merge('pane', self.a2, self.b, run)
+        noted(tmux_merge.move_pane(self.a2, self.b, run))
+        self.tmux('set-option', '-p', '-t', self.a2, '@project_rev', f'{beta}:0')
+
+        asked = self.undo()
+        self.assertEqual(asked['status'], 'confirm')
+        self.assertNotIn('restart', asked)
+        result = self.undo(confirmed=True)
+        self.assertEqual(result['restart'], {'pane': self.a2, 'project': alpha, 'name': 'Alpha work', 'session': 'alpha'})
+        self.assertNotIn('warnings', result)
+
+    def test_redo_of_a_move_into_a_stack_offers_restart(self):
+        alpha, beta = self.set_projects()
+        run = self.run_tmux
+        self.tmux('set-option', '-p', '-t', self.a2, '@project_rev', f'{alpha}:0')
+        group = groups.create(self.b, 'Docs', run)
+        with undo_store.step():
+            noted = undo.record_merge('pane', self.a2, self.b, run)
+            noted(tmux_merge.move_pane(self.a2, self.b, run))
+            undo.group_move(self.b, self.a2, group['id'], run)
+        self.undo(confirmed=True)
+
+        result = self.redo(confirmed=True)
+        self.assertEqual(result['restart'], {'pane': self.a2, 'project': beta, 'name': 'Beta work', 'session': 'beta'})
+        self.assertEqual(self.label(self.a2), group['id'])
+
+    def test_redo_of_breakout_offers_restart_into_the_new_session(self):
+        alpha, _ = self.set_projects()
+        run = self.run_tmux
+        self.tmux('set-option', '-p', '-t', self.a2, '@project_rev', f'{alpha}:0')
+        noted = undo.record_merge('break', self.a2, None, run)
+        noted(tmux_merge.break_out(self.a2, run))
+        self.undo(confirmed=True)
+
+        result = self.redo(confirmed=True)
+        name = self.show(self.a2, '#{session_name}')
+        self.assertNotEqual(name, 'alpha')
+        self.assertEqual(result['restart'], {'pane': self.a2, 'project': '', 'name': name, 'session': name})
+
+    def test_undo_and_redo_of_a_same_project_move_have_no_restart_offer(self):
+        alpha, _ = self.set_projects()
+        run = self.run_tmux
+        self.tmux('set-option', '-t', self.b, '@project', alpha)
+        self.tmux('set-option', '-p', '-t', self.a2, '@project_rev', f'{alpha}:0')
+        noted = undo.record_merge('pane', self.a2, self.b, run)
+        noted(tmux_merge.move_pane(self.a2, self.b, run))
+
+        self.assertNotIn('restart', self.undo(confirmed=True))
+        self.assertNotIn('restart', self.redo(confirmed=True))
+
+    def test_undo_offers_restart_when_a_task_placement_prevents_restoring_the_coordinator(self):
+        alpha, beta = self.set_projects()
+        self.move_stack_root_and_coordinator()
+        self.assertEqual(self.show(self.a2, '#{@tether_role}'), '')
+        self.tmux('set-option', '-p', '-t', self.a2, '@project_rev', f'{beta}:0')
+        self.tmux('set-option', '-p', '-t', self.a2, '@tether_helper',
+                  json.dumps({'kind': 'helper', 'owner_pane': self.b1, 'sent_at': 1}))
+
+        result = self.undo(confirmed=True)
+        self.assertEqual(self.show(self.a2, '#{@tether_role}'), '')
+        self.assertEqual(result['restart'], {'pane': self.a2, 'project': alpha, 'name': 'Alpha work', 'session': 'alpha'})
+
+    def test_the_last_offer_in_apply_order_wins(self):
+        alpha, beta = self.set_projects()
+        run = self.run_tmux
+        self.tmux('new-window', '-t', self.a + ':')
+        with undo_store.step():
+            for pane in (self.a1, self.a2):
+                self.tmux('set-option', '-p', '-t', pane, '@project_rev', f'{beta}:0')
+                noted = undo.record_merge('pane', pane, self.b, run)
+                noted(tmux_merge.move_pane(pane, self.b, run))
+        undone = self.undo(confirmed=True)
+        self.assertEqual(undone['restart']['pane'], self.a1)
+        for pane in (self.a1, self.a2):
+            self.tmux('set-option', '-p', '-t', pane, '@project_rev', f'{alpha}:0')
+        redone = self.redo(confirmed=True)
+        self.assertEqual(redone['restart']['pane'], self.a2)
+
     def move_stack_root_and_coordinator(self):
         run = self.run_tmux
         stack = groups.create(self.a, 'Stack', run, pane=self.a2, auto=True, root=self.a2)
