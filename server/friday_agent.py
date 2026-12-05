@@ -2969,6 +2969,8 @@ def runtime_types():
                 if last_in_turn:
                     for ack in batch.acks.values():
                         await self.push_frame(TTSSpeakFrame(ack))
+                    if run is not None:
+                        run.acks_named = len(run.acks)
                 await self.push_frame(TTSSpeakFrame(line, append_to_context=not siblings_pending))
                 # Server output counts even if a write was refused. Client voice waits
                 # for the device to confirm playback after this marker.
@@ -3057,6 +3059,7 @@ def runtime_types():
                     and frame.properties is None and frame.run_llm is None):
                 if call.response.call_count == 1:
                     frame.properties = FridaySpokenToolResult(run_llm=False, text=ack)
+                    run.acks_named = len(run.acks)  # spoken now: a later replacement does not repeat it
                 elif (batch := self.tool_batches.get(frame.tool_call_id)) is not None and len(batch.pending) > 1:
                     batch.acks[frame.tool_call_id] = ack
 
@@ -3592,98 +3595,110 @@ def runtime_types():
                     self.session.pending_proposal = None
                     reason = READBACK_REQUIRED
             if reason:
+                readback = reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED)
                 if run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
-                    record_failure(run, params.function_name, None)
+                    if readback:
+                        # A spoken read-back asks for a yes: the call waits, it has not failed (B635).
+                        # It joins failed_calls below only when no read-back is spoken.
+                        run.failed_action = True
+                        run.failed_reason = None
+                    else:
+                        record_failure(run, params.function_name, None)
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
-                if reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
-                    speak = (not run.readback_spoken and run is self.tool_run
-                             and (not response or response.turn == getattr(self.session, 'turn', None)))
-                    status = (APPROVAL_READBACK_START[params.arguments['decision']]
-                              if reason == APPROVAL_CONFIRM_REQUIRED
-                              else 'Not deleted yet.' if params.function_name == 'drop_notes'
-                              else CLOSE_READBACK_START.strip() if params.function_name == CLOSE_TOOL
-                              else 'Not sent yet.')
-                    properties = FunctionCallResultProperties(run_llm=False)
-                    dropping = name == 'drop_notes'
-                    if speak:
-                        if dropping:
-                            try:
-                                topics = friday_notes.listing(strict=True)['topics']
-                                proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
-                                if reason == DROP_PLAIN_YES_REQUIRED:
-                                    proposal = replace(proposal, ask_plain_yes=True)
-                            except friday_notes.NotesError as exc:
-                                await params.result_callback({'error': str(exc)})
-                                return
-                            except OSError:
-                                await params.result_callback({'error': 'Saved topic notes could not be read.'})
-                                return
-                        elif name == 'send_prompt':
-                            proposal = draft_readback
-                        elif name == CLOSE_TOOL:
-                            chats = close_chat_names(params.arguments)
-                            try:
-                                if getattr(self.session, 'close_binding', False) is not True:
-                                    raise friday_notes.NotesError(OUTDATED_PAGE)
-                                targets = await asyncio.to_thread(resolve_close_targets, chats)
-                                if (run is not self.tool_run
-                                        or (response and response.turn != getattr(self.session, 'turn', None))):
-                                    await params.result_callback({'error': READBACK_REQUIRED})
+                if readback:
+                    offered, failure = False, None
+                    try:
+                        speak = (not run.readback_spoken and run is self.tool_run
+                                 and (not response or response.turn == getattr(self.session, 'turn', None)))
+                        status = (APPROVAL_READBACK_START[params.arguments['decision']]
+                                  if reason == APPROVAL_CONFIRM_REQUIRED
+                                  else 'Not deleted yet.' if params.function_name == 'drop_notes'
+                                  else CLOSE_READBACK_START.strip() if params.function_name == CLOSE_TOOL
+                                  else 'Not sent yet.')
+                        properties = FunctionCallResultProperties(run_llm=False)
+                        dropping = name == 'drop_notes'
+                        if speak:
+                            if dropping:
+                                try:
+                                    topics = friday_notes.listing(strict=True)['topics']
+                                    proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
+                                    if reason == DROP_PLAIN_YES_REQUIRED:
+                                        proposal = replace(proposal, ask_plain_yes=True)
+                                except friday_notes.NotesError as exc:
+                                    failure = str(exc)
+                                    await params.result_callback({'error': failure})
                                     return
-                                proposal = close_proposal(chats, targets, run.user_turn)
-                            except friday_notes.NotesError as exc:
-                                record_failure(run, name, str(exc))
-                                await params.result_callback({'error': run.failed_reason})
-                                return
-                            if run.readback_spoken:
+                                except OSError:
+                                    failure = 'Saved topic notes could not be read.'
+                                    await params.result_callback({'error': failure})
+                                    return
+                            elif name == 'send_prompt':
+                                proposal = draft_readback
+                            elif name == CLOSE_TOOL:
+                                chats = close_chat_names(params.arguments)
+                                try:
+                                    if getattr(self.session, 'close_binding', False) is not True:
+                                        raise friday_notes.NotesError(OUTDATED_PAGE)
+                                    targets = await asyncio.to_thread(resolve_close_targets, chats)
+                                    if (run is not self.tool_run
+                                            or (response and response.turn != getattr(self.session, 'turn', None))):
+                                        await params.result_callback({'error': READBACK_REQUIRED})
+                                        return
+                                    proposal = close_proposal(chats, targets, run.user_turn)
+                                except friday_notes.NotesError as exc:
+                                    run.failed_reason = failure = str(exc)
+                                    await params.result_callback({'error': run.failed_reason})
+                                    return
+                                if run.readback_spoken:
+                                    await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                                    return
+                            elif name == 'answer_approval':
+                                chat = str(params.arguments['chat'])
+                                target = approval_target(getattr(self.session, 'approvals', None), chat)
+                                if isinstance(target, str):
+                                    run.failed_reason = failure = target
+                                    await params.result_callback({'error': target})
+                                    return
+                                proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
+                            elif name in SEND_TOOLS:
+                                chat = str(params.arguments['chat'])
+                                try:
+                                    if getattr(self.session, 'send_binding', False) is not True:
+                                        raise friday_notes.NotesError(OUTDATED_PAGE)
+                                    dest = await asyncio.to_thread(resolve_friday_target, chat)
+                                    if (run is not self.tool_run
+                                            or (response and response.turn != getattr(self.session, 'turn', None))):
+                                        await params.result_callback({'error': READBACK_REQUIRED})
+                                        return
+                                    if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
+                                        raise friday_notes.NotesError(
+                                            f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
+                                except friday_notes.NotesError as exc:
+                                    run.failed_reason = failure = str(exc)
+                                    await params.result_callback({'error': run.failed_reason})
+                                    return
+                                if run.readback_spoken:
+                                    await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                                    return
+                                proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
+                                                                  run.user_turn, requested_chat=chat,
+                                                                  target=(dest['pane'], dest['thread']))
+                            else:
+                                proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
+                            run.readback_spoken = True
+                            offer = await self.offer_readback(proposal, params.tool_call_id)
+                            if offer is None:
                                 await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
                                 return
-                        elif name == 'answer_approval':
-                            chat = str(params.arguments['chat'])
-                            target = approval_target(getattr(self.session, 'approvals', None), chat)
-                            if isinstance(target, str):
-                                run.failed_reason = target
-                                if run.failed_calls and run.failed_calls[-1] == (name, None):
-                                    # The refusal above recorded this call; its error names what failed.
-                                    run.failed_calls[-1] = (name, target)
-                                await params.result_callback({'error': target})
-                                return
-                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
-                        elif name in SEND_TOOLS:
-                            chat = str(params.arguments['chat'])
-                            try:
-                                if getattr(self.session, 'send_binding', False) is not True:
-                                    raise friday_notes.NotesError(OUTDATED_PAGE)
-                                dest = await asyncio.to_thread(resolve_friday_target, chat)
-                                if (run is not self.tool_run
-                                        or (response and response.turn != getattr(self.session, 'turn', None))):
-                                    await params.result_callback({'error': READBACK_REQUIRED})
-                                    return
-                                if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
-                                    raise friday_notes.NotesError(
-                                        f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
-                            except friday_notes.NotesError as exc:
-                                record_failure(run, name, str(exc))
-                                await params.result_callback({'error': run.failed_reason})
-                                return
-                            if run.readback_spoken:
-                                await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
-                                return
-                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
-                                                              run.user_turn, requested_chat=chat,
-                                                              target=(dest['pane'], dest['thread']))
-                        else:
-                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
-                        run.readback_spoken = True
-                        offer = await self.offer_readback(proposal, params.tool_call_id)
-                        if offer is None:
-                            await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
-                            return
-                        text, marker_id, cue = offer
-                        properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
-                    await params.result_callback({'error': f'{status} Friday asked the user to confirm.'},
-                                                 properties=properties)
-                    return
+                            text, marker_id, cue = offer
+                            properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
+                            offered = True
+                        await params.result_callback({'error': f'{status} Friday asked the user to confirm.'},
+                                                     properties=properties)
+                        return
+                    finally:
+                        if not offered and run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
+                            run.failed_calls.append((params.function_name, failure))
                 if reason == APPROVAL_DECLINED:
                     # A fixed reply: the model tends to claim a decision after this refusal ("That's denied").
                     speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))

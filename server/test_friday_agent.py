@@ -5534,6 +5534,33 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Friday corrected a mixed-turn claim',
                               ''.join(c.args[0] for c in stderr.write.call_args_list))
 
+    async def test_mixed_turn_never_follows_a_spoken_readback_with_a_failure(self):
+        # B635 review 1: a read-back asks for a yes; the call waits and has not failed. A sentence after it
+        # would deny the request and break the yes (SendProposal.follows reads the last assistant message).
+        self.close_targets()
+        notes = friday.friday_notes
+        switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
+        cases = (('Switch to Docs and send hello to API',
+                  ('send_to_chat', {'chat': 'API', 'prompt': 'Hello there.'}, {'ok': True, 'chat': 'API'}),
+                  'Not sent yet. Should I send this to API?'),
+                 ('Switch to Docs and drop note 2 from auth',
+                  ('drop_notes', {'topic': 'auth', 'note': 2}, {'dropped': 'note', 'topic': 'Auth', 'left': 1}),
+                  'Not deleted yet. Should I delete note 2 from Auth'),
+                 ('Switch to Docs and close API',
+                  (friday.CLOSE_TOOL, {'chats': ['API']}, {'ok': True, 'closed': ['API'], 'failed': []}),
+                  friday.CLOSE_READBACK_START.strip()))
+        with TemporaryDirectory() as root, patch.object(notes.paths, 'friday_notes', return_value=Path(root)), \
+                patch('sys.stderr'):
+            notes.hold('Auth', ['Keep the route.', 'Rotate the key!'])
+            for user, call, start in cases:
+                for order in ([switched, call], [call, switched]):
+                    with self.subTest(tool=call[0], first=order[0][0]):
+                        _, frames = await self.tool_flow(user, [('', 1, order), ('Switched to Docs.', 1, [])])
+                        self.assertNotIn(('dispatch', call[0]), frames)
+                        spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+                        self.assertEqual(len(spoken), 1, spoken)
+                        self.assertTrue(spoken[0].startswith(start), spoken)
+
     async def test_mixed_turn_keeps_an_honest_reply_and_adds_the_refused_action(self):
         switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
         reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]}, {'ok': True})
