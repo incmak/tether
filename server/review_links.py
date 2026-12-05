@@ -2201,6 +2201,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
     recovery = cap.get('scope_recovery')
     pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
+    if pending_recovery and state == 'Working':
+        _drop_scope_recovery(cap)
+        link['seen_working'] = False  # The flag belongs to the completion the recovery was retrying.
+        pending_recovery = False
     if key in turn_reads and turn_reads[key] is None and not (can_probe or pending_recovery):
         raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
@@ -2211,8 +2215,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
-    read_turn = pending_recovery or state == 'Idle' and (
-        between_ticks or 'restart' in cap or link['seen_working'] or resumed_work and cap.get('unreadable')
+    read_turn = state == 'Idle' and (
+        pending_recovery or between_ticks or 'restart' in cap or link['seen_working'] or resumed_work and cap.get('unreadable')
         or link.get('approved_turn') or cap.get('review_prompts') or cap.get('feedback_turn') or turn in sources)
     if read_turn and key not in turn_reads:
         turn_reads[key] = None
@@ -2225,13 +2229,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
     turn_unavailable = key in turn_reads and turn_reads[key] is None
-    if pending_recovery:
+    if pending_recovery and state == 'Idle':
         candidate, started, finished = turn_reads[key] or (None, None, None)
         if any(_is_time(stamp) and stamp > recovery['turn'] for stamp in (started, finished)):
             _drop_scope_recovery(cap)
-            if state == 'Idle':
-                link['seen_working'] = True
-        elif state != 'Idle' or not _is_time(finished) or finished != recovery['turn']:
+            link['seen_working'] = True
+        elif not _is_time(finished) or finished != recovery['turn']:
             if not _scope_recovery_expired(cap):
                 return link
             _drop_scope_recovery(cap)
@@ -2873,13 +2876,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     if not _linked(link, snapshot, entries):
                         return link
                     send(reviewer, text, reviewer_state)
-                elif not request_send(reviewer, text, reviewer_state, ready=lambda: _linked(link, snapshot, entries)):
-                    return link
-                _last_sent[link['reviewer']] = time.monotonic()
-                delivered = True
+                    delivered = True
+                else:
+                    delivered = bool(request_send(reviewer, text, reviewer_state,
+                                                  ready=lambda: _linked(link, snapshot, entries)))
             except (DraftError, RuntimeError):
                 pass
+        if not delivered and recovery is not None and _scope_recovery_expired(cap):
+            _drop_scope_recovery(cap)
+            link['seen_working'] = True
         if delivered:
+            _last_sent[link['reviewer']] = time.monotonic()
             if recovery is not None:
                 link['scope_recovery_sent'] = recovery['token']
                 _clear_follow_up(link)
