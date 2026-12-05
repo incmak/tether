@@ -773,7 +773,8 @@ def _forget(*, pane=None, session_id=None, session_name=None, panes=(), server=N
                     or tab['state'] == 'pending' and tab['session'] in sessions):
                 keys.add(thread)
                 if tab['pane']:
-                    keys.add((server, tab['pane']))  # here: the saved server, or None when the close's is unknown
+                    # The pane is on the saved server. A close with no known server blocks it on every server.
+                    keys.add((server if here else saved['server'], tab['pane']))
                 del saved['tabs'][thread]
         _tombstones.update({key: now + 30 for key in keys})
     with _keys:  # A launch between its last check and its keys finishes first; one after this sees the change.

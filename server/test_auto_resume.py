@@ -950,6 +950,44 @@ class AutoResumeTests(unittest.TestCase):
         self.assertIn(('30:300', '%1'), auto_resume._tombstones)
         self.assertNotIn(THREAD, auto_resume._tombstones)
 
+    def test_a_session_close_on_a_new_server_tombstones_old_panes_on_the_old_server(self):
+        other = self.add(2, label='main', tmux_session='$2')
+        self.tick()
+        saved = self.saved()
+        # A launch that a server change stopped left the tab pending with the pane it recorded on the old server.
+        saved['tabs'][THREAD].update(state='pending', pane='%11')
+        self.store(saved)
+        self.tmux.lose('30:300')  # no tick has seen the new server yet
+        self.tmux.add(dict(self.entry, id='%40', thread=None, label='work', tmux_session='$7'))
+        self.tmux.add(dict(self.entry, id='%50', thread=None, label='main', tmux_session='$50', position='5.0'))
+        auto_resume.forget_session('$7', run=self.tmux, now=lambda: self.clock)  # the person closes "work" there
+        self.tmux([paths.TMUX, 'kill-session', '-t', '$7'])
+        self.assertNotIn(THREAD, self.saved()['tabs'])
+        self.assertIn(('10:100', '%11'), auto_resume._tombstones)
+        self.assertNotIn(('30:300', '%11'), auto_resume._tombstones)
+        self.entries = []
+        self.tmux.next_id = 10  # the next window on the new server is %11
+        self.tick()
+        tab = self.saved()['tabs'].get(other['thread'])
+        self.assertEqual((tab or {}).get('state'), 'resuming', 'a tab of another session was dropped')
+        self.assertIn('%11', self.tmux.panes)
+
+    def test_a_session_close_with_no_known_server_blocks_the_tab_pane_everywhere(self):
+        self.tick()
+        saved = self.saved()
+        saved['tabs'][THREAD].update(state='resuming', pane='%9')  # a pane the session list does not show
+        self.store(saved)
+        real = self.tmux.__call__
+
+        def unknown(argv, **kwargs):
+            if argv[-1] == '#{pid}:#{start_time}':
+                return subprocess.CompletedProcess(argv, 1, '', 'server busy')
+            return real(argv, **kwargs)
+        auto_resume.forget_session('$1', run=unknown, now=lambda: self.clock)
+        self.assertEqual(self.saved()['tabs'], {})
+        self.assertIn((None, '%9'), auto_resume._tombstones)
+        self.assertNotIn(('10:100', '%9'), auto_resume._tombstones)
+
     def test_a_close_when_tmux_cannot_tell_its_server_still_drops_the_tab(self):
         self.tick()
         real = self.tmux.__call__
