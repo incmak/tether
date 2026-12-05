@@ -1834,14 +1834,19 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 if drop_answer_names_other(last_user_text, pending, topics):
                     return DROP_PLAIN_YES_REQUIRED
                 return None
-            if (plain_yes(last_user_text) or drop_yes_words(last_user_text)) and (
-                    drop_followup or (pending and pending.name == name)
-                    or DROP_READBACK_START.casefold() in previous_assistant.casefold()):
-                return READBACK_REQUIRED
+            unclear = 'The user did not clearly ask to delete notes. Ask which notes to drop.'
+            negated = DROP_NEGATION.search(re.sub(r'\bnever\s*mind\b', '', last_user_text, flags=re.I))
+            # B698: any other answer to the delete question, or a yes after it, gets a fresh read-back. A negated
+            # answer ("Delete nothing", "yes, but not that one") gets a question about which notes instead.
+            if follows_drop or (
+                    (plain_yes(last_user_text) or DROP_YES_WORDS.intersection(norm(last_user_text).split()))
+                    and (drop_followup or (pending and pending.name == name)
+                         or DROP_READBACK_START.casefold() in previous_assistant.casefold())):
+                return unclear if negated else READBACK_REQUIRED
             if not re.search(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', last_user_text, re.I):
                 return 'The user did not ask to delete notes.'
-            if DROP_NEGATION.search(re.sub(r'\bnever\s*mind\b', '', last_user_text, flags=re.I)):
-                return 'The user did not clearly ask to delete notes. Ask which notes to drop.'
+            if negated:
+                return unclear
             return READBACK_REQUIRED
     if name == CLOSE_TOOL:
         if name in used:
