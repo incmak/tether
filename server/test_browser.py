@@ -314,6 +314,33 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(self.conn.pending_sessions, {})
         self.assertEqual(self.conn.waiting, {})
 
+    def test_write_error_after_detach_answers_the_command_once(self):
+        reply = Mock()
+
+        def detach_then_fail(_fd, _data):
+            self.conn._fail_detached('S-X')  # the reader handles the detach while this write is blocked
+            raise OSError
+
+        with patch('browser.os.write', side_effect=detach_then_fail):
+            ident = self.conn.forward({'method': 'Target.createTarget', 'sessionId': 'S-X'}, reply)
+        reply.assert_called_once_with({'id': ident, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
+    def test_eof_fails_pending_commands_while_a_writer_holds_the_lock(self):
+        reply = Mock()
+        ident = self.conn.forward({'method': 'Page.enable', 'sessionId': 'closing'}, reply)
+        with self.conn.lock:  # a writer blocked in os.write holds this lock
+            self.fake.close()
+            self.conn.reader.join(2)
+            self.assertFalse(self.conn.reader.is_alive(), 'The reader waited on the writer lock at EOF')
+            self.assertTrue(self.conn.closed)
+            reply.assert_called_once_with({'id': ident, 'error': {'code': -32000, 'message': 'The browser stopped.'}})
+            self.assertFalse(self.closed.is_set(), 'The descriptors closed under a writer that was still in os.write')
+        self.assertTrue(self.closed.wait(2))
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
 
 class FakePipeTests(unittest.TestCase):
     def setUp(self):

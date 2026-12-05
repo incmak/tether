@@ -209,6 +209,8 @@ class Connection:
             data = json.dumps(message).encode() + b'\0'
             session = message.get('sessionId')
             with self.pending_lock:
+                if self.closed:  # _shut sets it under pending_lock only, so check again here
+                    raise BrowserError('The browser stopped.')
                 self.waiting[ident] = reply
                 if session is not None:
                     self.pending_sessions[ident] = session
@@ -216,7 +218,8 @@ class Connection:
                 while data:
                     data = data[os.write(self.write_fd, data):]
             except OSError:
-                self._pop_waiting(ident)
+                if self._pop_waiting(ident) is None:
+                    return ident  # a detach or _shut already answered this command; answer it only once
                 raise BrowserError('The browser stopped.')
         return ident
 
@@ -300,24 +303,32 @@ class Connection:
                 pass
 
     def _shut(self):
-        with self.lock:
+        """Mark the connection closed and fail every pending command at once, without self.lock: a writer may hold it
+        in a blocked os.write. Only closing the descriptors waits for that writer, and never on the reader thread."""
+        with self.pending_lock:
             if self.closed:
                 return
             self.closed = True
-            with self.pending_lock:
-                pending, self.waiting = self.waiting, {}
-                self.pending_sessions.clear()
+            pending, self.waiting = self.waiting, {}
+            self.pending_sessions.clear()
             self.sinks = {}
         for ident, reply in pending.items():
             try:
                 reply({'id': ident, 'error': {'code': -32000, 'message': 'The browser stopped.'}})
             except Exception:
                 pass
-        for fd in (self.read_fd, self.write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if threading.current_thread() is self.reader:
+            threading.Thread(target=self._close_fds, daemon=True, name='browser-cdp-close').start()
+        else:
+            self._close_fds()
+
+    def _close_fds(self):
+        with self.lock:  # never close write_fd under a writer that is still in os.write
+            for fd in (self.read_fd, self.write_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if self.on_close:
             self.on_close()
 
