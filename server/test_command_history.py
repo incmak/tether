@@ -36,6 +36,9 @@ class HistoryFixture(unittest.TestCase):
         self.directory = self.root / 'command'
         self.enterContext(patch.object(paths, 'CONFIG', self.root))
         self.now = self.enterContext(patch.object(history, '_timestamp', return_value=stamp(2026, 11)))
+        # B605: file_lock keeps the legacy files that stayed busy, and the warned ones, for the whole process.
+        self.enterContext(patch.object(file_lock, '_SKIP', set()))
+        self.enterContext(patch.object(file_lock, '_WARNED', set()))
 
     def write_leftovers(self, *names):
         directory = paths.CONFIG / 'command'
@@ -224,7 +227,7 @@ class StoreTests(HistoryFixture):
             with self.subTest(writer_lock=writer_lock):
                 if not writer_lock:  # a store that only an earlier version wrote
                     (self.directory / '.writer.lock').unlink()
-                with open(self.directory / '.lock', 'rb') as holder:
+                with open(self.directory / '.lock', 'rb') as holder, patch.object(file_lock, '_warn') as warned:
                     fcntl.flock(holder, fcntl.LOCK_EX)
                     reader, results = self.read_in_thread()
                     reader.join(10)
@@ -233,6 +236,8 @@ class StoreTests(HistoryFixture):
                 reader.join(10)
                 self.assertFalse(hung, 'A read hung on the legacy lock')
                 self.assertEqual(results, [(1, 1, 1)])
+                if writer_lock:  # the bounded legacy wait warns once that it went on without the legacy lock
+                    warned.assert_called_once()
 
     def test_a_read_waits_while_a_writer_holds_the_writer_lock(self):
         history.append(entry('kept-001'))
