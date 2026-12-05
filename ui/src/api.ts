@@ -337,6 +337,14 @@ export interface AskAnswer { choice: string; answers?: Record<string, string | s
 export const ASK_NO_LONGER_WAITING = 'This request is no longer waiting.'
 export const BRIDGE_UPDATE_TEXT = 'Tether is updating. Wait a minute, then reload this page to answer.'
 
+// server/ask_bridge.answer_input keys answers by question text and checks multi-select labels as a set.
+// The server never sends a card without questions or with repeated question text or option labels.
+function answerableQuestions(questions: { question: string, options: { label: string }[] }[]) {
+  const unique = (values: string[]) => new Set(values).size === values.length
+  return questions.length > 0 && unique(questions.map(question => question.question))
+    && questions.every(question => unique(question.options.map(option => option.label)))
+}
+
 function validateAskBridge(attention: unknown): AskBridge | 'mismatch' | undefined {
   if (!isObject(attention) || !('askBridge' in attention)) return undefined
   const ask = attention.askBridge
@@ -354,7 +362,8 @@ function validateAskBridge(attention: unknown): AskBridge | 'mismatch' | undefin
         && typeof question.question === 'string' && optionalStrings(question, ['header'])
         && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
         && Array.isArray(question.options) && question.options.every(option => isObject(option)
-          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))) return 'mismatch'
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))
+        || !answerableQuestions(ask.questions as { question: string, options: { label: string }[] }[])) return 'mismatch'
       break
     case 'plan':
       if (typeof ask.plan !== 'string') return 'mismatch'

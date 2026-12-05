@@ -1,0 +1,50 @@
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/effort[39m
+[38;5;246m[49m  ⎿  [39mCancelled
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mPlugins[0m [1;7m Discover [0m  Installed   Built-in   Marketplaces
+           Errors   Stats
+
+  [38;5;246m⌕ Search plugins…[39m
+
+   [1m[38;5;153mAll 6213[0m[38;5;246m · Anthropic Directory 3847 · claude-community [39m
+   [38;5;246m2283 · claude-plugins-official 313 · +1 more  (ctrl+s [39m
+   [38;5;246mto filter by marketplace)[39m
+
+  [38;5;153m❯[39m [ ] [38;5;153mfrontend-design[39m           [38;5;246mAnthropic Directory[39m
+        [38;5;246mFrontend design skill for UI/UX implementation[39m
+    [ ] Superpowers               [38;5;246mAnthropic Directory[39m
+        [38;5;246mCore skills library for Claude Code: TDD, debug…[39m
+    [ ] code-review               [38;5;246mAnthropic Directory[39m
+        [38;5;246mAutomated code review for pull requests using m…[39m
+    [ ] context7                  [38;5;246mAnthropic Directory[39m
+        [38;5;246mUpstash Context7 MCP server for up-to-date docu…[39m
+    [ ] skill-creator             [38;5;246mAnthropic Directory[39m
+        [38;5;246mCreate new skills, improve existing skills, and…[39m
+    [ ] code-simplifier           [38;5;246mAnthropic Directory[39m
+        [38;5;246mAgent that simplifies and refines code for clar…[39m
+    [ ] playwright                [38;5;246mAnthropic Directory[39m
+        [38;5;246mBrowser automation and end-to-end testing MCP s…[39m
+    [ ] github                    [38;5;246mAnthropic Directory[39m
+        [38;5;246mOfficial GitHub MCP server for repository manag…[39m
+    [ ] Vercel                    [38;5;246mAnthropic Directory[39m
+        [38;5;246mBuild and deploy web apps and agents[39m
+    [ ] claude-md-management      [38;5;246mAnthropic Directory[39m
+        [38;5;246mTools to maintain and improve CLAUDE.md files -…[39m
+    [ ] Security Guidance         [38;5;246mAnthropic Directory[39m
+        [38;5;246mSecurity review for Claude-generated code. Patt…[39m
+    [ ] feature-dev               [38;5;246mAnthropic Directory[39m
+        [38;5;246mComprehensive feature development workflow with…[39m
+    [ ] typescript-lsp            [38;5;246mclaude-plugins-offici…[39m
+        [38;5;246mTypeScript/JavaScript language server for enhan…[39m
+    [ ] claude-code-setup         [38;5;246mAnthropic Directory[39m
+        [38;5;246mAnalyze codebases and recommend tailored Claude…[39m
+    [ ] ralph-loop                [38;5;246mAnthropic Directory[39m
+        [38;5;246mContinuous self-referential AI loops for intera…[39m
+    [ ] figma                     [38;5;246mclaude-plugins-offici…[39m
+        [38;5;246mFigma design platform integration. Access desig…[39m
+    [ ] commit-commands           [38;5;246mAnthropic Directory[39m
+        [38;5;246mStreamline your git workflow with simple comman…[39m
+    [38;5;246m↓ 6196 more[39m
+
+  [38;5;246mSpace to toggle · / to search · Esc to close[39m

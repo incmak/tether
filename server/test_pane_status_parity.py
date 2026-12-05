@@ -36,6 +36,10 @@ def fingerprints():
                                                    'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust',
                                                    # B919's live captures: test_claude_337_model_picker checks them.
                                                    'claude_2.1.337_model_picker',
+                                                   # B670's live captures: test_elicitation_screens checks them.
+                                                   'claude_2.1.337_elicitation',
+                                                   # B691's live captures: test_claude_dialog checks them.
+                                                   'claude_2.1.337_dialogs',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs'))
