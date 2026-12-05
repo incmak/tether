@@ -82,6 +82,37 @@ class CodexHooksTests(unittest.TestCase):
         self.feed('SessionEnd', 106)
         self.assertIsNone(self.live())
 
+    def test_compact_keeps_codex_busy_until_stop(self):
+        self.feed('UserPromptSubmit')
+        self.tool()
+        self.feed('PostToolUse', 102, tool_use_id='tool-1')
+        self.feed('SessionStart', 103, source='compact')
+        stored = json.loads(self.state().read_text())
+        self.assertTrue(stored['busy'])
+        self.assertEqual(stored['reported_at'], 103)
+        self.assertEqual(stored['started'], 100)
+        self.assertTrue(self.live()['busy'])
+        self.feed('Stop', 104)
+        self.assertFalse(self.live()['busy'])
+
+    def test_non_compact_codex_session_start_resets_busy_and_tools(self):
+        for source in ('startup', 'resume', 'clear'):
+            with self.subTest(source=source):
+                self.feed('UserPromptSubmit')
+                self.tool()
+                self.assertTrue(self.live()['busy'])
+                self.assertIsNotNone(self.live()['tool'])
+                self.feed('SessionStart', 102, source=source)
+                self.assertFalse(self.live()['busy'])
+                self.assertEqual(json.loads(self.state().read_text())['tools'], {})
+                self.state().unlink()
+
+    def test_compact_keeps_codex_idle_after_stop(self):
+        self.feed('UserPromptSubmit')
+        self.feed('Stop', 101)
+        self.feed('SessionStart', 102, source='compact')
+        self.assertFalse(self.live()['busy'])
+
     def test_approval_clear_events(self):
         for event in ('PostToolUse', 'Stop', 'Interrupt', 'UserPromptSubmit', 'SessionStart', 'SessionEnd'):
             with self.subTest(event=event):

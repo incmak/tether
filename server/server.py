@@ -62,7 +62,7 @@ import history
 import chat_hidden
 import live as live_state
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
-from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen
+from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
 import model_picker
@@ -302,6 +302,11 @@ def auto_merge_roots():
 
 
 REVIEW_SOURCE_TAIL_BYTES = 8 * 1024 * 1024
+
+
+def review_turn_open(entry):
+    path = entry.get('transcript')
+    return entry.get('agent') == 'codex' and isinstance(path, str) and transcript_busy(path)
 
 
 def review_turn_source(entry):
@@ -886,7 +891,7 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
                              folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
-                             turn_reply=review_worker_reply)
+                             turn_reply=review_worker_reply, turn_open=review_turn_open)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
