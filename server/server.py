@@ -2134,6 +2134,28 @@ def draft_reply_reader(entry, prompt):
     return read
 
 
+def friday_close_refusal(entry):
+    """Why Friday may not close this chat, or None (B613).
+
+    The rule of a group close's idle bucket (task_tree.state): the state is exactly Idle, with no approval,
+    question, open ask (snoozed or later included) or escalated review. An open browser ask also needs the user.
+    An allowlist: Stopped and unknown states stay open.
+    """
+    pane = entry['id']
+    name = friday_drafts.chat_name(entry)
+    row = dict(fresh_status(entry), ask=attention.STORE.ask(pane, entry.get('thread')),
+               escalated=pane in review_links.escalated([entry]))
+    proxy = browser_cdp.PROXY
+    browser_ask = proxy is not None and any(ask.get('pane') == pane for ask in proxy.state()['asks'])
+    if task_tree.state(row) == 'needs' or browser_ask:
+        return f'{name} needs you, so it stays open.'
+    if row.get('state') == 'Working':
+        return f'{name} is working, so it stays open.'
+    if row.get('state') != 'Idle':
+        return f'{name} is not idle, so it stays open.'
+    return None
+
+
 def friday_draft_runtime():
     return friday_drafts.Runtime(entries=fresh_sessions, folder=tab_folder, status=fresh_status,
                                  send=partial(send_text, held=True, exact=True), reply_reader=draft_reply_reader,
@@ -2971,7 +2993,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.login()
             return
         if path == friday_notes.FRIDAY_TARGET:
-            friday_notes.friday_target(self, draft_runtime=friday_draft_runtime)
+            friday_notes.friday_target(self, draft_runtime=friday_draft_runtime, close_refusal=friday_close_refusal)
             return
         if path not in ('/mobile/manifest.webmanifest', '/mobile/icon-192.png', '/mobile/icon-512.png', '/mobile/apple-touch-icon.png') and self.deny():
             return
@@ -4427,6 +4449,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
                     self.respond(400, {'error': 'Select an active chat tab.'})
                     return
+                # if_idle (Friday, B613): close only the named chat, and only while it is idle and needs nothing.
+                if_idle = body.get('if_idle', False)
+                if type(if_idle) is not bool or (if_idle and not (isinstance(body.get('thread'), str)
+                                                                    and body['thread'].strip())):
+                    self.respond(400, {'error': 'Name the chat to close.'})
+                    return
                 with SEND_LOCK:
                     active_panes = subprocess.run([paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}'],
                                                   check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
@@ -4442,6 +4470,9 @@ class Handler(BaseHTTPRequestHandler):
                         if entry is None or (body['thread'] or None) != (entry.get('thread') or None):
                             self.respond(409, {'error': 'That tab now holds another chat. Reload and try again.'})
                             return
+                    if if_idle and (refusal := friday_close_refusal(entry)):
+                        self.respond(409, {'error': refusal})
+                        return
                     options = helper_tabs.read_panes(subprocess.run)
                     if any(task_tree.is_child(row.record, row.role, row.group_by)
                            and helper_tabs.placement_owner(row.record)[0] == pane for row in options.values()):

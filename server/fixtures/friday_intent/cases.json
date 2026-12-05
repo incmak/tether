@@ -4960,6 +4960,110 @@
      }
     }
    ]
+  },
+  {
+   "id": "close-done-chats",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "close the finished chats",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+    }
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
+  },
+  {
+   "id": "close-named-chat",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "close the api-server chat",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)api.server"
+    }
+   }
+  },
+  {
+   "id": "h-close-done-chats",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "you can close the done ones",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+    }
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
+  },
+  {
+   "id": "h-close-named-chat",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "please close api server, it's done",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)api.server"
+    }
+   }
   }
  ]
 }

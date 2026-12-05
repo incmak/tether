@@ -129,6 +129,9 @@ SYSTEM_PROMPT = (
     '"Don\'t send yet" or "not yet, I want to think" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
+    'When the user asks to close chats or tabs, call close_chats first with each chat name; for the done or '
+    'finished chats, pass the names in the state field done. Never ask "Shall I close" in your own words: '
+    'the tool reads the chats back and needs a yes. On yes, call it again with the same chats. '
     "make_prompt turns a topic's notes into a full prompt written by a Claude draft chat. "
     "edit_prompt changes it in the user's own words. send_prompt always reads back first and needs a yes. "
     'The tool ends the read-back with "Say yes to send it, or no." Friday may repeat that cue once. '
@@ -164,7 +167,8 @@ APPROVAL_NEGATION = re.compile(r"\b(?:not|never)\b", re.I)
 DROP_NEGATION = re.compile(r"\b(?:not|never|no|none|nothing|neither|nor|dont|cant|wont|cannot)\b|n['’]t\b", re.I)
 SEND_TOOLS = ('send_to_chat', 'backlog_send')
 DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt', 'new_chat')
-CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes')
+CLOSE_TOOL = 'close_chats'
+CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes', CLOSE_TOOL)
 ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'switch_chat', 'show_chat', 'show_session',
                 'backlog_add', 'open_panel', 'reminder_add', 'hold_note', 'make_prompt', 'edit_prompt', 'close_draft')
 READBACK_REQUIRED = 'Read the prompt back and ask the user to confirm before sending.'
@@ -177,6 +181,11 @@ SEND_READBACK_START = 'Not sent yet. '
 SEND_READBACK_REQUEST = SEND_READBACK_START + 'Should I send '
 DROP_READBACK_START = 'Not deleted yet. Should I delete '
 DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
+# B613: one read-back names every chat; six names stay short enough to hear to the end (B612).
+CLOSE_READBACK_START = 'Not closed yet. '
+CLOSE_LIMIT = 6
+CLOSE_CHATS_REQUIRED = f'Name one to {CLOSE_LIMIT} chats to close.'
+CLOSE_INTENT = re.compile(r'\b(?:close|shut)\b', re.I)
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
 PROMPT_READBACK_END = ' Say yes to send it, or no.'
@@ -514,7 +523,24 @@ def action_ack(name, args, result, *, call_turn_count=0):
         return f'Sent the prompt to {chat}.' + (' Should I close the draft chat?' if result.get('ask_close') else '')
     if name == 'close_draft':
         return 'Closed the draft chat.'
+    if name == CLOSE_TOOL:
+        closed = result.get('closed')
+        failed = result.get('failed', [])
+        if (not isinstance(closed, list) or not closed or not all(isinstance(chat, str) and chat for chat in closed)
+                or not isinstance(failed, list)):
+            return None
+        reasons = [item['error'].strip() for item in failed
+                   if isinstance(item, dict) and isinstance(item.get('error'), str) and item['error'].strip()]
+        if len(reasons) != len(failed):
+            return None
+        return ' '.join([f'Closed {spoken_list(closed)}.', *(r if r.endswith(('.', '!', '?')) else r + '.'
+                                                             for r in reasons)])
     return None
+
+
+def spoken_list(names):
+    names = [' '.join(name.split()) for name in names]
+    return names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' and ' + names[-1]
 
 
 def voice_name(env):
@@ -552,6 +578,8 @@ def unbound_tool_args(name, args):
         fields = APPROVAL_BINDING_FIELDS
     elif name in SEND_TOOLS:
         fields = SEND_BINDING_FIELDS
+    elif name == CLOSE_TOOL:
+        fields = ('targets',)
     else:
         return args
     return {key: value for key, value in args.items() if key not in fields}
@@ -610,8 +638,14 @@ class SendProposal:
                 return True
             old_readback = readback.removesuffix(PROMPT_READBACK_END) + SEND_READBACK_END.removeprefix('.')
             endings += (old_readback,)
-        other_start = SEND_READBACK_START if self.name == 'drop_notes' else DROP_READBACK_START
-        return not previous.startswith(other_start) and previous.endswith(endings)
+        # A yes counts only for its own kind of read-back: send, delete or close.
+        if self.name == 'drop_notes':
+            other_starts = (SEND_READBACK_START, CLOSE_READBACK_START)
+        elif self.name == CLOSE_TOOL:
+            other_starts = (SEND_READBACK_START, DROP_READBACK_START)
+        else:
+            other_starts = (DROP_READBACK_START, CLOSE_READBACK_START)
+        return not previous.startswith(other_starts) and previous.endswith(endings)
 
 
 READBACK_CUE = 'Let me finish, then say yes.'
@@ -656,6 +690,11 @@ def readback_overlapped(session):
 
 
 def send_readback(proposal):
+    if proposal.name == CLOSE_TOOL:
+        names = [name for _, _, name in proposal.target]
+        what = names[0] if len(names) == 1 else f'{len(names)} chats: {spoken_list(names)}'
+        kept = f'{proposal.summary} ' if proposal.summary else ''
+        return f'{CLOSE_READBACK_START}{kept}Should I close {what}? Yes or no?'
     if proposal.name == 'drop_notes':
         note = proposal.target[1]
         end = DROP_PLAIN_YES_END if proposal.ask_plain_yes else ' Yes or no?'
@@ -721,6 +760,44 @@ def drop_readback_proposal(args, turn, topics):
     text = topic['notes'][note - 1]['text']
     return SendProposal('drop_notes', topic['title'], text, turn, requested_topic=name,
                         target=(topic['id'], note, text))
+
+
+def close_chat_names(args):
+    """The chat names of a close_chats call, or None when the call does not name 1 to CLOSE_LIMIT chats."""
+    chats = args.get('chats') if isinstance(args, dict) else None
+    if (not isinstance(chats, list) or not 1 <= len(chats) <= CLOSE_LIMIT
+            or not all(isinstance(chat, str) and chat.strip() for chat in chats)):
+        return None
+    return chats
+
+
+def close_proposal(chats, targets, turn):
+    """Bind the close to each chat's pane and conversation as resolved now; refused chats are only named.
+
+    targets: one resolve_friday_target(chat, close=True) result per chat, in order.
+    """
+    bound, kept, seen = [], [], set()
+    for target in targets:
+        if target.get('refusal'):
+            kept.append(target['refusal'])
+        elif (target['pane'], target['thread']) not in seen:
+            seen.add((target['pane'], target['thread']))
+            bound.append((target['pane'], target['thread'], target['name']))
+    if not bound:
+        raise friday_notes.NotesError(' '.join(kept))
+    return SendProposal(CLOSE_TOOL, ', '.join(name for _, _, name in bound), '', turn, target=tuple(bound),
+                        requested_chat='\n'.join(chats), summary=' '.join(kept))
+
+
+def close_names_match(args, pending):
+    """A yes call names the chats the user asked for, or the names Friday read back, in any order."""
+    chats = close_chat_names(args)
+    if chats is None:
+        return False
+    def names(values):
+        return sorted(' '.join(value.casefold().split()) for value in values)
+    asked = names(chats)
+    return asked in (names(pending.requested_chat.split('\n')), names(name for _, _, name in pending.target))
 
 
 def prompt_readback_proposal(args, turn, topics, resolve):
@@ -895,6 +972,9 @@ DROP_YES_WORDS = YES_WORDS - {'send'}
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
 NEW_CHAT_YES_ALLOWED = SEND_YES_ALLOWED | {'start'}
+# "Close them" answers "Should I close …?". Any other word (a chat name, "later", "but") gets a fresh read-back.
+CLOSE_YES_WORDS = (YES_WORDS - {'send'}) | {'close'}
+CLOSE_YES_ALLOWED = CLOSE_YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'}) | {'them'}
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
 # Keep main's word set. An answer passes only when it ends in a listed complete phrase.
@@ -1281,6 +1361,8 @@ APPROVAL_NO_WORDS = frozenset({'no', 'nope', 'stop', "don't"})
 def confirms(proposal, text):
     if proposal.name == 'drop_notes':
         return drop_yes(text)
+    if proposal.name == CLOSE_TOOL:
+        return plain_yes(text, CLOSE_YES_WORDS, CLOSE_YES_ALLOWED)
     if proposal.name == 'send_prompt':
         return plain_yes(text, PROMPT_YES_WORDS)
     if proposal.name == 'new_chat':
@@ -1295,6 +1377,10 @@ def confirms(proposal, text):
 
 
 def declines(proposal, text):
+    if proposal.name == CLOSE_TOOL:
+        # "Not yet" or "None of them" keeps every chat open, as a "no" does.
+        text = re.sub(r'\bnever\s*mind\b', '', text.replace('\u2019', "'"), flags=re.I)
+        return bool(APPROVAL_NO.search(text) or DROP_NEGATION.search(text))
     if proposal.name in ('drop_notes', 'send_prompt', 'new_chat'):
         return bool(APPROVAL_NO.search(text.replace('\u2019', "'")))
     if proposal.name != 'answer_approval':
@@ -1336,6 +1422,10 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
         else:
             confirmed.update(note=note, text=text)
         return confirmed
+    if name == CLOSE_TOOL:
+        if not close_names_match(args, pending):
+            return args
+        return dict(args, targets=[list(target) for target in pending.target])
     if name == 'send_prompt':
         if 'read_all' in args and type(args['read_all']) is not bool:
             return args
@@ -1407,7 +1497,7 @@ def hotword_text(names):
             continue
         if ((YES_WORDS | {'please'}).intersection(norm(name).split())
                 or APPROVAL_YES.search(name) or APPROVAL_NO.search(name)
-                or SEND_WORDS.search(name) or re.search(r'\bcancel\b', name, re.I)):
+                or SEND_WORDS.search(name) or re.search(r'\b(?:cancel|close)\b', name, re.I)):
             continue
         for entry in (name, name.lower()):
             entries[entry] = None
@@ -1518,9 +1608,28 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             if DROP_NEGATION.search(re.sub(r'\bnever\s*mind\b', '', last_user_text, flags=re.I)):
                 return 'The user did not clearly ask to delete notes. Ask which notes to drop.'
             return READBACK_REQUIRED
+    if name == CLOSE_TOOL:
+        if name in used:
+            return 'Only one close_chats is allowed per spoken turn.'
+        if close_chat_names(args) is None:
+            return CLOSE_CHATS_REQUIRED
+        follows_close = live and pending.name == name and pending.follows(previous_assistant)
+        if follows_close and declines(pending, last_user_text):
+            return 'The user declined the close.'
+        if (follows_close and pending.heard and confirms(pending, last_user_text)
+                and close_names_match(args, pending)
+                and args.get('targets') == [list(target) for target in pending.target]):
+            return None
+        # Any other answer to the close question, or a yes to another question, gets a fresh read-back.
+        if follows_close or plain_yes(last_user_text):
+            return READBACK_REQUIRED
+        if not CLOSE_INTENT.search(last_user_text):
+            return 'The user did not ask to close chats.'
+        return READBACK_REQUIRED
     if name == 'answer_approval':
         if (live_send or previous_assistant.strip().casefold().startswith(SEND_READBACK_START.casefold())
-                or DROP_READBACK_START.casefold() in previous_assistant.casefold()):
+                or DROP_READBACK_START.casefold() in previous_assistant.casefold()
+                or CLOSE_READBACK_START.casefold() in previous_assistant.casefold()):
             return 'The user answered a send question, not an approval.'
         decision = args.get('decision')
         decision = decision if isinstance(decision, str) else None  # a list or dict is invalid, never a crash
@@ -1682,6 +1791,11 @@ def tool_schemas():
                                    'description': 'The note number, starting at 1 with the oldest saved note. When topic_notes shows '
                                                   '"more": N for the topic, its first shown note is number N+1. '
                                                   'Omit to drop the whole topic.'}}, ['topic']),
+        ('close_chats', 'Close finished or idle chats, only when the user asks to close chats or tabs. '
+         'Friday reads the chats back and needs a yes. Chats that work or need the user stay open. '
+         'Not for panels (open_panel) or the draft chat (close_draft).',
+         {'chats': {'type': 'array', 'minItems': 1, 'maxItems': CLOSE_LIMIT, 'items': string,
+                    'description': 'The chat names, as in state.'}}, ['chats']),
         ('make_prompt', 'Draft a full prompt from saved topic notes.', {'topic': string}, ['topic']),
         ('edit_prompt', 'Change the latest draft in the user’s own words.',
          {'topic': string, 'change': {'type': 'string', 'minLength': 1, 'maxLength': friday_notes.EDIT_LIMIT}},
@@ -1792,8 +1906,17 @@ def friday_loopback_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoHistoryRedirect()).open
 
 
-def resolve_friday_target(chat):
-    query = urllib.parse.urlencode({'chat': chat})
+def resolve_close_targets(chats):
+    """One close target per chat name; each says why it may not close ('refusal') or binds pane and thread."""
+    targets = [resolve_friday_target(chat, close=True) for chat in chats]
+    if not all(target.get('refusal') is None or isinstance(target['refusal'], str) and target['refusal'].strip()
+               for target in targets):
+        raise friday_notes.NotesError('The chats could not be checked.', 503)
+    return targets
+
+
+def resolve_friday_target(chat, *, close=False):
+    query = urllib.parse.urlencode({'chat': chat, **({'close': '1'} if close else {})})
     unavailable = 'The destination chat could not be checked.'
     try:
         base = friday_server_url()
@@ -3364,7 +3487,9 @@ def runtime_types():
                              and (not response or response.turn == getattr(self.session, 'turn', None)))
                     status = (APPROVAL_READBACK_START[params.arguments['decision']]
                               if reason == APPROVAL_CONFIRM_REQUIRED
-                              else 'Not deleted yet.' if params.function_name == 'drop_notes' else 'Not sent yet.')
+                              else 'Not deleted yet.' if params.function_name == 'drop_notes'
+                              else CLOSE_READBACK_START.strip() if params.function_name == CLOSE_TOOL
+                              else 'Not sent yet.')
                     properties = FunctionCallResultProperties(run_llm=False)
                     dropping = name == 'drop_notes'
                     if speak:
@@ -3382,6 +3507,25 @@ def runtime_types():
                                 return
                         elif name == 'send_prompt':
                             proposal = draft_readback
+                        elif name == CLOSE_TOOL:
+                            chats = close_chat_names(params.arguments)
+                            try:
+                                if getattr(self.session, 'close_binding', False) is not True:
+                                    raise friday_notes.NotesError(OUTDATED_PAGE)
+                                targets = await asyncio.to_thread(resolve_close_targets, chats)
+                                if (run is not self.tool_run
+                                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                                    await params.result_callback({'error': READBACK_REQUIRED})
+                                    return
+                                proposal = close_proposal(chats, targets, run.user_turn)
+                            except friday_notes.NotesError as exc:
+                                run.failed_action = True
+                                run.failed_reason = str(exc)
+                                await params.result_callback({'error': run.failed_reason})
+                                return
+                            if run.readback_spoken:
+                                await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                                return
                         elif name == 'answer_approval':
                             chat = str(params.arguments['chat'])
                             target = approval_target(getattr(self.session, 'approvals', None), chat)
@@ -3439,7 +3583,7 @@ def runtime_types():
             if run:
                 if name != 'new_chat' or prompted_chat:
                     run.used.add(name)
-                if name in ('drop_notes', 'send_prompt') or prompted_chat:
+                if name in ('drop_notes', 'send_prompt', CLOSE_TOOL) or prompted_chat:
                     # Consume the grant before dispatch, including across split speech runs.
                     self.session.pending_proposal = None
             args = params.arguments
@@ -4080,6 +4224,7 @@ class Session:
         elif kind == 'state':
             state = json.loads(json.dumps(data))
             self.send_binding = state.pop('send_binding', False) is True
+            self.close_binding = state.pop('close_binding', False) is True
             self.approvals = None
             if 'approvals' in state:
                 entries = state.pop('approvals')

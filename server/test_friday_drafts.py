@@ -1210,6 +1210,25 @@ class DraftTests(unittest.TestCase):
                          (409, {'error': 'Several chats are called Work Chat: Work Chat, WORK CHAT. Which one?'}))
         self.assertEqual(self.jobs, [])
 
+    def test_friday_target_close_adds_the_close_refusal(self):
+        checked = []
+
+        def refusal(entry):
+            checked.append(entry['id'])
+            return 'Work Chat is working, so it stays open.'
+
+        with patch.object(server, 'friday_close_refusal', side_effect=refusal):
+            self.assertEqual(self.friday_target(), (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat',
+                                                          'agent': 'claude'}))
+            self.assertEqual(checked, [])
+            headers = {server.command_history.FRIDAY_HEADER: 'test-friday'}
+            with patch.object(server.command_history, 'friday_token', return_value='test-friday'):
+                status, body = self.request('GET', '/friday-target?' + urlencode({'chat': 'Work Chat', 'close': '1'}),
+                                            extra_headers=headers, signed_in=False, origin=None)
+        self.assertEqual((status, body), (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude',
+                                                'refusal': 'Work Chat is working, so it stays open.'}))
+        self.assertEqual(checked, ['%42'])
+
     def test_target_resolve_matches_the_spoken_chat_title(self):
         self.sign_in()
 

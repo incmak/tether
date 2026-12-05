@@ -21,7 +21,7 @@ else:
     import friday_agent as friday
 
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'friday_intent' / 'cases.json'
-GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confirm deny event '
+GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do close_chats confirm deny event '
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
                    'show split_turn status switch topic_notes'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
@@ -120,6 +120,8 @@ def proposal_args(proposal):
         return args
     if proposal['name'] == 'answer_approval':
         return {'chat': proposal['chat'], 'decision': proposal['payload']}
+    if proposal['name'] == friday.CLOSE_TOOL:
+        return {'chats': proposal['chats']}
     if proposal['name'] == 'send_prompt':
         return {'topic': proposal['topic'], 'chat': proposal['chat'], 'read_all': proposal['read_all']}
     if proposal['name'] == 'new_chat':
@@ -301,6 +303,11 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = draft_proposal
                     elif name == 'answer_approval':
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
+                    elif name == friday.CLOSE_TOOL:
+                        chats = friday.close_chat_names(args)
+                        proposal = friday.close_proposal(chats, [
+                            {'pane': f'%{index + 1}', 'thread': f'eval-close-{index}', 'name': chat, 'agent': 'claude',
+                             'refusal': None} for index, chat in enumerate(chats)], user_turn)
                     elif name in friday.SEND_TOOLS:
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=SEND_TARGET)
                     else:
@@ -311,6 +318,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                     trace['proposal'] = {'name': name, 'chat': proposal.chat, 'payload': proposal.payload}
                     if name == 'drop_notes':
                         trace['proposal']['note'] = proposal.target[1]
+                    if name == friday.CLOSE_TOOL:
+                        trace['proposal']['chats'] = [chat for _, _, chat in proposal.target]
                     if name == 'send_prompt':
                         trace['proposal'].update(topic=proposal.topic, rev=proposal.target[1], read_all=proposal.target[4])
                     if name == 'new_chat':
@@ -322,7 +331,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             if reason in READBACK_REASONS:
                 status = (friday.APPROVAL_READBACK_START[args['decision']]
                           if reason == friday.APPROVAL_CONFIRM_REQUIRED
-                          else 'Not deleted yet.' if name == 'drop_notes' else 'Not sent yet.')
+                          else 'Not deleted yet.' if name == 'drop_notes'
+                          else friday.CLOSE_READBACK_START.strip() if name == friday.CLOSE_TOOL else 'Not sent yet.')
                 result = {'error': f'{status} Friday asked the user to confirm.'}
             elif reason == friday.APPROVAL_DECLINED:
                 # The runtime speaks a fixed reply and does not run the model again; later calls still run.
@@ -336,7 +346,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 prompted_chat = name == 'new_chat' and friday.new_chat_has_prompt(args)
                 if name != 'new_chat' or prompted_chat:
                     used.add(name)
-                if name == 'send_prompt' or prompted_chat:
+                if name in ('send_prompt', friday.CLOSE_TOOL) or prompted_chat:
                     pending = None
                 if name == 'read_last_reply':
                     trace['reads'].append(str(args.get('chat') or ''))

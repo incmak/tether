@@ -17,6 +17,7 @@ import { bloomFromBubble, foldToBubble, openFrom, popBubble, settle } from './li
 import { holdReadAloud, speakable } from './speech'
 import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
+import { closeChats } from './fridayClose'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { parseBacklog, type Item } from './backlogItems'
@@ -662,6 +663,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     edit_prompt: args => startDraft(editPrompt, args),
     send_prompt: args => sendPrompt(live.current.api, args).finally(() => void held.current()),
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
+    close_chats: async ({ targets }) => closeChats(live.current.api, live.current.agents, targets, paneTitle),
   })
   function startDraft(tool: typeof makePrompt, args: Record<string, unknown>) {
     const watches = draftWatches.current
