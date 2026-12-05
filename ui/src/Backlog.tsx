@@ -369,12 +369,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const list = useRef<HTMLDivElement>(null)
   const refocus = useRef<string | null>(null)
   const reveal = useRef<string | null>(null)
-  const queue = useRef<Change[]>([])
+  const queue = useRef<{ change: Change; key: string }[]>([])
   const working = useRef(false)
   const saves = useRef(0)  // a load that started before a save has old text
   const loads = useRef(0)
   const current = useRef<Saved | null>(null)
   const draftSave = useRef<Promise<boolean> | null>(null)
+  const draftAttempt = useRef<{ value: string; key: string } | null>(null)
   const latest = useRef({ draft, conflict, failed })
   // A save reply can arrive before React commits the last edit or error.
   const setDraft = useCallback((value: string | null) => { latest.current.draft = value; updateDraft(value) }, [])
@@ -395,7 +396,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     setSaving(true)
     try {
       while (queue.current.length && current.current) {
-        const change = queue.current[0]
+        const { change, key } = queue.current[0]
         let base: Saved = current.current
         let settled = false
         for (let attempt = 0; attempt < RETRIES && !settled; attempt += 1) {
@@ -403,7 +404,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
           if (value === null) { setError('That item was changed elsewhere, so your change was not applied.'); settled = true; break }
           if (value === base.text) { settled = true; break }
           try {
-            remember(await api<Saved>(PATH, { text: value, version: base.version }))
+            remember(await api<Saved>(PATH, { text: value, version: base.version, save: key }))
             saves.current += 1
             settled = true
           } catch (failure) {
@@ -418,7 +419,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
         }
         if (!settled) throw new Error('The backlog keeps changing. Your change is not saved yet.')
         queue.current.shift()
-        setChanges([...queue.current])
+        setChanges(queue.current.map(queued => queued.change))
       }
       setFailed('')
     } catch (failure) {
@@ -434,13 +435,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     if (!current.current) return false
     // The server numbers new items. Numbering here too shows the saved lines, so a later change finds them.
     const next: Change = text => { const value = made(text); return value === null ? null : withIds(value, current.current?.next_id) }
-    const text = queue.current.reduce((value, queued) => queued(value) ?? value, current.current.text)
+    const text = queue.current.reduce((value, queued) => queued.change(value) ?? value, current.current.text)
     const value = next(text)
     if (value === null) { setError('That item was changed elsewhere. Check the list and try again.'); return false }
     if (keptLength(value) > current.current.limit) { setError(`The backlog is full (${current.current.limit.toLocaleString()} characters). Delete some items first.`); return false }
     setError('')
-    queue.current.push(next)
-    setChanges([...queue.current])
+    queue.current.push({ change: next, key: crypto.randomUUID() })
+    setChanges(queue.current.map(queued => queued.change))
     setUndo(offer ?? null)
     void work()
     return true
@@ -452,11 +453,14 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     const base = over ?? current.current
     if (!base || value === null || (conflict && !over) || keptLength(value) > base.limit) return Promise.resolve(false)
     if (value === base.text && !failed && !over) return Promise.resolve(true)
+    const attempt = draftAttempt.current?.value === value ? draftAttempt.current : { value, key: crypto.randomUUID() }
+    draftAttempt.current = attempt
     setSaving(true)
     saves.current += 1
     const pending = (async () => {
       try {
-        const next = await api<Saved>(PATH, { text: value, version: base.version })
+        const next = await api<Saved>(PATH, { text: value, version: base.version, save: attempt.key })
+        draftAttempt.current = null
         saves.current += 1
         remember(next); setConflict(null); setFailed('')
         // The server numbered new items. Show the numbers only if this is still the same draft.
