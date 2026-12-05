@@ -44,7 +44,8 @@ class RestartTests(unittest.TestCase):
         self.events.cwd.return_value = str(self.folder)
         self.events.saved_tab.return_value = None
         self.events.launch_profile.return_value = None
-        self.terminals = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_terminals', return_value=[]))
+        self.work = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_work',
+                                                 return_value=dict(terminals=[], subagents=[], cells=[], hooks=[])))
         self.enterContext(patch.object(restart_tab.procinfo, 'cwd', self.events.cwd))
         self.enterContext(patch.object(restart_tab.audit, 'record', self.events.audit))
         self.enterContext(patch.object(restart_tab.auto_resume, 'saved_tab', self.events.saved_tab))
@@ -156,27 +157,49 @@ class RestartTests(unittest.TestCase):
                 self.assert_refused(message)
         self.prompt.assert_not_called()
 
-    def test_busy_codex_tab_is_refused_before_checking_for_terminals(self):
+    def test_busy_codex_tab_is_refused_before_checking_background_work(self):
         self.entry['agent'] = 'codex'
         self.status['state'] = 'Working'
         self.assert_refused('Wait until the agent finishes its turn.')
-        self.terminals.assert_not_called()
+        self.work.assert_not_called()
 
     def test_codex_background_terminals_refuse_restart(self):
         self.entry['agent'] = 'codex'
-        self.terminals.return_value = [{'pid': 3472384, 'command': 'codex-linux-san'}]
+        self.work.return_value.update(terminals=[{'pid': 3472384, 'command': 'codex-linux-san'}],
+                                      subagents=[{'name': 'Archimedes'}])
         self.assert_refused('Stop its background terminals first: a restart ends them. '
                             'Type /stop in the tab, or /ps to see them.')
-        self.terminals.assert_called_once_with(self.entry)
+        self.work.assert_called_once_with(self.entry)
         self.prompt.assert_not_called()
 
-    def test_unchecked_codex_terminals_refuse_restart_with_the_chat_version(self):
+    def test_codex_refusals_report_the_first_kind_of_background_work(self):
         self.entry['agent'] = 'codex'
-        self.terminals.side_effect = restart_tab.codex_tasks.Unchecked
+        for work, message in [
+            ({'subagents': [{'name': 'Archimedes'}], 'cells': [{'cell': '1'}]},
+             'A Codex subagent (Archimedes) is still working: a restart ends it. Wait until it finishes.'),
+            ({'subagents': [{'name': None}]},
+             'A Codex subagent is still working: a restart ends it. Wait until it finishes.'),
+            ({'subagents': [{'name': 'Archimedes'}, {'name': 'Atlas'}]},
+             '2 Codex subagents are still working, including Archimedes. '
+             'A restart ends them. Wait until they finish.'),
+            ({'cells': [{'cell': '1'}], 'hooks': [{'pid': 42}]},
+             'Codex has not collected Code Mode cell 1: a restart loses it. Ask Codex to wait for cell 1, then restart.'),
+            ({'hooks': [{'pid': 42}]},
+             'A Codex hook is still running: a restart ends it. Try again when it finishes.'),
+        ]:
+            with self.subTest(work=work), patch.dict(self.work.return_value, work):
+                self.work.reset_mock()
+                self.assert_refused(message)
+                self.work.assert_called_once_with(self.entry)
+        self.prompt.assert_not_called()
+
+    def test_unchecked_codex_work_refuses_restart_with_the_chat_version(self):
+        self.entry['agent'] = 'codex'
+        self.work.side_effect = restart_tab.codex_tasks.Unchecked
         for meta, version in (('{"type":"session_meta","payload":{"cli_version":"0.170.0"}}\n', '0.170.0'), ('', 'unknown')):
             with self.subTest(version=version):
                 Path(self.entry['transcript']).write_text(meta)
-                self.assert_refused(f'Tether could not check this tab for Codex {version} background terminals, '
+                self.assert_refused(f'Tether could not check this tab for Codex {version} background work, '
                                     'so it did not restart it.')
         self.prompt.assert_not_called()
 
@@ -339,7 +362,7 @@ class RestartTests(unittest.TestCase):
     def test_claude_restarts_in_process_folder_then_confirms_start(self):
         self.probes = ['cat', 'sh', 'claude']
         self.assertEqual(self.restart(), dict(REPLY, agent='claude', started=True))
-        self.terminals.assert_not_called()
+        self.work.assert_not_called()
         self.assertEqual(self.writes(), [[paths.TMUX, 'respawn-pane', '-k', '-t', '%7', '-c', str(self.folder), '/bin/sh', '-l'],
                                         [paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
                                         [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])

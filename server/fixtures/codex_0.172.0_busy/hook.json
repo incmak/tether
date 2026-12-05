@@ -1,0 +1,48 @@
+{
+ "owner_pid": 2413212,
+ "processes": [
+  {
+   "pid": 2763870,
+   "ppid": 2413212,
+   "comm": "systemd-inhibit",
+   "pgrp": 2413212,
+   "sid": 2413212,
+   "tags": {},
+   "argv": [
+    "systemd-inhibit",
+    "--what=idle",
+    "--mode=block",
+    "--who",
+    "codex",
+    "--why",
+    "Codex is running an active turn"
+   ]
+  },
+  {
+   "pid": 2763891,
+   "ppid": 2763870,
+   "comm": "sleep",
+   "pgrp": 2413212,
+   "sid": 2413212,
+   "tags": {},
+   "argv": [
+    "sleep",
+    "2147483647"
+   ]
+  },
+  {
+   "pid": 2763990,
+   "ppid": 2413212,
+   "comm": "python3",
+   "pgrp": 2763990,
+   "sid": 2763990,
+   "tags": {},
+   "argv": [
+    "/usr/bin/python3",
+    "-I",
+    "/work/server/claude_hooks.py",
+    "codex"
+   ]
+  }
+ ]
+}

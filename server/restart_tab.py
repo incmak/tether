@@ -90,14 +90,28 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, 'This tab has scheduled jobs. A restart ends them.')
     if agent == 'codex':
         try:
-            terminals = codex_tasks.background_terminals(entry)
+            work = codex_tasks.background_work(entry)
         except codex_tasks.Unchecked as exc:
             version = terminal_input._agent_version(entry) or 'unknown'
-            raise Refused(409, f'Tether could not check this tab for Codex {version} background terminals, '
+            raise Refused(409, f'Tether could not check this tab for Codex {version} background work, '
                                'so it did not restart it.') from exc
-        if terminals:
+        if work['terminals']:
             raise Refused(409, 'Stop its background terminals first: a restart ends them. '
                                'Type /stop in the tab, or /ps to see them.')
+        if subagents := work['subagents']:
+            name = subagents[0]['name']
+            if len(subagents) > 1:
+                member = f', including {name}' if name else ''
+                raise Refused(409, f'{len(subagents)} Codex subagents are still working{member}. '
+                                   'A restart ends them. Wait until they finish.')
+            label = f' ({name})' if name else ''
+            raise Refused(409, f'A Codex subagent{label} is still working: a restart ends it. Wait until it finishes.')
+        if work['cells']:
+            cell = work['cells'][0]['cell']
+            raise Refused(409, f'Codex has not collected Code Mode cell {cell}: a restart loses it. '
+                               f'Ask Codex to wait for cell {cell}, then restart.')
+        if work['hooks']:
+            raise Refused(409, 'A Codex hook is still running: a restart ends it. Try again when it finishes.')
     try:
         terminal_input.empty_prompt(entry, run, read_only=True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
