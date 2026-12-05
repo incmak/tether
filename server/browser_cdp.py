@@ -442,6 +442,7 @@ class AgentClient:
     def reply(self, original, params, root, reply):
         method = original['method']
         result = dict(reply.get('result') or {})
+        foreground = None
         with self.lock:
             if root and method == 'Target.createTarget':
                 self.pending_pages -= 1
@@ -461,6 +462,10 @@ class AgentClient:
                     result['targetInfos'] = infos
                 elif method == 'Target.createTarget':
                     self.remember({'targetId': result['targetId'], 'type': 'page', 'browserContextId': params['browserContextId']})
+                    if params.get('background') is not True:
+                        foreground = result['targetId']
+                elif method == 'Target.activateTarget':
+                    foreground = params['targetId']
                 elif method == 'Target.attachToTarget':
                     self.sessions[result['sessionId']] = params['targetId']
                     self.conn.register_sink(result['sessionId'], self.event)
@@ -468,8 +473,12 @@ class AgentClient:
                     context = params['browserContextId']
                     self.contexts.discard(context)
                     self.created_contexts.discard(context)
+            elif 'error' not in reply and method == 'Page.bringToFront':
+                foreground = self.sessions.get(original.get('sessionId'))
             if self.closed:
                 return
+        if foreground is not None:
+            self.proxy.browser.agent_front(foreground)
         outgoing = {'id': original['id']}
         outgoing.update(error=reply['error']) if 'error' in reply else outgoing.update(result=result)
         if original.get('sessionId'):
