@@ -53,6 +53,9 @@ SAVED_CAP_TTL = 24 * 60 * 60
 GRANT_PENDING_TTL = 7 * 24 * 3600
 CAP_BLOCKED = 'This worker reached the review round cap. Mak or the parent must decide before linking a reviewer.'
 CAP_ERROR = f'{CAP_BLOCKED} Mak can allow 2 more rounds from the paused review in Tether.'
+REVIEWER_SEND = ('That tab is a reviewer. Tether sends each review request and counts the round. '
+                 'Commit your work and end your turn with a clean tree; Tether then asks the reviewer. '
+                 'To pause the review, use hold.')
 UPGRADE_PAUSE = 'upgrade'
 UPGRADE_ERROR = 'The review state from the upgrade needs attention. Stop any existing review link, then link the tabs again in the browser.'
 DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
@@ -693,6 +696,19 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
 
 def reviewed_by():
     return _reviewers()
+
+
+def reviews(pane, thread):
+    """Whether this pane reviews through a live or held link for the given conversation."""
+    with _lock:
+        return any(_is_link(row) and row['reviewer'] == pane
+                   and (thread is None or row.get('reviewer_thread') in (None, thread))
+                   for row in _read())
+
+
+def check_agent_send(entry):
+    if entry.get('helper') == 'reviewer' or reviews(entry['id'], helper_tabs._thread(entry)):
+        raise ValueError(REVIEWER_SEND)
 
 
 def link_states():

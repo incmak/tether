@@ -33,6 +33,10 @@ OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
 UNCONFIRMED_OWNER = "Tether cannot confirm this tab's conversation right now. Try again in a moment."
+REVIEWER_SEND_ERROR = (
+    'That tab is a reviewer. Tether sends each review request and counts the round. '
+    'Commit your work and end your turn with a clean tree; Tether then asks the reviewer. To pause the review, use hold.'
+)
 
 
 class PaneOptionsTests(unittest.TestCase):
@@ -111,6 +115,8 @@ class HelperTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.review_file = self.root / 'review-links.json'
+        self.enterContext(patch.object(review_links, 'FILE', self.review_file))
         self.entries = [dict(id='%12', agent='codex', thread=OWNER, codex_binding='open', writable=True),
                         dict(id='%13', agent='claude', thread=HELPER, registry='/fake/13.json',
                              codex_binding='open', writable=True)]
@@ -333,6 +339,49 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.request('send', message=message)[0], 200)
             self.assertEqual(self.send.call_args.args[1], message)
 
+    def link_reviewer(self, thread=HELPER):
+        review_links.add(worker='%12', worker_thread=OWNER, reviewer='%13', reviewer_thread=thread,
+                         name='Review the work', agent='codex')
+
+    def assert_reviewer_send_refused(self):
+        record = self.run.record()
+        review_rows = self.review_file.read_bytes()
+        self.assertEqual(self.request('send'), (400, {'error': REVIEWER_SEND_ERROR}))
+        self.send.assert_not_called()
+        self.assertEqual(self.run.record(), record)
+        self.assertEqual(self.review_file.read_bytes(), review_rows)
+
+    def test_agent_send_refuses_live_reviewer_and_wait_still_works(self):
+        self.entries[1]['helper'] = 'reviewer'
+        self.link_reviewer(thread=None)
+        for thread in (None, HELPER):
+            with self.subTest(helper_thread=thread):
+                self.reset_record(helper_thread=thread)
+                self.assert_reviewer_send_refused()
+        self.assertEqual(self.request('wait')[0], 200)
+        self.send.assert_not_called()
+
+    def test_agent_send_refuses_held_reviewer_without_role(self):
+        self.link_reviewer()
+        self.assertTrue(review_links.hold('%12', '%13'))
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_refuses_reviewer_role_after_link_stops(self):
+        self.entries[1]['helper'] = 'reviewer'
+        self.link_reviewer()
+        self.assertTrue(review_links.remove('%12', '%13'))
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_ignores_review_link_for_a_previous_conversation(self):
+        self.link_reviewer(thread=OTHER)
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+
+    def test_agent_send_delivers_to_an_advisor(self):
+        self.entries[1]['role'] = 'advisor'  # discovery uses this for both advisor marks
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+
     def test_agent_send_stamps_the_review_cap_before_delivery_and_keeps_it_on_failure(self):
         # B292: a parent's turn can finish before the send returns, so the stamp must already be stored. A failed
         # send keeps it: the upgrade pause then holds for at most AGENT_PROMPT_TTL.
@@ -363,6 +412,10 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.request('send')[0], 409)
             mark.assert_not_called()
             self.reset_record()
+            self.assertEqual(self.request('send')[0], 200)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.reset_mock()
+            self.entries[0]['helper'] = 'reviewer'
             self.assertEqual(self.request('send')[0], 200)
             mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
             # A guessed owner id is no proof for a review grant.

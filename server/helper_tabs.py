@@ -337,6 +337,7 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
         exists, record = load(pane, run)
         if not exists:
             raise ValueError('That session has ended. Select another tab.')
+        original = dict(record) if record is not None else None
         helper = _helper(entries, pane)
         check(caller['id'], caller, helper, record, run, pane=pane)
         if helper is None:
@@ -355,14 +356,16 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
         previous = dict(record)
         record = dict(record, sent_at=time.time(), before=digest(last_reply(helper)))
         write_record(pane, previous, record, run)
+        restore = original  # A refused send also undoes any conversation bindings made by check().
         try:
             # Inside the lock and before delivery, so the helper's turn cannot finish before this runs.
             if before_send is not None:
                 before_send(helper)
+            restore = previous  # Once delivery starts, keep the verified bindings even if it fails.
             delivery = send(helper, message, state)
         except BaseException:
             try:
-                write_record(pane, record, previous, run)
+                write_record(pane, record, restore, run)
             except Exception:
                 pass
             raise

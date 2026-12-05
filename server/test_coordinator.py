@@ -28,6 +28,7 @@ import history
 import injected_prompts
 from own_time import own_time
 import paths
+import review_links
 import terminal_input as terminal
 
 
@@ -227,6 +228,28 @@ class Commands(unittest.TestCase):
                 self.world.act('%1', action='send', pane=pane, message='x')
         with self.assertRaisesRegex(ValueError, 'control characters'):
             self.world.act('%1', action='send', pane='%2', message='a\x1bb')
+
+    def test_send_refuses_linked_reviewer_and_delivers_to_normal_tab(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'))
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread='0f8fad5b-d9cb-469f-a165-70867728950e',
+                         name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+        for thread in ('0f8fad5b-d9cb-469f-a165-70867728950e', None):
+            with self.subTest(thread=thread):
+                self.world.entries[1]['thread'] = thread
+                with self.assertRaisesRegex(ValueError, 'That tab is a reviewer'):
+                    self.world.act('%1', action='send', pane='%2', message='Review this.')
+        self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Fix this.')['sent'])
+        self.assertEqual(self.world.sent, [('%3', 'Fix this.')])
+
+    def test_send_checks_reviewer_role_on_the_fresh_target(self):
+        self.world.act('%1', action='claim')
+        entries = self.world.fresh()
+        self.world.entries[1]['helper'] = 'reviewer'
+        with self.assertRaisesRegex(ValueError, 'That tab is a reviewer'):
+            self.world.act('%1', entries=entries, action='send', pane='%2', message='Review this.')
+        self.assertEqual(self.world.sent, [])
 
     def test_send_refuses_a_tab_that_waits_on_a_prompt(self):
         self.world.act('%1', action='claim')
