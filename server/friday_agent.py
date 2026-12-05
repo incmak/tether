@@ -1936,6 +1936,11 @@ def tool_schemas():
             for name, description, properties, required in specs]
 
 
+# B640: tools that change nothing. Text in a completion that names any other tool, or a name not listed here, is
+# never spoken: the model wrote it before the call's outcome ("I set the reminder" beside a refused reminder_add).
+LOOKUP_TOOLS = frozenset(spec['function']['name'] for spec in tool_schemas()) - frozenset(ACTION_TOOLS)
+
+
 def is_real_user(message):
     return (message.get('role') == 'user' and not (
         isinstance(message.get('content'), str) and message['content'].startswith(STATE_PREFIX)))
@@ -3028,6 +3033,7 @@ def runtime_types():
                     self.session.waiting_for_read = False
                 response = SimpleNamespace(turn=turn, text=False, tool_output=False,
                                            ttfb=None, completed=False, call_count=0, buffered_text=None,
+                                           call_names={}, correct_text=False,
                                            held_text=[], plain_text=False, request_messages=(), context_frame=frame,
                                            timeout_id=timeout_id)
                 token = self._active_response.set(response)
@@ -3448,8 +3454,30 @@ def runtime_types():
             if messages is not None:
                 context = LLMContext(messages, tools=context.tools, tool_choice=context.tool_choice)
             stream = await super().get_chat_completions(context)
+
+            async def named_chunks(chunks):
+                # B640: read the call names from the stream itself. Pipecat drops a call with bad JSON before
+                # run_function_calls, and the handlers run after the stream ends.
+                iterator = chunks.__aiter__()
+                try:
+                    async for chunk in iterator:
+                        for choice in chunk.choices or []:
+                            for call in choice.delta.tool_calls or []:
+                                if response is not None and call.function is not None and call.function.name:
+                                    key = (choice.index, call.index)
+                                    response.call_names[key] = response.call_names.get(key, '') + call.function.name
+                        yield chunk
+                finally:
+                    if hasattr(iterator, 'aclose'):
+                        await iterator.aclose()
+                    if chunks is stream:
+                        if hasattr(stream, 'close'):
+                            await stream.close()
+                        elif hasattr(stream, 'aclose'):
+                            await stream.aclose()
+
             if self.brain.kind != 'gemini':
-                return stream
+                return named_chunks(stream)
 
             async def signed_chunks():
                 # An id and its signature can arrive in separate deltas.
@@ -3480,7 +3508,7 @@ def runtime_types():
                     elif hasattr(stream, 'aclose'):
                         await stream.aclose()
 
-            return signed_chunks()
+            return named_chunks(signed_chunks())
 
         def build_chat_completion_params(self, params_from_context):
             params = super().build_chat_completion_params(params_from_context)
@@ -3879,6 +3907,10 @@ def runtime_types():
             if response and run and (((run.failed_action or declined_approval) and not run.succeeded_action)
                                      or mixed_failures(run) or after_readback_failures(run)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
+                response.correct_text = True
+            if response and run:
+                # B640: hold every reply until the stream ends. Text beside an action call was written before
+                # the call's outcome, and Pipecat streams the text before it runs the call.
                 response.buffered_text = []
             token = self._active_run.set(run)
             # The aggregator can add a reply while Gemini refreshes its credentials.
@@ -3922,7 +3954,16 @@ def runtime_types():
                             print(f'Friday dropped stray text: {chars} chars', file=sys.stderr, flush=True)
                         else:
                             await self.release_text(response, held)  # only punctuation or space: say it as before
-                    if response.text and response.buffered_text is not None:
+                    if response.buffered_text is not None and set(response.call_names.values()) - LOOKUP_TOOLS:
+                        # B640: decided on the call names, not the results: the handlers may not have run yet. The
+                        # ack, read-back, refusal or failure line, or the follow-up reply reports the outcome.
+                        if response.text:
+                            print('Friday dropped text written before an action call', file=sys.stderr, flush=True)
+                        response.buffered_text, response.text = [], False
+                    if response.text and response.buffered_text is not None and not response.correct_text:
+                        for frame in response.buffered_text:
+                            await super().push_frame(frame)
+                    elif response.text and response.buffered_text is not None:
                         spoken = ''.join(frame.text for frame in response.buffered_text)
                         declined_approval = run.declined and run.proposal.name == 'answer_approval'
                         if declined_approval and not run.succeeded_action and declined_claim(spoken):
