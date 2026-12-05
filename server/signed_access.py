@@ -240,6 +240,16 @@ class Access:
         with self.lock:
             return bool(self.grants)
 
+    def has_grant(self, pane, identity, *, nonblocking=False):
+        if not self.lock.acquire(blocking=not nonblocking):
+            raise RuntimeError('Tether could not check signed browser access. Try again.')
+        try:
+            return any(self.valid(grant) and grant.row.get('pane') == pane
+                       and (grant.identity is None or same_chat(grant.identity, identity))
+                       for grant in self.grants.values())
+        finally:
+            self.lock.release()
+
     def availability(self):
         return (not self.stopped, 'Signed access stopped.' if self.stopped else '')
 

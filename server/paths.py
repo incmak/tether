@@ -79,6 +79,20 @@ CODEX_HOOKS = Path(os.environ.get('MOBILE_TMUX_CODEX_HOOKS') or
 ANTIGRAVITY = HOME / '.gemini/antigravity-cli'
 
 
+def claude_mcp_paths(cwd):
+    config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or CLAUDE)
+    user = config / '.claude.json' if os.environ.get('CLAUDE_CONFIG_DIR') else CLAUDE_JSON
+    return Path(os.environ.get('MOBILE_TMUX_CLAUDE_JSON') or user), config, cwd / '.mcp.json'
+
+
+def codex_mcp_path():
+    return Path(os.environ.get('CODEX_HOME') or CODEX) / 'config.toml'
+
+
+def codex_plugin_cache():
+    return Path(os.environ.get('CODEX_HOME') or CODEX) / 'plugins/cache'
+
+
 def work():
     """The work board's project list (work_items.py). Read at call time: tests move TETHER."""
     return TETHER / 'work'

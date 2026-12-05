@@ -1130,13 +1130,13 @@ DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab
 # completes a verb (it, them, that, this, all, ahead): "okay, now" can start "okay, now delete the other one".
 # A mark inside a closer or such a phrase breaks it: in "go ahead and, thank you" the user stopped after "and",
 # and in "delete them, all" the word "all" starts a new phrase. Refuse idioms that often mean no.
-_DROP_YES_INTERJ = ('yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'alright', 'absolutely', 'correct')
-_DROP_YES_PRAISE = ('good', 'great', 'perfect', 'fine')
-_DROP_YES_FILLERS = ('and', 'so', 'then', 'just', 'uh', 'um')
+_YES_INTERJ = ('yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'alright', 'absolutely', 'correct')
+_YES_PRAISE = ('good', 'great', 'perfect', 'fine')
+_YES_FILLERS = ('and', 'so', 'then', 'just', 'uh', 'um')
+_YES_CLOSER_WORDS = ('please', 'thanks', 'now')
+_YES_COMMON = ('', *_YES_INTERJ, *_YES_FILLERS, *_YES_CLOSER_WORDS)
 _DROP_YES_VERBS = ('do', 'delete', 'drop', 'remove', 'clear')
-_DROP_YES_CLOSER_WORDS = ('please', 'thanks', 'now')
-_DROP_YES_COMMON = ('', *_DROP_YES_INTERJ, *_DROP_YES_FILLERS, *_DROP_YES_CLOSER_WORDS)
-_DROP_YES_YES_PREDECESSORS = (*_DROP_YES_COMMON, *_DROP_YES_PRAISE, 'it', 'them', 'all', 'ahead')
+_DROP_YES_YES_PREDECESSORS = (*_YES_COMMON, *_YES_PRAISE, 'it', 'them', 'all', 'ahead')
 DROP_YES_CLOSERS = (('right', 'now'), ('and', 'thanks'), ('please',), ('thanks',), ('now',))
 DROP_YES_PHRASE_ENDS = frozenset(('it', 'them', 'that', 'this', 'all', 'ahead'))
 DROP_YES_ACTION_CLOSERS = (('right', 'now'), ('now',))
@@ -1147,17 +1147,63 @@ DROP_YES_ENDINGS = {
                     frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right'))),
     **dict.fromkeys(('ok', 'okay', 'alright'),
                     frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right', 'sounds'))),
-    'correct': frozenset((word,) for word in (*_DROP_YES_COMMON, 's', 'sounds')),
-    **dict.fromkeys(_DROP_YES_PRAISE, frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 's', 'sounds'))),
-    'right': (frozenset((word,) for word in (*_DROP_YES_INTERJ, 's', 'sounds'))
-              | frozenset((word, 'all') for word in _DROP_YES_COMMON)),
+    'correct': frozenset((word,) for word in (*_YES_COMMON, 's', 'sounds')),
+    **dict.fromkeys(_YES_PRAISE, frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 's', 'sounds'))),
+    'right': (frozenset((word,) for word in (*_YES_INTERJ, 's', 'sounds'))
+              | frozenset((word, 'all') for word in _YES_COMMON)),
     'ahead': frozenset({('go',), ('go', 'right')}),
     'it': frozenset((word,) for word in _DROP_YES_VERBS) | {('that', 's')},
     **dict.fromkeys(('them', 'that', 'this'), frozenset((word,) for word in _DROP_YES_VERBS)),
     'all': frozenset((word,) for word in (*_DROP_YES_VERBS, 'it', 'them')),
-    **dict.fromkeys((*_DROP_YES_FILLERS, 'the', 's', 'sounds', 'thank', 'go', *_DROP_YES_VERBS,
-                     *_DROP_YES_CLOSER_WORDS), frozenset()),
+    **dict.fromkeys((*_YES_FILLERS, 'the', 's', 'sounds', 'thank', 'go', *_DROP_YES_VERBS,
+                     *_YES_CLOSER_WORDS), frozenset()),
 }
+
+_SEND_YES_PREDECESSORS = (*_YES_COMMON, *_YES_PRAISE, 'it', 'all', 'ahead', 'right', 'that', 'this')
+_YES_ACTION_PREDECESSORS = ('', *_YES_INTERJ, *_YES_FILLERS, 'please', *_YES_PRAISE)
+_SEND_YES_VERBS = ('do', 'send', 'start')
+SEND_PHRASE_ENDS = frozenset(('it', 'that', 'this', 'all', 'ahead', 'send', 'start'))
+# Accept complete assent and action phrases. A send has one payload, so "send that" is complete.
+# "Send" or "start" can end the answer because the verb names the action in the read-back.
+# Judgement call: "please do" stays a yes (existing tests need it), though "please do not ..." can follow.
+SEND_YES_ENDINGS = {
+    **dict.fromkeys((YES_WORDS | YES_FILLER | {'start'}) - {'you'}, frozenset()),
+    **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
+                    frozenset((word,) for word in _SEND_YES_PREDECESSORS)),
+    **dict.fromkeys(('ok', 'okay', 'alright'),
+                    frozenset((word,) for word in (*_SEND_YES_PREDECESSORS, 'sounds'))),
+    'correct': frozenset((word,) for word in (*_YES_COMMON, 's', 'sounds')),
+    **dict.fromkeys(_YES_PRAISE, frozenset((word,) for word in (*_SEND_YES_PREDECESSORS, 's', 'sounds'))),
+    'right': (frozenset((word,) for word in (*_YES_INTERJ, 's', 'sounds'))
+              | frozenset((word, 'all') for word in _YES_COMMON)),
+    'ahead': frozenset({('go',), ('go', 'right')}),
+    'it': frozenset((word,) for word in _SEND_YES_VERBS) | {('that', 's')},
+    **dict.fromkeys(('that', 'this'), frozenset((word,) for word in _SEND_YES_VERBS)),
+    'all': frozenset({('it',)}),
+    **dict.fromkeys(('send', 'start'), frozenset((word,) for word in _YES_ACTION_PREDECESSORS)),
+    'do': frozenset({('please',)}),
+}
+
+CLOSE_PHRASE_ENDS = frozenset('it this that one chat chats them all both everything these those ahead close'.split())
+# Use the send assent endings and complete close phrases. "Yes, close" is enough because close_yes checks
+# any stated object against the chats in the read-back. As on a send, "please do" and "do that" are complete
+# (main accepted them): the answer can only close the chats read back. A delete refuses them, because a free-text
+# title can follow.
+CLOSE_YES_ENDINGS = {
+    **dict.fromkeys(CLOSE_YES_WORDS | CLOSE_YES_FILLER | CLOSE_CLOSERS | {'close'}
+                    | {word for obj in CLOSE_OBJECTS_MANY | CLOSE_OBJECTS_ONE for word in obj}, frozenset()),
+    **{word: SEND_YES_ENDINGS[word] for word in (*_YES_INTERJ, *_YES_PRAISE, 'right', 'ahead')},
+    'close': frozenset((word,) for word in _YES_ACTION_PREDECESSORS),
+    'it': frozenset({('close',), ('that', 's')}),
+    **dict.fromkeys(('this', 'these', 'those', 'both', 'everything'), frozenset({('close',)})),
+    'that': frozenset({('close',), ('do',)}),
+    'do': frozenset({('please',)}),
+    'one': frozenset({('this',), ('that',)}),
+    **dict.fromkeys(('chat', 'chats'), frozenset({('the',)})),
+    'them': frozenset({('close',), ('of',)}),
+    'all': frozenset({('close',), ('them',)}),
+}
+
 DROP_YES_NO_IDIOMS = (
     'that s okay', 'that s ok', 'that s alright', 'that s all right',
     'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
@@ -1205,14 +1251,14 @@ def _drop_yes_breaks(text, words):
     return tuple(broken for _, broken in tokens)
 
 
-def _drop_yes_closer_at(words, breaks, start, end):
+def _drop_yes_closer_at(words, breaks, start, end, phrase_ends):
     """Return True when words[start:end] is a closer with no mark inside it.
 
     An action closer also needs a phrase that completes a verb just before it.
     """
     if words[start:end] not in DROP_YES_CLOSERS or any(breaks[start + 1:end]):
         return False
-    return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in DROP_YES_PHRASE_ENDS)
+    return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in phrase_ends)
 
 
 def _drop_yes_objects_closed(words, breaks):
@@ -1233,7 +1279,8 @@ def _drop_yes_objects_closed(words, breaks):
         while stripped:
             stripped = False
             for closer in DROP_YES_CLOSERS:
-                if stop - len(closer) > i and _drop_yes_closer_at(words, breaks, stop - len(closer), stop):
+                start = stop - len(closer)
+                if start > i and _drop_yes_closer_at(words, breaks, start, stop, DROP_YES_PHRASE_ENDS):
                     stop -= len(closer)
                     stripped = True
                     break
@@ -1243,28 +1290,22 @@ def _drop_yes_objects_closed(words, breaks):
     return True
 
 
-def drop_yes(text):
-    marked_text = fold_marks(text)
-    if QUESTION_MARK.search(text) or QUESTION_MARK.search(marked_text):
-        return False
-    if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
-        return False
+def finished_yes(text, endings, phrase_ends):
+    """Check that a yes-shaped answer ends in a complete phrase."""
     # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
     # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse. Only the raw trailing marks are
     # normalised, so a symbol that NFKC turns into letters ("™" to "TM") still refuses.
     tail = re.sub(r'\s+', '', fold_marks(re.search(r'[\W_]*$', text).group()))
     if tail not in ('', '.') and set(tail) != {'!'}:
         return False
-    words = drop_yes_words(text)
-    if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
-        return False
+    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
     breaks = _drop_yes_breaks(text, words)
-    if breaks is None or 'the' in words or not _drop_yes_objects_closed(words, breaks):
+    if breaks is None:
         return False
     end = len(words)
     while end:
         for closer in DROP_YES_CLOSERS:
-            if _drop_yes_closer_at(words, breaks, end - len(closer), end):
+            if _drop_yes_closer_at(words, breaks, end - len(closer), end, phrase_ends):
                 end -= len(closer)
                 break
         else:
@@ -1273,12 +1314,31 @@ def drop_yes(text):
     if not ending:
         return False
     padded = ('', *ending)
+    word = ending[-1]
+    predecessors = endings.get(word, frozenset())
+    # A verb that can stand alone can start a new phrase after a pause in "Yes, approve."
+    standalone = ('',) in predecessors
     if not any(padded[-len(prefix) - 1:-1] == prefix
-               and not (ending[-1] in DROP_YES_PHRASE_ENDS and any(breaks[end - len(prefix):end]))
-               for prefix in DROP_YES_ENDINGS[ending[-1]]):
+               and (word not in phrase_ends or (standalone and len(prefix) == 1)
+                    or not any(breaks[end - len(prefix):end]))
+               for prefix in predecessors):
         return False
     normalized = f" {' '.join(words)} "
     return not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
+
+
+def drop_yes(text):
+    if QUESTION_MARK.search(text) or QUESTION_MARK.search(fold_marks(text)):
+        return False
+    if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
+        return False
+    words = drop_yes_words(text)
+    if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+        return False
+    breaks = _drop_yes_breaks(text, words)
+    if breaks is None or 'the' in words or not _drop_yes_objects_closed(words, breaks):
+        return False
+    return finished_yes(text, DROP_YES_ENDINGS, DROP_YES_PHRASE_ENDS)
 
 
 def drop_note_matches(args, pending):
@@ -1502,23 +1562,47 @@ APPROVAL_CONFIRM_WORDS = {'approve': APPROVAL_YES_WORDS | {'approve', 'allow'},
                           'deny': APPROVAL_YES_WORDS | {'deny', 'reject'}}
 APPROVAL_NO_WORDS = frozenset({'no', 'nope', 'stop', "don't"})
 
+_APPROVAL_YES_VERBS = ('approve', 'allow', 'deny', 'reject')
+_APPROVAL_ACTION_PREDECESSORS = ('', *APPROVAL_YES_WORDS, 'just', 'uh', 'um', 'and', 'please')
+APPROVAL_PHRASE_ENDS = frozenset(('it', 'that', 'this', 'one', 'request', 'ahead', *_APPROVAL_YES_VERBS))
+# Accept complete assent and imperatives. A bare decision verb answers the question, and "go ahead"
+# assents to whichever decision Friday read back.
+APPROVAL_YES_ENDINGS = {
+    **dict.fromkeys(APPROVAL_YES_WORDS | APPROVAL_FILLER | {*_APPROVAL_YES_VERBS, 'go', 'ahead'}, frozenset()),
+    **dict.fromkeys(APPROVAL_YES_WORDS, frozenset((word,) for word in (
+        *_APPROVAL_ACTION_PREDECESSORS, 'thanks', 'now', 'it', 'that', 'this', 'one', 'request', 'right', 'ahead',
+        *_APPROVAL_YES_VERBS))),
+    **dict.fromkeys(_APPROVAL_YES_VERBS, frozenset((word,) for word in _APPROVAL_ACTION_PREDECESSORS)),
+    **dict.fromkeys(('it', 'that', 'this'), frozenset((word,) for word in _APPROVAL_YES_VERBS)),
+    'one': frozenset({('that',), ('this',)}),
+    'request': frozenset({('the',), ('that',), ('this',)}),
+    'ahead': frozenset({('go',)}),
+    'right': frozenset((word,) for word in APPROVAL_YES_WORDS),
+}
 
-def confirms(proposal, text):
-    if proposal.name == 'drop_notes':
-        return drop_yes(text)
-    if proposal.name == CLOSE_TOOL:
-        return close_yes(text, proposal)
-    if proposal.name == 'send_prompt':
-        return plain_yes(text, PROMPT_YES_WORDS)
-    if proposal.name == 'new_chat':
-        return plain_yes(text, PROMPT_YES_WORDS, NEW_CHAT_YES_ALLOWED)
-    if proposal.name != 'answer_approval':
-        return plain_yes(text, allowed=SEND_YES_ALLOWED)
+
+def _approval_yes_words(proposal, text):
     if QUESTION_MARK.search(text) or APPROVAL_NEGATION.search(text) or proposal.payload not in APPROVAL_CONFIRM_WORDS:
         return False
     words = re.sub(r'\bgo ahead\b', 'yes', ' '.join(answer_words(text))).split()
     allowed = APPROVAL_CONFIRM_WORDS[proposal.payload]
     return any(word in allowed for word in words) and all(word in allowed | APPROVAL_FILLER for word in words)
+
+
+def confirms(proposal, text):
+    if proposal.name == 'drop_notes':
+        return drop_yes(text)
+    if proposal.name == CLOSE_TOOL:
+        return close_yes(text, proposal) and finished_yes(text, CLOSE_YES_ENDINGS, CLOSE_PHRASE_ENDS)
+    if proposal.name == 'answer_approval':
+        return _approval_yes_words(proposal, text) and finished_yes(text, APPROVAL_YES_ENDINGS, APPROVAL_PHRASE_ENDS)
+    if proposal.name == 'send_prompt':
+        yes = plain_yes(text, PROMPT_YES_WORDS, allowed=SEND_YES_ALLOWED)
+    elif proposal.name == 'new_chat':
+        yes = plain_yes(text, PROMPT_YES_WORDS, allowed=NEW_CHAT_YES_ALLOWED)
+    else:
+        yes = plain_yes(text, allowed=SEND_YES_ALLOWED)
+    return yes and finished_yes(text, SEND_YES_ENDINGS, SEND_PHRASE_ENDS)
 
 
 def declines(proposal, text):
@@ -1530,7 +1614,8 @@ def declines(proposal, text):
         return bool(APPROVAL_NO.search(text.replace('\u2019', "'")))
     if proposal.name != 'answer_approval':
         return bool(APPROVAL_NO.search(text))
-    return bool(set(answer_words(text)) & (APPROVAL_NO_WORDS | {'deny', 'denied', 'reject'})) and not confirms(proposal, text)
+    return (bool(set(answer_words(text)) & (APPROVAL_NO_WORDS | {'deny', 'denied', 'reject'}))
+            and not _approval_yes_words(proposal, text))
 
 
 def bare_decline(proposal, text):

@@ -1,4 +1,5 @@
 import { RetryButton } from './Retry'
+import { asShown, isAsleep } from './sleep'
 import { Spinner, SkeletonRows } from './Skeleton'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRightToLine, Search, TerminalSquare, X } from 'lucide-react'
@@ -143,7 +144,7 @@ export function ChatPicker({ api, exclude, here, onChat, onTab, onMove, disabled
   const fetchTabs = useCallback((signal: AbortSignal) => api<SessionsData>('sessions', undefined, signal), [api])
   const tabs = usePolling(fetchTabs, 5000)
   const history = useChatHistory(api, { agent: source === 'claude' || source === 'codex' ? source : 'all', q, dir, state: 'closed', off: source === 'tabs' })
-  const allTabs = useMemo(() => (tabs.data?.sessions ?? []).filter(pane => pane.id !== exclude), [tabs.data, exclude])
+  const allTabs = useMemo(() => (tabs.data?.sessions ?? []).filter(pane => pane.id !== exclude).map(asShown), [tabs.data, exclude])
   const shownTabs = allTabs.filter(pane => (source === 'all' || source === 'tabs' || pane.agent === source) && (!dir || pane.dir === dir)
     && (!q || matches(`${paneTitle(pane)} ${pane.label} ${pane.agent_name ?? ''} ${pane.dir}`, q)))
   const folders = useMemo(() => {
@@ -210,7 +211,7 @@ export function ChatPicker({ api, exclude, here, onChat, onTab, onMove, disabled
         <button type="button" className="cp-main" disabled={!!busy} onClick={() => onTab(pane)}>
           <span className="cp-icon"><AgentIcon agent={pane.agent} icon={pane.pane_icon} size={15} /></span>
           <span className="cp-text"><span className="cp-title">{paneTitle(pane)}</span><span className="cp-meta"><span className="cp-session"><TerminalSquare size={11} aria-hidden="true" /><span className="cp-session-text" title={pane.label}>{pane.label}</span></span>{pane.dir && <bdi dir="ltr">{pane.dir}</bdi>}</span></span>
-          <span className={`cp-end ${pane.state === 'Working' ? 'working' : needsYou(pane.state) ? 'needs' : ''}`}>{needsYou(pane.state) ? 'Needs you' : pane.state === 'Working' ? 'Working' : 'Open'}</span>
+          <span className={`cp-end ${pane.state === 'Working' ? 'working' : needsYou(pane.state) ? 'needs' : ''}`}>{needsYou(pane.state) ? 'Needs you' : pane.state === 'Working' ? 'Working' : isAsleep(pane) ? 'Asleep' : 'Open'}</span>
         </button>
         {onMove && pane.tmux_session !== here && <button type="button" className="cp-move" disabled={!!busy} aria-label={`Move ${paneTitle(pane)} here`} title="Move this tab here" onClick={() => void run(`move-${pane.id}`, () => onMove(pane))}>{busy === `move-${pane.id}` ? <Spinner /> : <ArrowRightToLine size={14} />}<span>Move here</span></button>}
       </li>)}</ul></section>}

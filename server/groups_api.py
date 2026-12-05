@@ -9,6 +9,8 @@ import audit
 import auto_resume
 import backlog_release
 import groups
+import pane_transition
+import sleep_state
 import helper_close
 import helper_tabs
 import projects
@@ -30,6 +32,8 @@ def _answer(handler, work):
         handler.respond(200, work())
     except undo.CloseInterrupted as exc:
         interrupted_response(handler, exc)
+    except pane_transition.Conflict as exc:
+        handler.respond(409, {'error': str(exc)})
     except (groups.GroupError, projects.ProjectError) as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except (ValueError, UnicodeError) as exc:
@@ -112,8 +116,13 @@ def _close(session_id, group_id, body, fresh, run, status):
     entries = fresh()
     members = groups.stack_members(session_id, group_id, entries, run)
     live = {entry['id']: entry for entry in entries if entry.get('tmux_session') == session_id}
+    for pane, thread in planned.items():
+        pane_transition.check(pane)
+        if pane in live:
+            sleep_state.check_thread(live[pane], thread)
     if planned.keys() != members.keys() or any(
-        pane not in live or thread != helper_tabs.verified_thread(live[pane])
+        pane not in live or thread != (sleep_state.identity(live[pane])[1] if live[pane].get('sleeping')
+                                    else helper_tabs.verified_thread(live[pane]))
         or thread is None and live[pane].get('agent') != 'shell' for pane, thread in planned.items()
     ):
         raise groups.GroupError(409, 'The stack’s tabs changed. Open the stack menu again to review them.')
@@ -196,7 +205,7 @@ def post(handler, run=subprocess.run, sessions=lambda: [], *, fresh=None, status
                 if name == 'close':
                     try:
                         return _close(session_id, group_id, body, fresh or sessions, run, status)
-                    except undo.CloseInterrupted:
+                    except (undo.CloseInterrupted, pane_transition.Conflict):
                         raise
                     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
                         raise groups.GroupError(503, 'Tether could not finish closing the stack. Refresh its tabs.') from exc

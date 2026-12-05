@@ -2,7 +2,8 @@ import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
-import { Inbox, MoreHorizontal } from 'lucide-react'
+import { Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { ASLEEP } from './sleep'
 import { BacklogButton } from './Backlog'
 import { RemindersButton } from './Reminders'
 import { WorkButton, WorkMark } from './WorkBoard'
@@ -91,7 +92,7 @@ export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_n
 export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }
 
 export { needsYou, isDone } from './paneState'
-type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }
+type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'asleep' | 'unavailable'; label: string; at: number }
 export function status(panes: Pane[], seen: Record<string, number>, selected?: string): Status {
   // Only the agent's own activity counts. Opening a session is not activity, so it does not move the session up.
   const at = Math.max(0, ...panes.map(pane => Math.max(pane.since ?? 0, pane.finished ?? 0)))
@@ -104,9 +105,11 @@ export function status(panes: Pane[], seen: Record<string, number>, selected?: s
   if (panes.some(pane => pane.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown', at }  // the server cannot read this pane: never show it as idle
   if (panes.some(pane => pane.state === 'Stopped')) return { kind: 'idle', label: 'Stopped', at }
   if (panes.every(pane => pane.state === 'Unavailable')) return { kind: 'unavailable', label: 'Unavailable', at }
+  // Every tab sleeps (sleep.ts): the agent is not running and frees its memory until Wake.
+  if (panes.length && panes.every(pane => pane.state === ASLEEP)) return { kind: 'asleep', label: 'Asleep', at }
   return { kind: 'idle', label: 'Idle', at }
 }
-const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, unavailable: 6 }
+const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, asleep: 6, unavailable: 7 }
 // Smart order: what needs you first, then the most recent agent activity (a state change or a finished turn).
 export function sortSmart(sessions: Session[], seen: Record<string, number>, selected?: string) {
   const keyed = sessions.map(session => ({ session, status: status(session.panes, seen, selected) }))
@@ -212,6 +215,7 @@ export function ago(time: string) {
 // Every row starts with the same status column, so the marks line up from row to row. Idle is a quiet ring.
 export const dot = (state: Status) => <span className="state-slot">{state.kind === 'background'
   ? <Layers size={14} className="state-background" role="img" aria-label={`Running: ${state.label}`} />
+  : state.kind === 'asleep' ? <Moon size={12} className="state-asleep" role="img" aria-label={state.label} />
   : <span className={`state-dot ${state.kind}`} role="img" aria-label={state.label} title={state.label} />}</span>
 
 // Agents that work now or wait for you, across every session, so one look answers "what is running?" (and "can I restart?").

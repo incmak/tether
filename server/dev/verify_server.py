@@ -115,7 +115,7 @@ REFUSED = {
         'pane-name', 'pick', 'projects/backlog-start', 'prompt-action', 'quick-tab/move',
         'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
         'review-stop',
-        'side-shell', 'side-shell/end', 'split', 'start', 'stop-task', 'subagent-stop',
+        'side-shell', 'side-shell/end', 'sleep', 'split', 'start', 'stop-task', 'subagent-stop',
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.

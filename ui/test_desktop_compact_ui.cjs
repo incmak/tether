@@ -510,7 +510,7 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   const workspace = page.locator('.workspace')
   const sidebar = page.locator('aside#desktop-sessions')
   const slots = workspace.locator('.slots > .slot')
-  const showSlots = count => page.waitForFunction(count => document.querySelectorAll('.workspace .slots > .slot').length === count, count)
+  const showSlots = count => page.waitForFunction(count => document.querySelectorAll('.workspace .slots > .slot:not([hidden])').length === count, count)
   await visible(rail)
   await visible(slots.first().locator('.chat-pager > .chat-page').getByText('The build passed.', { exact: true }))
   await visible(sidebar.locator('.sidebar-compact .session-main').first())

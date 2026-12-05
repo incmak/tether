@@ -794,6 +794,10 @@ class RoutedAccess:
         return {**{key: [row for state in states for row in state[key]] for key in ('requests', 'grants')},
                 'ended': self.server.history.state(), 'auto': states[0]['auto']}
 
+    def has_grant(self, pane, identity, *, nonblocking=False):
+        return (self.server.has_grant(pane, identity, nonblocking=nonblocking)
+                or self.mac.has_grant(pane, identity, nonblocking=nonblocking))
+
     def dismiss(self, ident):
         self.mac.dismiss(ident)  # MacBrowser._bump also wakes the server panel stream.
         return self.state()

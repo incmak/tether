@@ -17,6 +17,7 @@ import injected_prompts
 import model_catalog
 import paths
 import review_links
+import sleep_state
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
@@ -87,6 +88,7 @@ def validate(body, entries, models=None):
     entry = next((item for item in entries if item['id'] == pane), None)
     if entry is None:
         raise ValueError('That session has ended. Select another tab.')
+    sleep_state.check_thread(entry, body.get('thread'))
     if body.get('thread') != entry.get('thread'):
         raise ValueError('This tab changed conversations. Reload it and try again.')
     agent = body.get('agent')

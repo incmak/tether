@@ -3,7 +3,7 @@
   "comment": "Claude status area, dialogs, model picker details, and startup banner.",
   "patterns": {
     "SPINNER": {
-      "regex": "^[✻✶✽✢·*]\\s+[A-Z][\\w']*…",
+      "regex": "^[✻✶✽✢·*]\\s+[^\\W\\d_](?:[^\\W\\d_]|[-'’ ])*…(?:\\s*\\((?:\\d+(?:h|m|s)\\b|[↑↓]\\s*\\d)|\\s*$)",
       "flags": [],
       "comment": "Find an active Claude spinner at the start of a status row."
     },

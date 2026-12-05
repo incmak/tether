@@ -15,6 +15,7 @@ makes tmux check the server id and run the command in one step. A saved pane id 
 server; only tick moves that server on, and it clears the pane ids when it does. Tombstones of pane
 and session ids carry the server of the close.
 """
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -24,12 +25,15 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 import groups
 import history
+import pane_transition
 import paths
 import prefs_sync
 import side_shells
+import sleep_state
 from terminal_input import NAME_HELP, UUID, new_window_after, resume_command, valid_name
 
 TICK = 2
@@ -39,7 +43,8 @@ MAX_PASS = 20
 GAP = 1.5
 OPTIONS = ('@chat_name', '@chat_name_at', '@chat_name_auto', '@chat_name_by', '@chat_icon', '@chat_icon_by',
            '@project_rev', '@worktree', '@group', '@tether_role', '@group_by',
-           '@tether_done', '@tether_reopened', '@tether_done_at', '@tether_done_by')
+           '@tether_done', '@tether_reopened', '@tether_done_at', '@tether_done_by',
+           sleep_state.OPTION, sleep_state.KEEP_AWAKE)
 SESSION_OPTIONS = ('@project', '@groups')  # @groups: the session's groups (groups.py), so restored @group labels resolve
 _STATES = ('open', 'pending', 'resuming', 'failed', 'deferred')
 _FORMAT = '\t'.join('#{' + field + '}' for field in
@@ -47,6 +52,8 @@ _FORMAT = '\t'.join('#{' + field + '}' for field in
 RESTORE_SECS = 30  # tmux-continuum restores its windows within this time of the server start
 
 _lock = threading.Lock()
+# Serialize discovery/snapshot updates with deliberate sleep and wake transitions.
+transition_lock = threading.Lock()
 _keys = threading.Lock()  # held from the last ownership check through the resume keys; _forget waits on it
 _wake = threading.Event()
 _tombstones = {}  # thread, or (server, pane or session id): expiry. Server None: the close's server is not known.
@@ -64,7 +71,7 @@ def _path():
 
 
 def _empty():
-    return {'version': 1, 'server': None, 'tabs': {}}
+    return {'version': 1, 'server': None, 'tabs': {}, 'restores': {}}
 
 
 def _number(value):
@@ -78,6 +85,11 @@ def _valid_tab(thread, tab):
         return False
     strings = ('pane', 'session', 'session_id', 'folder', 'name', 'icon', 'error', 'transcript')
     return (all(isinstance(tab.get(key), str) for key in strings)
+            and ('sleep' not in tab or sleep_state.valid_stats(tab['sleep'])
+                 and sleep_state.parse(sleep_state.marker(tab['agent'], thread, tab.get('profile'),
+                                                         tab['folder'], tab['sleep'])) is not None)
+            and ('restore' not in tab or 'sleep' in tab and isinstance(tab['restore'], str)
+                 and re.fullmatch(r'[0-9a-f]{32}', tab['restore']) is not None)
             and (tab.get('profile') is None or isinstance(tab['profile'], str))
             and isinstance(tab.get('order'), list) and len(tab['order']) == 2
             and all(type(value) is int for value in tab['order'])
@@ -106,7 +118,11 @@ def _read():
         for tab in tabs.values():
             if tab['state'] == 'deferred':
                 tab.update(state='pending', error='')
-        return dict(version=1, server=saved.get('server'), tabs=tabs)
+        restores = saved.get('restores', {})
+        restores = {nonce: thread for nonce, thread in restores.items()
+                    if re.fullmatch(r'[0-9a-f]{32}', nonce) and isinstance(thread, str) and UUID.fullmatch(thread)
+                    } if isinstance(restores, dict) else {}
+        return dict(version=1, server=saved.get('server'), tabs=tabs, restores=restores)
     except (OSError, ValueError, UnicodeError, RecursionError):
         return _empty()
 
@@ -146,6 +162,14 @@ def saved_tab(pane):
         return None
     with _lock:
         return next((dict(tab) for tab in _read()['tabs'].values() if tab['pane'] == pane and not tab.get('claimed')), None)
+
+
+def sleeping_names():
+    """The visible names saved before native names became unavailable with the process."""
+    with _lock:
+        return {(tab['pane'], tab['agent'], tab['thread']):
+                (tab['name'], tab['options'].get('@chat_name', ''), tab['options'].get('@chat_name_at', ''))
+                for tab in _cached_tabs().values() if 'sleep' in tab}
 
 
 def _update(thread, **fields):
@@ -244,7 +268,8 @@ def _session(entry):
 
 def _eligible(entry):
     thread = entry.get('thread')
-    return (entry.get('agent') in ('claude', 'codex') and entry.get('writable') is True
+    return (entry.get('agent') in ('claude', 'codex')
+            and (entry.get('writable') is True or bool(entry.get('sleeping')))
             and isinstance(thread, str) and UUID.fullmatch(thread)
             and not entry.get('pending_conversation') and not entry.get('friday_draft') and not entry.get('canary')
             and _session(entry) != side_shells.SESSION)
@@ -358,17 +383,19 @@ def _launch_server(run):
     raise ServerChanged('The tmux server changed.')
 
 
-def _new_session(tab, run, server):
+def _new_session(tab, run, server, *, cwd=None, command=()):
     """Start the tab's tmux session. Returns (pane, server id). With no server, new-session starts one and reports
-    its id in the same command; with a server, _bound keeps the session on it."""
+    its id in the same command; with a server, _bound keeps the session on it. cwd and command reach tmux as given."""
     if not valid_name(tab['session']):
         raise ValueError(NAME_HELP)
+    cwd = tab['folder'] if cwd is None else cwd
     if server is None:
-        result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', tab['session'], '-c', tab['folder'],
-                      '-P', '-F', '#{pane_id}\t#{pid}:#{start_time}'], capture_output=True, text=True, timeout=5)
+        result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
+                      '-P', '-F', '#{pane_id}\t#{pid}:#{start_time}', *command],
+                     capture_output=True, text=True, timeout=5)
     else:
-        result = _tmux(_bound(run, server), 'new-session', '-d', '-s', tab['session'], '-c', tab['folder'],
-                       '-P', '-F', '#{pane_id}\t' + server)
+        result = _tmux(_bound(run, server), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
+                       '-P', '-F', '#{pane_id}\t' + server, *command)
     if result.returncode:
         raise RuntimeError('A session with that name already exists.' if 'duplicate session' in result.stderr
                            else 'Could not create the tmux session.')
@@ -396,8 +423,95 @@ def _order(position):
         return [0, 0]
 
 
+def _snapshot(entry, row, folder, working):
+    options = {opt: row[opt] for opt in OPTIONS if row.get(opt)}
+    options.pop(sleep_state.OPTION, None)  # Never keep an unverified pane marker.
+    asleep = entry.get('sleeping')
+    native_name = entry.get('agent_name') if asleep and not entry.get('pane_name') else ''
+    saved = dict(thread=entry['thread'], agent=entry['agent'], profile=entry.get('codex_profile'),
+                 pane=entry['id'], session=_session(entry), session_id=entry.get('tmux_session', ''),
+                 order=_order(entry.get('position')), folder=folder,
+                 name=native_name or row.get('@chat_name') or entry.get('pane_name') or entry.get('agent_name') or '',
+                 icon=entry.get('pane_icon') or '', options=options,
+                 session_options={opt: row[opt] for opt in SESSION_OPTIONS if row.get(opt)},
+                 working=working, state='open', error='', started=0, missing_since=None,
+                 stopped=False, offset=0, transcript=entry.get('transcript') or '')
+    if asleep:
+        saved.update(profile=asleep['profile'], sleep={key: asleep[key] for key in sleep_state.SLEEP_FIELDS})
+        options[sleep_state.OPTION] = sleep_state.marker(saved['agent'], saved['thread'], saved['profile'],
+                                                        folder, saved['sleep'])
+    return saved
+
+
+def save_sleep(entry, asleep, *, run):
+    """Save the restore target before replacing the process. Return any previous tab snapshot."""
+    kind, identifier = server_id(run=run)
+    try:
+        row = _pane_rows(run=_bound(run, identifier)).get(entry['id']) if kind == 'up' else None
+    except ServerChanged:
+        row = None
+    if row is None:
+        raise RuntimeError('Tether could not save the placement of this tab.')
+    tab = _snapshot(dict(entry, **asleep, sleeping=asleep), row, asleep['cwd'], False)
+
+    def change(saved):
+        if saved['server'] not in (None, identifier):
+            raise RuntimeError('Tether is still restoring tabs. Try again shortly.')
+        saved['server'] = identifier
+        previous = saved['tabs'].get(tab['thread'])
+        saved['tabs'][tab['thread']] = tab
+        return previous
+    return _edit(change)
+
+
+def rollback_sleep(thread, previous):
+    def change(saved):
+        if previous is None:
+            saved['tabs'].pop(thread, None)
+        else:
+            saved['tabs'][thread] = previous
+    _edit(change)
+
+
+def sleep_freed(thread, freed_mb):
+    def change(saved):
+        tab = saved['tabs'].get(thread)
+        if tab and 'sleep' in tab:
+            tab['sleep']['freed_mb'] = freed_mb
+            tab['options'][sleep_state.OPTION] = sleep_state.marker(
+                tab['agent'], thread, tab['profile'], tab['folder'], tab['sleep'])
+    _edit(change)
+
+
+def mark_awake(thread):
+    def change(saved):
+        tab = saved['tabs'].get(thread)
+        if tab:
+            tab.pop('sleep', None)
+            tab.pop('restore', None)
+            tab['options'].pop(sleep_state.OPTION, None)
+    _edit(change)
+
+
+def keep_awake(pane, thread, on):
+    def change(saved):
+        tab = saved['tabs'].get(thread)
+        if tab and tab['pane'] == pane:
+            if on:
+                tab['options'][sleep_state.KEEP_AWAKE] = '1'
+            else:
+                tab['options'].pop(sleep_state.KEEP_AWAKE, None)
+    _edit(change)
+
+
 def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
          now=time.time, sleep=time.sleep, on_change=lambda: None):
+    with transition_lock:
+        _tick(entries=entries, folder_of=folder_of, status_of=status_of, display_dir=display_dir,
+              run=run, now=now, sleep=sleep, on_change=on_change)
+
+
+def _tick(*, entries, folder_of, status_of, display_dir, run, now, sleep, on_change):
     kind, identifier = server_id(run=run)
     if kind == 'unknown':
         return
@@ -430,7 +544,7 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
         _edit(turned_off)
 
     if kind == 'up':
-        live = _entries(entries)
+        live = [sleep_state.read_entry(entry) for entry in _entries(entries)]
         if server_id(run=run) != ('up', identifier):
             return
         bound = _bound(run, identifier)
@@ -443,27 +557,20 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                              if prefs.get('archived', {}).get(entry.get('tmux_session')) == _session(entry)}
         refreshed, archived = {}, set()
         for entry in live:
-            if not _eligible(entry):
+            if pane_transition.reason(entry['id']) or not _eligible(entry):
                 continue
             thread = entry['thread']
-            if _archived(entry, prefs, display_dir):
+            asleep = entry.get('sleeping')
+            if not asleep and _archived(entry, prefs, display_dir):
                 archived.add(thread)
                 continue
-            folder = folder_of(entry) or ''
+            folder = asleep['cwd'] if asleep else folder_of(entry) or ''
             try:
-                working = status_of(entry).get('state') == 'Working'
+                working = not asleep and status_of(entry).get('state') == 'Working'
             except (FileNotFoundError, ProcessLookupError):
                 continue  # The pane process can exit after discovery.
             row = rows.get(entry['id'], {})
-            refreshed[thread] = dict(
-                thread=thread, agent=entry['agent'], profile=entry.get('codex_profile'), pane=entry['id'],
-                session=_session(entry), session_id=entry.get('tmux_session', ''),
-                order=_order(entry.get('position')),
-                folder=folder, name=row.get('@chat_name') or entry.get('pane_name') or '',
-                icon=entry.get('pane_icon') or '', options={opt: row[opt] for opt in OPTIONS if row.get(opt)},
-                session_options={opt: row[opt] for opt in SESSION_OPTIONS if row.get(opt)},
-                working=working, state='open', error='', started=0,
-                missing_since=None, stopped=False, offset=0, transcript=entry.get('transcript') or '')
+            refreshed[thread] = _snapshot(entry, row, folder, working)
 
         # Terminal probes and cleanup must stay outside the snapshot lock.
         with _lock:
@@ -483,7 +590,7 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                     failed[tab['thread']] = 'The resumed pane has ended.'
                 elif age >= VERIFY_SECS:
                     entry = next((entry for entry in live if entry['id'] == pane), None)
-                    if entry and entry.get('agent') == 'shell':
+                    if entry and entry.get('agent') == 'shell' and not entry.get('sleeping'):
                         screen = _tmux(bound, 'capture-pane', '-p', '-t', pane).stdout
                         lines = [line.strip() for line in screen.splitlines() if line.strip()]
                         failed[tab['thread']] = lines[-1][:160] if lines else 'The resume command exited.'
@@ -509,12 +616,15 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                     fresh['working'] = False
                 saved['tabs'][thread] = fresh
             for thread, tab in list(saved['tabs'].items()):
-                if tab['state'] == 'pending' and tab['session'] in archived_sessions:
+                if tab['state'] == 'pending' and 'sleep' not in tab and tab['session'] in archived_sessions:
                     del saved['tabs'][thread]
                     continue
                 if thread in refreshed:
                     continue
                 if tab['state'] == 'open':
+                    if ('sleep' in tab and tab['pane'] in rows
+                            and rows[tab['pane']].get(sleep_state.OPTION) == tab['options'].get(sleep_state.OPTION)):
+                        continue  # A failed wake can leave its marker on an unbound pane.
                     if tab['missing_since'] is None:
                         tab['missing_since'] = stamp
                     elif stamp - tab['missing_since'] >= CLOSE_AFTER:
@@ -557,6 +667,152 @@ def apply_options(tab, pane, session_id, *, run=subprocess.run):
     _options(tab, pane, session_id, run=run)
 
 
+def _sleeper_commands(tab, pane, session_id, raw):
+    """The tmux commands that give a restored sleeping pane its names, stack, project and marker."""
+    quote = sleep_state.tmux_quote
+    target = quote(pane)
+    options = {key: value for key, value in tab['options'].items() if key != sleep_state.OPTION}
+    commands = []
+    # Set the name first: the tmux_names rename hook must see the saved name.
+    if name := options.get('@chat_name') or tab['name']:
+        commands.append(f'set-option -p -t {target} @chat_name {quote(name)}')
+    for option in OPTIONS[1:]:
+        if options.get(option):
+            commands.append(f'set-option -p -t {target} {option} {quote(options[option])}')
+    if tab['session_options'].get('@project'):
+        commands.append(f"set-option -t {quote(session_id)} @project {quote(tab['session_options']['@project'])}")
+    if tab['name']:
+        # rename-window expands formats in the name.
+        commands.append(f"rename-window -t {target} {quote(tab['name'].replace('#', '##'))}")
+        commands.append(f'set-option -w -t {target} automatic-rename off')
+    commands.append(f'set-option -p -t {target} {sleep_state.OPTION} {quote(raw)}')
+    return ' ; '.join(commands)
+
+
+def _remove_restore(run, nonce, keep=()):
+    """Remove each pane whose start command carries this restore's nonce, except the panes in keep.
+    True when tmux shows no such pane any more. tmux checks the nonce again in the kill, so a reused pane id is safe."""
+    guard = '#{m:*' + nonce + '*,#{pane_start_command}}'
+
+    def panes():
+        result = _tmux(run, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_start_command}')
+        if result.returncode:
+            if _no_server(result):
+                return []
+            raise RuntimeError('tmux could not list the panes.')
+        return [pane for pane, _, command in (line.partition('\t') for line in result.stdout.splitlines())
+                if re.fullmatch(r'%\d+', pane) and nonce in command and pane not in keep]
+    try:
+        for pane in panes():
+            sleep_state.if_pane(run, pane, guard, f'kill-pane -t {sleep_state.tmux_quote(pane)}')
+        return not panes()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ServerChanged):
+        return False
+
+
+def _forget_restore(nonce):
+    _edit(lambda saved: saved['restores'].pop(nonce, None))
+
+
+def _sweep_restores(run):
+    """Remove panes left by sleeping-tab restores that failed and could not clean up (tmux was slow or gone).
+    A pane that a saved tab now names was adopted by tick, so it stays."""
+    with _lock:
+        saved = _read()
+    if not saved['restores']:
+        return
+    try:
+        server = _launch_server(run)
+    except ServerChanged:
+        return  # The next tick sees the new server first.
+    bound = _bound(run, server) if server else run
+    kept = {tab['pane'] for tab in saved['tabs'].values() if tab['pane']}
+    for nonce in saved['restores']:
+        if _remove_restore(bound, nonce, kept):
+            _forget_restore(nonce)
+
+
+def _open_sleeper(thread, nonce, pane, session_id, server, *, now):
+    """Save the restored sleeping pane on its tab. False when the tab changed or a close named it meanwhile."""
+    def change(saved):
+        _prune(now)
+        tab = saved['tabs'].get(thread)
+        if tab is None or tab['state'] != 'pending' or 'sleep' not in tab or saved['restores'].get(nonce) != thread:
+            return False
+        if thread in _tombstones or _closed(server, pane, session_id):
+            del saved['tabs'][thread]  # The person closed the restored tab.
+            return False
+        del saved['restores'][nonce]
+        tab.update(pane=pane, session_id=session_id, state='open', error='', missing_since=None, claimed=False)
+        return True
+    return _edit(change)
+
+
+def _restore_sleeper(tab, thread, server, run, *, now, sleep):
+    """Restore a sleeping tab as an inert placeholder pane; never start an agent for it.
+
+    A random nonce in the placeholder's start command proves which pane this restore made. The nonce is saved before
+    the pane starts, so a failed restore removes its pane even when a tmux reply was lost: here, or in a later
+    _sweep_restores. One guarded tmux branch writes the names and the marker, only on that live placeholder."""
+    from restart_tab import wait_for
+
+    nonce = uuid.uuid4().hex
+
+    def register(saved):
+        if saved['tabs'].get(thread) is None:
+            return False
+        saved['restores'][nonce] = thread
+        return True
+    if not _edit(register):
+        return False
+    command = (*sleep_state.command(), nonce)
+    bound = _bound(run, server) if server else None
+    try:
+        panes = []
+        if bound:
+            existing = _tmux(bound, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', '#{pane_id}')
+            panes = existing.stdout.splitlines() if existing.returncode == 0 else []
+        # -c expands formats. Only an argv command also needs the trailing semicolon escaped.
+        if panes:
+            pane = new_window_after(panes[-1], bound, cwd=tab['folder'].replace('#', '##'),
+                                    group=tab['options'].get('@group', ''), detached=True, command=command)
+        else:
+            folder = tab['folder'].replace('#', '##') if server else sleep_state.directory(tab['folder'])
+            pane, server = _new_session(tab, run, server, cwd=folder, command=command)
+            if not _adopt(server):
+                raise ServerChanged('The tmux server changed.')
+            bound = _bound(run, server)
+
+        def placeholder(remaining):
+            pid, dead, marker = sleep_state.pane_state(bound, pane, timeout=min(remaining, 5))
+            if pid is None or dead or marker:
+                raise RuntimeError('The sleeping pane changed during restore.')
+            return pid if sleep_state.is_placeholder(pid) else None
+
+        pid = wait_for(placeholder, sleep, timeout=5)
+        if pid is None:
+            raise RuntimeError('The sleeping pane did not start.')
+        session_id = _tmux(bound, 'display-message', '-p', '-t', pane, '#{session_id}', check=True).stdout.strip()
+        if not re.fullmatch(r'\$\d+', session_id):
+            raise RuntimeError('Could not read the tmux session of the restored tab.')
+        if tab['session_options'].get('@groups'):
+            try:  # before the labels, so @group points to a real group
+                groups.restore(session_id, tab['session_options']['@groups'], bound)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass  # the tab still restores; it shows in Unstacked
+        raw = sleep_state.marker(tab['agent'], thread, tab['profile'], tab['folder'], tab['sleep'])
+        if not sleep_state.publish_sleeper(bound, pane, pid, nonce, _sleeper_commands(tab, pane, session_id, raw)):
+            raise RuntimeError('The sleeping pane changed during restore.')
+        if not _open_sleeper(thread, nonce, pane, session_id, server, now=now()):
+            raise RuntimeError('The saved sleeping tab was removed during restore.')
+        return True
+    except Exception:
+        # An unknown outcome (a lost reply) and a known failure clean up the same way: by the nonce.
+        if bound and _remove_restore(bound, nonce):
+            _forget_restore(nonce)
+        raise
+
+
 def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
     def select(saved):
         stamp = now()
@@ -572,10 +828,12 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
         selected = _edit(select)
     except Exception:
         return False  # Without a durable claim, no conversation may start.
+    _sweep_restores(run)
     launched = False
     for index, thread in enumerate(selected):
         pane = server = None
         cleanup = False
+        claims = ExitStack()
         try:
             tab = _tab(thread)
             if tab is None or tab['state'] != 'pending':
@@ -585,15 +843,27 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             except ServerChanged:
                 break  # The tab stays pending; the next tick sees the new server first.
             bound = _bound(run, server) if server else None
+            owned = None
+            if 'sleep' in tab:
+                try:
+                    owned = claims.enter_context(sleep_state.reserve_resumes(
+                        (thread,), tab['pane'] or tab['name'] or tab['session'], run=bound or run))
+                except pane_transition.Conflict:
+                    continue
             try:
                 listed = _entries(entries)
             except (OSError, subprocess.SubprocessError):
                 continue  # Discovery failed, so nothing shows the thread is closed. The tab stays pending for the next tick.
             # discover reports a 'saved' row with no pane when tmux is down: that is not an open tab.
-            live = next((entry for entry in listed if entry.get('thread') == thread and entry.get('id') != 'saved'), None)
+            live = next((entry for entry in listed if sleep_state.identity(entry) == (tab['agent'], thread)
+                         and entry.get('id') != 'saved'), None)
             if live is not None:
                 _update(thread, state='open', error='', missing_since=None, pane=live['id'], claimed=False,
                         session=_session(live), session_id=live.get('tmux_session', tab['session_id']))
+                continue
+            try:
+                sleep_state.check_thread_owner(thread, listed, run=bound or run, owned=owned)
+            except pane_transition.Conflict:
                 continue
             if tab['pane'] and bound and tab['pane'] in _pane_rows(run=bound):
                 entry = next((entry for entry in listed if entry.get('id') == tab['pane']), None)
@@ -602,6 +872,9 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                     continue
             if not os.path.isdir(tab['folder']):
                 raise ValueError('Folder not found: ' + tab['folder'])
+            if 'sleep' in tab:
+                launched = _restore_sleeper(tab, thread, server, run, now=now, sleep=sleep) or launched
+                continue
             chat = history.find_chat(thread, agent=tab['agent'])
             # The chat list hides some threads that can still resume, such as `codex exec` ones.
             if chat is None and not os.path.isfile(tab['transcript']):
@@ -629,7 +902,7 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                 # The keys go right after the session starts, before any tab names its pane; the shell buffers them.
                 # A close in those milliseconds only leaves a failed tab that Dismiss removes. So does a session
                 # close before the window or session opens: no pane or session id links the tab to it yet (B940).
-                _tmux(bound, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter', check=True)
+                sleep_state.send_resume(bound, pane, thread, command, together=True)
                 _record(thread, pane, server, now=now())
             session_id = _tmux(bound, 'display-message', '-p', '-t', pane, '#{session_id}', check=True).stdout.strip()
             if not re.fullmatch(r'\$\d+', session_id):
@@ -646,8 +919,7 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                         _tmux(bound, 'kill-pane', '-t', pane)  # Closed since the window opened.
                         _drop_closed(thread, pane, server, now=now())
                         continue
-                    _tmux(bound, 'send-keys', '-t', pane, '-l', command, check=True)
-                    _tmux(bound, 'send-keys', '-t', pane, 'Enter', check=True)
+                    sleep_state.send_resume(bound, pane, thread, command)
             transcript = tab['transcript'] or (chat or {}).get('transcript') or ''
             try:
                 offset = os.path.getsize(transcript)
@@ -671,6 +943,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                     pass
             if changed:
                 break
+        finally:
+            claims.close()  # Keep the claim through publication or removal of the partial pane.
         if index < len(selected) - 1:
             sleep(GAP)
     return launched
@@ -777,16 +1051,8 @@ def new_turn(*, agent, transcript, offset):
 
 
 def overlay(entry, status):
-    global _cache
     with _lock:
-        try:
-            info = _path().stat()
-            key = (str(_path()), info.st_mtime_ns, info.st_size, info.st_ino)
-        except OSError:
-            key = None
-        if _cache[0] != key:
-            _cache = (key, _read()['tabs'])
-        tab = _cache[1].get(entry.get('thread')) if key is not None else None
+        tab = _cached_tabs().get(entry.get('thread'))
     if not tab or not tab['stopped']:
         return status
     if new_turn(agent=tab['agent'], transcript=tab['transcript'], offset=tab['offset']):
@@ -799,6 +1065,19 @@ def overlay(entry, status):
     if status.get('state') in ('Approval', 'Input needed'):
         return status
     return dict(status, state='Stopped')
+
+
+def _cached_tabs():
+    global _cache
+    try:
+        path = _path()
+        info = path.stat()
+    except OSError:
+        return {}
+    key = (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
+    if _cache[0] != key:
+        _cache = (key, _read()['tabs'])
+    return _cache[1]
 
 
 def restoring():

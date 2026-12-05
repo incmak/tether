@@ -253,6 +253,28 @@ class CodexDaemonBindingTests(unittest.TestCase):
         self.assertEqual(entries['%11']['transcript'], '/r/beta.jsonl')
         self.assertEqual(entries['%12']['codex_binding'], 'title')
 
+    def test_wake_discovery_requires_a_title_and_daemon_loaded_rollout(self):
+        rollout = '/r/rollout-beta.jsonl'
+        self.db.execute('UPDATE threads SET rollout_path=? WHERE id=?', (rollout, DAEMON))
+        self.titles = {'%11': 'Reply with beta | Documents'}
+        self.argv[99] = [b'codex', b'app-server', b'--listen']
+        self.argv[11] = [b'codex', b'resume', DAEMON.encode()]
+        processes = {11: (1, 'codex'), 99: (1, 'codex')}
+
+        for table, title, expected in ((processes, self.titles['%11'], True),
+                                       ({11: (1, 'codex')}, self.titles['%11'], False),
+                                       (processes, '', False)):
+            with self.subTest(processes=table, title=title):
+                self.titles['%11'] = title
+                entry = {'id': '%11', 'agent': 'codex', 'owner_pid': 11, 'process_start': '50000',
+                         'cwd': '/srv/u/Documents'}
+                with patch.object(procinfo, 'fd_targets', side_effect=lambda pid: [('7', rollout)] if pid == 99 else []):
+                    agents.bind_codex(self.db, [entry], self.run_tmux, table, strict=True, pane_id='%11')
+                self.assertEqual(bool(entry.get('codex_daemon_loaded')), expected)
+                if expected:
+                    self.assertEqual((entry['thread'], entry['codex_binding'], entry['codex_title_read']),
+                                     (DAEMON, 'title', True))
+
     def test_clear_or_reused_pane_waits_instead_of_taking_a_named_thread(self):
         self.titles = {'%11': 'Reply with beta | Documents', '%12': 'Documents'}  # %12 after /clear, or a new process
         entries = self.bind(('%11', 11, 50_000), ('%12', 99, 390_000))
@@ -1396,7 +1418,7 @@ class CodexSendTests(unittest.TestCase):
                 self.assertEqual(thread.called, expected)
                 used, unused = (submit_locked, submit) if expected else (submit, submit_locked)
                 if expected:
-                    used.assert_called_once_with(message, config, user=False, reply_watch=ANY)
+                    used.assert_called_once_with(message, config, user=False, reply_watch=ANY, resume_check=None)
                 else:
                     used.assert_called_once_with(message, config, user=False)
                 unused.assert_not_called()
@@ -1431,7 +1453,7 @@ class CodexSendTests(unittest.TestCase):
         self.assertEqual(trace.mock_calls, [
             call.capture(config),
             call.mark(config['transcript']),
-            call.submit_locked('/status', config, user=False, reply_watch=ANY),
+            call.submit_locked('/status', config, user=False, reply_watch=ANY, resume_check=None),
         ])
         thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
                                        kwargs={'mark': mark, 'watch': ANY, 'command': '/status', 'folder': ANY}, daemon=True)
@@ -1454,5 +1476,5 @@ class CodexSendTests(unittest.TestCase):
         self.assertEqual(trace.mock_calls, [
             call.capture(config),
             call.mark(config['transcript']),
-            call.submit_locked('/status', config, user=True, reply_watch=ANY),
+            call.submit_locked('/status', config, user=True, reply_watch=ANY, resume_check=None),
         ])

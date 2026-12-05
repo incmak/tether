@@ -23,6 +23,7 @@ import paths
 import prefs_sync
 import projects
 import review_links
+import sleep_state
 import undo
 import undo_api
 import tmux_merge
@@ -34,6 +35,7 @@ class Private(unittest.TestCase):
     """Private state folders for every test."""
 
     def setUp(self):
+        self.enterContext(mock.patch.object(sleep_state, '_resume_reservations', {}))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
@@ -1129,7 +1131,7 @@ class CloseAndStartTests(TmuxBase):
     def test_reopen_refuses_when_the_conversation_is_open(self):
         thread = '12345678-1234-1234-1234-123456789abc'
         self.close(self.a2, {'id': self.a2, 'agent': 'claude', 'thread': thread})
-        self.env.entries = lambda: [{'id': self.b1, 'thread': thread, 'pane_name': 'Elsewhere'}]
+        self.env.entries = lambda: [{'id': self.b1, 'agent': 'claude', 'thread': thread, 'pane_name': 'Elsewhere'}]
         with self.assertRaisesRegex(undo.Refused, 'open in tab `Elsewhere`'):
             self.undo()
 

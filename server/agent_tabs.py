@@ -80,7 +80,7 @@ SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
 def _agent_exited(target, run):
     """Two sources agree that no agent runs in the pane: discovery found no agent process, and tmux shows a shell
     as the foreground command. Then no conversation is left to confirm."""
-    if target is None or target.get('agent') != 'shell':
+    if target is None or target.get('agent') != 'shell' or target.get('sleeping'):
         return False
     try:
         result = run([paths.TMUX, 'display-message', '-p', '-t', target['id'], '#{pane_pid}\t#{pane_current_command}'],
@@ -99,6 +99,7 @@ def _agent_exited(target, run):
 
 @backlog_release.budget()
 def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
+    # lock: a Lock that self_close.watch takes later, from its own thread (server.SEND_LOCK).
     """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
     if body.get('self') is True:
         # The user asked this tab to close. fresh skips the status cache for the last check before the close.
@@ -268,7 +269,10 @@ def _start_request(body, caller):
 
 
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
-           task_tree=None):
+           task_tree=None, send_lock=None):
+    # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
+    # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
+    send_lock = lock if send_lock is None else send_lock
     if body.get('action') in ('send', 'wait'):
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
@@ -373,7 +377,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                   worker_thread=helper_tabs._thread(worker) or '')
             result = 200, {'escalated': True}
         elif action == 'close':
-            result = 200, close_tab(body, caller, entries, run, status, sessions, lock)
+            result = 200, close_tab(body, caller, entries, run, status, sessions, send_lock)
         elif action == 'list':
             links = review_links.reviewed_by()
             held = review_links.held()

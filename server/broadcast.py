@@ -12,6 +12,8 @@ messaging. It gets no approval authority; targets that wait on the user are skip
 import subprocess
 
 from ask_bridge import ScreenReplyBlocked
+import pane_transition
+import sleep_state
 from terminal_input import DraftError
 
 MAX_TEXT = 20000
@@ -53,6 +55,10 @@ def check(pane, thread, bound, entry, status):
     """Why this pane must not get the text now ('' = it may), and its fresh state."""
     if not entry:
         return 'The pane has ended.', None
+    if blocked := pane_transition.reason(pane):
+        return blocked, None
+    if bound and entry.get('sleeping') and thread != sleep_state.identity(entry)[1]:
+        return sleep_state.CHANGED, None
     if entry.get('agent') not in AGENTS:
         return 'Not an agent pane.', None
     if not entry.get('writable') or entry.get('ambiguous'):
