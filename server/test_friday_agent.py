@@ -5560,6 +5560,16 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
                         self.assertEqual(len(spoken), 1, spoken)
                         self.assertTrue(spoken[0].startswith(start), spoken)
+            # Review 2: a second read-back call in the run is skipped, not named after the question.
+            send, drop = cases[0][1], cases[1][1]
+            reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]}, {'ok': True})
+            for order in ([switched, send, drop], [switched, drop, send], [switched, reminder, send]):
+                with self.subTest(order=[name for name, _, _ in order]):
+                    _, frames = await self.tool_flow('Switch to Docs, send hello to API and drop note 2 from auth',
+                                                     [('', 1, order), ('Switched to Docs.', 1, [])])
+                    spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+                    self.assertEqual(len(spoken), 1, spoken)
+                    self.assertTrue(spoken[0].startswith(('Not sent yet.', 'Not deleted yet.')), spoken)
 
     async def test_mixed_turn_keeps_an_honest_reply_and_adds_the_refused_action(self):
         switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})

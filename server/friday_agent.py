@@ -949,8 +949,10 @@ def mixed_claim(text, failed_tools):
 
 
 def mixed_failures(run):
-    """The failed calls of a spoken run that also succeeded at an action, not yet named to the user."""
-    if run is None or run.source != 'speech' or not run.succeeded_action:
+    """The failed calls of a spoken run that also succeeded at an action, not yet named to the user.
+    After a read-back the run names none: the read-back asks for a yes and must be the last thing Friday says
+    (SendProposal.follows reads it). A failure before it goes unnamed, as it did before B635."""
+    if run is None or run.source != 'speech' or not run.succeeded_action or run.readback_spoken:
         return []
     return run.failed_calls[run.failed_named:]
 
