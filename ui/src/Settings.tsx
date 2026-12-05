@@ -32,6 +32,7 @@ import { ActivitySettings } from './ActivityTime'
 import { UiUsageSettings } from './UiUsage'
 import { AppIdentitySettings } from './AppIdentity'
 import { ActivityLog } from './ActivityLog'
+import { CommandHistory } from './CommandHistory'
 import { TimeZoneSetting } from './TimeZoneSetting'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
@@ -131,6 +132,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       item('hands-free', 'voice', 'Hands-free', 'automatic mic voice conversation silence pause handsfree', <Toggle title="Hands-free" note="Start the mic after speech. Pause two seconds to send." scope="This device" checked={prefs.readAloud && prefs.handsFree && !prefs.voiceOff} disabled={!prefs.readAloud || prefs.voiceOff} onChange={handsFree => update(() => ({ handsFree }))} />),
     ] : []),
     item('friday-acts', 'voice', `${ASSISTANT} can act in Tether`, 'friday live assistant voice call act agency open show switch go to chat session tab panel screen window navigate', <Toggle title={`${ASSISTANT} can act in Tether`} note={`When you ask, ${ASSISTANT} opens chats, sessions and panels on your screen. Off: ${ASSISTANT} leaves your screen as it is.`} checked={prefs.fridayActs} onChange={fridayActs => update(() => ({ fridayActs }))} />),
+    item('command-history', 'voice', 'Command history', 'command history friday assistant voice call said spoken typed words answers transcript delete remove erase clear forget privacy search', <CommandHistory api={api} />),
     item('notifications', 'notifications', 'Push notifications', 'alerts permissions approvals urgent important background delivery sound silent test', <section className="preferences-nested"><Notifications api={api} /></section>),
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
@@ -157,6 +159,11 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
   // Desktop always shows a page: General until you choose another. A phone starts on the index.
   const current = selected ?? (wide ? 'general' : null)
   const visible = searching ? items.filter(item => matchesSetting(item, query)) : items.filter(item => item.group === current)
+  // The command history stays mounted, hidden, once it has shown: another page or a Settings search must not drop a
+  // delete that is still waiting for the server, or its result. It goes after the shown entries.
+  const [keepHistory, setKeepHistory] = useState(false)
+  if (!keepHistory && visible.some(item => item.id === 'command-history')) setKeepHistory(true)
+  const kept = keepHistory ? items.filter(item => item.id === 'command-history' && !visible.includes(item)) : []
   const group = SETTINGS_GROUPS.find(group => group.id === current)
   // Opened from /chat/?go=notifications: show the notification switch, not the top of its group.
   useEffect(() => { if (start === 'notifications') body.current?.querySelector('[data-setting="notifications"]')?.scrollIntoView({ block: 'start' }) }, [start])
@@ -212,7 +219,8 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       {searching ? <><div className="preferences-content-heading"><span className="preferences-eyebrow">Search results</span><h3>{visible.length} {visible.length === 1 ? 'match' : 'matches'}</h3><p role="status">Results for “{query.trim()}”</p></div>{!visible.length && <div className="preferences-empty"><Search size={24} aria-hidden="true" /><h4>No matching settings</h4><p>Try “folder”, “notifications”, “font” or “browser”.</p><button type="button" className="secondary" onClick={() => { setQuery(''); search.current?.focus() }}>Clear search</button></div>}</>
         : group ? <div className="preferences-content-heading"><button type="button" className="preferences-back" onClick={back}><ArrowLeft size={16} aria-hidden="true" />All settings</button><h3 ref={heading} tabIndex={-1}>{group.title}</h3><p>{group.description}</p></div>
         : <div className="preferences-index">{navigation('index')}</div>}
-      <div className="preferences-list">{visible.map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id}>{searching && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
+      {/* One keyed list, so the history keeps its state when it moves between shown and kept. */}
+      <div className="preferences-list">{[...visible, ...kept].map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id} hidden={index >= visible.length}>{searching && index < visible.length && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
     </div></div>
     </LevelUndoProvider>
   </dialog>
