@@ -344,9 +344,10 @@ def _record(thread, pane, *, now):
     return _edit(change)
 
 
-def _drop_closed(thread, pane, *, now):
+def _drop_closed(thread, pane, *, now, error=None):
     """True when the tab is gone. A close that named its pane, session or thread during the launch drops it here,
-    so the person sees no failure for a tab they closed."""
+    so the person sees no failure for a tab they closed. With error, a tab that no close named fails with it in the
+    same edit, so a close between the check and the failure cannot be overwritten."""
     def change(saved):
         _prune(now)
         tab = saved['tabs'].get(thread)
@@ -355,6 +356,8 @@ def _drop_closed(thread, pane, *, now):
         if tab['state'] == 'pending' and pane and tab['pane'] != pane:
             return True  # A close of the claimed shell sent the tab back to wait for a new pane (_detach).
         if not any(key in _tombstones for key in (pane, thread, tab['pane'], tab['session_id']) if key):
+            if error is not None:
+                tab.update(state='failed', error=error)
             return False
         del saved['tabs'][thread]
         _tombstones.update({key: now + 30 for key in (thread, pane) if key})
@@ -554,13 +557,13 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             # discover reports a 'saved' row with no pane when tmux is down: that is not an open tab.
             live = next((entry for entry in listed if entry.get('thread') == thread and entry.get('id') != 'saved'), None)
             if live is not None:
-                _update(thread, state='open', error='', missing_since=None, pane=live['id'],
+                _update(thread, state='open', error='', missing_since=None, pane=live['id'], claimed=False,
                         session=_session(live), session_id=live.get('tmux_session', tab['session_id']))
                 continue
             if tab['pane'] and tab['pane'] in _pane_rows(run=run):
                 entry = next((entry for entry in listed if entry.get('id') == tab['pane']), None)
                 if entry is None or entry.get('agent') != 'shell':
-                    _update(thread, state='resuming', started=now(), error='')
+                    _update(thread, state='resuming', started=now(), error='', claimed=False)  # it runs something
                     continue
             if not os.path.isdir(tab['folder']):
                 raise ValueError('Folder not found: ' + tab['folder'])
@@ -630,8 +633,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             launched = True
         except Exception as exc:
             try:
-                if not _drop_closed(thread, pane, now=now()):  # A close during the launch is not a failure.
-                    _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
+                # A close during the launch is not a failure.
+                _drop_closed(thread, pane, now=now(), error=(str(exc).strip() or type(exc).__name__)[:160])
             except Exception:
                 pass  # A failed save must not start the command or stop other tabs.
             if cleanup and pane:
