@@ -105,7 +105,7 @@ export function useComposerMorph(form: RefObject<HTMLFormElement | null>, compac
     // Controls the old shape did not show come in after the box has started to open. They take no taps until they show.
     for (const control of box.querySelectorAll<HTMLElement>('.composer-controls button, .composer-controls .pill, .composer-status')) {
       // + moves into the controls as the tablet box opens (Composer.tsx, attachFirst): a new node that slides, not one that fades in.
-      if (before.shown.has(control) || !control.offsetParent || (before.parts.attach && control.closest(PARTS.attach))) continue
+      if (before.shown.has(control) || !control.offsetParent || (before.parts.attach && control.matches('button.attach'))) continue
       control.setAttribute('data-morph-in', '')
       control.setAttribute('inert', '')
       const fade = control.animate({ opacity: [0, 1] }, { duration: timing.duration as number * 0.7, delay: compact ? 0 : 60, easing: 'ease-out', fill: 'backwards' })

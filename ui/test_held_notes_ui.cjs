@@ -1,6 +1,6 @@
 // The held-notes sheet (src/HeldNotes.tsx with src/Live.css) in a real browser, on a fixture page with no app or
 // server: an armed button disarms when the list changes (after a 409 and after a refresh), "Clear topic" posts
-// {id, count, texts}, focus never hides under the sheet's top row (WCAG 2.4.11), and an emptied list closes the sheet so a
+// {id, count, texts}, a note drop posts its id and number, focus never hides under the sheet's top row (WCAG 2.4.11), and an emptied list closes the sheet so a
 // later note shows the chip, not an open sheet. No terminal and no real note is touched.
 // Run: cd ui && node test_held_notes_ui.cjs
 const fs = require('node:fs')
@@ -29,7 +29,22 @@ document.removeEventListener = ((type: string, listener: any, options?: any) => 
   removeListener(type, listener, options)
 }) as typeof document.removeEventListener
 w.focusins = () => focusins.size
-w.listing = []; w.calls = []; w.failListing = false; w.onDrop = () => ({ ok: true })
+w.listing = []; w.calls = []; w.failListing = false
+w.onDrop = ({ id, note_id, text, count, texts }) => {
+  const topic = w.listing.find(item => item.id === id)
+  const changed = () => { throw new Error('Those notes changed. Look at the list again.') }
+  if (!topic) changed()
+  if (note_id !== undefined) {
+    const note = topic.notes.find(item => item.id === note_id)
+    if (!note || note.text !== text) changed()
+    topic.notes = topic.notes.filter(item => item.id !== note_id)
+    if (topic.notes.length) return { ok: true }
+  } else if (count !== topic.notes.length || !topic.notes.every((note, index) => note.text === texts?.[index])) {
+    changed()
+  }
+  w.listing = w.listing.filter(item => item.id !== id)
+  return { ok: true }
+}
 w.reads = 0; w.readDone = new Set(); w.receipts = []
 w.onList = () => ({ topics: w.listing })
 // Moves focus after the microtasks queued so far have run (the drop refresh answer and the end of the drop), in the
@@ -87,19 +102,19 @@ const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=de
 <div class="live-controls" style="position:absolute;bottom:8px"><button id="talk">Talk</button><button id="other">Other</button></div></div></body></html>`
 
 const now = 1_800_000_000
-const note = (text, n) => ({ text, at: now + n })
+const note = (text, n, time = n) => ({ id: `N${n}`, text, at: now + time })
 const topic = (id, title, notes) => ({ id, title, chat: '', notes, state: 'open' })
 const two = [
   topic('T1', 'Urgent Call Spec', [note('Ring for 30 seconds.', 1), note('Use the existing Twilio account.', 2)]),
   topic('T2', 'Blog ideas', [note('Write about voice-first control.', 3)]),
 ]
-const twins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
-const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Use Twilio.', 1), note('Ring twice.', 1)])]
-const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
-const threeTwins = [note('Twin', 1), note('Between', 2), note('Twin', 1), note('After', 3), note('Twin', 1), note('End', 4)]
-const exactTwins = [note('Twin', 1), note('Twin', 1), note('Twin', 1)]
+const twins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Ring twice.', 2, 1), note('Use Twilio.', 3, 2)])]
+const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Use Twilio.', 2, 1), note('Ring twice.', 3, 1)])]
+const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 2, 1), note('Ring twice.', 3, 1), note('Use Twilio.', 4, 2)])]
+const threeTwins = [note('Twin', 1), note('Between', 2), note('Twin', 3, 1), note('After', 4, 3), note('Twin', 5, 1), note('End', 6, 4)]
+const exactTwins = [note('Twin', 1), note('Twin', 2, 1), note('Twin', 3, 1)]
 const distinct = [note('A', 1), note('B', 2), note('C', 3)]
-const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n)))]
+const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n + 1)))]
 
 async function main() {
   let browser, page, failed = 0
@@ -147,7 +162,7 @@ async function main() {
     await page.getByRole('button', { name: 'Confirm: remove note 1' }).click()
     await page.locator('.live-held-problem').waitFor()
     check('a 409 shows the store message', (await page.locator('.live-held-problem').textContent()).includes('Those notes changed'))
-    check('the drop body names the note and its text', JSON.stringify((await calls())[0]?.[1]) === JSON.stringify({ id: 'T1', note: 1, text: 'Ring for 30 seconds.' }), JSON.stringify(await calls()))
+    check('the drop body includes the note number, id, and text', JSON.stringify((await calls())[0]?.[1]) === JSON.stringify({ id: 'T1', note: 1, note_id: 'N1', text: 'Ring for 30 seconds.' }), JSON.stringify(await calls()))
     check('a 409 leaves nothing armed', await armedKeys() === 0)
     await page.getByRole('button', { name: 'Remove note 1' }).first().click()
     check('one tap after a 409 posts nothing', (await calls()).length === 1, JSON.stringify(await calls()))
@@ -182,10 +197,29 @@ async function main() {
           await armedKeys() === 1 && await confirm.getAttribute('data-armed') === 'true')
         await confirm.click()
         const posted = await calls()
-        check(`twin note ${number} posts its own number at ${width}`, JSON.stringify(posted) === JSON.stringify([
-          ['friday-notes/drop', { id: 'T1', note: number, text: 'Ring twice.' }],
+        check(`twin note ${number} posts its own number and id at ${width}`, JSON.stringify(posted) === JSON.stringify([
+          ['friday-notes/drop', { id: 'T1', note: number, note_id: listing[0].notes[number - 1].id, text: 'Ring twice.' }],
         ]), JSON.stringify(posted))
       }
+
+      const pair = topic('T1', 'Urgent Call Spec', exactTwins.slice(0, 2))
+      await open([pair], size)
+      await page.getByRole('button', { name: 'Remove note 2', exact: true }).click()
+      const armedTwin = page.getByRole('button', { name: 'Confirm: remove note 2', exact: true })
+      await armedTwin.evaluate(button => { window.armedTwin = button })
+      await setListing([{ ...pair, notes: pair.notes.slice(1) }])
+      await page.locator('.live-held-remove').nth(1).waitFor({ state: 'detached' })
+      const survivor = page.getByRole('button', { name: 'Remove note 1', exact: true })
+      check(`another client removing the first twin keeps focus on the same second twin at ${width}`,
+        await survivor.evaluate(button => button === window.armedTwin && document.activeElement === button
+          && button.dataset.key === 'T1\nN2'))
+      check(`the changed list requires a new confirmation at ${width}`, await armedKeys() === 0 && (await calls()).length === 0)
+      await page.screenshot({ path: path.join(SHOTS, `surviving-twin-${width}.png`) })
+      await survivor.click()
+      await page.getByRole('button', { name: 'Confirm: remove note 1', exact: true }).click()
+      await page.locator('.live-held-chip').waitFor({ state: 'detached' })
+      check(`dropping the survivor posts its new number with the same id at ${width}`,
+        JSON.stringify((await calls())[0]?.[1]) === JSON.stringify({ id: 'T1', note: 1, note_id: 'N2', text: 'Twin' }), JSON.stringify(await calls()))
 
       await open(twins, size)
       await page.evaluate(() => { window.onDrop = () => { throw new Error('Those notes changed. Look at the list again.') } })
@@ -205,7 +239,7 @@ async function main() {
       await page.locator('.live-held-remove').nth(3).waitFor({ state: 'detached' })
       await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
       const shiftedFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
-      check(`a 409 focuses the twin after its copy number changes at ${width}`, shiftedFocus === 'Remove note 2', shiftedFocus)
+      check(`a 409 focuses the twin after its position changes at ${width}`, shiftedFocus === 'Remove note 2', shiftedFocus)
       await page.screenshot({ path: path.join(SHOTS, `shifted-twin-focus-${width}.png`) })
 
       await open(twins, size)
@@ -226,7 +260,7 @@ async function main() {
       await page.locator('.live-held-remove').nth(2).waitFor({ state: 'detached' })
       await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
       const shiftedNextFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
-      check(`a successful removal focuses the next twin after its copy number changes at ${width}`,
+      check(`a successful removal focuses the next twin after its position changes at ${width}`,
         shiftedNextFocus === 'Remove note 1', shiftedNextFocus)
 
       for (const { name, removed, tapped, refused, failListing = false, label, text, notes = threeTwins, shot } of [
@@ -287,13 +321,12 @@ async function main() {
       }
     }
 
-    // Focus follows the note through a refresh, even when the refresh changes its row key.
+    // Focus follows a surviving note through a refresh by its stable key.
     {
-      const A = { at: 1, text: 'A' }, B = { at: 2, text: 'B' }, C = { at: 3, text: 'C' }
-      const D = { at: 1, text: 'B' }, E = { at: 1, text: 'C' }, T = { at: 1, text: 'Twin' }
-      const U = { at: 1, text: 'U' }, X = { at: 3, text: 'X' }, Z = { at: 9, text: 'Z' }
-      const Y = { at: 10, text: 'Y' }
-      const W = { at: 11, text: 'W' }
+      const A = note('A', 1), B = note('B', 2), C = note('C', 3)
+      const D = note('B', 2, 1), E = note('C', 3, 1), T = note('Twin', 1)
+      const U = note('U', 2, 1), T2 = note('Twin', 3, 1), T3 = note('Twin', 4, 1)
+      const X = note('X', 5, 3), Z = note('Z', 9), Y = note('Y', 10), W = note('W', 11)
       const t1 = notes => topic('T1', 'Urgent Call Spec', notes)
       const t2 = topic('T2', 'Blog ideas', [Z])
       const t2zy = topic('T2', 'Blog ideas', [Z, Y])
@@ -308,24 +341,24 @@ async function main() {
           notes: [A, D, E], tapped: 2, next: 'C' },
         { name: 'focus follows B after dropping the last note with a shared timestamp',
           notes: [A, D, E], tapped: 3, next: 'B' },
-        { name: 'focus follows the second of two twins after dropping the first', notes: [T, T], tapped: 1, next: 'Twin', shot: true },
-        { name: 'focus follows the first of two twins after dropping the second', notes: [T, T], tapped: 2, next: 'Twin' },
-        { name: 'focus follows a surviving twin after dropping the middle of three twins', notes: [T, T, T], tapped: 2, next: 'Twin' },
-        { name: 'focus follows U after dropping the twin before it', notes: [T, U, T], tapped: 1, next: 'U', label: 'Remove note 1' },
-        { name: 'focus moves to the next twin after dropping U', notes: [T, U, T], tapped: 2, next: 'Twin' },
-        { name: 'focus follows the second twin before X after dropping the first', notes: [T, T, X], tapped: 1, next: 'Twin' },
+        { name: 'focus follows the second of two twins after dropping the first', notes: [T, T2], tapped: 1, next: 'Twin', shot: true },
+        { name: 'focus follows the first of two twins after dropping the second', notes: [T, T2], tapped: 2, next: 'Twin' },
+        { name: 'focus follows a surviving twin after dropping the middle of three twins', notes: [T, T2, T3], tapped: 2, next: 'Twin' },
+        { name: 'focus follows U after dropping the twin before it', notes: [T, U, T2], tapped: 1, next: 'U', label: 'Remove note 1' },
+        { name: 'focus moves to the next twin after dropping U', notes: [T, U, T2], tapped: 2, next: 'Twin' },
+        { name: 'focus follows the second twin before X after dropping the first', notes: [T, T2, X], tapped: 1, next: 'Twin' },
       ]
       const lists = [
         { name: 'focus follows note C when note A goes (no drop)',
           notes: [A, B, C], focused: 3, updates: [[B, C]], next: 'C', label: 'Remove note 2' },
         { name: 'focus follows X when a twin before it goes (no drop)',
-          notes: [T, T, X], focused: 3, updates: [[T, X]], next: 'X' },
+          notes: [T, T2, X], focused: 3, updates: [[T2, X]], next: 'X' },
         { name: 'focus follows U when the twin before it goes (no drop)',
-          notes: [T, U, T], focused: 2, updates: [[U, T]], next: 'U', label: 'Remove note 1' },
+          notes: [T, U, T2], focused: 2, updates: [[U, T2]], next: 'U', label: 'Remove note 1' },
         { name: 'focus stays on B through fresh, old and fresh lists (no drop)',
           notes: [A, B, C], focused: 2, updates: [[B, C], [A, B, C], [B, C]], next: 'B' },
         { name: 'focus follows the second twin when the first goes (no drop)',
-          notes: [T, T, X], focused: 2, updates: [[T, X]], next: 'Twin' },
+          notes: [T, T2, X], focused: 2, updates: [[T2, X]], next: 'Twin', label: 'Remove note 1' },
         { name: 'focus stays on Close when the previously focused note moves (no drop)',
           notes: [A, B, C], focused: 3, control: 'close', updates: [[B, C]], next: 'close' },
         { name: 'focus stays on Clear topic when the previously focused note goes (no drop)',
@@ -356,12 +389,12 @@ async function main() {
         { name: 'focus that left the widget stays out after a refresh (drop)',
           notes: [A, B, C], actions: [['drop', 1], ['blur'], ['list', [B, C]]], expected: ['B', 'BODY', 'BODY'] },
         { name: 'focus that left the widget stays out after a refresh (twin drop)',
-          notes: [T, T, X], actions: [['drop', 1], ['blur'], ['list', [T, X]]], expected: ['Twin', 'BODY', 'BODY'] },
+          notes: [T, T2, X], actions: [['drop', 1], ['blur'], ['list', [T2, X]]], expected: ['Twin', 'BODY', 'BODY'] },
         { name: 'focus follows the note after focus returns to the widget',
           notes: [A, B, C], actions: [['focus', 3], ['blur'], ['focus', 2], ['list', [B, C]]],
           expected: ['C', 'BODY', 'B', 'B'], label: 'Remove note 1' },
       ]
-      const t2z = topic('T2', 'Blog ideas', [note('Z', 9)])
+      const t2z = t2
       const draft = { state: 'ready', error: null, chat: null, asked_close: false,
         revisions: [{ rev: 1, text: 'Version 1.', skill: null, summary: 'S.', at: now }] }
       const d1 = notes => ({ ...t1(notes), draft })
@@ -379,9 +412,9 @@ async function main() {
         { name: 'focus moved by Tab in flight stays on Close after the drop',
           start: [t1([A, B, C])], tapped: 1, moves: ['tab'], rest: [t1([B, C])], expected: ['BODY', 'close', 'close'] },
         { name: 'a twin drop with no focus move in flight focuses the other twin',
-          start: [t1([T, T, X])], tapped: 1, rest: [t1([T, X])], expected: ['BODY', 'Twin'] },
+          start: [t1([T, T2, X])], tapped: 1, rest: [t1([T2, X])], expected: ['BODY', 'Twin'] },
         { name: 'focus moved to an outside control in flight stays there after a twin drop',
-          start: [t1([T, T, X])], tapped: 1, moves: ['other'], rest: [t1([T, X])], expected: ['BODY', 'other', 'other'] },
+          start: [t1([T, T2, X])], tapped: 1, moves: ['other'], rest: [t1([T2, X])], expected: ['BODY', 'other', 'other'] },
         { name: 'dropping the last note with no focus move in flight focuses Talk',
           start: [t1([A])], tapped: 1, rest: [], expected: ['BODY', 'outside'] },
         { name: 'focus moved to an outside control in flight stays there after the last note goes',
@@ -420,7 +453,7 @@ async function main() {
         { name: 'dropping B focuses A when only the drop refresh shows C',
           start: [t1([A, B])], tapped: 2, rest: [t1([A, C])], expected: ['BODY', 'A'] },
         { name: 'dropping a twin focuses the survivor when the drop already appears in flight',
-          start: [t1([T, T])], tapped: 1, moves: [['list', [t1([T])]]], rest: [t1([T])], expected: ['BODY', 'BODY', 'Twin'] },
+          start: [t1([T, T2])], tapped: 1, moves: [['list', [t1([T2])]]], rest: [t1([T2])], expected: ['BODY', 'BODY', 'Twin'] },
         { name: 'clearing a topic focuses Y when Z goes in flight',
           start: [t1([A, B]), t2zy], tapped: 'clear', moves: [['list', [t1([A, B]), t2y]]], rest: [t2y], expected: ['BODY', 'BODY', 'Y'] },
         { name: 'clearing a topic focuses Y when Z goes in the drop refresh',
@@ -472,7 +505,7 @@ async function main() {
         { name: 'dropping A focuses Clear topic when a refresh during the drop refresh ends it with the unseen B',
           start: [t1([A])], tapped: 1, wait: [['list', [t1([B])]]], rest: [t1([B])], expected: ['BODY', 'clear', 'clear'] },
         { name: 'dropping twin 2 focuses the other twin when a refresh during the drop refresh ends it with the unseen X',
-          start: [t1([T, T])], tapped: 2, wait: [['list', [t1([T, X])]]], rest: [t1([T, X])], expected: ['BODY', 'Twin', 'Twin'],
+          start: [t1([T, T2])], tapped: 2, wait: [['list', [t1([T, X])]]], rest: [t1([T, X])], expected: ['BODY', 'Twin', 'Twin'],
           label: 'Remove note 1' },
         { name: 'clearing a topic focuses Y when a refresh during the drop refresh ends it without Z',
           start: [t1([A, B]), t2zy], tapped: 'clear', wait: [['list', [t2y]]], rest: [t2y], expected: ['BODY', 'Y', 'Y'],

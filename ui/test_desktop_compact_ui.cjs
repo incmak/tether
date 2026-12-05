@@ -1160,6 +1160,35 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   await page.unrouteAll({ behavior: 'wait' })
 })
 
+test('a leading + in each of two slots opens only its own menu', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const context = await browser.newContext({ viewport: { width: 1600, height: 768 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+  t.after(() => context.close())
+  const { page, errors } = await fixture(context, server, { preferences: {
+    agentBubble: false, layout: { desktop: { count: 2, panes: ['%1', '%2'], sidebar: false, inbox: false } },
+  } })
+  const slots = page.locator('.slots.multi > .slot')
+  const forms = [slots.nth(0).locator('form.composer'), slots.nth(1).locator('form.composer')]
+  for (const form of forms) await visible(form.locator('textarea'))
+  // Both one-row boxes put + first. A click on + moves it into the open box; the menu stays open and belongs to that slot.
+  for (const form of forms) assert.ok(await form.evaluate(element => element.firstElementChild && !!(element.querySelector('.attach')
+    .compareDocumentPosition(element.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING)))
+  const menus = page.locator('.attach-menu')
+  await forms[0].locator('.attach').click()
+  await visible(menus.first())
+  assert.equal(await slots.nth(0).locator('.attach-menu').count(), 1)
+  await page.keyboard.press('Escape')
+  await hidden(menus.first())
+  await forms[1].locator('.attach').click()
+  await visible(menus.first())
+  assert.equal(await menus.count(), 1)
+  assert.equal(await slots.nth(1).locator('.attach-menu').count(), 1)
+  assert.deepEqual(errors, [])
+})
+
 test('slot, tab and stack drags keep their own actions', async t => {
   const server = await serverForTest()
   t.after(() => server.close())

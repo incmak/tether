@@ -149,12 +149,13 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const photos = useRef<HTMLInputElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const movedAttach = useRef<HTMLButtonElement | null>(null)  // the + button that the last move removed
   useEffect(() => {
     if (!menu) return
-    // The click that opened the menu can end on the old + that the move took out of the page (attachFirst).
+    // The click that opened the menu can end on this composer's old +, which the move took out of the page (attachFirst).
     const dismiss = (event: MouseEvent) => {
-      const target = event.target as Element
-      if (!menuRef.current?.contains(target) && !(!target.isConnected && target.closest?.('.attach-container'))) setMenu(false)
+      const target = event.target as Node
+      if (!menuRef.current?.contains(target) && !movedAttach.current?.contains(target)) setMenu(false)
     }
     document.addEventListener('click', dismiss)
     return () => document.removeEventListener('click', dismiss)
@@ -268,7 +269,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     attachButton.current = button
     if (refocusAttach.current) button.focus({ preventScroll: true })
     refocusAttach.current = false
-    return () => { refocusAttach.current = document.activeElement === button; attachButton.current = null }
+    return () => { refocusAttach.current = document.activeElement === button; movedAttach.current = button; attachButton.current = null }
   }, [])
   useLayoutEffect(() => { refocusAttach.current = false })
   useComposerMorph(form, !desktopCompact && compact)

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -29,6 +30,9 @@ class ReviewFolderTests(unittest.TestCase):
         self.log = root / 'gate.log'
         self.rotated = self.log.with_name(self.log.name + '.1')
         self.enterContext(patch.object(server.paths, 'CACHE', root / 'cache'))
+        self.landed_file = server.paths.CACHE / 'review-gate-landed.json'
+        self.enterContext(patch.object(server, 'REVIEW_GATE_LANDED_FILE', self.landed_file))
+        self.enterContext(patch.object(server, 'REVIEW_GATE_LANDED', None))
         self.start = root / 'start'
         self.work = root / 'other worktree'
         self.git('init', '-q', '-b', 'main', str(self.start), cwd=root)
@@ -340,6 +344,73 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual(server.review_folder(entry), str(self.work))
         self.assertEqual(server.review_folder({**entry, 'review_after': 101}), str(self.start))
 
+    def test_confirmed_landing_survives_restart_and_reflog_rewrite(self):
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        self.assertEqual(server._review_target(self.entry), str(self.work))
+        self.assertEqual(json.loads(self.landed_file.read_bytes()), {row['cache_key'].hex(): True})
+        self.assertEqual(self.landed_file.stat().st_mode & 0o777, 0o600)
+
+        self.git('reflog', 'expire', '--expire=never', '--all', cwd=self.work)
+        live = server.commit_gate._head_reflog_position(self.work)
+        self.assertNotEqual(live['ino'], row['reflog']['ino'])
+        self.assertIsNone(server.commit_gate.record_landed(row))
+
+        before = self.landed_file.stat()
+        with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+              patch.object(server.commit_gate, 'record_landed', wraps=server.commit_gate.record_landed) as prove):
+            self.assertEqual(server._review_target(self.entry), str(self.work))
+            prove.assert_not_called()
+        after = self.landed_file.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_invalid_landing_cache_loads_empty_once_without_rewriting(self):
+        self.landed_file.parent.mkdir(exist_ok=True)
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        for contents in (b'{broken', b'[]', b'\xff', b' ' * (server.REVIEW_GATE_LANDED_BYTES + 1)):
+            with self.subTest(contents=contents[:10]):
+                self.landed_file.write_bytes(contents)
+                with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+                      patch.object(server.commit_gate, 'record_landed', return_value=None) as prove):
+                    self.assertIsInstance(server._review_target(self.entry), review_links.ScopeUnconfirmed)
+                    self.assertEqual(server.REVIEW_GATE_LANDED, {})
+                    self.assertEqual(self.landed_file.read_bytes(), contents)
+                    self.landed_file.write_text(json.dumps({row['cache_key'].hex(): True}))
+                    self.assertIsInstance(server._review_target(self.entry), review_links.ScopeUnconfirmed)
+                    self.assertEqual(prove.call_count, 2)
+
+    def test_landing_cache_loads_only_true_sha256_keys_and_ignores_unreadable_files(self):
+        self.landed_file.parent.mkdir(exist_ok=True)
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.mkdir()
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.rmdir()
+        os.mkfifo(self.landed_file)
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.unlink()
+        self.landed_file.write_text(json.dumps({'a' * 64: True, 'b' * 64: False, 'c' * 64: 1,
+                                               'g' * 64: True, 'd' * 63: True}))
+        self.assertEqual(server._read_review_gate_landed(), {bytes.fromhex('a' * 64): True})
+        with patch('builtins.open', side_effect=PermissionError):
+            self.assertEqual(server._read_review_gate_landed(), {})
+
+    def test_landing_cache_evicts_the_oldest_key_and_keeps_confirmation_when_replace_fails(self):
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        keys = [hashlib.sha256(bytes([i])).digest() for i in range(4)]
+        with (patch.object(server, 'REVIEW_GATE_LANDED_MAX', 2),
+              patch.object(server.commit_gate, 'record_landed', return_value=True)):
+            for key in keys[:-1]:
+                self.assertIs(server._review_gate_landed(dict(row, cache_key=key), deadline=float('inf')), True)
+            original = self.landed_file.read_bytes()
+            with patch.object(server.os, 'replace', side_effect=PermissionError):
+                self.assertIs(server._review_gate_landed(dict(row, cache_key=keys[-1]), deadline=float('inf')), True)
+        self.assertEqual(list(server.REVIEW_GATE_LANDED), keys[-2:])
+        self.assertEqual(list(json.loads(original)), [key.hex() for key in keys[1:-1]])
+        self.assertEqual(self.landed_file.read_bytes(), original)
+        self.assertEqual(list(self.landed_file.parent.glob(self.landed_file.name + '.*')), [])
+
     def test_aborted_amend_binds_only_after_it_lands(self):
         self.log.write_bytes(self.line(**self.start_check)
                              + self.line(at=102, **self.gate_fields(self.work, 'Amended work')))
@@ -404,9 +475,11 @@ class ReviewFolderTests(unittest.TestCase):
             self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
             self.assert_unconfirmed_target()
             git.assert_not_called()
-        with patch.object(server, 'REVIEW_GATE_LANDED', {}):
+        with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+              patch.object(server.commit_gate, 'record_landed', wraps=server.commit_gate.record_landed) as prove):
             self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
             self.assert_unconfirmed_target()
+            prove.assert_not_called()
 
     def test_failed_tree_lookup_holds_review_even_with_an_older_confirmed_row(self):
         older = self.work.parent / 'older'
@@ -578,6 +651,7 @@ class ReviewFolderTests(unittest.TestCase):
                             self.assertIsInstance(found, review_links.ScopeUnconfirmed)
                             # The marker names the gate row, so a later attempt is told apart from this one.
                             self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
+                            self.assertEqual(found.folder, str(pending))
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 
@@ -785,6 +859,7 @@ class ReviewFolderTests(unittest.TestCase):
         with patch('server.open', side_effect=PermissionError, create=True):
             self.assert_unconfirmed_target(reason='log')
             self.assertEqual(server._review_target(self.entry).attempt, 'log:inf')
+            self.assertIsNone(server._review_target(self.entry).folder)
 
     def test_missing_current_with_rotated_log_holds_review(self):
         self.rotated.write_bytes(self.rotation_marker(99) + self.line())
@@ -810,21 +885,18 @@ class ReviewFolderTests(unittest.TestCase):
 
     def test_whole_log_is_cached_until_metadata_changes(self):
         self.log.write_bytes(self.line() + b'x' * 2_000_000 + b'\n' + self.line(at=100, **self.start_check))
-        with patch('server.open', wraps=open, create=True) as opened, self.log.open('rb') as stream, \
-                patch.object(stream, 'read', wraps=stream.read) as read:
-            opened.return_value = stream
+        with patch.object(server, '_read_review_gate_log', wraps=server._read_review_gate_log) as read:
             self.assertEqual(server.review_folder(self.entry), str(self.work))
             self.assertEqual(server.review_folder(self.entry), str(self.work))
-            opened.assert_called_once()
-            read.assert_called_once_with()
+            read.assert_called_once_with(self.log)
         info = self.log.stat()
         self.log.write_bytes(self.log.read_bytes().replace(self.line(), self.line(session='x' * len(SESSION))))
         self.assertEqual(self.log.stat().st_size, info.st_size)
         os.utime(self.log, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
-        with patch('server.open', wraps=open, create=True) as opened:
+        with patch.object(server, '_read_review_gate_log', wraps=server._read_review_gate_log) as read:
             self.assertEqual(server.review_folder(self.entry), str(self.start))
             self.assertEqual(server.review_folder(self.entry), str(self.start))
-            opened.assert_called_once()
+            read.assert_called_once_with(self.log)
 
     def test_resumed_or_unknown_sessions_do_not_inherit_a_commit_folder(self):
         self.log.write_bytes(self.line(at=99) + self.line(at=100))
