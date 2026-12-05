@@ -165,6 +165,10 @@ APPROVAL_NO = re.compile(r"\b(?:deny|denied|no|nope|reject|stop|don['’]?t)\b",
 APPROVAL_NEGATION = re.compile(r"\b(?:not|never)\b", re.I)
 # An extra guard only: every drop still needs a heard read-back and a yes.
 DROP_NEGATION = re.compile(r"\b(?:not|never|no|none|nothing|neither|nor|dont|cant|wont|cannot)\b|n['’]t\b", re.I)
+DROP_INTENT = re.compile(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', re.I)
+# An answer that backs out of a delete question without a delete word: Friday does not read the delete back again.
+DROP_BACK_OUT = re.compile(r"\b(?:never\s*mind|cancel\w*|keep|leave|nah|skip|stop|wait|(?:hold|hang)\s+(?:on|off)|later"
+                           r"|changed?\s+my\s+mind)\b", re.I)
 SEND_TOOLS = ('send_to_chat', 'backlog_send')
 DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt', 'new_chat')
 CLOSE_TOOL = 'close_chats'
@@ -1834,17 +1838,22 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 if drop_answer_names_other(last_user_text, pending, topics):
                     return DROP_PLAIN_YES_REQUIRED
                 return None
+            not_asked = 'The user did not ask to delete notes.'
             unclear = 'The user did not clearly ask to delete notes. Ask which notes to drop.'
             negated = DROP_NEGATION.search(re.sub(r'\bnever\s*mind\b', '', last_user_text, flags=re.I))
-            # B698: any other answer to the delete question, or a yes after it, gets a fresh read-back. A negated
-            # answer ("Delete nothing", "yes, but not that one") gets a question about which notes instead.
+            asks_delete = DROP_INTENT.search(last_user_text)
+            # B698: any other answer to the delete question, or a yes after it, gets a fresh read-back. A back-out
+            # ("Never mind", "Keep them") gets none, and a negated answer ("Delete nothing", "yes, but not that
+            # one") gets a question about which notes.
             if follows_drop or (
                     (plain_yes(last_user_text) or DROP_YES_WORDS.intersection(norm(last_user_text).split()))
                     and (drop_followup or (pending and pending.name == name)
                          or DROP_READBACK_START.casefold() in previous_assistant.casefold())):
+                if DROP_BACK_OUT.search(last_user_text) and not asks_delete:
+                    return not_asked
                 return unclear if negated else READBACK_REQUIRED
-            if not re.search(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', last_user_text, re.I):
-                return 'The user did not ask to delete notes.'
+            if not asks_delete:
+                return not_asked
             if negated:
                 return unclear
             return READBACK_REQUIRED

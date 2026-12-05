@@ -1277,7 +1277,18 @@ class FridayRulesTests(unittest.TestCase):
                     ("That's right", fresh, no_request, no_request), ('hmm', fresh, no_request, no_request),
                     # A negated answer gets a question about which notes, never the same read-back again.
                     ('Delete nothing', unclear, unclear, unclear), ('Yes, not yet', unclear, unclear, no_request),
-                    ('Wont delete those', unclear, unclear, unclear)):
+                    ('Wont delete those', unclear, unclear, unclear),
+                    # A back-out gets no read-back of the same delete (review of 001af4cc).
+                    ('Never mind', no_request, no_request, no_request), ('nevermind', no_request, no_request, no_request),
+                    ('Never mind, keep them', no_request, no_request, no_request),
+                    ('Cancel that', no_request, no_request, no_request), ('Keep them', no_request, no_request, no_request),
+                    ('nah', no_request, no_request, no_request), ('I changed my mind', no_request, no_request, no_request),
+                    ('Yes, never mind', no_request, no_request, no_request), ('Okay, cancel', no_request, no_request, no_request),
+                    ('okay keep them', no_request, no_request, no_request), ('yes, leave it', no_request, no_request, no_request),
+                    ('skip it', no_request, no_request, no_request), ('Okay, wait', no_request, no_request, no_request),
+                    ('hang on to that', no_request, no_request, no_request),
+                    # A delete word overrides a back-out word, as on main.
+                    ('Never mind, delete them', fresh, fresh, fresh)):
                 with self.subTest(target=target, words=words):
                     self.assertFalse(friday.drop_yes(words))
                     self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
@@ -5099,11 +5110,12 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         confirmed, frames = await self.answer_drop_readback(answered, frames, 'Yes.', call)
                         self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
                         self.assertEqual(confirmed.last_dispatch['id'], auth['id'])
-                with self.subTest(ask=ask, answer='Delete nothing'):
-                    session, frames = await self.tool_flow(ask, [('', 1, [call])])
-                    answered, frames = await self.answer_drop_readback(session, frames, 'Delete nothing', call)
-                    self.assertNotIn(('dispatch', 'drop_notes'), frames)
-                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [])
+                for answer in ('Delete nothing', 'Never mind', 'Cancel that', 'Keep them', 'Okay, never mind', 'nah'):
+                    with self.subTest(ask=ask, answer=answer):
+                        session, frames = await self.tool_flow(ask, [('', 1, [call])])
+                        answered, frames = await self.answer_drop_readback(session, frames, answer, call)
+                        self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [])
 
     async def test_drop_consent_fails_closed_when_topics_cannot_be_listed(self):
         notes = friday.friday_notes
