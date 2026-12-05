@@ -9252,7 +9252,8 @@ class ReviewLinksTests(unittest.TestCase):
             self.assertNotIn(key, link)
         self.alert.assert_called_once_with('Review needs you',
             '“Fix the bug”: Tether cannot read the commit in the folder of that tab, so it cannot tie the review '
-            'to a commit. Answer in that tab to restart reviews.', '%13')
+            'to a commit. Then answer in that tab, or let the agent end a turn that names the full hash of a '
+            'clean commit, to retry the review.', '%13')
         self.observe()
         self.observe(**{'%13': 'Working'})  # a background turn does not restart
         self.turn_source = lambda entry: 'background'
@@ -9264,10 +9265,173 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('Commit under review', self.send.call_args.args[1])
         self.assertNotIn('unreadable', self.links()[0])
         self.assertNotIn('paused', self.links()[0])
+        self.assertIn('scope_resumed_at', self.links()[0])
         self.commit = lambda entry: self.NEXT  # git answers again
         self.finish_review(f'APPROVED {self.HASH}')  # the reviewer repeats the old approval
         self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list))
         self.assertEqual(self.links()[0]['stale_commit'], self.HASH)
+
+    def unreadable_review(self):
+        self.worker['cwd'] = '/work/my tree'
+        self.repos[self.worker['cwd']] = self.REPO
+        self.turn_source = lambda entry: 'background'
+        self.reply.return_value = f'Committed {self.NEXT}.'
+        self.scope = Mock(return_value=dict(commit=self.NEXT, dirty=False, folder=self.worker['cwd']))
+        rows = self.rows()
+        next(row for row in rows if row.get('cap'))['unreadable'] = True
+        self.file.write_text(json.dumps(rows))
+
+    def test_agent_names_full_clean_commit_to_retry_unreadable_scope(self):
+        self.unreadable_review()
+        self.request_review()
+        self.assertNotIn('unreadable', self.links()[0])
+        self.assertEqual(self.links()[0]['review_commit'], self.NEXT)
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.alert.assert_not_called()
+
+    def test_agent_scope_recovery_checks_the_saved_repository_before_the_pane_folder(self):
+        for field in ('review_repo', 'approved_repo'):
+            with self.subTest(field=field):
+                self.unreadable_review()
+                self.worker['cwd'] = '/other'
+                self.repos['/other'] = {**self.REPO, 'ino': self.REPO['ino'] + 1}
+                rows = self.rows()
+                link = next(row for row in rows if row.get('reviewer') == '%12')
+                link[field] = self.REPO
+                link['awaiting'] = False
+                self.file.write_text(json.dumps(rows))
+
+                self.send.reset_mock()
+                self.request_review()
+
+                self.assertNotIn('unreadable', self.links()[0])
+                self.assertEqual(self.links()[0]['review_commit'], self.NEXT)
+                self.send.assert_called_once()
+
+    def test_agent_retries_unreadable_candidate_for_both_reviewers(self):
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.add(reviewer='%21', reset=False)
+        self.unreadable_review()
+        candidate = '/work/sibling'
+        self.repos[candidate] = self.REPO
+        oid = 'a2f1' * 16
+        self.reply.return_value = f'Old: {self.HASH}. Clean HEAD: `{oid.upper()}`.'
+        live = dict(commit=oid, dirty=False, folder=candidate)
+        pending = review_links.ScopeUnconfirmed('gate row', folder=candidate)
+        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == candidate else pending
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%21').update(
+            scope_since=1, scope_ticks=4, scope_retry_at=61, scope_attempt='gate row')
+        self.file.write_text(json.dumps(rows))
+
+        self.request_review()
+
+        self.assertEqual({call.args[0]['id'] for call in self.send.call_args_list}, {'%12', '%21'})
+        self.assertEqual(self.send.call_count, 2)
+        for link in self.links():
+            self.assertNotIn('unreadable', link)
+            self.assertEqual(link['review_commit'], oid)
+            self.assertEqual(link['review_folder'], candidate)
+            self.assertFalse(set(review_links.SCOPE_RETRY_FIELDS) & link.keys())
+        self.alert.assert_not_called()
+
+    def test_agent_scope_recovery_restarts_a_peers_expired_wait(self):
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.add(reviewer='%21', reset=False)
+        self.unreadable_review()
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%21').update(
+            scope_since=1, scope_ticks=4, scope_retry_at=61, scope_attempt='gate row')
+        self.file.write_text(json.dumps(rows))
+        live = self.scope.return_value
+        pending = review_links.ScopeUnconfirmed('gate row')
+        self.scope.side_effect = [live, pending, pending, live]
+
+        with own_time(review_links, time=self.clock):
+            self.request_review()
+            self.send.assert_called_once()
+            peer = next(link for link in self.links() if link['reviewer'] == '%21')
+            self.assertNotIn('unreadable', peer)
+            self.assertEqual(peer['scope_since'], self.clock.return_value)
+            self.assertEqual(peer['scope_ticks'], 1)
+            self.observe()
+
+        self.assertEqual([call.args[0]['id'] for call in self.send.call_args_list], ['%12', '%21'])
+        self.alert.assert_not_called()
+
+    def test_agent_cannot_retry_unreadable_scope_without_exact_clean_head_in_same_repo(self):
+        for case in ('short hash', 'adjacent word', 'wrong hash', 'dirty', 'repository mismatch',
+                     'unreadable repository', 'unreadable scope'):
+            with self.subTest(case=case):
+                self.unreadable_review()
+                live = self.scope.return_value
+                if case == 'short hash':
+                    self.reply.return_value = self.NEXT[:12]
+                elif case == 'adjacent word':
+                    self.reply.return_value = f'x{self.NEXT}'
+                elif case == 'wrong hash':
+                    self.reply.return_value = self.HASH
+                elif case == 'dirty':
+                    live['dirty'] = True
+                elif case == 'repository mismatch':
+                    self.repos['/other'] = {**self.REPO, 'ino': self.REPO['ino'] + 1}
+                    live['folder'] = '/other'
+                elif case == 'unreadable repository':
+                    live['folder'] = '/missing'
+                else:
+                    self.scope.return_value = None
+
+                self.request_review()
+
+                link, = self.links()
+                self.assertTrue(link['unreadable'])
+                self.assertFalse(link['seen_working'])
+                self.send.assert_not_called()
+                self.alert.assert_not_called()
+                self.scope.reset_mock()
+                self.observe()
+                self.scope.assert_not_called()
+
+    def test_agent_clears_unreadable_scope_but_keeps_round_and_stale_limits(self):
+        for count, paused in product(('rounds', 'stale_rounds'), (False, True)):
+            with self.subTest(count=count, paused=paused):
+                self.unreadable_review()
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                self.set_counts(cap, '%12', **{count: review_links.MAX_ROUNDS})
+                cap.update(paused=paused, cap_reset='unchanged')
+                self.file.write_text(json.dumps(rows))
+                self.request_review()
+                link, = self.links()
+                self.assertNotIn('unreadable', link)
+                self.assertEqual(link['paused'], paused)
+                self.assertEqual(link[count], review_links.MAX_ROUNDS)
+                self.assertEqual(link['cap_reset'], 'unchanged')
+                self.send.assert_not_called()
+                self.alert.assert_not_called()
+
+    def test_agent_retries_unreadable_scope_on_between_ticks_approval_follow_up(self):
+        self.bind()
+        self.request_review()
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.send.reset_mock()
+        self.unreadable_review()
+        rows = self.rows()
+        link = next(row for row in rows if row.get('reviewer') == '%12')
+        at = link['approved_state']['at']
+        self.turn_source = lambda entry: ('review-feedback', at + 1, at + 2)
+        self.assertFalse(link['seen_working'])
+        self.assertTrue(link['approved_turn'])
+
+        self.observe()
+
+        self.assertNotIn('unreadable', self.links()[0])
+        self.assertEqual(self.links()[0]['review_commit'], self.NEXT)
+        self.send.assert_called_once()
+        self.assertNotIn('review_after', self.scope.call_args.args[0])
 
     def test_store_change_during_a_step_keeps_the_approval_state_and_sends_once(self):
         # Review round 1, finding 5: agent_prompt() ran during the commit read; the step's result was dropped and
@@ -10301,6 +10465,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         }
         self.send = Mock()
         self.verdict = None
+        self.worker_reply = "Done."
         self.turn_source = ("user", 980.0, 990.0)
         self.turn_started_at = None
         self.next_turn_source = "user"
@@ -10331,7 +10496,7 @@ class ApprovalTurnFixture(unittest.TestCase):
 
         review_links.observe(
             [self.worker, self.reviewer], status, self.send,
-            lambda entry: "Done." if entry["id"] == self.worker["id"] else "Ready.",
+            lambda entry: self.worker_reply if entry["id"] == self.worker["id"] else "Ready.",
             alert=getattr(self, 'alert', None), work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
             review_reply=lambda entry, request_id: self.verdict,
             turn_source=lambda entry: self.turn_source, folder=getattr(self, 'folder', None),
@@ -10601,10 +10766,31 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             '“B286 test”: Tether could not verify the latest Git commit attempt. '
             'Enable the HEAD reflog in the worktree you want reviewed. '
             'Make sure the Tether commit gate reads the final commit message. '
-            'Make a new commit there. Then answer in that tab to retry the review.',
+            'Make a new commit there. Then answer in that tab, or let the agent end a turn that names the full hash '
+            'of a clean commit, to retry the review.',
             self.worker['id'],
         )
         self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
+
+    def test_named_clean_head_recovers_paused_review_in_real_candidate_worktree(self):
+        self.record_gate_check(folder=str(self.reviewed))  # A legacy row cannot prove a landing.
+        self.alert = Mock()
+        self.worker_turn()
+        self.now += review_links.SCOPE_WAIT
+        self.observe()
+        self.send.assert_not_called()
+        self.alert.assert_called_once()
+
+        head = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
+        self.worker_reply = f'Completed commit `{head}`.'
+        self.next_turn_source = 'background'
+        self.worker_turn()
+
+        self.send.assert_called_once()
+        self.alert.assert_called_once()
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(self.reviewed))}.',
+                      self.send.call_args.args[1])
+        self.assertFalse(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
 
     def test_request_with_missing_gate_history_alerts_then_retries_after_a_commit(self):
         rotated = self.gate_log.with_name(self.gate_log.name + '.1')
@@ -10624,7 +10810,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             'Review needs you',
             '“B286 test”: Tether could not find the latest commit of that tab: the commit gate log no longer '
             'reaches back to when the agent started, or Tether could not read it. Make a new commit in the worktree '
-            'you want reviewed. Then answer in that tab to retry the review.',
+            'you want reviewed. Then answer in that tab, or let the agent end a turn that names the full hash '
+            'of a clean commit, to retry the review.',
             self.worker['id'],
         )
 

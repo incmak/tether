@@ -340,6 +340,50 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual(server.review_folder(entry), str(self.work))
         self.assertEqual(server.review_folder({**entry, 'review_after': 101}), str(self.start))
 
+    def rewrite_reflog(self, row, *options):
+        self.git('reflog', 'expire', *options, '--all', cwd=row['folder'])
+        live = server.commit_gate._head_reflog_position(row['folder'])
+        self.assertNotEqual(live['ino'], row['reflog']['ino'])
+
+    def test_landed_commit_is_confirmed_after_reflog_rewrite(self):
+        row = self.gate_fields(self.start, 'Second commit')
+        self.git('commit', '--allow-empty', '-qm', 'Second commit')
+        self.assertIs(server.commit_gate.record_landed(row), True)
+        self.rewrite_reflog(row, '--expire=never')
+        self.assertIs(server.commit_gate.record_landed(row), True)
+
+    def test_landed_worktree_merge_is_confirmed_after_reflog_rewrite(self):
+        self.git('commit', '--allow-empty', '-qm', 'Other branch')
+        row = dict(self.gate_fields(self.work, 'Merge from main'),
+                   verdict='skip', reason='merge', merge_heads=[self.git('rev-parse', 'HEAD')])
+        self.git('merge', '--no-ff', '-m', 'Merge from main', 'main', cwd=self.work)
+        self.assertIs(server.commit_gate.record_landed(row), True)
+        self.rewrite_reflog(row, '--expire=never')
+        self.assertIs(server.commit_gate.record_landed(row), True)
+
+    def test_aborted_commit_is_uncertain_after_reflog_rewrite(self):
+        row = self.gate_fields(self.work)
+        self.assertIs(server.commit_gate.record_landed(row), False)
+        self.rewrite_reflog(row, '--expire=never')
+        self.assertIsNone(server.commit_gate.record_landed(row))
+
+    def test_pruned_landing_is_uncertain_after_reflog_rewrite(self):
+        row = self.work_check
+        self.git('reset', '--hard', row['head'], cwd=self.work)
+        self.assertIs(server.commit_gate.record_landed(row), True)
+        self.rewrite_reflog(row, '--expire=now', '--expire-unreachable=now')
+        self.assertIsNone(server.commit_gate.record_landed(row))
+
+    def test_replaced_reflog_reads_only_complete_entries_in_the_tail(self):
+        row = self.work_check
+        self.rewrite_reflog(row, '--expire=never')
+        path = Path(row['git_dir']['path']) / 'logs' / 'HEAD'
+        last = path.read_bytes().splitlines(keepends=True)[-1]
+        with patch.object(server.commit_gate, 'REFLOG_BYTES', len(last) + 10):
+            self.assertIs(server.commit_gate.record_landed(row), True)
+        with patch.object(server.commit_gate, 'REFLOG_BYTES', len(last) - 1):
+            self.assertIsNone(server.commit_gate.record_landed(row))
+
     def test_aborted_amend_binds_only_after_it_lands(self):
         self.log.write_bytes(self.line(**self.start_check)
                              + self.line(at=102, **self.gate_fields(self.work, 'Amended work')))
@@ -578,6 +622,7 @@ class ReviewFolderTests(unittest.TestCase):
                             self.assertIsInstance(found, review_links.ScopeUnconfirmed)
                             # The marker names the gate row, so a later attempt is told apart from this one.
                             self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
+                            self.assertEqual(found.folder, str(pending))
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 
@@ -785,6 +830,7 @@ class ReviewFolderTests(unittest.TestCase):
         with patch('server.open', side_effect=PermissionError, create=True):
             self.assert_unconfirmed_target(reason='log')
             self.assertEqual(server._review_target(self.entry).attempt, 'log:inf')
+            self.assertIsNone(server._review_target(self.entry).folder)
 
     def test_missing_current_with_rotated_log_holds_review(self):
         self.rotated.write_bytes(self.rotation_marker(99) + self.line())

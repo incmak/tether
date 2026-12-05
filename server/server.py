@@ -565,7 +565,7 @@ def _review_target(entry):
                 if landed is False:
                     continue
                 if landed is not True:
-                    return review_links.ScopeUnconfirmed(record['cache_key'].hex())
+                    return review_links.ScopeUnconfirmed(record['cache_key'].hex(), folder=candidate)
                 if follow_up or review_scope.head(candidate):
                     return candidate  # the scope read checks this exact worktree
                 gap = False  # The newest landed row is after the gap; the gap does not decide this request.
