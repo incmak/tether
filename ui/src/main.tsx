@@ -10,11 +10,14 @@ import { reloadOnStaleChunk } from './staleChunk'
 import { guardFileDrops } from './chatDrop'
 import { HostView } from './HostView'
 import { trackFocus } from './hooks'
+import { startOutbox } from './outbox'
 
 const popout = new URLSearchParams(location.search).get('browser') === 'window'
 if (popout) document.title = 'Browser · Tether'
 
 if (!popout) registerShareWorker()
+// The browser window shows no reminder or backlog state; the main window replays the outbox.
+if (!popout) startOutbox()
 reloadOnStaleChunk()
 if (!popout) guardFileDrops()
 trackFocus()

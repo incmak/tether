@@ -1,4 +1,5 @@
 import type { PipecatClient } from '@pipecat-ai/client-js'
+import { audioLevel } from './audioLevel'
 import { DeviceVoice, type VoiceKind } from './deviceVoice'
 
 const fridayPeerConnections = new Set<RTCPeerConnection>()
@@ -122,7 +123,7 @@ export class FridayAgent {
   level() {
     if (this.isMuted && this.turn !== 'speaking') return 0
     const bot = this.voice.kind ? this.voice.level() : this.botLevel
-    return Math.min(1, (this.turn === 'speaking' ? bot : this.micLevel) * 3)
+    return audioLevel((this.turn === 'speaking' ? bot : this.micLevel) * 3)
   }
 
   /** Connect the call. Mic denial stays a DOMException. */
@@ -157,8 +158,8 @@ export class FridayAgent {
           this.audio.srcObject = new MediaStream([track])
           void this.audio.play().catch(() => {})
         },
-        onLocalAudioLevel: level => { this.micLevel = level },
-        onRemoteAudioLevel: level => { this.botLevel = level },
+        onLocalAudioLevel: level => { this.micLevel = audioLevel(level) },
+        onRemoteAudioLevel: level => { this.botLevel = audioLevel(level) },
         onUserStartedSpeaking: () => this.setTurn('listening'),
         onUserStoppedSpeaking: () => this.setTurn('thinking'),
         // Messages sent before the data channel opens are dropped, so tell the server the voice mode again here.
@@ -311,7 +312,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', { ...state, send_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
+    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string) { this.send('say', { text }) }

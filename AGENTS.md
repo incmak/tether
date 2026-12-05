@@ -2,6 +2,21 @@
 
 Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for desktop, tablet, and phone.
 
+## Test pause (Mak, 2026-12-05, until 2026-12-26)
+
+Mak: "do the manual testing definitely, live validate UI and functionality. But don't run long test cases again
+and again if they are slowing you down." Until 2026-12-26, or until Mak ends it earlier, this section overrides
+the rules below where they differ.
+
+1. Live validation is required. Check every fix live on a throwaway tab or in the test browser, and exercise the
+   real behavior end to end. Where the UI changes, check it at 320 px and 1280 px. Report what you checked.
+2. Long test runs: do not rerun the full suite again and again. Run focused tests while you work. Run the full
+   server suite at most once per change, before the push. You can still write a focused test for changed behavior.
+3. Reviews: one round, and only for fixes that press keys in terminals or touch login, security or deploy. Put
+   findings after that round in the backlog; they do not block. Other fixes get no reviewer tab.
+4. Stamp commits and deploys with what you checked, for example
+   `Verified: live(2.1.337 throwaway tab: switch to Default and back at 120 and 60) tests(focused 40 ok)`.
+
 ## Layout and checks
 
 - `server/`: Python standard-library server, agent adapters, fixtures, and tests.
@@ -31,6 +46,8 @@ Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for
 - Input checks live in `terminal_input.py`, `terminal_replies.py`, `model_picker.py`, and `shortcuts.py`, under `server/`.
 - For agent parser changes, inspect record types and check behavior across all three agents.
 - Tests use fixtures and isolated or mocked processes. Use mocks for UI writes; they control real terminals.
+- A test or a one-off live probe that starts a real agent in tmux uses `private_tmux` from `server/test_tmux_isolation.py`.
+  A raw `tmux -S ... kill-server` leaves the Codex app-server daemon running: it leaves the pane's process tree (B632).
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
 
 ## Flaky tests

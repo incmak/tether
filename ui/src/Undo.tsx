@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, History, Redo2, Undo2, X } from 'lucide-react'
-import { UNDO_EVENT, errorText } from './api'
+import { UNDO_EVENT, errorText, restartOffer } from './api'
 import type { Api, RestartOffer, SessionsData, StartedTab, UndoStep } from './api'
 import { useModal } from './hooks'
 import { IS_MAC } from './keys'
@@ -14,7 +14,7 @@ import { fmtTime, useTetherZone } from './zone'
  *  agent, or touch another session, ask first in a dialog that names the effect. */
 
 type Direction = 'undo' | 'redo'
-interface Done { status: 'done'; id: string; label: string; direction: Direction; warnings?: string[] }
+interface Done { status: 'done'; id: string; label: string; direction: Direction; warnings?: string[]; restart?: unknown }
 interface Ask { status: 'confirm'; id: string; label: string; direction: Direction; effects: string[]; token: string; changed?: boolean }
 // A real chat id (server/terminal_input.py UUID); a new chat has none until its first message.
 const CHAT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -134,6 +134,7 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
   const running = useRef(false)
   // The toast's Redo or Undo runs the same function again; a ref, because run cannot name itself.
   const again = useRef<(direction: Direction, id?: string) => Promise<void>>(async () => {})
+  const retry = useRef<(offer: RestartOffer) => Promise<void>>(async () => {})
   const latest = useRef({ api, onChanged })
   useEffect(() => { latest.current = { api, onChanged } })
 
@@ -149,8 +150,13 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
       const back: Direction = direction === 'undo' ? 'redo' : 'undo'
       // A step that ran with a leftover (an extra shell tab tmux did not close) says so in the toast.
       const warned = result.warnings?.length ? `. ${result.warnings.join(' ')}` : ''
-      setToast({ text: `${direction === 'undo' ? 'Undid' : 'Redid'}: ${result.label}${warned}`, at: Date.now(),
-        action: { label: back === 'redo' ? 'Redo' : 'Undo', run: () => void again.current(back, result.id) } })
+      const text = `${direction === 'undo' ? 'Undid' : 'Redid'}: ${result.label}${warned}`
+      const backAction = { label: back === 'redo' ? 'Redo' : 'Undo', run: () => void again.current(back, result.id) }
+      const offer = restartOffer(result)
+      setToast(offer
+        ? { text: `${/[.!?]$/.test(text) ? text : `${text}.`} Restart this tab to load project ${offer.name}.`, at: Date.now(), restart: true,
+            action: { label: 'Restart', run: () => void retry.current(offer) }, second: backAction }
+        : { text, at: Date.now(), action: backAction })
       latest.current.onChanged()
       window.dispatchEvent(new Event(PREFS_PULL_EVENT))
     } catch (error) {
@@ -164,7 +170,6 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
   }, [])
   useEffect(() => { again.current = run }, [run])
 
-  const retry = useRef<(offer: RestartOffer) => Promise<void>>(async () => {})
   const restart = useCallback(async (offer: RestartOffer) => {
     if (running.current) return
     running.current = true

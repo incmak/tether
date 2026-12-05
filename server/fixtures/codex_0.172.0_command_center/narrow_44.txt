@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 21   Needs you 0   Working 0      ›
+  ────────────────────────────────────────
+      Tasks
+  ~/apps/tether  17
+    ○ Build B774 auto-grant cap
+    ○ Implement the spec in /srv/work/ap…
+    ○ Read and implement the spec in /ho…
+    ○ Build iPad tab row
+    ○ Build B824 top row
+    ○ Review Antigravity task launch
+    ○ Review B774 and B672
+    ○ Review B507 round 7
+    ○ Review evidence and decide
+    ○ Assess agent decision evidence
+    ● Implement /srv/work/apps/tether-no…
+    ○ Review B506 Friday consent words
+    ● Read and implement the spec in /ho…
+    ○ Review B805 Claude canary
+    ● Implement /srv/work/apps/tether/.r…
+    ● Read and implement the spec at /ho…
+    ● Implement /srv/work/apps/tether-no…
+
+  ~/apps/tether/ui  1
+    ○ Review B649 offline outbox
+
+  /tmp/…/scratchpad/b832-codex  2
+    ● Run sleep command
+    ○ Reply ready
+
+  /tmp/…/s/923261210346/scratchpad  1
+    ○ Run live input test
+
+  ›   Show more
+
+
+
+
+
+  ? help  esc back  ↑/↓ move  enter open …

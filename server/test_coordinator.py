@@ -1425,6 +1425,17 @@ class Feed(unittest.TestCase):
         self.assertNotIn('rm -r build', self.world.sent[0][1])
         self.assertIn('Which branch?', self.world.sent[0][1])
 
+    def test_delivery_keeps_a_queued_approval_when_only_the_instance_changes(self):
+        approval = {'id': 'a1', 'text_id': 'text1', 'text': 'Bash command\nls'}
+        self.world.states['%2'] = {'state': 'Approval', 'approval': approval}
+        self.world.tick()
+        self.world.tick(coordinator.SETTLE)
+        self.assertEqual(len(self.world.feed.queues['%1']['events']), 1)
+        approval['id'] = 'a2'
+        self.world.tick(coordinator.JOIN)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertIn('approval: Bash command · ls', self.world.sent[0][1])
+
     def approval(self, pane, command):
         """A Codex or fallback approval: it has no id, so only its content tells two prompts apart."""
         self.world.states[pane] = {'state': 'Approval', 'approval': {'id': None, 'text': 'Bash command\n' + command}}

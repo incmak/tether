@@ -130,6 +130,20 @@ class AuthTests(unittest.TestCase):
         page, _ = self.request('GET', '/mobile/chat/', headers={'Cookie': cookie.split(';')[0]})
         self.assertEqual(page.status, 200)
 
+    def test_outbox_discard_requires_cookie_origin_and_write_header(self):
+        response, _ = self.sign_in(auth.token())
+        headers = {'Cookie': response.getheader('Set-Cookie').split(';')[0],
+                   'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'}
+        path = '/mobile/api/outbox/discard'
+        for missing, status in (('Cookie', 401), ('Origin', 403), ('X-Codex-Mobile', 403)):
+            with self.subTest(missing=missing):
+                response, _ = self.request('POST', path, '{}', {k: v for k, v in headers.items() if k != missing})
+                self.assertEqual(response.status, status)
+        response, _ = self.request('POST', path, '{}', {**headers, 'Origin': 'https://evil.test'})
+        self.assertEqual(response.status, 403)
+        response, _ = self.request('POST', path, '{}', headers)
+        self.assertEqual(response.status, 400)  # the authenticated request reaches the discard validator
+
     def test_terminal_ime_script_requires_sign_in(self):
         path = '/mobile/terminal-ime.js'
         response, _ = self.request('GET', path)

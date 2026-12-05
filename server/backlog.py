@@ -6,6 +6,7 @@ paths.TETHER/backlog/
   versions/    the last copies, so a bad overwrite can be undone by hand
   last-id      the highest ID ever saved, so no ID is given twice
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
+  ops.json     outbox intents, receipts and discards, written under .lock
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.
@@ -19,6 +20,7 @@ from collections import Counter, defaultdict
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -27,9 +29,10 @@ import time
 from pathlib import Path
 
 import audit
+import op_log
 import paths
 import tether_zone
-from projects import ProjectError, _read, _write, invalid
+from projects import ProjectError, _read, _sync_directory, _write, invalid
 
 # A backlog save is at most 2 MiB (projects_api.py BACKLOG_BODY_LIMIT).
 # 400,000 characters need at most 1.6 MB in UTF-8 (4 bytes each), with room for the JSON around them.
@@ -47,6 +50,8 @@ SOURCE = re.compile(r'(?<!\s)\s*\((?:claude|codex)(?: · [^()·]+)*\)\s*$')
 ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, like #B12. The UI gives IDs the same way (backlogItems.ts).
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
+HANDOFF = 'handoff to a new tab'
+CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
 ARCHIVE_STAMP = re.compile(rf' \(moved {tether_zone.STAMP_PATTERN}\)$')
 WORKTREE = re.compile(r'gitdir:\s*(.+?)/\.git/worktrees/')
@@ -55,6 +60,9 @@ _observed_files = None
 _READ = object()  # _catch_up reads DONE.md itself
 _busy_since = None
 BUSY_LIMIT = 30.0
+LOG = logging.getLogger(__name__)
+SHA256 = re.compile(r'[0-9a-f]{64}')
+MISSING_REF = 'Tether could not confirm the backlog item reference.'
 
 
 def folder():
@@ -127,6 +135,125 @@ def _try_locked():
             yield True
     finally:
         os.close(handle)
+
+
+def _ops_path():
+    return folder() / 'ops.json'
+
+
+def _add_ref(line):
+    found = ID.search(line) if isinstance(line, str) else None
+    return f'B{found[1]}' if found else None
+
+
+def valid_add_reply(body):
+    ref = _add_ref(body.get('line'))
+    return ref is not None and ref == body.get('ref')
+
+
+def _valid_op(key, record):
+    if not op_log.valid_record(key, record) or record['path'] != op_log.BACKLOG_ADD:
+        return False
+    has_intent = bool({'pre', 'post', 'pre_file'} & record.keys())
+    if op_log.is_discard(record):
+        return not has_intent
+    if not SHA256.fullmatch(record['sha256']):
+        return False
+    status, body = record.get('status'), record['body']
+    if type(status) is not int:
+        return False
+    if status == 200:
+        if not valid_add_reply(body):
+            return False
+    elif (status, body) != op_log.UNKNOWN_OUTCOME:
+        return False
+    if not has_intent:
+        return True
+    identity = record.get('pre_file', False)
+    return (status == 200 and all(isinstance(record.get(key), str) and SHA256.fullmatch(record[key])
+                                  for key in ('pre', 'post'))
+            and (identity is None or isinstance(identity, list) and len(identity) == 4
+                 and all(type(part) is int for part in identity)))
+
+
+def _load_ops(*, strict=False):
+    try:
+        raw = _read_file(_ops_path(), missing=None)
+        if raw is None:
+            return {}
+        data = json.loads(raw)
+        records = data.get('ops') if isinstance(data, dict) else None
+        if not isinstance(records, dict) or not all(_valid_op(key, record) for key, record in records.items()):
+            raise ValueError('Invalid backlog journal.')
+        return records
+    except (OSError, ValueError, RecursionError) as exc:
+        LOG.warning('Cannot read the backlog operation journal (%s).', type(exc).__name__)
+        if strict:
+            raise ProjectError(500, 'Tether cannot read the backlog operation journal.') from exc
+        return {}
+
+
+def _save_ops(records):
+    op_log.save(_ops_path(), {'ops': records})
+
+
+def _disk_hash():
+    raw = _read_file(_path(), missing=None)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _disk_identity():
+    """What a rewrite of the file changes, even one that puts the same bytes back. None: there is no file."""
+    try:
+        found = os.lstat(_path())
+    except FileNotFoundError:
+        return None
+    return [found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns]
+
+
+def _recent_ops(now, *, strict=False):
+    return {key: record for key, record in _load_ops(strict=strict).items()
+            if 'pre' in record or op_log.is_live(record, now)}
+
+
+def _settle_ops(records, now, *, key=None):
+    """Resolve intents with the backlog lock held, before the next Tether write can change the evidence."""
+    pending = [op for op, record in records.items() if 'pre' in record and (key is None or key == op)]
+    if pending:
+        current, identity = _disk_hash(), _disk_identity()
+        for key in pending:
+            record = records[key]
+            pre, post, pre_file = record.pop('pre'), record.pop('post'), record.pop('pre_file')
+            if current == post:
+                # The original writer may have stopped before its directory sync. Keep the intent until this succeeds.
+                _sync_directory(folder())
+                record['at'] = now
+            elif current == pre and pre_file is not None and identity is not None and identity == pre_file:
+                # The same bytes in the same untouched file: the write never happened.
+                del records[key]
+            else:
+                # A direct edit changed the file, or put the old bytes back after the write. Do not guess.
+                record['at'] = now
+                record['status'], record['body'] = op_log.UNKNOWN_OUTCOME
+        _save_ops(records)
+
+
+@contextlib.contextmanager
+def lock_pending_op(key):
+    """Under the ID lock, wait for the backlog only if this request must settle an intent."""
+    with _locked() if 'pre' in (_load_ops().get(key) or {}) else contextlib.nullcontext():
+        yield
+
+
+def op_receipt(key, now):
+    """Read the other store under the ID lock. lock_pending_op also holds .lock for an intent."""
+    record = _load_ops().get(key)
+    if record and 'pre' in record:
+        records = _recent_ops(now, strict=True)
+        _settle_ops(records, now, key=key)
+        return records.get(key)
+    if record and op_log.is_live(record, now):
+        return record
 
 
 def _keep(text):
@@ -220,7 +347,11 @@ def _archive(text, everything=False):
     return '\n'.join(line for at, line in enumerate(lines) if at not in drop)
 
 
-def _replace(current, text, everything=False, audit_before=None, before_write=None):
+def _replace(current, text, everything=False, audit_before=None, before_write=None, intent=None):
+    # Every Tether writer passes here under the backlog lock. Queued adds settle intents before they get here.
+    if intent is None:
+        now = time.time()
+        _settle_ops(_recent_ops(now), now)
     with contextlib.ExitStack() as stack:
         audited = _audit_writable()
         if audited:
@@ -228,10 +359,10 @@ def _replace(current, text, everything=False, audit_before=None, before_write=No
                 stack.enter_context(_audit_lock())
             except OSError:
                 audited = False
-        return _replace_audited(current, text, everything, audit_before, before_write, audited)
+        return _replace_audited(current, text, everything, audit_before, before_write, audited, intent)
 
 
-def _replace_audited(current, text, everything, audit_before, before_write, audited):
+def _replace_audited(current, text, everything, audit_before, before_write, audited, intent):
     # Catch up before _archive adds this write's items to DONE.md. Use the file on disk: the caller read `current`
     # before it held the audit lock, and a worker can replace the backlog lock.
     on_disk = _disk_text() if audited else None
@@ -246,17 +377,32 @@ def _replace_audited(current, text, everything, audit_before, before_write, audi
     _keep(current)  # an agent may have edited the file directly since the last copy
     if before_write:
         before_write()
-    _write(_path(), text)
-    _keep(text)
-    if audited:
-        recorded = audit_before is None or _audit_changes(audit_before, edited)
-        # When the file changed after the caller read it, this write may drop those changes. Keep the snapshot at
-        # the file before the write, so observe() records the whole difference (a repeat is better than a loss).
-        if seen is not None and recorded and on_disk == current:
-            # Only this write's own archived items join the seen set. Anything else new in DONE.md stays for observe().
-            moved = _audit_items(edited)[0].keys() - _audit_items(text)[0].keys()
-            _save_seen(text, seen | moved)
-    return _state(text)
+    if intent is not None:
+        op, response, records, now = intent
+        path = _path()
+        if not path.exists():
+            _write(path, '', durable=True)
+        pre, pre_file = _disk_hash(), _disk_identity()
+        if pre is None or pre_file is None:
+            raise OSError('The backlog disappeared before Tether could save the operation.')
+        receipt = op.entry(response, 200, now)
+        records[op.key] = dict(receipt, pre=pre, pre_file=pre_file,
+                               post=hashlib.sha256(text.encode('utf-8')).hexdigest())
+        _save_ops(records)
+    with op_log.committing() if intent is not None else contextlib.nullcontext():
+        _write(_path(), text, durable=intent is not None)
+        if intent is not None:
+            records[op.key] = receipt
+            _save_ops(records)
+        _keep(text)
+        if audited:
+            recorded = audit_before is None or _audit_changes(audit_before, edited)
+            # Keep the old snapshot if the file changed after the caller read it, so observe() records the difference.
+            if seen is not None and recorded and on_disk == current:
+                # Only this write's own archived items join the seen set. Others stay for observe().
+                moved = _audit_items(edited)[0].keys() - _audit_items(text)[0].keys()
+                _save_seen(text, seen | moved)
+        return _state(text)
 
 
 def _audit_writable():
@@ -342,12 +488,12 @@ def _disk_text():
     return text if len(text) <= LIMIT else None
 
 
-def _read_file(path, limit=-1):
+def _read_file(path, limit=-1, *, missing=b''):
     # The sandbox can write in this folder. Refuse links and do not wait on pipes.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return b''
+        return missing
     with os.fdopen(fd, 'rb') as source:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path.name} is not a regular file.')
@@ -512,41 +658,86 @@ def _insert_at_end(lines, start, end, new):
         lines.insert(after, '')
 
 
-def _change(change, audit_action=True, before_write=None):
+def _change(change, audit_action=True):
     with _locked():
         current = read()['text']
         lines = _lines(current)
         result = change(lines)
-        _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current if audit_action else None,
-                 before_write=(lambda: before_write(result)) if before_write else None)
+        _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current if audit_action else None)
     return result
 
 
-def add(item, source='', project='', details=(), *, literal=False, before_write=None):
-    """Add to a project or the inbox. before_write records the reserved item ID before the atomic save."""
+def add_reply(line):
+    ref = _add_ref(line)
+    if ref is None:
+        raise ProjectError(500, MISSING_REF)
+    return {'line': line, 'ref': ref}
+
+
+def _add_locked(item, source, project, details, *, literal=False, before_write=None, op=None, records=None, now=None):
     item = _one_line(item)
     if not item:
         raise invalid('Write the item text.')
     below = [f'  - {text}' for text in map(_one_line, details) if text]
-    def change(lines):
-        title = f'- [ ] {item}{f" ({source})" if source else ""}'
-        # External titles are data. A trailing #B12 in one cannot pick the item's ID.
-        if literal and ID.search(title):
-            suffix = with_ids('\n'.join([*lines, '- [ ] New item'])).split('\n')[-1]
-            line = title + ID.search(suffix)[0]
-        else:
-            line = with_ids('\n'.join([*lines, title])).split('\n')[-1]
-        start, end = _section(lines, project)
-        if start is None:
-            lines.extend([''] * bool(lines) + [f'## {project}', line, *below])
-        else:
-            _insert_at_end(lines, start, end, [line, *below])
-        return line
-    return _change(change, before_write=before_write)
+    current = read()['text']
+    lines = _lines(current)
+    title = f'- [ ] {item}{f" ({source})" if source else ""}'
+    # Task-source titles are data. A trailing #B12 in one cannot pick the item's ID.
+    if literal and ID.search(title):
+        suffix = with_ids('\n'.join([*lines, '- [ ] New item'])).split('\n')[-1]
+        line = title + ID.search(suffix)[0]
+    else:
+        line = with_ids('\n'.join([*lines, title])).split('\n')[-1]
+    start, end = _section(lines, project)
+    if start is None:
+        lines.extend([''] * bool(lines) + [f'## {project}', line, *below])
+    else:
+        _insert_at_end(lines, start, end, [line, *below])
+    response = add_reply(line) if op else None
+    _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current,
+             before_write=(lambda: before_write(line)) if before_write else None,
+             intent=(op, response, records, now) if op else None)
+    return response if op else line
+
+
+def add(item, source='', project='', details=(), *, literal=False, before_write=None):
+    """Add to a project or the inbox."""
+    with _locked():
+        return _add_locked(item, source, project, details, literal=literal, before_write=before_write)
+
+
+def add_queued(op, prepare):
+    """Check for replay before validating and applying a new queued add."""
+    import reminders
+
+    with _locked():
+        now = time.time()
+        records = _recent_ops(now, strict=True)
+        _settle_ops(records, now, key=op.key)
+        refusal = op_log.known_reply(op, records, now, reminders.op_receipt(op.key, now)) or op.age_refusal(now)
+        if refusal:
+            return refusal
+        if len(records) >= op_log.LIMIT:
+            return op_log.RECEIPTS_FULL
+        # A new write changes the evidence for every outstanding intent.
+        _settle_ops(records, now)
+        item, source, details = prepare()
+        return 200, _add_locked(item, source, '', details, literal=True, op=op, records=records, now=now)
+
+
+def discard_op(key, route, created):
+    import reminders
+
+    with _locked():
+        now = time.time()
+        records = _recent_ops(now, strict=True)
+        _settle_ops(records, now, key=key)
+        other = reminders.op_receipt(key, now), reminders._path()
+        return op_log.discard_record(key, route, created, now, records, _ops_path(), _save_ops, other)
 
 
 def has_id(ref):
-    """Read a reserved ID without changing the backlog, including items that moved to the archive."""
+    """Check a task-source copy by ID, including items that moved to the archive."""
     number = int(ref[1:])
     with _locked():
         return number in _ids(read()['text']) or number in _ids(_read(folder() / 'DONE.md'))
@@ -631,7 +822,7 @@ def _pane_hint(kind, block):
     if kind in ('backlog.start', 'backlog.done'):
         doing = _last_status(block[1:], '- Doing:')
         if doing:
-            who = doing.split(':', 1)[1].strip()
+            who = _doing_owner(doing.split(':', 1)[1].strip())
             if SOURCE.fullmatch(f'({who})') and (pane := PANE_HINT.search(who)):
                 return pane[1]
     return None
@@ -697,18 +888,19 @@ def _audit_changes(before, after, *, observed=False, archived=None, old_archived
     for ref, (project, title, stage, doing) in current.items():
         short = audit.clip(title, 80)
         block = blocks.get(ref, ())
+        started = 'handed to a new tab' if doing is not None and HANDOFF in doing else 'started'
         if ref not in previous:
             record('backlog.add', f'{ref} added: {short}', project=project, block=block)
             if observed and stage != 'ready':  # an add and a start or done that the server saw in one change
                 record(f'backlog.{"start" if stage == "building" else "done"}',
-                       f'{ref} {"started" if stage == "building" else "done"}: {short}', project=project, block=block)
+                       f'{ref} {started if stage == "building" else "done"}: {short}', project=project, block=block)
             continue
         old_project, _, old_stage, old_doing = previous[ref]
         if project != old_project:
             record('backlog.move', f'{ref} moved: {short}', project=project,
                    from_project=old_project or 'Inbox', to_project=project or 'Inbox')
         if stage == 'building' and (stage != old_stage or doing != old_doing):
-            record('backlog.start', f'{ref} started: {short}', project=project, block=block)
+            record('backlog.start', f'{ref} {started}: {short}', project=project, block=block)
         elif stage == 'done' and stage != old_stage:
             record('backlog.done', f'{ref} done: {short}', project=project, block=block)
         elif stage == 'ready' and stage != old_stage:
@@ -846,6 +1038,58 @@ def start(query, who, project='', notes=None):
     return _change(change)
 
 
+def _claim_id(ref, pane, chat):
+    found = ID_QUERY.fullmatch(_one_line(ref))
+    if not found:
+        raise invalid('Write the item ID, like B12.')
+    if not pane and not chat:
+        raise invalid('Run this command from an agent tab with a pane or chat ID.')
+    return int(found[1])
+
+
+def _drop_doing(lines, at, end):
+    lines[at + 1:end] = [line for line in lines[at + 1:end] if not line.lstrip().startswith('- Doing:')]
+
+
+def hand(ref, who, pane, chat, project='', note=''):
+    """Reserve an open item for a new tab. This tab owns the claim until the new tab starts it."""
+    number = _claim_id(ref, pane, chat)
+    note = note.replace('\r', r'\r').replace('\n', r'\n')
+    status = f'  - Doing: {_one_line(who)} · {HANDOFF}'
+    if note:
+        status += f' · note {note}'
+
+    def change(lines):
+        at = _by_id(lines, number, need_open=True)
+        end = _item_end(lines, at)
+        doing = _last_status(lines[at + 1:end], '- Doing:')
+        if doing and not _names(doing, pane, chat):
+            worker = _worker(doing.split(':', 1)[1].strip())
+            raise invalid(f'{ref} is in progress by {worker}. Take the next item.')
+        _drop_doing(lines, at, end)
+        lines.insert(at + 1, status)
+        return lines[at]
+    return _change(change)
+
+
+def release(ref, pane, chat, project=''):
+    """Drop this tab's claim on an open item."""
+    number = _claim_id(ref, pane, chat)
+
+    def change(lines):
+        at = _by_id(lines, number, need_open=True)
+        end = _item_end(lines, at)
+        doing = _last_status(lines[at + 1:end], '- Doing:')
+        if doing is None:
+            raise invalid(f'{ref} is not in progress.')
+        if not _names(doing, pane, chat):
+            worker = _worker(doing.split(':', 1)[1].strip())
+            raise invalid(f'{ref} is in progress by {worker}. Only that tab can release it.')
+        _drop_doing(lines, at, end)
+        return lines[at]
+    return _change(change)
+
+
 def mark_done(query, project='', result='', who=''):
     """Tick an open item. A result, and who did it, go in a Done line under it."""
     result, who = _one_line(result), _one_line(who)
@@ -904,8 +1148,13 @@ def brief(line):
     return f'{"B" + number[1] + " " if number else ""}{_bare(found[2]).strip()}'
 
 
+def _doing_owner(text):
+    return text.partition(f' · {HANDOFF}')[0]
+
+
 def _worker(who):
     """Who works on an item, short: "claude · pane %5". The tmux session and the chat stay in the file."""
+    who = _doing_owner(who)
     parts = [part for part in who.split(' · ') if part and not part.startswith(('tmux ', 'chat '))]
     return ' · '.join(parts) or who.strip()
 
@@ -957,6 +1206,9 @@ def show(query, project=''):
     return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
 
 
+SUMMARY_TITLE, SUMMARY_WORKER = 100, 40  # the start text's item line: the title, then who works on it
+
+
 def summary(project, limit=5):
     """Open items for an agent's start text: the inbox, then its own project, in list order. Returns (first items, count)."""
     try:
@@ -966,7 +1218,11 @@ def summary(project, limit=5):
     items = []
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
-        items.append(f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:140])
+        item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:SUMMARY_TITLE]
+        doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+        if doing:  # after the cut, so a long title never hides it
+            item += f' [doing: {_worker(doing.split(":", 1)[1].strip())[:SUMMARY_WORKER]}]'
+        items.append(item)
     return items[:limit], len(items)
 
 
@@ -1000,12 +1256,18 @@ def project_name(start=None):
 
 PANE_REF = re.compile(r'\bpane (%[0-9]+)\b')
 CHAT_REF = re.compile(r'\bchat ([0-9A-Za-z-]{4,})\b')
+DOING_CHAT = re.compile(rf' · chat ({CHAT_ID})(?= · |$)')
 
 
 def _names(text, pane, chat):
     """True when a record of who did it ("claude · tmux $3 · pane %12 · chat 019a…") names this tab. A record with a
     chat id must name this chat; a pane id alone counts only when the record has no chat id (tmux reuses pane ids)."""
-    chats = CHAT_REF.findall(text)
+    if text.lstrip().startswith('- Doing:'):
+        text = _doing_owner(text)
+        # A CLI chat ID can contain underscores or have fewer than four characters.
+        chats = DOING_CHAT.findall(text) or CHAT_REF.findall(text)
+    else:
+        chats = CHAT_REF.findall(text)
     if chats:
         return bool(chat) and chat in chats
     return bool(pane) and pane in PANE_REF.findall(text)

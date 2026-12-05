@@ -21,10 +21,29 @@ AGENTS = ('claude', 'codex', 'antigravity')
 EXPECTED = FIXTURES / 'b818_pane_status.sha256'
 
 
+B637_CAPTURES = {'after_pull_multiline_60col', 'after_pull_paste', 'after_pull_wrapped', 'queued_paste',
+                 'queued_three', 'queued_three_60col', 'queued_two', 'queued_with_draft',
+                 'working_empty_queue_after_key'}
+
+
 def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
-    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt'))
+    # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
+    # test_agy_working checks them.
+    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
+                      and path.parent.name not in ('antigravity_1.5.22_working',
+                                                   # B679's live captures: test_approval_identity checks them.
+                                                   'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust',
+                                                   # B919's live captures: test_claude_337_model_picker checks them.
+                                                   'claude_2.1.337_model_picker'))
     for path in fixtures:
+        # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
+        if path.parent.name == 'codex_0.172.0_command_center':
+            continue
+        # B637's pull-back captures postdate the baseline (B638's steer captures in the same folder are in it).
+        # test_codex_queue checks them.
+        if path.parent.name == 'codex_0.172.0_queue' and path.stem in B637_CAPTURES:
+            continue
         frame = path.read_text(encoding='utf-8')
 
         def capture(command, **_):
@@ -61,7 +80,13 @@ def fingerprints():
                 pane = dict(entry, id=f'%818{AGENTS.index(agent)}', agent=agent)
                 first = terminal_input.live_status(pane, capture)
                 now += terminal_input.ATTENTION_DELAY + 1
-                observed['status'][agent] = [first, terminal_input.live_status(pane, capture)]
+                statuses = [first, terminal_input.live_status(pane, capture)]
+                for status in statuses:
+                    # B679: the approval id names one request instance, and its text part ignores trailing spaces.
+                    # The baseline masks it and compares the rest of the parser output with origin/main.
+                    if (card := status.get('approval')) and card.pop('text_id', None):
+                        card['id'] = 'masked'
+                observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()
 

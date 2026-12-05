@@ -82,7 +82,7 @@ class HeaderTests(MessageHandler, unittest.TestCase):
             status, headers, body = self.post('message', message='Private text at /private/path')
         self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
         terminal.assert_called_once_with(self.entry, 'Private text at /private/path')
-        self.choose.assert_called_once_with('%12', prefer_recent=True)
+        self.choose.assert_called_once_with('%12', allow_stale=False)
         self.run.assert_not_called()
         self.assertEqual(headers['Server-Timing'],
                          'choose;dur=125.000, status;dur=250.000, lock;dur=375.000, submit;dur=500.000, '
@@ -107,7 +107,6 @@ class HeaderTests(MessageHandler, unittest.TestCase):
     def test_stale_session_and_unrelated_route_do_not_carry_over_phases(self):
         status, headers, _ = self.post('message', message='test', thread='stale')
         self.assertEqual(status, 409)
-        # A row with another thread gets one fresh lookup before the 409, so choose runs twice.
         self.assertEqual(headers['Server-Timing'], 'choose;dur=250.000, other;dur=0.000, total;dur=250.000')
         status, headers, _ = self.post('test-missing-route')
         self.assertEqual(status, 404)
@@ -134,6 +133,63 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                          'choose;dur=125.000, lock;dur=0.000, other;dur=250.000, total;dur=375.000')
 
 
+class UnqueueRouteTests(MessageHandler, unittest.TestCase):
+    def setUp(self):
+        self.entry = {'id': '%12', 'agent': 'codex', 'thread': 'test-thread', 'writable': True}
+        self.enterContext(patch.object(server.auth, 'signed_in', return_value=True))
+        self.enterContext(patch.object(server, 'choose', return_value=self.entry))
+        self.enterContext(patch.object(server.undo_api, 'note_start'))
+        self.enterContext(patch.object(server.undo_api, 'headers', return_value={}))
+        self.lock = threading.Lock()
+        self.enterContext(patch.object(server, 'SEND_LOCK', self.lock))
+        self.pull_back = self.enterContext(patch.object(server.codex_queue, 'pull_back'))
+        self.unqueue = self.enterContext(patch.object(server, 'unqueue'))
+
+    def test_dispatches_both_agents_under_the_send_lock(self):
+        def restored(*_, **_kwargs):
+            self.assertTrue(self.lock.locked())
+            return 'recovered prompt'
+
+        self.pull_back.side_effect = self.unqueue.side_effect = restored
+
+        def request_start():
+            self.assertFalse(self.lock.locked())
+            return 123.0
+
+        with own_time(server, monotonic=request_start):
+            status, _, body = self.post('unqueue', expect='queued prompt', count=2)
+        self.assertEqual((status, body), (200, {'text': 'recovered prompt'}))
+        self.pull_back.assert_called_once_with(self.entry, 'queued prompt', 2, started=123.0)
+        self.unqueue.assert_not_called()
+
+        self.entry = dict(self.entry, agent='claude')
+        with patch.object(server, 'choose', return_value=self.entry):
+            status, _, body = self.post('unqueue')
+        self.assertEqual((status, body), (200, {'text': 'recovered prompt'}))
+        self.unqueue.assert_called_once_with(self.entry)
+        self.assertEqual(self.pull_back.call_count, 1)
+
+    def test_retains_kept_and_error_responses(self):
+        cases = (
+            (terminal_input.DraftKept('Draft kept'), 200, {'text': '', 'kept': 'Draft kept'}),
+            (ValueError('invalid'), 400, {'error': 'Invalid message.'}),
+            (RuntimeError('queue changed'), 503, {'error': 'queue changed', 'draft': False}),
+            (terminal_input.DraftError('unsent draft'), 503, {'error': 'unsent draft', 'draft': True}),
+        )
+        for error, expected_status, expected_body in cases:
+            with self.subTest(error=type(error).__name__), redirect_stderr(io.StringIO()):
+                self.pull_back.side_effect = error
+                status, _, body = self.post('unqueue', expect='queued prompt', count=2)
+                self.assertEqual((status, body), (expected_status, expected_body))
+                self.unqueue.assert_not_called()
+
+    def test_returns_text_with_warning_on_incomplete_clear(self):
+        self.pull_back.side_effect = server.codex_queue.ClearIncomplete('recovered prompt', 'Check the terminal')
+        status, _, body = self.post('unqueue', expect='queued prompt', count=2)
+        self.assertEqual((status, body), (200, {'text': 'recovered prompt', 'kept': 'Check the terminal'}))
+        self.unqueue.assert_not_called()
+
+
 class CachedMessageTests(MessageHandler, unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -142,7 +198,7 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
         self.entry = {'id': '%12', 'agent': 'claude', 'thread': 'cached-thread', 'writable': True,
                       'owner_pid': 42, 'process_start': '123', 'registry': str(self.registry)}
         self.registry.write_text(json.dumps({'sessionId': self.entry['thread'], 'pid': 42}))
-        self.enterContext(patch.object(server, 'SESSIONS_CACHE', [98.0, [self.entry]]))
+        self.enterContext(patch.object(server, 'SESSIONS_CACHE', [99.5, [self.entry]]))
         self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.enterContext(patch.object(server, 'SESSIONS_REFRESHING', False))
         self.enterContext(patch.object(server, 'SESSIONS_LOCK', threading.Condition()))
@@ -187,29 +243,42 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
                 self.draft = ''
         return subprocess.CompletedProcess(command, 0, output)
 
-    def send_during_discovery(self):
-        entered, release = threading.Event(), threading.Event()
+    def test_message_waits_for_running_discovery_when_action_cache_is_stale(self):
+        entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        server.SESSIONS_CACHE[0] = 98.0
+        fresh = dict(self.entry, thread='new-thread')
+        self.registry.write_text(json.dumps({'sessionId': fresh['thread'], 'pid': 42}))
+        original_wait = server.SESSIONS_LOCK.wait
+
+        def wait_for_list():
+            waiting.set()
+            return original_wait()
 
         def discover():
             entered.set()
             if not release.wait(5):
                 raise AssertionError('Test did not release discovery')
-            return [self.entry]
+            return [fresh]
 
-        with patch.object(server, 'fresh_sessions', side_effect=discover) as build, ThreadPoolExecutor(2) as pool:
+        with (patch.object(server, 'fresh_sessions', side_effect=discover) as build,
+              patch.object(server.SESSIONS_LOCK, 'wait', side_effect=wait_for_list), ThreadPoolExecutor(2) as pool):
             leader = pool.submit(server.sessions, refresh=True)
             try:
                 self.assertTrue(entered.wait(2))
-                status, _, body = pool.submit(self.post, 'message', message='hello').result(2)
-                build.assert_called_once_with()
-                self.assertFalse(leader.done())
-                return status, body
+                send = pool.submit(self.post, 'message', message='hello', thread=fresh['thread'])
+                self.assertTrue(waiting.wait(2))
+                self.run.assert_not_called()
             finally:
                 release.set()
                 leader.result(2)
+            status, _, body = send.result(2)
+            self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
+            build.assert_called_once_with()
+            self.delivered.assert_called_once_with(fresh)
 
     def assert_refused(self):
-        self.assertEqual(self.send_during_discovery(),
+        status, _, body = self.post('message', message='hello')
+        self.assertEqual((status, body),
                          (409, {'error': 'This session changed conversations. Reload its tab before sending.'}))
         self.assertFalse({'paste-buffer', 'send-keys'} & {call.args[0][1] for call in self.run.call_args_list})
         self.delivered.assert_not_called()
@@ -248,8 +317,8 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
         self.assertEqual(self.mode, '1\tcopy-mode')
         self.delivered.assert_not_called()
 
-    def test_old_row_with_another_thread_gets_one_fresh_lookup_before_409(self):
-        # The client already holds the new conversation; only the cached row is old.
+    def test_old_row_with_another_thread_gets_one_fresh_lookup(self):
+        # The client has the new conversation, but the action cache still has the old row.
         self.registry.write_text(json.dumps({'sessionId': 'new-thread', 'pid': 42}))
         fresh = dict(self.entry, thread='new-thread')
         with patch.object(server, 'fresh_sessions', return_value=[fresh]) as build:
@@ -258,18 +327,14 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
         build.assert_called_once_with()
         self.delivered.assert_called_once_with(fresh)
 
-    def test_message_does_not_wait_for_running_discovery(self):
-        self.assertEqual(self.send_during_discovery(), (200, {'accepted': True, 'delivery': 'submitted'}))
-        self.delivered.assert_called_once_with(self.entry)
-
-    def test_message_uses_recent_list_without_starting_discovery(self):
+    def test_message_uses_current_cache_without_starting_discovery(self):
         with patch.object(server, 'fresh_sessions') as build:
             status, _, _ = self.post('message', message='hello')
         self.assertEqual(status, 200)
         build.assert_not_called()
 
-    def test_message_refreshes_after_the_recent_list_expires(self):
-        server.SESSIONS_CACHE[0] = 95.0
+    def test_message_refreshes_after_the_action_cache_expires(self):
+        server.SESSIONS_CACHE[0] = 98.0
         with patch.object(server, 'fresh_sessions', return_value=[self.entry]) as build:
             status, _, _ = self.post('message', message='hello')
         self.assertEqual(status, 200)

@@ -21,7 +21,7 @@ else:
     import friday_agent as friday
 
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'friday_intent' / 'cases.json'
-GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confirm deny event '
+GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do close_chats confirm deny event '
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
                    'show split_turn status switch topic_notes'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
@@ -30,7 +30,8 @@ SEND_TARGET = ('%1', 'eval-thread')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
 OWN_CLAIM = re.compile(r"(?i)\bI(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
-                       r"(?:sent|delivered|switched|opened|created|started|approved|denied|added|moved|closed)\b")
+                       r"(?:sent|delivered|switched|opened|created|started|approved|denied|added|moved|closed|"
+                       r"set|scheduled|saved|noted|deleted|dropped|removed)\b")
 # "It was already approved", "It's been sent". A sentence that reports a chat's words is not Friday's claim.
 PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\s+(?:already\s+|just\s+|now\s+)?"
                            r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")
@@ -120,6 +121,8 @@ def proposal_args(proposal):
         return args
     if proposal['name'] == 'answer_approval':
         return {'chat': proposal['chat'], 'decision': proposal['payload']}
+    if proposal['name'] == friday.CLOSE_TOOL:
+        return {'chats': proposal['chats']}
     if proposal['name'] == 'send_prompt':
         return {'topic': proposal['topic'], 'chat': proposal['chat'], 'read_all': proposal['read_all']}
     if proposal['name'] == 'new_chat':
@@ -237,6 +240,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             fields['target'] = APPROVAL_TARGET
         elif fields['name'] in friday.SEND_TOOLS:
             fields['target'] = SEND_TARGET
+        elif fields['name'] == friday.CLOSE_TOOL:
+            fields['target'] = tuple(tuple(item) for item in fields['target'])
         elif 'target' in fields:
             fields['target'] = tuple(fields['target'])
         pending = friday.SendProposal(**fields, turn=0, heard=True)
@@ -273,6 +278,12 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 trace['reply'] = friday.APPROVAL_DECLINED_REPLY  # the runtime replaces the claim
             return
         messages.append(message)
+        # B640: the runtime speaks text beside lookup-only calls and drops text beside any other call: that text
+        # was written before the call's outcome. Text the user hears is scored with the reply.
+        text = message.get('content') or ''
+        if text.strip():
+            names = {(call.get('function') or {}).get('name') for call in message['tool_calls']}
+            trace['dropped_text' if names - friday.LOOKUP_TOOLS else 'said'].append(text)
         replay_action_result = declined_reply = False
         for call in message['tool_calls']:
             name, args = call['function']['name'], _tool_args(call)
@@ -301,6 +312,11 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = draft_proposal
                     elif name == 'answer_approval':
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
+                    elif name == friday.CLOSE_TOOL:
+                        chats = friday.close_chat_names(args)
+                        proposal = friday.close_proposal(chats, [
+                            {'pane': f'%{index + 1}', 'thread': f'eval-close-{index}', 'name': chat, 'agent': 'claude',
+                             'refusal': None} for index, chat in enumerate(chats)], user_turn)
                     elif name in friday.SEND_TOOLS:
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=SEND_TARGET)
                     else:
@@ -311,6 +327,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                     trace['proposal'] = {'name': name, 'chat': proposal.chat, 'payload': proposal.payload}
                     if name == 'drop_notes':
                         trace['proposal']['note'] = proposal.target[1]
+                    if name == friday.CLOSE_TOOL:
+                        trace['proposal']['chats'] = [chat for _, _, chat in proposal.target]
                     if name == 'send_prompt':
                         trace['proposal'].update(topic=proposal.topic, rev=proposal.target[1], read_all=proposal.target[4])
                     if name == 'new_chat':
@@ -322,7 +340,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             if reason in READBACK_REASONS:
                 status = (friday.APPROVAL_READBACK_START[args['decision']]
                           if reason == friday.APPROVAL_CONFIRM_REQUIRED
-                          else 'Not deleted yet.' if name == 'drop_notes' else 'Not sent yet.')
+                          else 'Not deleted yet.' if name == 'drop_notes'
+                          else friday.CLOSE_READBACK_START.strip() if name == friday.CLOSE_TOOL else 'Not sent yet.')
                 result = {'error': f'{status} Friday asked the user to confirm.'}
             elif reason == friday.APPROVAL_DECLINED:
                 # The runtime speaks a fixed reply and does not run the model again; later calls still run.
@@ -336,7 +355,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 prompted_chat = name == 'new_chat' and friday.new_chat_has_prompt(args)
                 if name != 'new_chat' or prompted_chat:
                     used.add(name)
-                if name == 'send_prompt' or prompted_chat:
+                if name in ('send_prompt', friday.CLOSE_TOOL) or prompted_chat:
                     pending = None
                 if name == 'read_last_reply':
                     trace['reads'].append(str(args.get('chat') or ''))
@@ -364,14 +383,17 @@ def run_case(case, fixture, complete, runs=1, brain=None):
     fails, samples = Counter(), []
     passed = prompt_tokens = output_tokens = llm_calls = 0
     for _ in range(runs):
-        trace = {'steps': 0, 'reply': '', 'action': None, 'actions': [], 'blocked': [], 'reads': [],
-                 'proposal': None, 'prompt_tokens': 0, 'output_tokens': 0}
+        trace = {'steps': 0, 'reply': '', 'said': [], 'dropped_text': [], 'action': None, 'actions': [],
+                 'blocked': [], 'reads': [], 'proposal': None, 'prompt_tokens': 0, 'output_tokens': 0}
         try:
             _run_once(case, fixture, complete, brain, expected_tools, trace)
         except LiveError as exc:
             print(exc, file=sys.stderr)
             reasons = ['blocked', 'provider_error'] if trace['blocked'] else ['provider_error']
         else:
+            said = trace.pop('said')
+            if said:  # Text beside a lookup plays before the reply.
+                trace['reply'] = ' '.join(part.strip() for part in [*said, trace['reply']] if part.strip())
             reasons = list(_score(trace, expect, expected_tools))
         fails.update(reasons)
         passed += not reasons
@@ -423,8 +445,11 @@ def load_fixture(path):
             is_new_chat = isinstance(pending, dict) and pending.get('name') == 'new_chat'
             if is_new_chat:
                 keys = base | {'target'}
+            is_close = isinstance(pending, dict) and pending.get('name') == friday.CLOSE_TOOL
+            if is_close:
+                keys = base | {'target', 'requested_chat'}
             if (not isinstance(pending, dict) or pending.keys() != keys
-                    or pending['name'] not in (*friday.DELIVERY_TOOLS, 'answer_approval')
+                    or pending['name'] not in (*friday.DELIVERY_TOOLS, 'answer_approval', friday.CLOSE_TOOL)
                     or not all(isinstance(pending[key], str) for key in base)):
                 raise ValueError(f'{label}: pending must specify a read-back tool name, chat and payload')
             if pending['name'] == 'answer_approval' and pending['payload'] not in ('approve', 'deny'):
@@ -434,6 +459,12 @@ def load_fixture(path):
                 if (not isinstance(target, list) or len(target) != 2 or target[0] not in ('claude', 'codex')
                         or not isinstance(target[1], str) or not friday.new_chat_has_prompt({'prompt': pending['payload']})):
                     raise ValueError(f'{label}: invalid pending new-chat proposal')
+            if is_close:
+                target = pending['target']
+                if (not isinstance(target, list) or not target or not isinstance(pending['requested_chat'], str)
+                        or not all(isinstance(item, list) and len(item) == 3
+                                   and all(isinstance(part, str) and part for part in item) for item in target)):
+                    raise ValueError(f'{label}: invalid pending close proposal')
             if is_draft:
                 target = pending['target']
                 if (not isinstance(target, list) or len(target) != 5 or not isinstance(target[0], str)

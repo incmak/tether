@@ -10,7 +10,7 @@ https://community.powerplatform.com/forums/thread/details/?threadid=56c509e3-b3b
 """
 import argparse
 import contextlib
-import fcntl
+import file_lock
 import json
 import os
 import re
@@ -54,12 +54,8 @@ class TaskError(ValueError):
 def _lock(name, *, blocking=True):
     directory = paths.task_sources()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    with file_lock.exclusive(directory / name, blocking=blocking):
         yield
-    finally:
-        os.close(fd)
 
 
 def _read(name):

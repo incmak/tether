@@ -11,6 +11,7 @@ import { HistoryButtons } from './HistoryButtons'
 import type { Anchor } from './hooks'
 import { keyLabel } from './keys'
 import { MOD } from './needs'
+import { useOutbox } from './outbox'
 import { PopMenu } from './PanelColumn'
 import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } from './panels'
 import type { DesktopLayout, PanelKind } from './prefs'
@@ -75,8 +76,27 @@ interface RailProps {
   onSettings: () => void
 }
 
-function Figure({ children, count = 0 }: { children: ReactNode; count?: number }) {
-  return <span className="desktop-rail-figure" aria-hidden="true">{children}{count > 0 && <span className="desktop-rail-badge">{count > 99 ? '99+' : count}</span>}</span>
+function outboxCounts(entries: ReturnType<typeof useOutbox>) {
+  const waiting = entries.filter(entry => entry.state === 'pending').length
+  const failed = entries.length - waiting
+  return { waiting, failed, labels: [waiting && `${waiting} waiting`, failed && `${failed} not sent`] }
+}
+
+const badgeText = (count: number) => count > 99 ? '99+' : count
+// Three narrow characters fit beside the rail icon: "+3" and "9+" waiting, "!2" and "!9+" not sent. The failed
+// chip keeps its "!" so it does not depend on color. The button's accessible name has the exact counts.
+const waitingText = (count: number) => count > 9 ? '9+' : `+${count}`
+const failedText = (count: number) => `!${count > 9 ? '9+' : count}`
+
+function Figure({ children, count = 0, outbox }: { children: ReactNode; count?: number; outbox?: ReturnType<typeof outboxCounts> }) {
+  return <span className="desktop-rail-figure" aria-hidden="true">
+    {children}
+    {count > 0 && <span className="desktop-rail-badge">{badgeText(count)}</span>}
+    {outbox && (outbox.waiting > 0 || outbox.failed > 0) && <span className="desktop-rail-outbox">
+      {outbox.waiting > 0 && <span className="desktop-rail-waiting">{waitingText(outbox.waiting)}</span>}
+      {outbox.failed > 0 && <span className="desktop-rail-failed">{failedText(outbox.failed)}</span>}
+    </span>}
+  </span>
 }
 
 export function DesktopLead({ panelOpen, catchUp, onToggle }: { panelOpen: boolean; catchUp: number; onToggle: () => void }) {
@@ -219,6 +239,10 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
   const moreButton = useRef<HTMLButtonElement>(null)
   const close = () => setMenu(null)
   const { open: backlog, fresh } = useBacklogNews(api)
+  const backlogOutbox = outboxCounts(useOutbox('projects'))
+  const reminderOutbox = outboxCounts(useOutbox('reminders'))
+  const backlogName = ['Backlog', fresh.length && `${fresh.length} new`, backlog && `${backlog} open`, ...backlogOutbox.labels].filter(Boolean).join(', ')
+  const reminderName = ['Reminders', reminders.due && `${reminders.due} due`, ...reminderOutbox.labels].filter(Boolean).join(', ')
   const { data: usage } = usePlanUsage(api)
   useTetherZone()
   const meters = planUsageMeters(usage, now)
@@ -263,13 +287,13 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
           <Figure count={inboxCount}><Inbox /></Figure><span className="desktop-rail-label">Needs you</span>
         </button>
         <RailDivider />
-        <button type="button" className="app-rail-button" aria-label={['Backlog', fresh.length && `${fresh.length} new`, backlog && `${backlog} open`].filter(Boolean).join(', ')}
+        <button type="button" className="app-rail-button" aria-label={backlogName}
           title={`Backlog (${keyLabel('⌥B')})`} aria-haspopup="dialog" onClick={onBacklog}>
-          <Figure count={fresh.length}><ClipboardList /></Figure><span className="desktop-rail-label">Backlog</span>
+          <Figure count={fresh.length} outbox={backlogOutbox}><ClipboardList /></Figure><span className="desktop-rail-label">Backlog</span>
         </button>
-        <button type="button" className="app-rail-button" aria-label={reminders.due ? `Reminders, ${reminders.due} due` : 'Reminders'}
+        <button type="button" className="app-rail-button" aria-label={reminderName}
           title="Reminders" aria-haspopup="dialog" onClick={reminders.onOpen}>
-          <Figure count={reminders.due}><BellRing /></Figure><span className="desktop-rail-label">Reminders</span>
+          <Figure count={reminders.due} outbox={reminderOutbox}><BellRing /></Figure><span className="desktop-rail-label">Reminders</span>
         </button>
         {work && <button type="button" className="app-rail-button" aria-label={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
           title="Work board" onClick={work.onOpen}>

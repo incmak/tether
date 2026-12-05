@@ -1,0 +1,40 @@
+  Agent command center  Group: Directory  g
+   All 21   Needs you 0   Working 0   Ready 1   Inactive 20                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↑   Tasks                                           Status         Updated  │
+  ~/apps/tether-wt/b786-antigravity-task  1                                   │
+    ○ Review Antigravity task launch                  Inactive        4m ago  │
+                                                                              │
+  ~/apps/tether-wt/b805-claude-update-canary  2                               │
+    ○ Review B805 Claude canary                       Inactive       46m ago  │
+    ● Implement /srv/work/apps/tether/.release-work…  Inactive       52m ago  │
+                                                                              │
+  ~/apps/tether-wt/ipad-tab-row  1                                            │
+    ○ Build iPad tab row                              Inactive        1s ago  │
+                                                                              │
+  ~/apps/tether-wt/live-touch  2                                              │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive       14m ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        1h ago  │
+                                                                              │
+  ~/apps/tether-wt/mac-top-row  1                                             │
+    ○ Build B824 top row                              Inactive        1m ago  │
+                                                                              │
+  ~/apps/tether-wt/pane-status-cost  1                                        │
+    ● Read and implement the spec in /srv/work/apps…  Inactive       34m ago  │
+                                                                              │
+  ~/apps/tether-wt/send-timing  1                                             │
+    ○ Read and implement the spec in /srv/work/apps…  Inactive       10s ago  │
+                                                                              │
+  ~/apps/tether-wt/viewer-preview-header  1                                   │
+    ● Read and implement the spec at /srv/work/apps…  Inactive       56m ago  │
+                                                                              │
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex  2                    │
+    ○ Untitled task                                   Ready           1s ago  │
+    ○ Reply ready                                     Inactive        2m ago  │
+                                                                              │
+  /tmp/agent-00000/s/923261210346/scratchpad  1                               │
+    ○ Run live input test                             Inactive       19m ago  │
+                                                                              │
+  ›   Show more                                                               │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

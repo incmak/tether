@@ -54,7 +54,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple
@@ -64,6 +64,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 try:
+    import file_lock
     import paths
     import stamp
 except Exception:
@@ -1002,6 +1003,13 @@ def _message_digest(key, normalized):
     return hmac.new(key, normalized.encode('utf-8'), 'sha256').hexdigest()[:32]
 
 
+@contextmanager
+def _plain_lock(path, *, blocking):
+    with open(path, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield
+
+
 class _Lock:
     """An exclusive file lock with a deadline. The default protects sessions, claims and log rotation."""
 
@@ -1015,24 +1023,25 @@ class _Lock:
             folder = _state_folder()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             path = folder / '.lock'
-        self.stream = open(path, 'a')
+            take = file_lock.exclusive  # B605: a sandbox cannot hold it
+        else:
+            take = _plain_lock  # the hook installer's lock in .git/hooks: a 0200 file there breaks copies of .git
         deadline = time.monotonic() + self.seconds
-        try:
-            while True:
-                try:
-                    fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError('commit gate lock') from None
-                    time.sleep(min(0.005, remaining))
-        except BaseException:
-            self.stream.close()
-            raise
+        while True:
+            lock = take(path, blocking=False)
+            try:
+                lock.__enter__()
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('commit gate lock') from None
+                time.sleep(min(0.005, remaining))
+            else:
+                self.lock = lock
+                return self
 
     def __exit__(self, kind, error, trace):
-        self.stream.close()
+        self.lock.__exit__(None, None, None)
 
 
 def log_marker(data):
@@ -1939,6 +1948,19 @@ def landed(data, now=None):
               'landed': worst, 'count': len(commits)}
     if waiting.get('shared') or 'tree' not in waiting:
         record['shared'] = True
+    tree = waiting.get('tree')
+    if commits and isinstance(tree, str) and os.path.isabs(tree):
+        try:
+            # B688: name the worktree for a review only where the commit-msg hook writes no row, and only when the
+            # commits were read in that worktree: the command can turn the folder into a new worktree.
+            oid = commits[0].oid  # _landed walks the first parents from HEAD.
+            if GIT_OID.fullmatch(oid) and _tree(waiting['folder']) == tree and hook_writes_rows(tree) is False:
+                git_dir = _git_path(tree, '--absolute-git-dir')
+                identity = _git_dir_identity(git_dir) if git_dir is not None else None
+                if git_dir_key(identity) is not None:
+                    record.update(folder=tree, git_dir=identity, commit=oid)
+        except Exception:
+            pass  # Log the verdict even if the review binding could not be read.
     _log(record)
 
 

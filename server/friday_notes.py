@@ -1,6 +1,6 @@
 """Friday's saved topic notes, shared by the HTTP server and the voice worker."""
 import contextlib
-import fcntl
+import file_lock
 import json
 from math import inf
 import os
@@ -49,12 +49,8 @@ class NotesError(ValueError):
 @contextlib.contextmanager
 def _locked(folder):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with file_lock.exclusive(folder / '.lock'):
         yield
-    finally:
-        os.close(handle)
 
 
 def _title(text):
@@ -550,7 +546,8 @@ def handles(path):
     return path in (PREFIX, TARGET_PATH) or path in [f'{PREFIX}/{action}' for action in ACTIONS]
 
 
-def friday_target(handler, *, draft_runtime):
+def friday_target(handler, *, draft_runtime, close_refusal=None):
+    """close=1 (B613): the target also carries 'refusal', why Friday may not close that chat, or None."""
     import command_history
     import friday_drafts
 
@@ -558,8 +555,10 @@ def friday_target(handler, *, draft_runtime):
         if not command_history.friday_authorized(handler):
             handler.respond(403, {'error': 'Friday access refused.'})
             return
-        chat = parse_qs(urlsplit(handler.path).query).get('chat', [''])[0]
-        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime()))
+        query = parse_qs(urlsplit(handler.path).query)
+        chat = query.get('chat', [''])[0]
+        check = close_refusal if query.get('close') == ['1'] and close_refusal is not None else None
+        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime(), check=check))
     except NotesError as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except OSError:

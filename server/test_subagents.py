@@ -15,6 +15,7 @@ from own_time import own_time
 
 
 CLAUDE_332_TASK_RECORDS = Path(__file__).with_name('fixtures') / 'claude_2.1.332_task_records'
+CLAUDE_337_TASK_RECORDS = Path(__file__).with_name('fixtures') / 'claude_2.1.337_task_records'
 
 
 def shell_completion_record(output, tool_id, status, timestamp, *, summary='Background command ended', as_user=False):
@@ -51,6 +52,8 @@ class SubagentTests(unittest.TestCase):
         self.addCleanup(subagents._tasks_cache.clear)
         subagents._cache.clear()
         self.addCleanup(subagents._cache.clear)
+        subagents._ended_shells.clear()
+        self.addCleanup(subagents._ended_shells.clear)
         self.write(self.main, [self.record('assistant', 'main', model='main-model', usage={
             'input_tokens': 10, 'cache_read_input_tokens': 20,
             'cache_creation_input_tokens': 30, 'output_tokens': 4})])
@@ -783,20 +786,118 @@ class ProcessTasksTests(unittest.TestCase):
         self.assertIsNone(subagents._tasks_dir(self.config))
 
     def test_shell_output_stays_running_until_its_own_completion_arrives(self):
-        self.output('shell01', '[killed]')
-        self.output('shell02', '[exited with code 2]')
-        self.write(self.main, self.task_start('shell01') + self.task_start('shell02'))
-        tasks = self.listed_tasks()
-        self.assertEqual(set(tasks), {'shell01', 'shell02'})
+        # Footer-shaped text from a command that still holds its output is not Claude's footer.
+        self.output('shell01', '\n[killed]\n')
+        self.output('shell02', '\n[exited with code 2]\n')
+        self.output('shell03', 'x[killed]\n')
+        self.write(self.main, self.task_start('shell01') + self.task_start('shell02') + self.task_start('shell03'))
+        with patch.object(subagents.task_process, 'holds', return_value=True):
+            tasks = self.listed_tasks()
+        self.assertEqual(set(tasks), {'shell01', 'shell02', 'shell03'})
         for identifier, task in tasks.items():
             with self.subTest(identifier=identifier):
                 self.assertEqual((task['state'], task['ended'], task['summary']), ('running', None, None))
         with self.main.open('a') as stream:
             stream.write(json.dumps(self.shell_completion('shell01')) + '\n')
-        tasks = self.listed_tasks()
+        with patch.object(subagents.task_process, 'holds', return_value=True):
+            tasks = self.listed_tasks()
         self.assertEqual(tasks['shell01']['state'], 'finished')
         self.assertEqual(tasks['shell02']['state'], 'running')
-        self.assertEqual(subagents.task(self.config, 'shell02')['output'], '[exited with code 2]')
+        self.assertEqual(subagents.task(self.config, 'shell02')['output'], '\n[exited with code 2]\n')
+        # A footer that is not on its own lines is never read as an exit.
+        self.assertEqual(self.listed_tasks()['shell03']['state'], 'running')
+
+    def test_claude_337_footer_ends_shell_stopped_without_a_record_and_releases_parent(self):
+        # Claude Code 2.1.337: x in /tasks, an owner agent stop and Claude exit kill the shell and write
+        # only the output footer. The transcript gets an enqueue row and no completion record.
+        start, result, enqueue = (CLAUDE_337_TASK_RECORDS / 'x-in-tasks.jsonl').read_text().splitlines(keepends=True)
+        start, result = json.loads(start), json.loads(result)
+        start['timestamp'], result['timestamp'] = self.stamp(-100), self.stamp(-100)
+        self.agent(meta={'finished': True}, records=[start, result])
+        self.write(self.main, [json.loads(enqueue)])
+        output = self.output('b00000004', 'working\n', seconds=-30)
+        holds = self.enterContext(patch.object(subagents.task_process, 'holds', return_value=True))
+        listed = subagents.listing(self.config)
+        self.assertEqual(listed['tasks'][0]['state'], 'running')
+        self.assertEqual(listed['agents'][0]['waiting'], {'shell': 1, 'monitor': 0})
+        holds.assert_not_called()  # No footer: the process table is not read.
+        self.output('b00000004', (CLAUDE_337_TASK_RECORDS / 'killed.output').read_bytes(), seconds=-20)
+        listed = subagents.listing(self.config)
+        self.assertEqual(listed['tasks'][0]['state'], 'running')  # The footer while the shell holds its file.
+        self.assertEqual(holds.call_args.args, (123, str(output.resolve())))
+        holds.return_value = None
+        self.assertEqual(self.listed_tasks()['b00000004']['state'], 'running')  # Unreadable process table.
+        holds.return_value = False
+        listed = subagents.listing(self.config)
+        task, = listed['tasks']
+        self.assertEqual((task['state'], task['summary'], task['ended'], task['seconds']),
+                         ('stopped', 'Stopped before it finished.', self.stamp(-20), 80))
+        agent, = listed['agents']
+        self.assertEqual(agent['state'], 'finished')
+        self.assertNotIn('waiting', agent)
+        holds.reset_mock()
+        holds.return_value = True
+        # A dying process can keep writing after the footer. The confirmed end stays, with its time.
+        with output.open('ab') as stream:
+            stream.write(b'shutting down\n' * 100)
+        os.utime(output, (self.now - 5, self.now - 5))
+        task = self.listed_tasks()['b00000004']
+        self.assertEqual((task['state'], task['ended']), ('stopped', self.stamp(-20)))
+        holds.assert_not_called()
+
+    def test_claude_337_footer_states(self):
+        cases = [('exited-3', 'failed', 'Exited with code 3.'),
+                 ('killed-then-terminated', 'stopped', 'Stopped before it finished.')]
+        records = []
+        for index, (name, _, _) in enumerate(cases):
+            identifier = f'b0000001{index}'
+            records.extend(self.task_start(identifier))
+            self.output(identifier, (CLAUDE_337_TASK_RECORDS / f'{name}.output').read_bytes())
+        records.extend(self.task_start('b00000020'))
+        self.output('b00000020', 'done\n\n[exited with code 0]\n')
+        records.extend(self.task_start('b00000021'))
+        self.output('b00000021', 'out\n\n[killed]\n')
+        records.append(self.shell_completion('b00000021', 'completed'))
+        records.extend(self.task_start('b00000022'))
+        self.output('b00000022', '\n[exited with code 0]\nlater\n\n[killed]\n')
+        self.write(self.main, records)
+        tasks = self.listed_tasks()
+        for index, (name, state, summary) in enumerate(cases):
+            with self.subTest(name=name):
+                self.assertEqual((tasks[f'b0000001{index}']['state'], tasks[f'b0000001{index}']['summary']), (state, summary))
+        self.assertEqual((tasks['b00000020']['state'], tasks['b00000020']['summary']), ('finished', None))
+        # Claude's own completion record wins over the footer; the last footer in the tail counts.
+        self.assertEqual(tasks['b00000021']['state'], 'finished')
+        self.assertEqual(tasks['b00000022']['state'], 'stopped')
+
+    def test_footer_is_found_after_long_output_and_across_scan_chunks(self):
+        self.enterContext(patch.object(subagents, '_FOOTER_CHUNK', 7))
+        self.output('b00000030', 'start\n\n[killed]\n' + 'stopping\n' * 200)
+        self.write(self.main, self.task_start('b00000030') + self.task_start('b00000031'))
+        output = self.output('b00000031', 'line\n' * 50)
+        holds = self.enterContext(patch.object(subagents.task_process, 'holds', return_value=True))
+        tasks = self.listed_tasks()
+        self.assertEqual((tasks['b00000030']['state'], tasks['b00000031']['state']), ('running', 'running'))
+        with (self.tasks / 'b00000030.output').open('ab') as stream:
+            stream.write(b'still stopping\n' * 20)  # Scanned alone, after the footer was seen.
+        self.assertEqual(self.listed_tasks()['b00000030']['state'], 'running')
+        holds.return_value = False
+        self.assertEqual(self.listed_tasks()['b00000030']['state'], 'stopped')
+        # Appended bytes are scanned on their own; the footer ends inside a later write.
+        with output.open('ab') as stream:
+            stream.write(b'more\n\n[exited with')
+        self.assertEqual(self.listed_tasks()['b00000031']['state'], 'running')
+        with output.open('ab') as stream:
+            stream.write(b' code 4]\n')
+        task = self.listed_tasks()['b00000031']
+        self.assertEqual((task['state'], task['summary']), ('failed', 'Exited with code 4.'))
+
+    def test_footer_kill_after_a_tether_signal_reads_stopped_from_tether(self):
+        self.output('shell01', '\n[killed]\n')
+        self.write(self.main, self.task_start('shell01'))
+        subagents.task_process.record(subagents.task_process.key(self.tasks.resolve(), 'shell01'))
+        task = self.listed_tasks()['shell01']
+        self.assertEqual((task['state'], task['summary']), ('stopped', 'Stopped from Tether.'))
 
     def test_shell_completion_requires_native_origin_and_matching_tool_and_output(self):
         output = self.output('shell01')

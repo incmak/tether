@@ -113,6 +113,20 @@ class FindTests(unittest.TestCase):
         self.assertFalse(task_process.running(100, {'command': ''}, 1000))
         self.assertFalse(task_process.running(100, task, None))
 
+    def test_holds_any_child_with_the_output_open_and_refuses_unreadable_fds(self):
+        self.procs.add(300, parent=999, fds=[self.output])  # Another process tree.
+        self.procs.add(301, fds=['/other.output'])
+        self.assertIs(task_process.holds(100, self.output), False)
+        self.procs.add(302, group=100, fds=[self.output])  # Any child counts, not only a group leader.
+        self.assertIs(task_process.holds(100, self.output), True)
+        self.assertIs(task_process.holds(100, self.output, pids=[300, 301]), False)
+        with patch.object(task_process.procinfo, 'fd_targets', side_effect=ProcessLookupError):
+            self.assertIs(task_process.holds(100, self.output), False)
+        with patch.object(task_process.procinfo, 'fd_targets', side_effect=PermissionError):
+            self.assertIsNone(task_process.holds(100, self.output))
+        with patch.object(task_process.procinfo, 'pids', side_effect=PermissionError):
+            self.assertIsNone(task_process.holds(100, self.output))
+
     def test_quoting_matches_posix_single_quotes(self):
         self.assertEqual(task_process.quoted("a'b"), "'a'\\''b'")
 

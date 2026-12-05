@@ -151,5 +151,5 @@ kbd, .search-key {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .primary, .secondary, .ghost, .danger, .icon-button, .text-field, .tab-bar > *, .segmented span { transition: none; }
+  .primary, .secondary, .ghost, .danger, .icon-button, .text-field, :is(.tab-bar, .settings-tabs) > :is(button, a), .segmented span { transition: none; }
 }

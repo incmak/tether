@@ -16,6 +16,7 @@ export const mix = (one: string, two: string, share: number) =>
   '#' + [1, 3, 5].map(at => Math.round(parseInt(one.slice(at, at + 2), 16) * share + parseInt(two.slice(at, at + 2), 16) * (1 - share)).toString(16).padStart(2, '0')).join('')
 
 export const TEXT_CONTRAST = 4.5
+export const MARK_CONTRAST = 3   // a mark that carries meaning, such as a color dot (WCAG 2.2 AA, 1.4.11)
 export const HOVER_SHARE = 0.86  // controls.css: --accent-hover is 86% fill, 14% black
 export const TINT_SHARE = 0.16   // the strongest accent tint that carries accent text (badges, pills, counts)
 
@@ -32,6 +33,25 @@ function nearest(accent: string, passes: (tone: string) => boolean) {
 /** The fill of a filled control. Text in `accentText` reads on it, and on its hover shade. */
 export const accentFill = (accent: string, accentText: string) =>
   nearest(accent, tone => contrast(tone, accentText) >= TEXT_CONTRAST && contrast(mix(tone, '#000000', HOVER_SHARE), accentText) >= TEXT_CONTRAST)
+
+/** Tab and session colors (Organize.tsx): a darker set for light themes and a lighter set for dark themes. App.css holds
+ *  the same values for the built-in surfaces (test_contrast.cjs checks that they match). */
+export const TAG_TONES = {
+  light: { red: '#ce2c31', orange: '#cc4e00', yellow: '#ab6400', green: '#218358', blue: '#0d74ce', purple: '#8145b5' },
+  dark: { red: '#ff9592', orange: '#ffa057', yellow: '#ffca16', green: '#3dd68c', blue: '#70b8ff', purple: '#d19dff' },
+} as const
+
+/** A color mark, such as a tag dot, that reads on each surface. When no tone reads on all of them, the color stays as it is. */
+export const markTone = (colour: string, surfaces: string[]) =>
+  nearest(colour, tone => surfaces.every(surface => contrast(tone, surface) >= MARK_CONTRAST))
+
+/** A tag color's tone in a layout theme. A dot has a ring of --bg (App.css .tag-dot), and a swatch sits on --bg or
+ *  --surface with a --bg tick, so the tone reads on bg and surface. It also reads on every surface when one tone can; a
+ *  white page with a #555555 sidebar has none, and then the ring carries the dot. The surfaces start with bg. */
+export function layoutTagTone(colour: string, bg: string, surface: string, surfaces: string[]) {
+  const every = markTone(colour, surfaces)
+  return surfaces.every(ground => contrast(every, ground) >= MARK_CONTRAST) ? every : markTone(colour, [bg, surface])
+}
 
 /** Accent-colored text. It reads on each surface, and on an accent tint of each surface. */
 export const accentInk = (accent: string, surfaces: string[]) =>

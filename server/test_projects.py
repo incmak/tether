@@ -109,23 +109,25 @@ class ProjectTests(unittest.TestCase):
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
         self.assertIn(str(Path(projects.__file__).with_name('agent_tab_cli.py')), text)
         for option in ('--review-it', '--reviews-me', '--agent claude|codex', '--name NAME',
-                       '--cwd DIR', '--worktree BRANCH', '--context', '--owner self|%N', 'stop --worker %N [--reviewer %N]', '`list`',
+                       '--cwd DIR', '--worktree BRANCH', '--context', '--owner self|%N', '`list`',
+                       '`stop --worker %N [--reviewer %N]` ends a review and closes its reviewer;',
+                       '`hold` (same options) pauses requests during a fix and keeps the reviewer;',
+                       '`resume` reviews the work since.', "`list` shows this tab's links.",
                        '`escalate --pane %N` sends a helper tab\'s paused review to Mak.',
                        '`link --worker %N --reviewer %N` makes one open tab review another.', 'Start your review reply with APPROVED when nothing is wrong.',
                        'send --pane %N "text"', 'wait --pane %N [--timeout SECONDS]',
                        'max 600', '3 timeout (still working)', '4 gone', '5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost).'):
             self.assertIn(option, text)
         self.assertIn(
-            'not raw tmux. Options: `--review-it` '
-            '(this tab reviews each turn of the new tab), '
-            '`--reviews-me` (the new tab reviews this tab), ', text)
+            'instead of tmux. `--review-it`: review each new tab turn. '
+            '`--reviews-me`: let the new tab review you. ', text)
         self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
         self.assertIn(
             'Start your review reply with APPROVED when nothing is wrong. '
             '`send --pane %N "text"` (`-` = stdin) steers a tab you started. '
             '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
             'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-            'When a tab you started or review is done, save a note in notes/ (what it did, outcome, findings), '
+            'Save worker and review results in notes/ (work, outcome, findings), '
             'then run `close --pane %N`. Busy tabs stay open.', text)
         self.assertIn('Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
                       "When this tab's task is finished and verified and your reply ends Needs you: no, run "
@@ -150,9 +152,10 @@ class ProjectTests(unittest.TestCase):
                 )
                 handoff = next(line for line in backlog_section.splitlines()
                                if line.startswith('- An item that is not the task this tab was started for goes to a new tab'))
-                for part in ('at every autonomy level, also mid-work', 'handoff note in the work-notes folder',
+                for part in ('at every autonomy level, also mid-work', 'First `hand B12`; if refused, pick another.', 'handoff note in the work-notes folder',
                              'what not to redo', '`agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`',
-                             'run `start B12` first', 'report the new tab name', 'Hand off one item, then stop.'):
+                             'run `start B12` first', 'Report the new tab name',
+                             'Hand off one item, then stop.'):
                     self.assertIn(part, handoff)
 
     def test_tether_tools_guidance_is_separate_from_backlog(self):
@@ -373,6 +376,16 @@ class ProjectTests(unittest.TestCase):
         # No heading, or no room for it: the marker alone still says that text was cut.
         self.assertEqual(projects._fit([((4, 0), 'plain\n' + 'body\n' * 100)], 150), [note])
         self.assertEqual(projects._fit([((4, 0), '\n### Project notes\n' + 'body\n' * 100)], len(note) + 5), [note])
+
+    def test_start_text_keeps_the_doing_marker_of_a_long_title(self):
+        import backlog
+        title = 'Long backlog title ' * 5 + 'end'  # 98 characters
+        backlog.add(title, project='tether')
+        backlog.hand('B1', 'claude · tmux $9 · pane %4 · chat first', '%4', 'first')
+        text = projects.render(PID, home=self.home, backlog_project='tether')
+        shown = next(line for line in text.splitlines() if line.startswith('- B1 '))
+        self.assertTrue(shown.endswith(' [doing: claude · pane %4]'), shown)
+        self.assertIn(title[:95], shown)
 
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):

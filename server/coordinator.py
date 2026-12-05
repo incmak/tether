@@ -356,13 +356,7 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
         handler.respond(403, {'error': 'Local hook authentication required.'})
         return
     claimed = body.get('session')
-    try:
-        caller_pane.verify(handler, claimed)
-    except caller_pane.Mismatch:
-        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
-        return
-    except caller_pane.Unknown:
-        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+    if not caller_pane.gate(handler, claimed, verify=caller_pane.verify):
         return
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
@@ -796,14 +790,17 @@ class Feed:
 
 def prompt_identity(info):
     """The identity of the prompt a tab waits on, else None. One function for the once-per-prompt check and for the check
-    at delivery. A missing id proves nothing (Codex and fallback approvals have none), so the prompt's own content
-    stands in for it."""
+    at delivery. Approval reports follow the canonical text through instance id changes. If no id is available,
+    the prompt's own content stands in for it."""
     waiting = {'Approval': 'approval', 'Input needed': 'attention'}.get((info or {}).get('state'))
     if waiting is None:
         return None
     prompt = info.get(waiting) if isinstance(info.get(waiting), dict) else {}
-    if prompt.get('id') is not None:
-        return (waiting, 'id', str(prompt['id']))
+    identifier = prompt.get('text_id') if waiting == 'approval' else None
+    if identifier is None:
+        identifier = prompt.get('id')
+    if identifier is not None:
+        return (waiting, 'id', str(identifier))
     content = json.dumps(_plain({key: value for key, value in prompt.items() if key != 'id'}),
                          sort_keys=True, ensure_ascii=False, default=str)
     return (waiting, 'content', hashlib.sha256(content.encode()).hexdigest())

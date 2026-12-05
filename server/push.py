@@ -1,7 +1,7 @@
 """Web Push notifications for agent state changes (finished, needs approval, needs input)."""
 import base64
 from contextlib import contextmanager
-import fcntl
+import file_lock
 import json
 import os
 import re
@@ -117,12 +117,8 @@ def save(data, store=STORE):
 def _subscription_lock(store):
     """Serialize subscription writes in the server and Friday across each JSON replacement."""
     store.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(store.with_name(store.name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(store.with_name(store.name + '.lock')):
         yield
-    finally:
-        os.close(fd)
 
 
 def subscribe(subscription, store=STORE):
@@ -369,8 +365,10 @@ class Notifier:
             record['sent'] = None
             return
         kind, token = None, None
+        pending = {}
         if state == 'Approval':
-            kind, token = 'approval', (status.get('approval') or {}).get('id')
+            pending = status.get('approval') if isinstance(status.get('approval'), dict) else {}
+            kind, token = 'approval', pending.get('text_id') or pending.get('id')
         elif state == 'Input needed':
             kind, token = 'input', (status.get('attention') or {}).get('id')
         elif state == 'Idle' and record['worked'] is not None and record['since'] - record['worked'] >= self.minimum_work:
@@ -404,7 +402,6 @@ class Notifier:
             return
         payload = {'title': notification_title(entry), 'body': self.MESSAGES[kind], 'tag': 'session-' + entry['id'],
                    'session': entry['id'], 'priority': priority, 'silent': mode == 'silent', 'url': '/mobile/#session=' + quote(entry['id'], safe='')}
-        pending = status.get('approval') if kind == 'approval' and isinstance(status.get('approval'), dict) else {}
         if kind == 'done':
             if priority == 'urgent':
                 if urgent := attention.urgent_text(reply):
@@ -421,6 +418,8 @@ class Notifier:
                 payload['body'] += ': ' + summary
         quick = quick_approval(pending)
         if quick:
-            # The service worker answers with this exact id; the server refuses it once the prompt on screen changes.
+            # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if 'holdEpoch' in status:
+                payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

@@ -1,4 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import contextlib
+import datetime
 import io
 from itertools import count
 import json
@@ -8,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from textwrap import fill
 import unittest
 from unittest.mock import Mock, patch
@@ -307,8 +310,10 @@ class SessionControlTests(unittest.TestCase):
         self.assertTrue(request['actionable'])
         self.assertEqual([item['text'] for item in request['options']], ['Yes, I trust this folder', 'No, exit'])
         self.assertEqual(keys, [])
+        entry = {'id': 'test', 'agent': 'antigravity', 'owner_pid': 1, 'writable': True}
+        identifier = terminal.live_status(entry, run)['approval']['id']
         with patch.object(terminal, 'verify'):
-            terminal.respond_approval({'id': 'test'}, request['id'], choice=2, run=run)
+            terminal.respond_approval(entry, identifier, choice=2, run=run)
         self.assertEqual(keys, ['Down', 'Enter'])
 
     def test_antigravity_bootstrap_does_not_require_a_transcript_or_lock(self):
@@ -1718,8 +1723,11 @@ class ShortcutTests(unittest.TestCase):
 
 
 class TerminalReplyTests(unittest.TestCase):
-    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
-    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /home/user/work\n\n• Current working directory: /home/user/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
+    # A footer in the Codex 0.172.0 layout, so the input box verifies.
+    FOOTER = '  GPT-6.2-Sol medium · ~/work · Context 100% left\n  ← for agents · ? for shortcuts'
+    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /srv/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    REPLY = '  >_ OpenAI Codex\n     ~/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER  # one cell
 
     def setUp(self):
         import terminal_replies
@@ -1735,7 +1743,7 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_only_what_the_terminal_added_is_kept_without_prompt_or_footer(self):
         self.assertEqual(self.replies.added_lines(self.BEFORE, self.AFTER),
-                         ['Working directory changed to: /home/user/work', 'Current working directory: /home/user/work'])
+                         ['Working directory changed to: /srv/work', 'Current working directory: /srv/work'])
 
     def test_nothing_new_means_no_notice(self):
         self.assertIsNone(self.replies.record(self.entry, self.BEFORE, lambda entry: self.BEFORE, sleep=lambda seconds: None))
@@ -1743,11 +1751,12 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_reply_is_saved_and_merged_by_time_even_when_text_repeats(self):
         for _ in range(2):
-            self.replies.record(self.entry, self.BEFORE, lambda entry: self.AFTER, sleep=lambda seconds: None)
+            self.replies.record(self.entry, self.BEFORE, lambda entry: self.REPLY, sleep=lambda seconds: None,
+                                command='/pwd')
         merged = self.replies.merge(self.entry, [{'id': '1', 'role': 'user', 'text': 'hi', 'time': '2000-01-01T00:00:00Z'}])
         self.assertEqual([message['id'] for message in merged][0], '1')
         self.assertEqual(sum(message.get('kind') == 'notice' for message in merged), 2)
-        self.assertIn('Working directory changed', merged[-1]['text'])
+        self.assertIn('Current working directory', merged[-1]['text'])
 
 
 class CodexMetricsTests(unittest.TestCase):
@@ -2086,6 +2095,24 @@ class PickerEnterTests(unittest.TestCase):
 
 
 class ModelPickerTests(unittest.TestCase):
+    def test_claude_2_1_336_model_picker_narrow_widths(self):
+        import model_picker
+        folder = Path(__file__).parent / 'fixtures/claude_2.1.336_model_picker_narrow'
+        entry = {'agent': 'claude', 'id': '%1', 'agent_version': '2.1.336'}
+        for width in (60, 49, 48, 47, 40):
+            with self.subTest(width=width):
+                screen = terminal.prompt_actions.plain((folder / f'model-{width}.ansi').read_text())
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, screen, ''))
+                if width in (60, 49):
+                    view = model_picker.claude_view(entry, run, screen)
+                    self.assertEqual((len(view['rows']), view['model_count'], view['total']), (5, 5, 6))
+                    self.assertEqual(view['rows']['1']['label'], 'Default (recommended)')
+                    self.assertEqual(view['rows']['5']['label'], 'Haiku 5.5')
+                else:
+                    with self.assertRaisesRegex(model_picker.PickerError, 'too narrow') as error:
+                        model_picker.claude_view(entry, run, screen)
+                    self.assertEqual(str(error.exception), model_picker.NARROW_MODELS)
+
     def test_narrow_pane_keeps_the_cut_more_row_and_refuses_cut_names(self):
         import model_picker
         folder = Path(__file__).parent / 'test_fixtures/pickers'
@@ -2138,7 +2165,7 @@ class ModelPickerTests(unittest.TestCase):
 
     """The parsers read screens captured from the three real agents (test_fixtures/pickers)."""
     FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
-    CLAUDE_HINT = 'Enter to set as default · s to use this session only · Esc to cancel\n'
+    CLAUDE_HINT = '\nEnter to set as default · s to use this session only · Esc to cancel\n'
     CLAUDE_MODEL = 'claude_2.1.332_model_row_120x40.txt'
     CLAUDE_MORE = 'claude_2.1.332_more_models_selected_120x40.txt'
     CODEX_MENUS = Path(__file__).parent / 'fixtures' / 'codex_0.170.0_menus'
@@ -2847,19 +2874,19 @@ class ModelPickerTests(unittest.TestCase):
         entry = {'id': '%1', 'agent': 'claude'}
         model_menu = self.screen('claude_models.txt')
         self.assertTrue(model_picker.picker_open('claude', model_menu))
-        self.assertTrue(model_picker.picker_open('claude', '\n'.join(model_menu.splitlines()[-10:])))
+        self.assertTrue(model_picker.picker_open('claude', model_menu.split('\n\n', 1)[1]))
         for name in ('claude_rewind_150x39.txt', 'claude_2.1.325_external_imports_60x40.txt'):
             with self.subTest(dialog=name):
                 dialog = self.screen(name)
                 # An earlier model-picker footer can still be visible above the current dialog.
-                dialog = self.CLAUDE_HINT + dialog
+                dialog = model_menu + '\n' + dialog
                 run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=dialog))
                 model_picker.close(entry, run, lambda _: None)
                 self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
 
     def test_claude_save_hint_needs_the_active_model_heading(self):
         import model_picker
-        hint = 's to use this session only · Enter to save · Esc to cancel\n'
+        hint = '\ns to use this session only · Enter to save · Esc to cancel\n'
         picker = 'Select model\n❯ 1. Sonnet 5.5 ✔\n' + hint
         effort_dialog = '──────────────\nAdjust effort\n' + hint
         self.assertTrue(model_picker.picker_open('claude', picker))
@@ -3032,8 +3059,9 @@ class ModelPickerTests(unittest.TestCase):
                     last = max(2, selected)
                     rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
                     heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
-                    overflow = f'… +{reported - last} models\n' if last < reported else ''
-                    text = heading + rows + overflow + self.CLAUDE_HINT
+                    above = f'↑ {last - 2} more\n' if last > 2 else ''
+                    below = f'↓ {reported - last} more\n' if last < reported else ''
+                    text = heading + above + rows + below + self.CLAUDE_HINT
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 if reported == actual:
@@ -3082,7 +3110,7 @@ class ModelPickerTests(unittest.TestCase):
                             text += '\nEnter to expand · Esc to cancel\n'
                         else:
                             text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
-                            text += 's to use this session only · Enter to save · Esc to cancel\n'
+                            text += '\ns to use this session only · Enter to save · Esc to cancel\n'
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 with patch.object(model_picker, 'open_picker'):
@@ -3178,7 +3206,7 @@ class ModelPickerTests(unittest.TestCase):
                         result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
                         self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
                         self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2)
+                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_effort_probe_survives_a_slow_slider_redraw(self):
         import model_picker
@@ -3373,6 +3401,265 @@ class ModelPickerTests(unittest.TestCase):
             model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape'])
 
+    def default_frames(self):
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        return [terminal.ANSI_SGR.sub('', (folder / f'default-{name}-120.ansi').read_text())
+                for name in ('picker', 'switch', 'receipt')]
+
+    def test_claude_confirms_the_default_row_when_claude_names_the_default_model(self):
+        # B891, found by the canary: the Default row switches to "Opus 5.5 (default)" in Claude's own words.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, receipt = self.default_frames()
+        run, keys = self.replay_picker(picker, dialog, receipt)
+        with patch.object(model_picker, 'open_picker'):
+            result = model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
+                                  'message': 'Set model to Opus 5.5 (default) for this session only'})
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_cancels_the_default_row_when_the_dialog_names_a_plain_model(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.default_frames()
+        plain = dialog.replace('Opus 5.5 (default)', 'Opus 5.5')
+        run, keys = self.replay_slow_escape(picker, plain, stale_reads=0)
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
+                model_picker.PickerError, r'^Claude asked to switch to Opus 5\.5, not Default \(recommended\)\. Nothing changed\.$'):
+            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Escape', 'Escape'])
+
+    def receipt_record(self, shape, text, age=0.0, *, command='model', content=None):
+        # Claude 2.1.336 writes each /model result to the transcript: "Set model" as a user record, "Kept model" as a
+        # system local_command record (scrubbed real records in the fixture). shape 'assistant' quotes the text.
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        records = [json.loads(line) for line in (folder / 'transcript-receipts.jsonl').read_text().splitlines()]
+        record = next(item for item in records if (item['type'] == 'user') == (shape in ('set', 'assistant')))
+        output = content if content is not None else f'<local-command-stdout>{text}</local-command-stdout>'
+        if shape == 'assistant':
+            record['type'] = 'assistant'
+            record['message'] = {'role': 'assistant', 'content': [{'type': 'text', 'text': output}]}
+        elif shape == 'set':
+            record['message']['content'] = output
+        else:
+            record['content'] = output
+            record['commandRun'] = {'command': command, 'args': ''}
+        stamp = datetime.datetime.fromtimestamp(self.now - age, datetime.timezone.utc)
+        record['timestamp'] = stamp.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return json.dumps(record) + '\n'
+
+    @contextlib.contextmanager
+    def controlled_clock(self):
+        """model_picker and receipt_record read self.now. Each mocked tmux call (tick) moves it 10 ms forward, so a
+        record written after a key is later than the mark, whatever real time the test takes."""
+        import model_picker
+        self.now = 1_800_000_000.0
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep, time=lambda: self.now)
+        with patch.object(model_picker, 'time', clock):
+            yield
+
+    def tick(self):
+        self.now += 0.01
+
+    def fable_picker(self, top):
+        return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
+            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+
+    def transcript_switch(self, picker, after, appends, history=''):
+        """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
+        transcript gains the records in `appends` at that read (a callable builds its record at the write)."""
+        import model_picker
+        with tempfile.TemporaryDirectory() as folder, self.controlled_clock():
+            transcript = Path(folder) / 'session.jsonl'
+            transcript.write_text(history() if callable(history) else history)
+            entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336', 'transcript': str(transcript)}
+            keys, reads = [], []
+
+            def run(argv, **kwargs):
+                self.tick()
+                if argv[1] == 'send-keys':
+                    keys.append(argv[-1])
+                    return subprocess.CompletedProcess(argv, 0, stdout='')
+                if not keys:
+                    return subprocess.CompletedProcess(argv, 0, stdout=picker)
+                index = len(reads)
+                reads.append(index)
+                with transcript.open('a') as stream:
+                    # A callable record is built now, so Claude's stamp is the time of the write.
+                    stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
+                screen = after[min(index, len(after) - 1)]
+                if screen is None:  # a failed capture: tmux prints nothing and exits with an error
+                    return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
+                return subprocess.CompletedProcess(argv, 0, stdout=screen)
+
+            with patch.object(model_picker, 'open_picker'):
+                try:
+                    return model_picker.apply(entry, '3', run=run, sleep=lambda _: None), keys
+                except model_picker.PickerError as error:
+                    return error, keys
+
+    def test_claude_takes_the_receipt_from_the_transcript_not_a_redrawn_line(self):
+        # B891, the canary's rerun on 2.1.336: when the picker closed, Claude redrew the old "Kept model as Opus 5.5
+        # (default)" from under it before the new receipt. Tether read it as the answer: "a different model".
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        lines = terminal.ANSI_SGR.sub('', (folder / 'canary-back-120.ansi').read_text()).splitlines()
+        start = next(i for i, line in enumerate(lines) if 'Kept model as Haiku 5.5' in line) - 1
+        end = next(i for i, line in enumerate(lines) if 'Kept model as Opus 5.5 (default)' in line) + 1
+        last = next(i for i, line in enumerate(lines) if 'Set model to Haiku 5.5' in line)
+        top, old, bottom = lines[:start], lines[start:end], lines[last + 1:]
+        redrawn = '\n'.join([*top, *old, *bottom])
+        final = '\n'.join([*top, *old, '', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', *bottom])
+        result, keys = self.transcript_switch(
+            self.fable_picker(top), [redrawn, redrawn, final],
+            {2: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            history=lambda: self.receipt_record('kept', 'Kept model as `Opus 5.5 (default)`', age=5))
+        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s'])
+
+    def test_claude_refuses_when_the_transcript_names_another_model_after_a_redrawn_match(self):
+        # Review of 3b4bad6a: an old Fable receipt redraws first, then Claude confirms Haiku. Not a success.
+        old = ['❯ /model', '  ⎿  Set model to Fable 5.2 for this session only']
+        rows = [f'● Reply {number}' for number in range(6)]
+        redrawn = '\n'.join([*old, *rows, '❯ '])
+        final = '\n'.join([*old, *rows, '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
+        result, keys = self.transcript_switch(
+            self.fable_picker(rows[:2]), [redrawn, final],
+            {1: [lambda: self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]},
+            history=lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
+        self.assertIsInstance(result, Exception)
+        self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
+        self.assertEqual(keys, ['s'])
+
+    def test_claude_reads_a_new_receipt_when_its_old_twin_scrolls_off(self):
+        # Review of 777550fa and 3b4bad6a: the old twin is visible above the picker, then scrolls out as the new copy
+        # arrives. The screen shows one copy before and after; the transcript has a new record.
+        receipt = '  ⎿  Set model to Fable 5.2 for this session only'
+        rows = [f'● Reply {number}' for number in range(12)]
+        picker = '\n'.join(['❯ /model', receipt, *rows[:2]]) + '\n▔' + self.fable_picker([]).split('▔', 1)[1]
+        final = '\n'.join([*rows, '❯ /model', receipt, '❯ '])
+        result, keys = self.transcript_switch(
+            picker, [final], {0: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            history=lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
+        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+
+    def test_claude_ignores_a_late_record_from_before_the_key(self):
+        # Review of 154fb580: the "Kept model" of the previous picker close reaches the file after the mark, stamped
+        # 200 ms before the key. Only records stamped at or after the key count.
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        for age in (3, 0.2):
+            with self.subTest(age=age):
+                result, _ = self.transcript_switch(
+                    self.fable_picker(['● ready']), [final],
+                    {0: [lambda: self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=age)],
+                     1: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]})
+                self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+
+    def test_claude_ignores_a_record_that_arrives_while_the_switch_dialog_is_open(self):
+        # Review of 154fb580: Enter confirms the switch, so the window starts at Enter, not at s.
+        import model_picker
+        picker, dialog, receipt = self.switch_frames(120)
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'session.jsonl'
+            transcript.write_text('')
+            entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336', 'transcript': str(transcript)}
+            keys = []
+
+            def run(argv, **kwargs):
+                self.tick()
+                if argv[1] == 'send-keys':
+                    keys.append(argv[-1])
+                    if argv[-1] == 'Enter':
+                        with transcript.open('a') as stream:
+                            stream.write(self.receipt_record('set', 'Set model to `Fable 5.2` for this session only'))
+                    return subprocess.CompletedProcess(argv, 0, stdout='')
+                if keys == ['s']:
+                    with transcript.open('a') as stream:  # stamped after s, before Enter: not the receipt
+                        stream.write(self.receipt_record('kept', 'Kept model as `Haiku 5.5`'))
+                return subprocess.CompletedProcess(argv, 0, stdout=receipt if 'Enter' in keys else dialog if keys else picker)
+
+            with patch.object(model_picker, 'open_picker'), self.controlled_clock():
+                result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
+                                  'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_waits_for_a_stable_screen_after_the_transcript_receipt(self):
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for stale, frames, receipt_read, cleanup_read, keys in (
+                ('switch dialog', [dialog, dialog, dialog, idle, idle], 1, 5, ['s', 'Enter']),
+                ('picker', [picker, picker, idle, idle], 0, 4, ['s'])):
+            with self.subTest(stale=stale):
+                cleanup = Mock(return_value='')
+                result, sent = self.transcript_switch(
+                    picker, frames,
+                    {receipt_read: [lambda: self.receipt_record('set', message)], cleanup_read: [cleanup]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+                cleanup.assert_not_called()  # after a confirmed change, apply reads and presses nothing more
+
+    def test_claude_reports_the_confirmed_model_if_the_switch_dialog_stays_open(self):
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        result, keys = self.transcript_switch(picker, [dialog], {1: [lambda: self.receipt_record('set', message)]})
+        self.assertIsInstance(result, model_picker.PickerError)
+        self.assertEqual(str(result), f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_sends_no_key_after_a_receipt_when_the_screen_does_not_settle(self):
+        # B919 review: a picker still drawn after a valid receipt must not get the cleanup Escape, and failed
+        # captures (empty stdout) must not count as a closed picker.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        for name, after, receipt_read, keys in (('stale picker', [picker], 0, ['s']),
+                                                ('failed captures', [dialog, None], 1, ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
+
+    def test_claude_takes_only_the_two_receipt_record_shapes(self):
+        # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record
+        # with more than the command output is not a /model receipt. Tether waits, then refuses.
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        text = 'Set model to `Fable 5.2` for this session only'
+        for name, record in (
+                ('assistant quote', lambda: self.receipt_record('assistant', text)),
+                ('other command', lambda: self.receipt_record('kept', text, command='status')),
+                ('no command', lambda: self.receipt_record('kept', text, command=None)),
+                ('extra text', lambda: self.receipt_record('set', text,
+                                                   content=f'note <local-command-stdout>{text}</local-command-stdout>')),
+                ('two outputs', lambda: self.receipt_record('set', text, content=(
+                    f'<local-command-stdout>{text}</local-command-stdout><local-command-stdout>x</local-command-stdout>')))):
+            with self.subTest(record=name):
+                result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final], {0: [record]})
+                self.assertIsInstance(result, Exception)
+                self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
+        for shape in ('set', 'kept'):
+            with self.subTest(shape=shape):
+                line = text if shape == 'set' else 'Kept model as `Fable 5.2`'
+                result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final],
+                                                   {0: [lambda: self.receipt_record(shape, line)]})
+                self.assertEqual(result['message'], line.replace('`', ''))
+
+    def test_claude_refuses_a_new_receipt_for_another_model(self):
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
+        result, _ = self.transcript_switch(
+            self.fable_picker(['● ready']), [final],
+            {0: [lambda: self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]})
+        self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
+
+    def test_claude_does_not_trust_a_screen_receipt_when_the_transcript_has_none(self):
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final], {})
+        self.assertIsInstance(result, Exception)
+        self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
+
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
@@ -3516,7 +3803,7 @@ class ModelPickerTests(unittest.TestCase):
 
                     with patch.object(model_picker, 'open_picker'):
                         error = r'^Could not confirm the model change\. Check the terminal view\.'
-                        suffix = r' .*Claude Code.*2\.1\.336\.$' if agent == 'claude' else '$'
+                        suffix = r' .*Claude Code.*2\.1\.337\.$' if agent == 'claude' else '$'
                         with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
                             model_picker.apply(entry, model, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
