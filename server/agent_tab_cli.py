@@ -48,7 +48,7 @@ def arguments(argv):
                        help='1 to 3 words that name the new tab. A helper opens in its owner’s stack. '
                             'Use Unstacked or Main for no stack. --group is the old name.')
     start.add_argument('task', nargs='?', default='')
-    for action, help_text in (('stop', 'end a review'),
+    for action, help_text in (('stop', 'end a review; Tether closes the reviewer tab 60 s later. To pause, use hold'),
                               ('hold', 'pause new review requests and keep the link'),
                               ('resume', 'restart review requests on a held link')):
         command = actions.add_parser(action, help=help_text)
