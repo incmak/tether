@@ -159,6 +159,13 @@ async function clickClosingPage(locator, options) {
   }
 }
 
+// Closing an overlay (Escape, Close, a tap outside) steps back off its history entry (ui/src/backNav.ts). The step is
+// async, and a same-document step that lands while page.goto waits for its response aborts that navigation with
+// net::ERR_ABORTED (B730). Before a goto or reload, wait until the current entry is not an overlay's entry.
+async function overlaysClosed(page) {
+  await page.waitForFunction(() => !(history.state?.layer > 0))
+}
+
 // Mirror the stored copy returned by the prefs API. Create one store for each page or case.
 function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   const get = () => ({ prefs, version, zone: prefs.timeZone ?? zone })
@@ -177,4 +184,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures, pageCdp, clickClosingPage }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }
