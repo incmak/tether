@@ -1,0 +1,172 @@
+"""Close snapshots use the backlog file, but never the user's backlog."""
+import unittest_isolated  # noqa: F401
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import backlog
+import backlog_release
+import paths
+
+
+class BacklogReleaseTests(unittest.TestCase):
+    pane = '%12'
+    chat = 'ea08ee01-0000-0000-0000-000000000001'
+    who = f'claude · tmux $3 · pane {pane} · chat {chat}'
+    doing = f'  - Doing: {who}'
+    other = 'codex · tmux $8 · pane %97 · chat 12345678-other'
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', root))
+        self.file = backlog.folder() / 'BACKLOG.md'
+        self.file.parent.mkdir()
+
+    def claim(self, ref):
+        return {'id': ref, 'doing': self.doing}
+
+    def capture(self):
+        return backlog_release.capture(self.pane, self.chat)
+
+    def write_items(self, *refs):
+        self.file.write_text(''.join(f'- [ ] Item #{ref}\n{self.doing}\n' for ref in refs))
+
+    def test_capture_requires_both_tokens_on_the_last_doing_line_of_an_open_numbered_item(self):
+        old = self.doing.replace('pane %12 ', 'pane %123 ')
+        other_chat = self.doing.replace(self.chat, self.chat + '0')
+        self.file.write_text(
+            f'- [ ] Match #B1\n  - Detail\n\n{self.doing}\n'
+            f'- [ ] No id\n{self.doing}\n'
+            f'- [x] Finished #B2\n{self.doing}\n'
+            f'- [ ] No pane #B3\n  - Doing: claude · chat {self.chat}\n'
+            f'- [ ] No chat #B4\n  - Doing: claude · pane {self.pane}\n'
+            '- [ ] Plain name #B5\n  - Doing: Mak\n'
+            f'- [ ] Auto-resumed in this pane from another pane #B6\n{old}\n'
+            f'- [ ] Pane now holds another chat #B7\n{other_chat}\n'
+            f'- [ ] Last status wins #B8\n{self.doing}\n  - Doing: {self.other}\n'
+            f'- [ ] A mention in a detail is insufficient #B9\n  - Note: {self.who}\n'
+            f'- [ ] Ambiguous pane #B10\n{self.doing} · pane %20\n'
+            f'- [ ] Ambiguous chat #B11\n{self.doing} · chat another-chat\n')
+        self.assertEqual(self.capture(), [self.claim('B1')])
+        self.assertEqual(backlog_release.capture(self.pane, None), [])
+
+    def test_release_preserves_new_claims_and_items_added_to_the_capture_set_later(self):
+        self.file.write_text(f'- [ ] Taken over #B1\n{self.doing}\n'
+                             f'- [ ] Unchanged #B2\n{self.doing}\n'
+                             '- [ ] Claimed later #B3\n')
+        claims = self.capture()
+        backlog.start('B1', self.other)
+        backlog.start('B3', self.who)
+        self.assertEqual(backlog_release.release(claims), ['B2'])
+        self.assertEqual(self.capture(), [self.claim('B3')])
+        self.assertIn(f'  - Doing: {self.other}', backlog.show('B1'))
+        with patch.object(backlog, '_replace') as replace:
+            self.assertEqual(backlog_release.release(claims), [])
+            replace.assert_not_called()
+
+    def test_release_removes_only_the_last_doing_line(self):
+        self.file.write_text(f'- [ ] Item #B1\n  - Doing: Mak\n\n{self.doing}\n  - Detail\n')
+        self.assertEqual(backlog_release.release(self.capture()), ['B1'])
+        self.assertEqual(self.file.read_text(), '- [ ] Item #B1\n  - Doing: Mak\n\n  - Detail\n')
+
+    def test_restore_rebinds_released_and_unchanged_claims_across_projects(self):
+        detail = '  - The issue includes %12, $3, and B1'
+        self.file.write_text(f'## App\n- [ ] First #B1\n{self.doing}\n{detail}\n\n'
+                             f'## Docs\n- [ ] Second #B40\n{self.doing}\n')
+        claims = self.capture()
+        self.assertEqual(claims, [self.claim('B1'), self.claim('B40')])
+        self.assertEqual(backlog_release.release(claims[:1]), ['B1'])
+        self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), ['B1', 'B40'])
+        rebound = self.doing.replace('pane %12', 'pane %20').replace('tmux $3', 'tmux $5')
+        self.assertEqual(self.file.read_text(), f'## App\n- [ ] First #B1\n{rebound}\n{detail}\n\n'
+                                                f'## Docs\n- [ ] Second #B40\n{rebound}\n')
+        self.assertEqual(self.capture(), [])
+
+    def test_restore_changes_only_the_pane_and_session_tokens(self):
+        doing = f'{self.doing} · reference %12 and $3'
+        self.file.write_text(f'- [ ] First #B1\n{doing}\n'
+                             f'- [ ] Missing session #B2\n{self.doing.replace("tmux $3 · ", "")}\n')
+        self.assertEqual(backlog_release.restore(self.capture(), '%12', '%20', '$5'), ['B1', 'B2'])
+        text = self.file.read_text()
+        self.assertIn(f'  - Doing: claude · tmux $5 · pane %20 · chat {self.chat} · reference %12 and $3', text)
+        self.assertIn(f'  - Doing: claude · pane %20 · chat {self.chat}', text)
+
+    def test_restore_skips_taken_done_and_missing_items(self):
+        self.write_items('B1', 'B2', 'B3')
+        claims = self.capture()
+        backlog_release.release(claims)
+        backlog.start('B1', self.other)
+        backlog.mark_done('B2')
+        state = backlog.read()
+        backlog.save(state['text'].replace('- [ ] Item #B3\n', ''), state['version'])
+        with patch.object(backlog, '_replace') as replace:
+            self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
+            replace.assert_not_called()
+
+    def test_busy_lock_has_a_bounded_wait_and_does_not_write(self):
+        self.write_items('B1')
+        claims = self.capture()
+        held, stop = threading.Event(), threading.Event()
+
+        def hold():
+            with backlog._locked():
+                held.set()
+                self.assertTrue(stop.wait(5))
+
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            holder = worker.submit(hold)
+            try:
+                self.assertTrue(held.wait(5))
+                with patch.object(backlog_release, 'time', clock), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(backlog_release.release(claims), [])
+                    self.assertEqual(elapsed, 2)
+                    self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
+                    self.assertEqual(elapsed, 4)
+                self.assertEqual(len(errors.getvalue().splitlines()), 2)
+                self.assertIn('the backlog lock is busy', errors.getvalue())
+                self.assertEqual(self.capture(), claims)
+            finally:
+                stop.set()
+            holder.result(timeout=5)
+
+    def test_missing_backlog_does_not_get_created(self):
+        self.assertEqual(self.capture(), [])
+        self.assertEqual(backlog_release.release([self.claim('B1')]), [])
+        self.assertEqual(backlog_release.restore([self.claim('B1')], '%12', '%20', '$5'), [])
+        self.assertFalse(self.file.exists())
+
+    def test_bad_backlog_does_not_escape_any_operation(self):
+        claims = [self.claim('B1')]
+        target = self.file.with_name('target.md')
+        target.write_text('Keep this text.\n')
+        for kind in ('unreadable', 'too large', 'link'):
+            with self.subTest(kind=kind):
+                if kind == 'unreadable':
+                    self.file.mkdir()  # opening a directory for text fails even as root
+                elif kind == 'too large':
+                    self.file.write_text('x' * (backlog.LIMIT + 1))
+                else:
+                    self.file.symlink_to(target)
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.capture(), [])
+                    self.assertEqual(backlog_release.release(claims), [])
+                    self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
+                self.assertEqual(len(errors.getvalue().splitlines()), 3)
+                if kind == 'unreadable':
+                    self.file.rmdir()
+                else:
+                    self.file.unlink()
+        self.assertEqual(target.read_text(), 'Keep this text.\n')

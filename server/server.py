@@ -4504,10 +4504,7 @@ class Handler(BaseHTTPRequestHandler):
                 if identifier not in active:
                     self.respond(404, {'error': 'That tmux session has already ended.'})
                     return
-                # A window linked to another session keeps its panes when this session closes.
-                panes = subprocess.run([paths.TMUX, 'list-panes', '-s', '-t', identifier + ':',
-                                       '-f', '#{==:#{window_linked_sessions},1}', '-F', '#{pane_id}'],
-                                       check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
+                panes = undo.session_closing_panes(identifier, subprocess.run)
                 saved = undo.capture_session_safe(identifier, entries=current_sessions)
                 def close_session():
                     auto_resume.forget_session(identifier, run=subprocess.run)

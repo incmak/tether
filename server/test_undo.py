@@ -15,6 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 import auto_resume
+import backlog
+import backlog_release
 import groups
 import groups_api
 import paths
@@ -332,7 +334,9 @@ class CloseRedoTests(Private):
             with self.subTest(kind=kind, outcome=outcome), contextlib.ExitStack() as stack:
                 undo_store.edit(list.clear)
                 is_session = kind == 'session.close'
-                tab = {'pane': '%2', 'server': '1:2'}
+                who = 'codex · tmux $2 · pane %2 · chat original-chat'
+                backlog.save(f'- [ ] Work #B1\n  - Doing: {who}\n', backlog.read()['version'])
+                tab = {'pane': '%2', 'server': '1:2', 'claims': backlog_release.capture('%2', 'original-chat')}
                 captured = {'session_id': '$2', 'tabs': [tab]} if is_session else tab
                 undo_store.record(kind, 'Closed fixture', **{key: captured})
                 entry = undo_store.entries()[-1]
@@ -346,6 +350,7 @@ class CloseRedoTests(Private):
                 stack.enter_context(mock.patch.object(handler, 'effects', return_value=[]))
                 stack.enter_context(mock.patch.object(undo, 'capture_session' if is_session else 'capture',
                                                        return_value=captured))
+                stack.enter_context(mock.patch.object(undo, 'session_closing_panes', return_value=['%2']))
                 stack.enter_context(mock.patch.object(undo, '_server', return_value='1:2'))
                 stack.enter_context(mock.patch.object(undo, '_show', return_value=['$3']))
                 for name in ('_restack_released', '_restore_reviews', 'note_released'):
@@ -372,6 +377,7 @@ class CloseRedoTests(Private):
                 if outcome is None:
                     with self.assertRaises(undo.Refused):
                         undo.run('redo', entry['id'], env)
+                    self.assertIn(who, backlog.read()['text'])
                     self.assertEqual(undo.history(env, check=False)['next_undo'], entry['id'])
                     gone = True
                     self.assertEqual(undo.run('undo', entry['id'], env)['state'], 'undone')
@@ -381,11 +387,13 @@ class CloseRedoTests(Private):
                         undo.run('redo', entry['id'], env)
                     except undo.Refused:
                         pass
+                    self.assertNotIn(who, backlog.read()['text'])
                     self.assertEqual(undo.run('undo', entry['id'], env)['state'], 'undone')
                     reopen.assert_called_once()
                 else:
                     with self.assertRaises(undo.Refused):
                         undo.run('redo', entry['id'], env)
+                    self.assertIn(who, backlog.read()['text'])
                     self.assertEqual(undo_store.find(undo_store.entries(), entry['id']), entry)
                     self.assertEqual(undo.next_target('redo'), entry['id'])
                     reopen.assert_not_called()
@@ -758,6 +766,98 @@ class NameTests(TmuxBase):
 class CloseAndStartTests(TmuxBase):
     # Job control gives sleep its own foreground process group. The trailing : keeps sh as the pane root.
     FOREGROUND_SLEEP = ('/bin/sh', '-mc', 'sleep 600; :')
+
+    def claim(self, pane, number, *, agent='codex'):
+        thread = f'12345678-1234-1234-1234-{number:012d}'
+        ref = f'B{number}'
+        backlog.add(f'Work {number}')
+        session = self.show(pane, '#{session_id}')
+        backlog.start(ref, f'{agent} · tmux {session} · pane {pane} · chat {thread}')
+        entry = {'id': pane, 'thread': thread, 'agent': agent}
+        if agent == 'codex':
+            entry['codex_binding'] = 'open'
+        else:
+            entry['registry'] = True
+        return entry
+
+    def test_tab_close_undo_and_redo_use_the_verified_pane_and_chat(self):
+        entry = self.claim(self.a2, 1)
+        second = f'codex · tmux {self.a} · pane {self.a2} · chat {entry["thread"]}'
+        backlog.add('Second item')
+        backlog.start('B2', second)
+        run = self.run_tmux
+        with mock.patch.object(auto_resume, 'saved_tab', return_value=None):
+            self.assertNotIn('claims', undo.capture(self.a2, run, dict(entry, codex_binding='unknown')))
+            self.assertNotIn('claims', undo.capture(self.a2, run))
+            tab = undo.capture(self.a2, run, entry)
+        self.assertEqual([claim['id'] for claim in tab['claims']], ['B1', 'B2'])
+        undo.close_tab(self.a2, run, tab, 'Work')
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+        with mock.patch('history.find_chat', return_value={'id': entry['thread']}), \
+                mock.patch.object(undo, 'resume_command', return_value=':'):
+            self.assertIn('Its backlog claim on B1 and B2 comes back if no other tab took it.', self.undo()['effects'])
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        new_pane, = set(self.panes(self.a)) - {self.a1}
+        self.assertNotEqual(new_pane, self.a2)
+        self.assertIn(second.replace(f'pane {self.a2}', f'pane {new_pane}'), backlog.read()['text'])
+        self.env.entries = lambda: [dict(entry, id=new_pane)]
+        self.assertIn('Its backlog claim on B1 and B2 is released.', self.redo()['effects'])
+        self.assertEqual(self.redo(confirmed=True)['status'], 'done')
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+
+    def test_session_close_releases_each_claim_and_redo_preserves_a_linked_pane(self):
+        run = self.run_tmux
+        first = self.claim(self.a1, 1)
+        second = self.claim(self.a2, 2, agent='claude')
+        saved = undo.capture_session(self.a, run, [first, second])
+        undo.close_session(self.a, run, saved, undo.session_closing_panes(self.a, run),
+                           lambda: self.tmux('kill-session', '-t', self.a + ':'))
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+        with mock.patch('history.find_chat', return_value={'id': 'present'}), \
+                mock.patch.object(undo, 'resume_command', return_value=':'):
+            effects = self.undo()['effects']
+            for ref in ('B1', 'B2'):
+                self.assertIn(f'Its backlog claim on {ref} comes back if no other tab took it.', effects)
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        session = self.show('=alpha:', '#{session_id}')
+        self.assertNotEqual(session, self.a)
+        one, two = self.panes(session)
+        self.assertIn(f'tmux {session} · pane {one} · chat {first["thread"]}', backlog.show('B1'))
+        self.assertIn(f'tmux {session} · pane {two} · chat {second["thread"]}', backlog.show('B2'))
+        self.tmux('link-window', '-s', two, '-t', self.b + ':')
+        self.env.entries = lambda: [dict(first, id=one), dict(second, id=two)]
+        self.assertEqual(self.redo(confirmed=True)['status'], 'done')
+        self.assertNotIn('- Doing:', backlog.show('B1'))
+        self.assertIn(two, self.panes(self.b))
+        self.assertIn(f'tmux {session} · pane {two} · chat {second["thread"]}', backlog.show('B2'))
+
+    def test_task_tree_undo_rebinds_claims_even_if_redo_could_not_release_them(self):
+        run = self.run_tmux
+        first, second = self.claim(self.a1, 1), self.claim(self.a2, 2)
+        tabs = [undo.capture(entry['id'], run, entry) for entry in (second, first)]
+        for tab in tabs:
+            self.tmux('kill-pane', '-t', tab['pane'])
+        undo.record_task_tree_close([(tab, None) for tab in tabs], [], run)
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+        live = []
+        self.env.entries = self.env.fresh = lambda: live
+        with mock.patch('history.find_chat', return_value={'id': 'present'}), \
+                mock.patch.object(undo, 'resume_command', return_value=':'):
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+            session = self.show('=alpha:', '#{session_id}')
+            one, two = self.panes(session)
+            live[:] = [dict(first, id=one), dict(second, id=two)]
+            with mock.patch.object(backlog_release, 'release', return_value=[]):
+                self.assertEqual(self.redo(confirmed=True)['status'], 'done')
+            self.assertIn(f'pane {one} · chat {first["thread"]}', backlog.show('B1'))
+            self.assertIn(f'pane {two} · chat {second["thread"]}', backlog.show('B2'))
+            live.clear()
+            self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        reopened_session = self.show('=alpha:', '#{session_id}')
+        new_one, new_two = self.panes(reopened_session)
+        self.assertNotEqual((session, one, two), (reopened_session, new_one, new_two))
+        self.assertIn(f'tmux {reopened_session} · pane {new_one} · chat {first["thread"]}', backlog.show('B1'))
+        self.assertIn(f'tmux {reopened_session} · pane {new_two} · chat {second["thread"]}', backlog.show('B2'))
 
     def wait_for_sleep(self, pane):
         deadline = time.monotonic() + 5

@@ -312,9 +312,10 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
                                 without_undo=[name(entries[member]) for member in killed if member not in snapshots])
 
     def finish():
-        for member in killed:
-            if member in snapshots:
-                undo.note_released(snapshots[member], tree.run)
+        tabs = [snapshots[member] for member in killed if member in snapshots]
+        undo.release_claims(*tabs)
+        for tab in tabs:
+            undo.note_released(tab, tree.run)
         journal.save(actions())
 
     try:
