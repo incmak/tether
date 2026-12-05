@@ -98,7 +98,10 @@ class StoreTests(HistoryFixture):
         lines = main.splitlines()
         call = '    command_history.clear_leftovers()'
         self.assertEqual(lines.count(call), 1, 'Missing startup call to command_history.clear_leftovers()')
-        self.assertLess(lines.index(call), lines.index('    http.serve_forever()'))
+        # The serve call may sit inside a context manager (B347 wraps it in friday_sweeps()).
+        serve = [n for n, line in enumerate(lines) if line.strip() == 'http.serve_forever()']
+        self.assertEqual(len(serve), 1, 'Missing the main http.serve_forever() call')
+        self.assertLess(lines.index(call), serve[0])
 
     def test_validation_refuses_unknown_fields_invalid_nested_values_and_overflow(self):
         for fields in (
