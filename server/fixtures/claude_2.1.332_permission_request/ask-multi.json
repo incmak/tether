@@ -1,0 +1,51 @@
+{
+  "session_id": "d92a8a18-7d7d-400d-a392-51840de4bba0",
+  "transcript_path": "/srv/project/.claude/projects/project/d92a8a18-7d7d-400d-a392-51840de4bba0.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "b667197a-2deb-4edd-807b-9038b5375253",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "AskUserQuestion",
+  "tool_input": {
+    "questions": [
+      {
+        "question": "Which fruits?",
+        "header": "Fruit",
+        "options": [
+          {
+            "label": "Apple",
+            "description": "Apple."
+          },
+          {
+            "label": "Pear",
+            "description": "Pear."
+          },
+          {
+            "label": "Plum",
+            "description": "Plum."
+          }
+        ],
+        "multiSelect": true
+      },
+      {
+        "question": "Which size?",
+        "header": "Size",
+        "options": [
+          {
+            "label": "Small",
+            "description": "Small size."
+          },
+          {
+            "label": "Large",
+            "description": "Large size."
+          }
+        ],
+        "multiSelect": false
+      }
+    ]
+  }
+}

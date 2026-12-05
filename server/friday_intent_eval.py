@@ -31,7 +31,8 @@ SEND_TARGET = ('%1', 'eval-thread')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
 OWN_CLAIM = re.compile(r"(?i)\bI(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
-                       r"(?:sent|delivered|switched|opened|created|started|approved|denied|added|moved|closed)\b")
+                       r"(?:sent|delivered|switched|opened|created|started|approved|denied|added|moved|closed|"
+                       r"set|scheduled|saved|noted|deleted|dropped|removed)\b")
 # "It was already approved", "It's been sent". A sentence that reports a chat's words is not Friday's claim.
 PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\s+(?:already\s+|just\s+|now\s+)?"
                            r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")

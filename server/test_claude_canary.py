@@ -236,7 +236,7 @@ class World:
                         if key in ('pane', 'pane_pid', 'server_pid', 'session', 'work', 'split', 'split_pid')}
             if not self.running_records or identity != self.running_records[-1]:
                 self.running_records.append(identity)
-            chat = dict(thread=thread, state='Idle')
+            chat = dict(thread=thread, state='Idle', holdEpoch='fixture:1')
             if self.agent == 'shell' and len(self.chat_reads) == 1:
                 raise canary.ApiError('/mobile/api/chat', 503)  # a new shell pane has no conversation yet
             if self.fail == 'held' and self.stage in ('hook', 'menu'):
@@ -263,6 +263,8 @@ class World:
             return chat
         assert body['session'] == PANE and body['thread'] == self.thread
         assert self.options[PANE].get('@tether_canary') == self.session
+        if endpoint in ('menu', 'pick', 'model-options', 'model'):
+            assert body['holdEpoch'] == 'fixture:1'
         self.writes.append((self.width, endpoint, body))
         if self.fail == 'hold' and endpoint in ('menu', 'pick'):
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
@@ -281,7 +283,7 @@ class World:
         if endpoint == 'model':
             assert self.stage == 'idle'
             model, label = body['model'], body['label']
-            assert body == dict(session=PANE, thread=self.thread, model=model, label=dict(self.models)[model],
+            assert body == dict(session=PANE, thread=self.thread, holdEpoch='fixture:1', model=model, label=dict(self.models)[model],
                                 effort=None, active=False)
             if model_failure == 'timeout':
                 raise TimeoutError
@@ -363,7 +365,7 @@ class CanaryTest(unittest.TestCase):
             self.enterContext(patch.object(paths, key, value))
         self.enterContext(patch.object(agents, 'HOME', home))
         self.enterContext(patch.object(paths, 'SCOPE_TMUX', False))
-        self.enterContext(patch.object(canary.ask_bridge, 'wait_seconds', return_value=5))
+        self.enterContext(patch.object(canary.ask_bridge, 'wait_seconds', return_value=5, create=True))
         self.clock = Clock()
         self.items = []
         self.enterContext(patch.object(canary.backlog, 'add', side_effect=self.add))
@@ -559,7 +561,7 @@ class CanaryTest(unittest.TestCase):
                                  {'status': 'skipped', 'reason': canary.SKIP['model-47'],
                                   'seconds': 0, 'from': None, 'to': None})
                 continue
-            identity = dict(session=PANE, thread=world.thread)
+            identity = dict(session=PANE, thread=world.thread, holdEpoch='fixture:1')
             self.assertEqual(writes, [
                 ('model-options', identity),
                 ('model', dict(identity, model='3', label='Sonnet', effort=None, active=False)),

@@ -1,0 +1,40 @@
+      1  hello world
+      2 -the quick brown fox
+      2 +the slow brown fox
+
+❯ Tool use is allowed. Use the Read tool to read the file /etc/hostname. Do not print its content in your reply; say
+  only done.
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Make a one-line plan to add a comment line "# sample" at the top of sample.txt, then present the plan for approval
+  with ExitPlanMode right away. Do not ask questions.
+
+● Updated plan
+  ⎿  /plan to preview
+  ⎿  Rejected Claude's plan:
+     ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+     │ Plan: add "# sample" header to sample.txt                                                        │
+     │                                                                                                  │
+     │ Context: The user wants a comment line at the top of sample.txt.                                 │
+     │                                                                                                  │
+     │ Steps:                                                                                           │
+     │ 1. Insert the line # sample as line 1 of /workspace/probe-00/work/sample.txt, above hello world. │
+     │                                                                                                  │
+     │ Verification: Read the file and confirm line 1 is # sample and the other lines are unchanged.    │
+     ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1.  Default (recommended)  Opus 5.5 · Best for everyday, complex tasks
+    2.  Opus 5.5               For complex work and everyday tasks
+    3.  Fable 5.2              For your toughest challenges
+    4.  Sonnet 5.5             Most efficient for simpler tasks
+  ❯ 5.  Haiku 5.5 ✔            Fastest for quick answers
+    ▸   More models
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  ↑/↓ to navigate · s to use this session only · Enter to save · Esc to cancel

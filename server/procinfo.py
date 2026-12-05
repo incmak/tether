@@ -1,9 +1,11 @@
 """Platform process information and the raw readers used by injectable process scans."""
+from collections import defaultdict
 import ctypes
 import errno
 import ipaddress
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -186,6 +188,47 @@ def stat_fields(pid, proc=Path('/proc')):
     return (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
 
 
+def _linux_stats(proc, pids_to_read, *, check_time=lambda: None):
+    for pid in pids_to_read:
+        check_time()
+        try:
+            yield pid, stat_fields(pid, proc)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def pane_processes(root, scope, *, check_time):
+    """Snapshot the scope, descendants and session members of a Linux pane.
+
+    A controlling tty belongs to one session, so the pane session holds every process with the pane tty.
+    tty_nr alone is not enough: a container's devpts can reuse the same major and minor numbers.
+    """
+    proc = Path(ROOT)
+    rows, children = {}, defaultdict(list)
+    check_time()
+    session = int(stat_fields(root, proc)[3])
+    for pid, fields in _linux_stats(proc, set(pids(proc)) | scope | {root}, check_time=check_time):
+        rows[pid] = (int(fields[1]), int(fields[3]), fields[19])
+        children[int(fields[1])].append(pid)
+    descendants, pending = set(), [root]
+    while pending:
+        check_time()
+        pid = pending.pop()
+        if pid not in descendants:
+            descendants.add(pid)
+            pending.extend(children[pid])
+    return ({pid: (parent, start) for pid, (parent, member_session, start) in rows.items()
+             if pid in scope or pid in descendants or member_session == session}, descendants)
+
+
+def has_child(pid):
+    """Read the process tree, skipping PIDs that vanish during the scan."""
+    if DARWIN:
+        return any(row['ppid'] == pid for row in _darwin_snapshot(fresh=True).values())
+    proc = Path(ROOT)
+    return any(int(fields[1]) == pid for _, fields in _linux_stats(proc, pids(proc)))
+
+
 def stat_exists(pid, proc=Path('/proc')):
     if DARWIN:
         try:
@@ -206,6 +249,16 @@ def start_ticks(pid, proc=Path('/proc')):
         sec, usec = _parse_timeval(_darwin_sysctl([1, 14, 1, pid]))
         return '%d.%06d' % (sec, usec)
     return stat_fields(pid, proc)[19]
+
+
+def rss_bytes(pid, run=subprocess.run):
+    if DARWIN:
+        result = run(['ps', '-p', str(pid), '-o', 'rss='], capture_output=True, text=True, timeout=1)
+        if result.returncode == 1 and not result.stdout.strip():
+            raise ProcessLookupError(errno.ESRCH, 'No such process', pid)
+        result.check_returncode()
+        return int(result.stdout) * 1024
+    return int(stat_fields(pid)[21]) * os.sysconf('SC_PAGE_SIZE')
 
 
 def uptime(proc=Path('/proc')):
@@ -239,6 +292,10 @@ def argv(pid, proc=Path('/proc')):
     if DARWIN:
         return _darwin_procargs(pid)[1]
     return (proc / str(pid) / 'cmdline').read_bytes().split(b'\0')
+
+
+def exe(pid, proc=Path('/proc')):
+    return read_link(proc / str(pid) / 'exe')
 
 
 def environ(pid, proc=Path('/proc')):
@@ -292,6 +349,66 @@ def fd_target(pid, fd, proc=Path('/proc'), *, readlink=None):
             raise OSError(errno.ENOENT, 'No such file descriptor', fd)
         return files[str(fd)]
     return (os.readlink if readlink is None else readlink)(proc / str(pid) / 'fd' / str(fd))
+
+
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_NETLINK_HEADER = struct.Struct('=IHHII')
+
+
+def _unix_peer_records(data):
+    """Decode one SOCK_DIAG dump datagram as (peers, done)."""
+    peers, offset = {}, 0
+    while offset < len(data):
+        if len(data) - offset < _NETLINK_HEADER.size:
+            raise OSError('Truncated sock_diag header.')
+        length, kind, flags, sequence, _ = _NETLINK_HEADER.unpack_from(data, offset)
+        end, body = offset + length, offset + _NETLINK_HEADER.size
+        if end < body or end > len(data) or flags & 0x10 or sequence != 1:
+            raise OSError('Invalid or interrupted sock_diag dump.')
+        if kind == 3:  # NLMSG_DONE
+            if end != body and (end - body < 4 or struct.unpack_from('=i', data, body)[0]):
+                raise OSError('sock_diag dump failed.')
+            return peers, True
+        if kind != _SOCK_DIAG_BY_FAMILY or end - body < 16 or data[body] != socket.AF_UNIX:
+            raise OSError('Unexpected sock_diag response.')
+        inode = struct.unpack_from('=I', data, body + 4)[0]
+        attr = body + 16
+        while attr < end:
+            if end - attr < 4:
+                raise OSError('Truncated sock_diag attribute.')
+            size, kind = struct.unpack_from('=HH', data, attr)
+            if size < 4 or attr + size > end:
+                raise OSError('Invalid sock_diag attribute.')
+            if kind == 2:  # UNIX_DIAG_PEER
+                if size != 8:
+                    raise OSError('Invalid sock_diag peer.')
+                peers[inode] = struct.unpack_from('=I', data, attr + 4)[0]
+            attr += (size + 3) & ~3
+        offset += (length + 3) & ~3
+    return peers, False
+
+
+def unix_socket_peers():
+    """Map Unix socket inodes to peer inodes with Linux NETLINK_SOCK_DIAG."""
+    # UDIAG_SHOW_PEER, with both words of the no-cookie sentinel.
+    request = struct.pack('=BBHIIIII', socket.AF_UNIX, 0, 0, 0xffffffff, 0, 4, 0xffffffff, 0xffffffff)
+    header = _NETLINK_HEADER.pack(_NETLINK_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, 0x301, 1, 0)
+    deadline = time.monotonic() + 1
+    peers = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_SOCK_DIAG) as diag:
+        diag.settimeout(1)
+        diag.sendto(header + request, (0, 0))
+        while (remaining := deadline - time.monotonic()) > 0:
+            diag.settimeout(remaining)
+            data, _, flags, address = diag.recvmsg(1 << 16)
+            if not data or flags & socket.MSG_TRUNC or address[0] != 0:
+                raise OSError('Invalid sock_diag datagram.')
+            batch, done = _unix_peer_records(data)
+            peers.update(batch)
+            if done:
+                return peers
+    raise TimeoutError('sock_diag timed out.')
 
 
 def cwd(pid, proc=Path('/proc'), *, readlink=None):
@@ -400,7 +517,7 @@ def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None):
     return pid_with_socket(inode, uid) if inode is not None else None
 
 
-def table(run=subprocess.run, fresh=False):
+def table(run=subprocess.run, fresh=False, *, strict=False):
     """All processes as {pid: (ppid, name)}. On macOS the ps snapshot is shared for a second; fresh=True reads it
     again (Linux always reads ps)."""
     if DARWIN:
@@ -411,7 +528,8 @@ def table(run=subprocess.run, fresh=False):
                 name = os.path.basename(os.fsdecode(args[0])) if args else ''
                 result[pid] = (row['ppid'], name or comm(pid))
             except OSError:
-                continue
+                if strict:
+                    result[pid] = (row['ppid'], '')
         return result
     command = ['ps', '-eo', 'pid=,ppid=,comm=']
     ps = run(command, capture_output=True, text=True, timeout=5)

@@ -1,9 +1,10 @@
 import { moveIntoTask, taskOf } from './taskTree'
+import { asShown } from './sleep'
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Terminal } from 'lucide-react'
-import { ApiError, canFork, errorText, request, requestIfChanged } from './api'
+import { ApiError, canFork, errorText, normalizeSessionBridges, request, requestIfChanged } from './api'
 import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
@@ -159,8 +160,10 @@ function measureColumnRoom(shell: HTMLElement, columnNames: string) {
 }
 
 const focusedToggle = (shell: HTMLElement) => shell.querySelector<HTMLButtonElement>(
-  '.workspace .slots > .slot.focused > .chat-panel .terminal-toggle, .pane-host-slot > .chat-panel .terminal-toggle',
+  '.workspace .slots > .slot.focused > .chat-panel .terminal-toggle, .pane-host-slot:not([hidden]) > .chat-panel .terminal-toggle',
 )
+const focusedComposer = () => document.querySelector<HTMLTextAreaElement>('.slot.focused form.composer textarea') ??
+  [...document.querySelectorAll<HTMLTextAreaElement>('form.composer textarea')].find(box => box.getClientRects().length > 0)
 const targetsPane = (request: WorkspaceDestination, id: string | undefined) =>
   !!id && (!request.pane || request.pane === id)
 const chatPanelSelector = '.chat-panel[data-pane]'
@@ -203,8 +206,9 @@ function App() {
   const fetchSessions = useCallback(async (signal: AbortSignal) => {
     const early = await takeBootSessions()
     if (early) {
-      lastSessions.current = { tag: early.tag ?? undefined, data: early.data as SessionsData }
-      return early.data as SessionsData
+      const data = normalizeSessionBridges(early.data as SessionsData)
+      lastSessions.current = { tag: early.tag ?? undefined, data }
+      return data
     }
     try { return await requestIfChanged<SessionsData>('sessions', lastSessions.current, signal) } catch (error) {
       if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
@@ -324,7 +328,8 @@ function App() {
     const timer = setInterval(check, 300000)
     return () => { document.removeEventListener('visibilitychange', check); clearInterval(timer) }
   }, [])
-  const panes = useMemo(() => data?.sessions ?? [], [data])
+  // A sleeping tab shows as its agent, asleep (sleep.ts).
+  const panes = useMemo(() => (data?.sessions ?? []).map(asShown), [data])
   const paneThreads = useMemo(() => new Map(panes.map(item => [item.id, item.thread ?? null])), [panes])
   const paneThreadsRef = useRef(paneThreads)
   useEffect(() => { paneThreadsRef.current = paneThreads }, [paneThreads])
@@ -478,7 +483,8 @@ function App() {
   // Slots show only the layout session's panes, plus panes of other sessions the user placed (desk.guests).
   const deskSession = sessions.find(item => item.id === deskKey) ?? owner
   const sameSession = deskSession ? deskSession.panes.map(item => item.id).filter(id => id !== pane?.id) : []
-  const view = wide && data && pane ? resolveSlots(desk, pane.id, live, sameSession) : null
+  const deskView = data && pane ? resolveSlots(desk, pane.id, live, sameSession) : null
+  const view = wide ? deskView : null
   const shownPaneId = openId
   const dataLoaded = !!data
   useEffect(() => {
@@ -494,7 +500,8 @@ function App() {
     onPick: (id, mode, order, open) => setTabPick(current => choose(current, paneThreadsRef.current, id, mode, order, open)),
     onCloseTab: (id, at) => { setDrawer(false); setMenuAt(desked || tablet ? at : undefined); setPaneClose(true); setPaneActions(id) },
   }), [tabPick.ids, choosing, desked, tablet])
-  const slotPanes = view ? view.slots.map(id => panes.find(item => item.id === id)).filter((item): item is Pane => !!item) : []
+  const deskSlotPanes = deskView ? deskView.slots.map(id => panes.find(item => item.id === id)).filter((item): item is Pane => !!item) : []
+  const slotPanes = view ? deskSlotPanes : []
   const multi = slotPanes.length > 1
   const slotKey = view ? `${view.slots.join(',')}|${view.focus}` : ''
   // Each Chat owns its terminal toggle. Read the committed workspace for the rail, history and seen state.
@@ -974,7 +981,7 @@ function App() {
         return
       }
       if (!typing && event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey && !document.querySelector('dialog[open]')) {
-        const box = document.querySelector<HTMLTextAreaElement>('.slot.focused form.composer textarea') ?? document.querySelector<HTMLTextAreaElement>('form.composer textarea')
+        const box = focusedComposer()
         if (box && !box.disabled && !box.readOnly) box.focus()
       }
     }
@@ -998,7 +1005,7 @@ function App() {
     chooseScreen('chats')
     setNotice(`Added ${paths.length === 1 ? paths[0] : `${paths.length} items`} to the message for ${paneTitle(pane)}.`)
     setTimeout(() => {
-      const box = document.querySelector<HTMLTextAreaElement>('.slot.focused form.composer textarea') ?? document.querySelector<HTMLTextAreaElement>('form.composer textarea')
+      const box = focusedComposer()
       if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length) }
     }, 50)
   }
@@ -1403,9 +1410,12 @@ function App() {
   const shellClass = ['app-shell', (view || (wide && home)) && !desk.sidebar && 'no-sidebar', wide && 'with-rail', compactChrome && 'compact-chrome',
     files && 'screen-files', wide && share && 'screen-share', home && wide && 'screen-home', (home || noTerminal) && !wide && 'phone-home',
     tablet ? 'tablet-shell' : !wide && 'phone-tabs', phoneFiles && 'phone-files', !wide && share && 'phone-share'].filter(Boolean).join(' ')
-  // The bare workspace shows this one chat. Build it during render, not in a slot callback:
+  const bareDeskFocus = deskView?.focus ?? 0
+  const keepBareSlots = !!pane && deskSlotPanes[bareDeskFocus]?.id === pane.id
+  const bareSlots = keepBareSlots ? deskSlotPanes : pane ? [pane] : []
+  // Build the bare chats during render, not in a slot callback:
   // the React Compiler lint then reads App as before and keeps checking it.
-  const bareChat = pane && !view ? chatFor(pane) : null
+  const bareChats = !view ? new Map(bareSlots.map(target => [target.id, chatFor(target)])) : undefined
   const recentStrip = recentOpen && recentTabs ? <RecentStrip onHide={hideRecent}
     choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
     strip={<RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} />} /> : undefined
@@ -1439,17 +1449,17 @@ function App() {
     {wide && <DesktopTopTabs recent={tabsInTitlebar ? recentStrip : undefined} columnOrder={columnNames}>
       {tabsInTitlebar ? workspaceRow : undefined}
     </DesktopTopTabs>}
-    {pane && <Workspace bare={!view} inert={tabletOverlayShown || undefined} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi}
+    {pane && <Workspace bare={!view} inert={tabletOverlayShown || undefined} layout={desk} slots={view ? slotPanes : bareSlots} focus={view?.focus ?? (keepBareSlots ? bareDeskFocus : 0)} zoomed={!!view && zoomed && multi}
       tabs={tabsInTitlebar ? undefined : workspaceRow} tabsOnTop={tabsInTitlebar && !!workspaceRow}
       onFocus={focusSlot} onLayout={setDesk}
       renderSlot={view ? (target, index, shown) => chatFor(target, shown > 1 || (zoomed && multi) ? {
         index, zoomed, onZoom: toggleZoom, onClose: () => closeSlot(index), onPick: () => setPicking(index),
         onSwapTo: to => swap(index, to),
         onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' },
-      } : undefined, showDesktopChips) : () => bareChat}
+      } : undefined, showDesktopChips) : target => bareChats?.get(target.id)}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
       recent={tabsInTitlebar ? undefined : recentStrip}
-      panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
+      panels={deskView ? hidden => <PanelColumn hidden={hidden} api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
     {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
@@ -1515,8 +1525,8 @@ function App() {
       onGroup={(group, created) => update(current => ({ groups: created ? [...current.groups, created] : current.groups, groupOf: withGroup(current.groupOf, actionSession.id, group?.id), ...current.groupBy === 'custom' || !group ? {} : { groupBy: 'custom' as const } }))}
       onMove={step => move(actionSession.id, step)} onProject={() => { setActions(null); setProject({ session: actionSession.id }) }} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
     {stackMenuView}
-    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} tabFit={sharedTabs ? tabFit : undefined} tabMoves={tabMoves(target, shown)} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={shown} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
-    {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}
+    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} drafts={prefs.drafts} onNotice={setNotice} tabFit={sharedTabs ? tabFit : undefined} tabMoves={tabMoves(target, shown)} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={shown} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
+    {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} drafts={prefs.drafts} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}
     {resume && <ResumeChat api={api} chat={resume} sessions={sessions} onClose={() => setResume(null)} onOpened={id => { setResume(null); openById(id) }} />}
     {notice && <div className="toast app-toast" role="status">{notice}</div>}
     {planSheet && !tablet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
@@ -1527,7 +1537,7 @@ function App() {
       onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target, 'chats'); else openById(id) }} />
     {workSheet && <WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} />}
-    {factory && <Factory api={api} panes={data?.sessions} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} />}
+    {factory && <Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} />}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && <div className="update-banner" role="status"><span>A new version of Tether is ready.</span><button type="button" onClick={reload}>Reload</button></div>}
     {!updated && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}

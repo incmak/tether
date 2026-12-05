@@ -20,7 +20,7 @@ import type { Session } from './Sidebar'
 import { HOLD_MS } from './gesture'
 import { groupOf, revealLeft, stripKey } from './groups'
 import type { Place, StackColor } from './groups'
-import { SKIP, boxOf, createStripWheel, scrollsItself } from './stripScroll'
+import { SKIP, boxOf, createStripWheel, scrollsItself, scrollTween } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
 import { PopMenu } from './PanelColumn'
 import { TabFitMenu } from './TabMenus'
@@ -88,7 +88,6 @@ interface Props {
 const SLIDE_CURVE = 'cubic-bezier(.2,.8,.2,1)'
 const scrollByStrip = new Map<string, number>()  // the strip remounts with each pane: keep the scroll place of each session's stack
 const swipeScroll = new WeakMap<HTMLElement, number>()  // strip scroll when the swipe started
-const scrollTween = new WeakMap<HTMLElement, number>()
 interface TabPosition { left: number; top: number; width: number; height: number }
 const swipePositions = new WeakMap<HTMLElement, { fromId: string; toId: string | null; from: TabPosition; to: TabPosition }>()
 interface TabSnapshot { strip: string; active: string; scroll: number; tabs: Map<string, TabPosition>; pill?: TabPosition }

@@ -17,6 +17,7 @@ import time
 
 import audit
 import auto_resume
+import backlog_release
 import groups
 import helper_tabs
 import paths
@@ -49,7 +50,8 @@ def close_pane(pane, run, *, guard=None):
 
 def close_identity(entry):
     return (entry['id'], entry.get('tmux_session'), entry.get('agent'), helper_tabs.verified_thread(entry),
-            entry.get('owner_pid'), entry.get('process_start'), entry.get('pane_pid'), entry.get('pane_start'))
+            entry.get('owner_pid'), entry.get('process_start'), entry.get('pane_pid'), entry.get('pane_start'),
+            (entry['sleeping']['agent'], entry['sleeping']['thread']) if entry.get('sleeping') else None)
 
 
 def close_bucket(status):
@@ -225,7 +227,7 @@ class Closer:
         if lock is not None and not lock.acquire(timeout=2):
             return False
         try:
-            with groups.LOCK(), helper_tabs.record_lock():
+            with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
                 def quiet():
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement

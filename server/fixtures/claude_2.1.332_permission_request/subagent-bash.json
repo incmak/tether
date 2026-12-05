@@ -1,0 +1,32 @@
+{
+  "session_id": "d92a8a18-7d7d-400d-a392-51840de4bba0",
+  "transcript_path": "/srv/project/.claude/projects/project/d92a8a18-7d7d-400d-a392-51840de4bba0.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "8843335e-943b-4067-a9b8-6c99160865ea",
+  "permission_mode": "default",
+  "agent_id": "ac4f19460ac097d12",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "python3 -c \"print(7)\"",
+    "description": "Run python3 command that prints 7"
+  },
+  "permission_suggestions": [
+    {
+      "type": "addRules",
+      "rules": [
+        {
+          "toolName": "Bash",
+          "ruleContent": "python3 -c \"print(7)\""
+        }
+      ],
+      "behavior": "allow",
+      "destination": "localSettings"
+    }
+  ]
+}

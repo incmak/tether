@@ -6,12 +6,16 @@ import subprocess
 from urllib.parse import quote
 import time
 
+from ask_bridge import HoldConflict
 import audit
 import auto_resume
+import backlog_release
 import coordinator
 import groups
 import helper_close
 import helper_tabs
+import pane_transition
+import sleep_state
 import task_tree
 import undo
 import undo_store
@@ -22,6 +26,10 @@ PREFIX = '/mobile/api/task-tree/'
 PLAN = PREFIX + 'close-plan'
 CLOSE_CHANGED = helper_close.CLOSE_CHANGED
 WRITES = {PREFIX + name for name in ('move', 'done', 'close', 'answer')}
+
+
+def _close_thread(entry):
+    return sleep_state.identity(entry)[1] if entry and entry.get('sleeping') else helper_tabs.verified_thread(entry)
 
 
 def pane_id(pane):
@@ -90,7 +98,7 @@ class Tree:
             before, after = self.options[pane], current.get(pane)
             if (after is None or (after.raw, after.role, after.group_by, after.session)
                     != (before.raw, before.role, before.group_by, before.session)
-                    or helper_tabs.verified_thread(entries.get(pane)) != helper_tabs.verified_thread(self.entries[pane])):
+                    or _close_thread(entries.get(pane)) != _close_thread(self.entries[pane])):
                 raise helper_tabs.Stale('A tab or its conversation changed. Reload the task tree.')
         if root is not None:
             fields = task_tree.placements(current, entries)
@@ -166,16 +174,18 @@ def name(entry):
     return helper_tabs.visible_name(entry) or entry['id']
 
 
+@backlog_release.budget()
 def close_plan(pane, tree):
     return prepare_close(pane, tree)[0]
 
 
 def _capture_close(member, entry, run, server):
-    if entry.get('agent') not in ('claude', 'codex'):
+    agent = sleep_state.identity(entry)[0]
+    if agent not in ('claude', 'codex'):
         return None
     try:
         saved = undo.capture(member, run, entry)
-        if (saved and saved['agent'] == entry['agent'] and saved['thread'] == helper_tabs.verified_thread(entry)
+        if (saved and saved['agent'] == agent and saved['thread'] == _close_thread(entry)
                 and saved.get('server') == server and os.path.isdir(saved['folder'])
                 and saved.get('transcript') and os.path.isfile(saved['transcript'])):
             return saved
@@ -194,9 +204,9 @@ def prepare_close(pane, tree):
             'idle': [], 'working': []}
     for child in tree.children(pane):
         entry = tree.entries[child]
-        state = task_tree.state(tree.status_row(child))
+        state = 'idle' if entry.get('sleeping') else task_tree.state(tree.status_row(child))
         plan['idle' if state == 'idle' else 'working'].append({
-            'pane': child, 'thread': helper_tabs.verified_thread(entry), 'name': name(entry),
+            'pane': child, 'thread': _close_thread(entry), 'name': name(entry),
             'role': tree.fields[child]['task_role'], 'state': state})
     targets = [plan['task'], *plan['idle'], *plan['working']]
     captured = {}
@@ -213,6 +223,7 @@ def prepare_close(pane, tree):
     return plan, captured, server
 
 
+@backlog_release.budget()
 def close(body, tree):
     pane = body.get('pane')
     try:
@@ -235,6 +246,8 @@ def close(body, tree):
             or not also <= {child['pane'] for child in [*plan['idle'], *plan['working']] if child['pane'] not in idle}):
         raise helper_tabs.Stale(CLOSE_CHANGED)
 
+    for child in tree.children(pane):
+        pane_transition.check(child)
     try:
         return close_task(pane, tree, idle | also, plan, captured, server)
     except helper_tabs.Stale as exc:
@@ -271,12 +284,17 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
     order = sorted((child for child in children if child in close_children),
                    key=lambda child: sum(1 for _ in ancestors(child)), reverse=True) + [pane]
     before = {member: tree.record(member) for member in [*order, *keep]}
-    entries = {member: tree.bound(member, helper_tabs.verified_thread(tree.entries[member])) for member in before}
+    entries = {member: (tree.entry(member) if tree.entries[member].get('sleeping')
+                        else tree.bound(member, helper_tabs.verified_thread(tree.entries[member]))) for member in before}
     identities = {member: helper_close.close_identity(entry) for member, entry in entries.items()}
     buckets = {item['pane']: 'idle' if item['state'] == 'idle' else 'working'
                for item in [plan['task'], *plan['idle'], *plan['working']]}
     tree.check_records(before, root=pane)
-    if any(helper_close.close_bucket(tree.fresh_status_row(entry)) != buckets[member]
+
+    def close_status(entry):
+        return {'state': 'Shell'} if entry.get('sleeping') else tree.fresh_status_row(entry)
+
+    if any(helper_close.close_bucket(close_status(entry)) != buckets[member]
            for member, entry in entries.items()):
         raise helper_tabs.Stale(CLOSE_CHANGED)
     if recheck is not None:
@@ -312,9 +330,10 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
                                 without_undo=[name(entries[member]) for member in killed if member not in snapshots])
 
     def finish():
-        for member in killed:
-            if member in snapshots:
-                undo.note_released(snapshots[member], tree.run)
+        tabs = [snapshots[member] for member in killed if member in snapshots]
+        undo.release_claims(*tabs)
+        for tab in tabs:
+            undo.note_released(tab, tree.run)
         journal.save(actions())
 
     try:
@@ -328,7 +347,7 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
                 helper_close.close_matching_pane(member, tree.run, expected=identities[member],
                                                 bucket=buckets[member], server=server,
                                                 fresh=tree.fresh_entries or tree.entries.values,
-                                                status=tree.fresh_status_row,
+                                                status=close_status,
                                                 recheck=(lambda: recheck(killed)) if recheck else None)
 
             def recover():
@@ -370,7 +389,7 @@ def get(handler, pane, tree_factory):
     try:
         pane_id(pane)
         handler.respond(200, close_plan(pane, tree_factory()))
-    except helper_tabs.Stale as exc:
+    except (helper_tabs.Stale, pane_transition.Conflict) as exc:
         handler.respond(409, {'error': str(exc)})
     except ValueError as exc:
         handler.respond(400, {'error': str(exc)})
@@ -397,7 +416,9 @@ def post(handler, body, tree_factory, lock, answer, changed):
     except CloseInterrupted as exc:
         changed()
         interrupted_response(handler, exc)
-    except helper_tabs.Stale as exc:
+    except HoldConflict as exc:
+        handler.respond(409, exc.response())
+    except (helper_tabs.Stale, pane_transition.Conflict) as exc:
         handler.respond(409, {'error': str(exc)})
     except groups.GroupError as exc:
         handler.respond(exc.status, {'error': str(exc)})

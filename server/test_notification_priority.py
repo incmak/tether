@@ -57,6 +57,8 @@ class ClassifierTests(unittest.TestCase):
                 ('done', 'Done.\nNeeds you: yes', 'urgent', 'Done.'),
                 ('done', 'Done?\n**Needs you: no**.\n\n', 'important', 'Done?'),
                 ('done', 'Done.\n**Needs you:** `YES`.', 'urgent', 'Done.'),
+                ('done', 'Done.\n_Needs you: yes_', 'urgent', 'Done.'),
+                ('done', 'Done.\nNeeds you: _yes_', 'urgent', 'Done.'),
                 ('done', 'Done.\n`Needs you: no`', 'important', 'Done.'),
                 ('done', 'Done.\n**Needs you: yes.', 'urgent', 'Done.'),
                 ('done', 'Which file?', 'important', 'Which file?'),

@@ -1,0 +1,39 @@
+      2 -s3
+      2 +s3 more
+
+❯ Run this exact bash command and nothing else: rm -f
+  r6-none.txt
+
+  Did not run 1 call
+  ⎿  $ rm -f r6-none.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Read tool on /etc/hostname and nothing else.
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Run this exact bash command and nothing else: python3 -c
+  "print(1)"
+
+● Running python3 one-line print command
+  ⎿  $ python3 -c "print(1)"
+
+────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose
+ "switch to auto mode" below
+ Run python3 one-line print command
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ python3 -c "print(1)"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: python3 *
+   3. Yes, and switch to auto mode · auto mode handles
+      these prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend

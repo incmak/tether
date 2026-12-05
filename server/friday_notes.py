@@ -29,6 +29,8 @@ NOTES_LIMIT = 50
 BATCH_LIMIT = 5
 KEYS = ('id', 'title', 'chat', 'notes', 'state', 'created', 'updated', 'sent_at', 'sent_to', 'draft')
 TOPIC_ID = re.compile(r'T[1-9][0-9]*')
+NOTE_ID = re.compile(r'N[1-9][0-9]{0,8}')
+MAX_NOTE_ID = 999_999_999
 PANE = re.compile(r'%[0-9]+')
 SKILL = re.compile(r'/[A-Za-z0-9][A-Za-z0-9_.:-]*')
 DRAFT_STALE = 7 * 60
@@ -167,6 +169,23 @@ def _raw_records(source, collection):
         index = skip(source, index + 1).end()
 
 
+def _number_notes(topic):
+    saved_next = topic.get('note_next')
+    next_id = max(1, saved_next) if type(saved_next) is int else 1
+    kept, repairs = set(), []
+    for note in topic['notes']:
+        identifier = note.get('id')
+        if isinstance(identifier, str) and NOTE_ID.fullmatch(identifier) and identifier not in kept:
+            kept.add(identifier)
+            next_id = max(next_id, int(identifier[1:]) + 1)
+        else:
+            repairs.append(note)
+    for note in repairs:
+        note['id'] = f'N{next_id}'
+        next_id += 1
+    topic['note_next'] = next_id
+
+
 def _load(folder, now, *, strict=False, include_expired=False):
     try:
         source = (folder / 'notes.json').read_bytes().decode('utf-8')
@@ -197,6 +216,7 @@ def _load(folder, now, *, strict=False, include_expired=False):
                     raw_records = list(_raw_records(source, 'topics'))
                 order.append(raw_records[index])
                 continue
+            _number_notes(topic)
             draft = topic['draft']
             if draft and draft['state'] == 'drafting' and now - draft['updated'] > DRAFT_STALE:
                 draft.update(state='failed', error=DRAFT_STOPPED)
@@ -236,7 +256,7 @@ def _save_records(folder, data, filename, collection):
 
 def public(topic):
     result = {key: topic[key] for key in KEYS}
-    result['notes'] = [{'text': note['text'], 'at': note['at']} for note in topic['notes']]
+    result['notes'] = [{key: note[key] for key in ('id', 'text', 'at')} for note in topic['notes']]
     if (draft := result['draft']) and (chat := draft['chat']) and 'stamp' in chat:
         result['draft'] = dict(draft, chat={key: value for key, value in chat.items() if key != 'stamp'})
     return result
@@ -430,15 +450,20 @@ def hold(topic, notes, chat=None, now=None):
         if saved is None:
             if sum(topic['state'] == 'open' for topic in topics) >= TOPIC_LIMIT:
                 raise NotesError(f'Keep at most {TOPIC_LIMIT} open topics.')
-            saved = dict(id=f"T{data['next']}", title=title, chat='', notes=[], state='open',
+            saved = dict(id=f"T{data['next']}", title=title, chat='', notes=[], note_next=1, state='open',
                          created=now, updated=now, sent_at=None, sent_to=None, draft=None)
             data['next'] += 1
             topics.append(saved)
         if len(saved['notes']) + len(notes) > NOTES_LIMIT:
             raise NotesError(f'Keep at most {NOTES_LIMIT} notes per topic.')
+        next_id = saved['note_next']
+        if next_id + len(notes) - 1 > MAX_NOTE_ID:
+            raise NotesError('This topic is out of note numbers. Hold these notes under a new topic.', 409)
         if chat and chat.strip():
             saved['chat'] = chat.strip()
-        saved['notes'].extend({'text': text, 'at': now} for text in notes)
+        saved['notes'].extend({'id': f'N{number}', 'text': text, 'at': now}
+                              for number, text in enumerate(notes, next_id))
+        saved['note_next'] = next_id + len(notes)
         saved['updated'] = now
         _save(folder, data)
         return public(saved)
@@ -457,8 +482,9 @@ def _close_for_drop(draft, now, runtime):
         raise NotesError('Close the draft chat first.', 409) from exc
 
 
-def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, texts=None, draft_runtime=None):
-    """topic_id and text (from the screen) make the drop exact: a list that changed since it showed gets 409.
+def drop(topic, note=None, now=None, *, topic_id=None, note_id=None, text=None, count=None, texts=None,
+         draft_runtime=None):
+    """Match a note by id when given. Older clients use its one-based position.
 
     A topic drop with texts deletes only those notes in that order: one note removed and one added keeps the
     count, but not the texts, so a note the user never saw or heard is never deleted."""
@@ -478,7 +504,7 @@ def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, te
             saved = find(topics, title)
             if saved is None:
                 raise missing(topics, title)
-        if note is None:
+        if note is None and note_id is None:
             if ((count is not None and count != len(saved['notes']))
                     or (texts is not None and list(texts) != [item['text'] for item in saved['notes']])):
                 raise NotesError('Those notes changed. Look at the list again.', 409)
@@ -486,7 +512,11 @@ def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, te
             topics.remove(saved)
             result = {'dropped': 'topic', 'topic': saved['title'], 'left': 0}
         else:
-            if type(note) is not int or not 1 <= note <= len(saved['notes']):
+            if note_id is not None:
+                note = next((index for index, item in enumerate(saved['notes'], 1) if item['id'] == note_id), None)
+                if note is None:
+                    raise NotesError('Those notes changed. Look at the list again.', 409)
+            elif type(note) is not int or not 1 <= note <= len(saved['notes']):
                 raise NotesError('Choose one of the note numbers in that topic.')
             if text is not None and saved['notes'][note - 1]['text'] != text:
                 raise NotesError('Those notes changed. Look at the list again.', 409)
@@ -650,6 +680,8 @@ def serve(handler, body, *, draft_runtime):
         if action == 'hold':
             result = hold(body.get('topic'), body.get('notes'), body.get('chat'))
         elif action == 'drop':
+            if 'note_id' in body and not (isinstance(body['note_id'], str) and NOTE_ID.fullmatch(body['note_id'])):
+                raise NotesError('Use a note id.')
             if any(key in body and not isinstance(body[key], str) for key in ('id', 'text')):
                 raise NotesError('Use text for the topic id and note.')
             if 'count' in body and type(body['count']) is not int:
@@ -657,7 +689,8 @@ def serve(handler, body, *, draft_runtime):
             if 'texts' in body and not (isinstance(body['texts'], list) and all(isinstance(item, str) for item in body['texts'])):
                 raise NotesError('Use a list of note texts.')
             result = drop(body.get('topic'), body.get('note'), topic_id=body.get('id'), text=body.get('text'),
-                          count=body.get('count'), texts=body.get('texts'), draft_runtime=draft_runtime)
+                          note_id=body.get('note_id'), count=body.get('count'), texts=body.get('texts'),
+                          draft_runtime=draft_runtime)
         elif action in ACTIONS:
             result = _draft_action(action, body, draft_runtime)
         else:

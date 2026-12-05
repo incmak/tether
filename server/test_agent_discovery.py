@@ -95,6 +95,11 @@ class AgentDiscoveryTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             agents.discover({}, self.run)
 
+    def test_agent_process_start_permission_error_propagates(self):
+        agents.process_start.side_effect = ['100', PermissionError('/proc/200/stat')]
+        with self.assertRaises(PermissionError):
+            agents.discover({}, self.run)
+
     def test_registered_outer_claude_with_another_process_name_keeps_its_identity(self):
         # A Claude process that is not named "claude" (node, a wrapper) still owns the pane through its registry.
         self.processes[200] = (100, 'node')

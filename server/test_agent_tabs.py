@@ -907,6 +907,40 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(schedule.call_args.args[0]['id'], '%12')
         self.assertEqual(self.kills(), [])
 
+    def test_close_self_watch_takes_the_send_lock_after_the_request(self):
+        # B577 round 12: the route's lock is a one-use bound pane_write; the watcher needs the Lock behind it.
+        self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Idle'}))
+        jobs = []
+
+        class Deferred:
+            def __init__(self, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                jobs.append(self.target)
+
+        import self_close
+        import undo
+        self.enterContext(patch.object(self_close.threading, 'Thread', Deferred))
+        self.enterContext(patch.object(self_close, 'POLL', 0))
+        self.enterContext(patch.object(self_close, 'STEADY', 0))
+        self.enterContext(patch.object(undo, 'capture_safe', return_value=None))
+        close = self.enterContext(patch.object(undo, 'close_tab'))
+        watched = []
+        real_watch = self_close.watch
+        self.enterContext(patch.object(self_close, 'watch',
+                                       side_effect=lambda *a, **k: watched.append(real_watch(*a, **k)) or watched[-1]))
+        for body in ({'action': 'close', 'self': True}, {'action': 'close', 'self': True, 'thread': THREAD}):
+            with self.subTest(body=body):
+                jobs.clear(), watched.clear(), close.reset_mock()
+                self.assertEqual(self.request(body), (200, {'closing': '%12', 'when': 'after this reply ends'}))
+                self.assertFalse(server.SEND_LOCK.locked())
+                self.assertEqual(len(jobs), 1)
+                jobs[0]()  # the watcher thread, after the request ended
+                self.assertEqual(watched, ['closed'])
+                self.assertEqual(close.call_args.args[0], '%12')
+                self.assertFalse(server.SEND_LOCK.locked())
+
     def test_close_by_owner_after_thread_change_is_stale(self):
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         record = {'owner_pane': '%12', 'owner_thread': 'another-thread', 'helper_thread': None}

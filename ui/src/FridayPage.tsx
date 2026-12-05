@@ -51,7 +51,7 @@ export function FridayPage({ api, calling, onCall, onClose }: { api: Api; callin
             const latest = draft?.revisions[draft.revisions.length - 1]
             return <li key={topic.id}>
               <h4>{topic.title}{topic.chat && <span> for {topic.chat}</span>}</h4>
-              <ol>{topic.notes.map(note => <li key={`${note.at}-${note.text}`}>{note.text}</li>)}</ol>
+              <ol>{topic.notes.map(note => <li key={note.id}>{note.text}</li>)}</ol>
               {draft?.state === 'ready' && latest && <details className="friday-draft">
                 <summary>Prompt ready, version {latest.rev}</summary>
                 {latest.summary && <p className="friday-quiet">{latest.summary}</p>}

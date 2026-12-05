@@ -49,8 +49,8 @@ def brief(item, question=''):
 
 
 def live_fix(item, entries, role='fix'):
-    """A tab of this item in the role whose pane still runs an agent, or None. A pane left at a shell does not count."""
-    live = {entry['id'] for entry in entries if entry.get('agent') not in (None, 'shell')}
+    """A tab of this item in the role with a live agent or a saved sleeping chat, or None."""
+    live = {entry['id'] for entry in entries if entry.get('agent') not in (None, 'shell') or entry.get('sleeping')}
     return next((tab for tab in item.get('tabs', []) if tab.get('role') == role and tab.get('pane') in live), None)
 
 
@@ -63,7 +63,7 @@ def triage_running(item, entries, run):
             continue
         entry = known.get(tab.get('pane'))
         if entry is not None:
-            if entry.get('agent') != 'shell':
+            if entry.get('agent') != 'shell' or entry.get('sleeping'):
                 return tab
             continue
         try:

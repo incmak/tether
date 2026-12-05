@@ -1168,7 +1168,9 @@ class Check(Base):
     def test_landed_needs_a_commit(self):
         data, _ = self.pre('git commit -m "No stamp"')
         commit_gate.landed(dict(data, hook_event_name='PostToolUseFailure'), now=1001)  # the commit failed
-        self.assertEqual(self.rows()[-1]['landed'], 'no-commit')
+        row = self.rows()[-1]
+        self.assertEqual(row['landed'], 'no-commit')
+        self.assertTrue({'folder', 'git_dir', 'commit'}.isdisjoint(row))
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1002)  # a second result for one call
         self.assertEqual(len(self.rows()), 2)
 
@@ -1187,6 +1189,19 @@ class Check(Base):
         self.commit_file('c', 'C')
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1002)
         self.assertEqual((self.rows()[-1]['landed'], self.rows()[-1]['count']), ('missing', 2))
+        self.assertEqual(self.rows()[-1]['commit'], self.git('rev-parse', 'HEAD').strip())
+
+    def test_landed_keeps_the_old_row_when_git_dir_cannot_be_read(self):
+        for lookup in ({'return_value': None}, {'side_effect': OSError('unreadable Git directory')}):
+            with self.subTest(lookup=lookup):
+                data, _ = self.pre('git commit -m "No stamp"')
+                self.commit_file(f'file-{self.calls}', 'No stamp')
+                with mock.patch.object(commit_gate, '_git_path', **lookup):
+                    commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1001)
+                self.assertEqual(self.rows()[-1], {
+                    'at': 1001, 'event': 'landed', 'id': data['tool_use_id'], 'session': 's1', 'project': PID,
+                    'landed': 'missing', 'count': 1,
+                })
 
     def test_no_result_when_the_folder_is_not_known(self):
         commit_gate.set_global('enforce')

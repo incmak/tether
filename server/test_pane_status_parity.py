@@ -31,7 +31,20 @@ def fingerprints():
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
     # test_agy_working checks them.
     fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
-                      and path.parent.name != 'antigravity_1.5.22_working')
+                      and path.parent.name not in ('antigravity_1.5.22_working',
+                                                   # B679's live captures: test_approval_identity checks them.
+                                                   'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust',
+                                                   # B919's live captures: test_claude_337_model_picker checks them.
+                                                   'claude_2.1.337_model_picker',
+                                                   # B670's live captures: test_elicitation_screens checks them.
+                                                   'claude_2.1.337_elicitation',
+                                                   # B691's live captures: test_claude_dialog checks them.
+                                                   'claude_2.1.337_dialogs',
+                                                   # B695's captures: test_claude_screen_parsers checks the new keys.
+                                                   'claude_2.1.337_screen_keys', 'claude_2.1.332_approvals',
+                                                   # B577's Sleep captures: test_sleep_tabs checks them. origin/main
+                                                   # f7a6ebf2 and B577 parse them to the same digests.
+                                                   'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
@@ -76,7 +89,18 @@ def fingerprints():
                 pane = dict(entry, id=f'%818{AGENTS.index(agent)}', agent=agent)
                 first = terminal_input.live_status(pane, capture)
                 now += terminal_input.ATTENTION_DELAY + 1
-                observed['status'][agent] = [first, terminal_input.live_status(pane, capture)]
+                statuses = [first, terminal_input.live_status(pane, capture)]
+                for status in statuses:
+                    # B679: the approval id names one request instance, and its text part ignores trailing spaces.
+                    # The baseline masks it and compares the rest of the parser output with origin/main.
+                    if (card := status.get('approval')) and card.pop('text_id', None):
+                        card['id'] = 'masked'
+                    if agent == 'claude':
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
+                observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()
 

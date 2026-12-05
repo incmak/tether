@@ -1,0 +1,40 @@
+     [2m[38;5;77m[48;5;22m 1 +[38;5;231m# sample file                                                                                           [0m
+     [2m 2  alpha beta gamma[0m
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/model[39m [49m
+[38;5;246m  ⎿  [39mKept model as [38;5;153mHaiku 5.5[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the Bash command touch probe-3 once with Bash. Then say done.[39m
+
+[49m  [38;5;246mDid not run [1m1[0m[38;5;246m call [39m
+[38;5;246m  ⎿  $ touch probe-3[39m
+[38;5;246m  ⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the Bash command touch probe-4 once with Bash. Then say done.[39m
+
+[49m  [38;5;246mDid not run [1m1[0m[38;5;246m call [39m
+[38;5;246m  ⎿  $ touch probe-4[39m
+[38;5;246m  ⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse the Edit tool to change the word one to two in .claude/notes.md. Nothing else.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;246m●[39m [1mUpdate[0m(]8;id=1438f6i;file:///workspace/proj/.claude/notes.md\.claude/notes.md]8;;\)
+
+[38;5;153m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1m[38;5;153mEdit file[0m
+ [38;5;246m.claude/notes.md[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[38;5;167m[48;5;52m 1 -[38;5;231mnote: one
+[38;5;77m[48;5;22m 1 +[38;5;231mnote: [48;5;28mtwo[48;5;22m
+[38;5;239m[49m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to make this edit to [1mnotes.md[0m?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and allow Claude to edit files in this project's .claude folder for this session
+   [38;5;246m3. [39mNo
+
+ [38;5;246mEsc to cancel · Tab to amend · ctrl+x r to report unwanted prompt[39m
+[38;5;244m──────────────────────────────────────────────────────────────────────────────────────────────── add-comment-to-sample ─

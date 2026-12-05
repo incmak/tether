@@ -261,7 +261,7 @@ def _tasks_dir(config, *, since=_MISSING):
     return _tasks_source(config, since=since)[0]
 
 
-def _tasks_source(config, *, since=_MISSING):
+def _tasks_source(config, *, since=_MISSING, strict=False, watch=None):
     """Return (tasks folder, whether the live owner process holds it open)."""
     if config.get('agent') != 'claude':
         return None, False
@@ -273,29 +273,44 @@ def _tasks_source(config, *, since=_MISSING):
     now = time.monotonic()
     with _lock:
         cached = _tasks_cache.get(key)
-        if cached and now - cached[0] < 30:
+        if not strict and cached and now - cached[0] < 30:
             return cached[1], cached[2]
     found, by_fd = None, False
     try:
         root = TASKS_TMP.resolve()
+        if watch:
+            watch(root)
         if root.stat().st_uid != os.getuid():
+            if strict:
+                raise PermissionError('Cannot verify ownership of the task directory.')
             return None, False
         candidates = []
         try:
-            candidates = [(link, True) for link in _fd_links(config['owner_pid'])]
+            links = (Path(target) for _, target in procinfo.fd_targets(config['owner_pid'])) if strict else _fd_links(config['owner_pid'])
+            candidates = [(link, True) for link in links]
         except (OSError, ValueError):
-            pass
+            if strict:
+                raise
         if _uuid(config.get('thread')):
+            if watch:
+                for project in root.iterdir():
+                    watch(project / config['thread'])
             candidates.extend((link, False) for link in root.glob(f'*/{config["thread"]}/tasks'))
         for candidate, from_fd in candidates:
             candidate = Path(candidate)
             resolved = candidate.resolve()
+            if watch and candidate.name == 'tasks':
+                watch(candidate)
             if (candidate.name == 'tasks' and resolved.name == 'tasks' and _uuid(resolved.parent.name)
                     and resolved.parent.parent.parent == root and resolved.is_dir()):
                 found, by_fd = resolved, from_fd
                 break
+    except FileNotFoundError:
+        if strict and root.exists():
+            raise
     except (OSError, ValueError, RuntimeError):
-        pass
+        if strict:
+            raise
     with _lock:
         _tasks_cache[key] = (now, found, by_fd)
         _tasks_cache.move_to_end(key)
@@ -304,7 +319,16 @@ def _tasks_source(config, *, since=_MISSING):
     return found, by_fd
 
 
-def _agent_files(config, tasks_dir, *, metadata=False):
+def _scan_files(directory, pattern, strict):
+    if not strict:
+        return directory.glob(pattern)
+    try:
+        return [path for path in directory.iterdir() if path.match(pattern)]
+    except FileNotFoundError:
+        return []
+
+
+def _agent_files(config, tasks_dir, *, metadata=False, strict=False, watch=None):
     """Return authorized files by id and the ids present in the current chat."""
     files, current = {}, set()
     folder = _folder(config)
@@ -317,12 +341,18 @@ def _agent_files(config, tasks_dir, *, metadata=False):
     if metadata and earlier_folder is not None and earlier_folder != folder:
         folders.append(earlier_folder)
     for directory in folders:
-        for path in directory.glob(f'agent-*{suffix}'):
+        if watch:
+            watch(directory)
+        for path in _scan_files(directory, f'agent-*{suffix}', strict):
             identifier = path.name.removeprefix('agent-').removesuffix(suffix)
             if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identifier):
                 continue
             try:
                 resolved = path.resolve()
+                if watch:
+                    watch(path)
+                    if not metadata:
+                        watch(path.with_suffix('.meta.json'))
                 in_directory = resolved.parent == directory if metadata else resolved.is_relative_to(directory)
                 if not in_directory or not resolved.is_file():
                     continue
@@ -330,7 +360,8 @@ def _agent_files(config, tasks_dir, *, metadata=False):
                 if directory == folder:
                     current.add(identifier)
             except (OSError, ValueError, RuntimeError):
-                continue
+                if strict:
+                    raise
     if tasks_dir is not None:
         # Current-chat agents can also span /clear without an output symlink.
         if not metadata:
@@ -338,12 +369,16 @@ def _agent_files(config, tasks_dir, *, metadata=False):
                 earlier = earlier_folder / f'agent-{identifier}.jsonl'
                 try:
                     resolved = earlier.resolve()
+                    if watch:
+                        watch(earlier)
+                        watch(earlier.with_suffix('.meta.json'))
                     if resolved.parent == earlier.parent and resolved.is_file():
                         files[identifier].add(resolved)
                 except (OSError, ValueError, RuntimeError):
-                    continue
+                    if strict:
+                        raise
         projects = PROJECTS.resolve()
-        for link in tasks_dir.glob('*.output'):
+        for link in _scan_files(tasks_dir, '*.output', strict):
             if not link.is_symlink():
                 continue
             identifier = link.stem
@@ -358,6 +393,15 @@ def _agent_files(config, tasks_dir, *, metadata=False):
                 # /clear points the link at the new session at once, before the agent writes there, and an
                 # agent can span several /clears. Its lines are in any session folder of this project.
                 group = set()
+                if watch:
+                    project = projects / relative.parts[0]
+                    watch(project)
+                    for session in project.iterdir():
+                        if _uuid(session.name):
+                            transcript = session / 'subagents' / f'agent-{identifier}{suffix}'
+                            watch(transcript)
+                            if not metadata:
+                                watch(transcript.with_suffix('.meta.json'))
                 for extra in (projects / relative.parts[0]).glob(f'*/subagents/agent-{identifier}{suffix}'):
                     resolved = extra.resolve()
                     if _uuid(extra.parent.parent.name) and resolved.parent == extra.parent and resolved.is_file():
@@ -365,7 +409,8 @@ def _agent_files(config, tasks_dir, *, metadata=False):
                 if group:
                     files.setdefault(identifier, set()).update(group)
             except (OSError, ValueError, RuntimeError):
-                continue
+                if strict:
+                    raise
     return {identifier: list(group) for identifier, group in files.items()}, current
 
 
@@ -692,7 +737,7 @@ def _shell_end(config, path, info, pids):
         return _ended_shells[key], pids
 
 
-def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
+def _tasks(config, tasks_dir, files, now, since, *, include_finished=False, strict=False, watch=None):
     if tasks_dir is None:
         return []
     main = Path(config['transcript']).resolve()
@@ -700,12 +745,19 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
     sources.setdefault(main.parent / f'{tasks_dir.parent.name}.jsonl', (None, False))
     # Only recent project transcripts may belong to this process. Inspect their
     # contents through the incremental index before admitting their task starts.
-    for path in main.parent.glob('*.jsonl'):
+    if watch:
+        watch(main.parent)
+        watch(tasks_dir)
+        watch(task_process.LEDGER)
+    for path in _scan_files(main.parent, '*.jsonl', strict):
         try:
+            if watch and _uuid(path.stem):
+                watch(path)
             if _uuid(path.stem) and path.stat().st_mtime >= since:
                 sources.setdefault(path, (None, False))
         except OSError:
-            continue
+            if strict:
+                raise
     for identifier, group in files.items():
         for path in group:
             sources[path] = (identifier, False)
@@ -716,6 +768,8 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
     first = main.parent / f'{tasks_dir.parent.name}.jsonl'
     for path, (parent, in_scope) in sources.items():
         try:
+            if watch:
+                watch(path)
             scan, _ = _cached(path, lambda p, old: _task_scan(p, old, root=root),
                               incremental=True, namespace=('tasks', root))
             if parent is None and path not in (main, first) and marker not in scan['refs']:
@@ -725,8 +779,12 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
             shell_stops.update(scan['shell_stops'])
             calls.update(scan['calls'])
             scans.append((scan, parent, in_scope))
+        except FileNotFoundError:
+            if strict and path != first:
+                raise
         except (OSError, ValueError, RuntimeError):
-            continue
+            if strict:
+                raise
     # A foreground call can start before /clear and become a background task
     # afterwards. Resolve call ids across all authorized process transcripts.
     for scan, parent, in_scope in scans:
@@ -738,10 +796,12 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
                                       _scope=in_scope or starts.get(identifier, {}).get('_scope', False))
     result, seen, pids = [], set(), None
     ledger = task_process.stopped()
-    for candidate in tasks_dir.glob('*.output'):
+    for candidate in _scan_files(tasks_dir, '*.output', strict):
         try:
             identifier = candidate.stem
             seen.add(identifier)
+            if watch:
+                watch(candidate)
             start = starts.get(identifier)
             if start is None:
                 # Claude makes an output file for every Bash call, so a foreground command can move to
@@ -789,9 +849,10 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
                            'parent': start.get('parent'), 'summary': summary if state in ('failed', 'stopped') else None,
                            '_scope': start['_scope'], '_output': path})
         except (OSError, ValueError, RuntimeError):
-            continue
+            if strict:
+                raise
     result.extend(_monitors(config, tasks_dir, starts, notifications, ledger, seen, now, since,
-                            include_finished=include_finished))
+                            include_finished=include_finished, strict=strict))
     result.sort(key=lambda item: _stamp(item['started']) or 0)
     return result
 
@@ -799,7 +860,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False):
 STOPPED_BY_TETHER = 'Stopped from Tether.'
 
 
-def _monitors(config, tasks_dir, starts, notifications, ledger, seen, now, since, *, include_finished=False):
+def _monitors(config, tasks_dir, starts, notifications, ledger, seen, now, since, *, include_finished=False, strict=False):
     """Claude Code 2.1.325 writes no output file for a monitor; read its state from its process."""
     waiting = {identifier: start for identifier, start in starts.items()
                if start.get('kind') == 'monitor' and identifier not in seen
@@ -811,6 +872,8 @@ def _monitors(config, tasks_dir, starts, notifications, ledger, seen, now, since
     for identifier, start in waiting.items():
         stamp = _stamp(start.get('started'))
         if stamp is None:
+            if strict:
+                raise ValueError('The monitor has no start time.')
             continue
         status, summary = notifications.get(identifier, (None, None))
         state = _TASK_STATES.get(status)
@@ -822,7 +885,11 @@ def _monitors(config, tasks_dir, starts, notifications, ledger, seen, now, since
                     try:
                         pids = task_process.children(config['owner_pid'])
                     except (OSError, ValueError):
+                        if strict:
+                            raise
                         pids = []
+                if strict and not start.get('command'):
+                    raise ValueError('The monitor has no recorded command.')
                 alive = task_process.running(config['owner_pid'], start, stamp, pids=pids)
                 state, summary = ('running', None) if alive else ('finished', None)
         if task_process.key(tasks_dir, identifier) in ledger and state != 'running':
@@ -860,22 +927,30 @@ def _waiting_children(config, tasks, finished, since):
     return waiting
 
 
-def _listing(config, *, limit=True, include_finished=False):
+def _listing(config, *, limit=True, include_finished=False, strict=False, watch=None):
     result = {'main': {'model': None, 'context': None, 'title': None}, 'agents': [], 'tasks': []}
     since = _owner_since(config) if config.get('agent') == 'claude' else None
-    tasks_dir, by_fd = _tasks_source(config, since=since)
+    if strict and since is None:
+        raise ValueError('The agent process start could not be verified.')
+    tasks_dir, by_fd = _tasks_source(config, since=since, strict=strict, watch=watch)
+    if watch and tasks_dir:
+        watch(tasks_dir)
     members = None
     if by_fd:
         try:
-            members = {link.stem for link in tasks_dir.glob('*.output') if link.is_symlink()}
+            members = {link.stem for link in _scan_files(tasks_dir, '*.output', strict) if link.is_symlink()}
         except OSError:
+            if strict:
+                raise
             members = None
     try:
-        files, current = _agent_files(config, tasks_dir)
+        files, current = _agent_files(config, tasks_dir, strict=strict, watch=watch)
         folder = _folder(config)
         if folder is None or (not folder.is_dir() and tasks_dir is None):
             return result
     except (OSError, ValueError, RuntimeError):
+        if strict:
+            raise
         return result
     notifications = {}
     try:
@@ -883,13 +958,16 @@ def _listing(config, *, limit=True, include_finished=False):
         result['main'] = {key: main[key] for key in ('model', 'context', 'title')}
         notifications = main['_notifications']
     except (OSError, ValueError):
-        pass
+        if strict:
+            raise
     now = time.time()
     candidates = {}
     for identifier, group in files.items():
         try:
             entry, data, meta = _entry(identifier, group, now, notifications, since, members)
         except (OSError, ValueError, UnicodeError, RecursionError):
+            if strict:
+                raise
             continue
         if identifier not in current and entry['state'] not in ('running', 'finished') and not include_finished:
             continue
@@ -897,7 +975,7 @@ def _listing(config, *, limit=True, include_finished=False):
 
     sources = {identifier: group for identifier, group in files.items()
                if identifier in current or identifier in candidates}
-    tasks = _tasks(config, tasks_dir, sources, now, since, include_finished=include_finished)
+    tasks = _tasks(config, tasks_dir, sources, now, since, include_finished=include_finished, strict=strict, watch=watch)
     # A waiting background agent can survive /clear. Resolve waiting before applying chat scope or limits.
     finished = {identifier for identifier, (entry, _, _) in candidates.items() if entry['state'] == 'finished'}
     waiting = _waiting_children(config, tasks, finished, since)
@@ -931,7 +1009,8 @@ def _listing(config, *, limit=True, include_finished=False):
             if task['command'] is not None:
                 task['command'] = task['command'][:2000]
             result['tasks'].append(task)
-    result['tasks'] = result['tasks'][-40:]
+    if limit:
+        result['tasks'] = result['tasks'][-40:]
     return result
 
 
@@ -940,7 +1019,7 @@ _CODEX_OUTPUTS = ('function_call_output', 'custom_tool_call_output')
 _CODEX_STEPS = 400
 
 
-def _codex_index(config):
+def _codex_index(config, *, strict=False):
     thread, transcript = config.get('thread'), config.get('transcript')
     if config.get('pending_conversation') or not _uuid(thread) or not transcript:
         return None, {}
@@ -950,6 +1029,8 @@ def _codex_index(config):
             parent = db.execute('SELECT model FROM threads WHERE id=? AND rollout_path=?',
                                 (thread, str(transcript))).fetchone()
             if parent is None:
+                if strict:
+                    raise ValueError('The Codex thread index has no matching rollout.')
                 return None, {}
             rows = db.execute('''
                 WITH RECURSIVE tree(id) AS (
@@ -964,6 +1045,8 @@ def _codex_index(config):
             for parent_id, *row in rows:
                 children[parent_id].append(row)
     except sqlite3.Error:
+        if strict:
+            raise
         return None, {}
     return parent[0], children
 
@@ -1062,8 +1145,8 @@ def _codex_scan(path, previous=None):
         return data
 
 
-def _codex_workers(config):
-    model, children = _codex_index(config)
+def _codex_workers(config, *, strict=False, watch=None):
+    model, children = _codex_index(config, strict=strict)
     thread = config.get('thread')
     files = {}
     parents = deque([thread]) if children else deque()
@@ -1075,11 +1158,15 @@ def _codex_workers(config):
             if not _uuid(identifier) or identifier in files or not isinstance(path, str) or not path:
                 continue
             try:
+                if watch:
+                    watch(path)
                 path = Path(path).resolve(strict=True)
                 if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
                     continue
                 data, _ = _cached(path, _codex_scan, incremental=True, namespace='codex-worker')
             except (OSError, ValueError, RuntimeError):
+                if strict and status == 'open':
+                    raise
                 continue
             if data['id'] != identifier or data['spawn']['parent_thread_id'] != parent:
                 continue
@@ -1118,11 +1205,13 @@ def _codex_worker(config, agent_id):
     return files[agent_id]
 
 
-def listing(config, *, limit=True):
+def listing(config, *, limit=True, strict=False, watch=None):
     if config.get('agent') != 'codex':
-        return _listing(config, limit=limit)
-    model, files = _codex_workers(config)
+        return _listing(config, limit=limit, strict=strict, watch=watch)
+    model, files = _codex_workers(config, strict=strict, watch=watch)
     now, since = time.time(), _owner_since(config) if files else None
+    if strict and files and since is None:
+        raise ValueError('The agent process start could not be verified.')
     entries = [_codex_entry(worker, now, since) for worker in files.values()]
     entries.sort(key=lambda entry: _stamp(entry['started']) or 0)
     result = {'main': {'model': model, 'context': None, 'title': None},

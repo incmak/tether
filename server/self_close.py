@@ -9,6 +9,7 @@ import threading
 import time
 
 import audit
+import backlog_release
 import helper_close
 
 WAIT = 600
@@ -17,6 +18,15 @@ POLL = 1
 
 _pending = set()
 _lock = threading.Lock()
+
+
+def pending(pane, *, nonblocking=False):
+    if not _lock.acquire(blocking=not nonblocking):
+        raise RuntimeError('Tether could not check whether this tab is set to close. Try again.')
+    try:
+        return pane in _pending
+    finally:
+        _lock.release()
 
 
 def schedule(entry, run, status, *, sessions, lock, fresh, start=None, sleep=time.sleep, now=time.monotonic):
@@ -71,7 +81,7 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
                 import undo  # here: undo.py imports helper_close, which this module imports
                 import undo_store
                 name = current.get('pane_name') or current.get('agent_name') or current.get('label') or ''
-                with undo_store.acting('agent', name):  # the tab asked to close itself: Cmd+Z brings it back
+                with undo_store.acting('agent', name), backlog_release.budget():
                     closed = undo.capture_safe(pane, run, [current])
                     undo.close_tab(pane, run, closed, name or pane)
                     audit.record('tab.close', f"Closed tab {(closed or {}).get('name') or name or pane}",

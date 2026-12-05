@@ -7,7 +7,6 @@ import type { Session } from '../src/Sidebar'
 import type { SidePin, WaitOrder } from '../src/prefs'
 import type { Media } from '../src/ImageViewer'
 import { ChoiceDock } from '../src/Dock'
-import { AskForm } from '../src/ChoiceExtras'
 import { ActionDeck } from '../src/ActionDeck'
 import { AskChips, OldestButton, WaitingBox } from '../src/Attention'
 import { ImageViewer } from '../src/ImageViewer'
@@ -42,7 +41,8 @@ const choice: ChoiceState = {
 }
 const attention: Attention = { id: 'fixture-choice', reason: 'menu', menu_verified: 'a'.repeat(64), text: `Choose ${long}`, question: 'Choose how to continue.', choice,
   options: [{ id: 1, text: long, detail: long, selected: true }, { id: 2, text: `Second${long}`, detail: `Description${long}` }] }
-const ask: AskBridge = { id: 'fixture-ask', nonce: 'fixture-nonce', expires: now + 3600, questions: [{ header: long, question: `How should we handle ${long}?`,
+const ask: AskBridge = { id: 'fixture-ask', nonce: 'fixture-nonce', kind: 'ask', waiting: 1, agent: null, tool: 'AskUserQuestion', choices: [],
+  questions: [{ header: long, question: `How should we handle ${long}?`,
   options: [{ label: long, description: long }, { label: 'Use the second option', description: `Description${long}` }] }] }
 
 function Choices() {
@@ -157,7 +157,8 @@ export function ResponsiveChatFixture() {
     case 'choice': content = <Choices />; break
     case 'picker': content = <Picker />; break
     case 'attention': content = <Waiting />; break
-    case 'ask': content = <AskForm ask={ask} disabled={state === 'loading'} onAnswer={state === 'error' ? async () => error : answer} />; break
+    case 'ask': content = <ChoiceDock approval={null} attention={{ id: ask.id, reason: 'prompt', text: 'Claude has questions for you.', askBridge: ask }}
+      agent="Claude" disabled={state === 'loading'} onChoose={done} onKey={noop} onAsk={state === 'error' ? async () => error : answer} />; break
     case 'deck': content = <Deck />; break
     case 'image': content = <Images />; break
     case 'preview': content = <Preview />; break

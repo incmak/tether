@@ -12,11 +12,13 @@ from unittest.mock import Mock, patch
 
 import agent_tabs
 import backlog
+import backlog_release
 import helper_close
 import helper_tabs
 import injected_prompts
 import paths
 import server
+import sleep_state
 import task_tree
 import task_tree_api
 import task_tree_close
@@ -175,6 +177,7 @@ class Routes(unittest.TestCase):
         self.enterContext(patch.object(task_tree_api.undo, 'note_released'))
         self.enterContext(patch.object(helper_close.auto_resume, 'server_id', return_value=('up', '10:20')))
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', self.folder / 'tether'))
         self.trace = self.folder / 'chat.jsonl'
         self.trace.write_text('{}\n')
         self.enterContext(patch.object(task_tree_api.undo, 'capture', side_effect=self.capture))
@@ -183,8 +186,21 @@ class Routes(unittest.TestCase):
         self.enterContext(patch.object(helper_close.review_links, 'close'))
 
     def capture(self, pane, run, entry):
-        return dict(pane=pane, thread=entry['thread'], agent=entry['agent'], folder=str(self.folder),
+        agent, thread = sleep_state.identity(entry)
+        return dict(pane=pane, thread=thread, agent=agent, folder=str(self.folder),
                     transcript=str(self.trace), server='10:20', name=entry['pane_name'], session='Fixture')
+
+    def seed_claims(self):
+        backlog.save(''.join(f'- [ ] Tab #{ref}\n  - Doing: codex · tmux $1 · pane {entry["id"]}'
+                             f' · chat {entry["thread"]}\n' for ref, entry in zip(('B1', 'B2', 'B3'), self.entries)),
+                     backlog.read()['version'])
+
+        def snapshot(pane, run, entry):
+            saved = self.capture(pane, run, entry)
+            saved['claims'] = backlog_release.capture(pane, helper_tabs.verified_thread(entry))
+            return saved
+
+        task_tree_api.undo.capture.side_effect = snapshot
 
     def tree(self):
         return task_tree_api.Tree(self.entries, self.run, lambda item: {'state': self.states.get(item['id'], 'Idle')},
@@ -324,6 +340,7 @@ class Routes(unittest.TestCase):
                 self.assertEqual(self.run.writes, [])
 
     def test_close_plan_and_close_detach_before_kill(self):
+        self.seed_claims()
         self.states['%3'] = 'Working'
         self.asks['%3'] = {'kind': 'reply'}
         plan = task_tree_api.close_plan('%1', self.tree())
@@ -338,6 +355,19 @@ class Routes(unittest.TestCase):
         self.assertEqual((record['kind'], record['moved_by']), ('own', 'user'))
         self.assertNotIn('home_pane', record)
         self.assertIsNone(helper_close.Closer()._reason('%3', record, 'reviewer', {}, {}, {}, {'%3': 70}))
+        self.assertNotIn('- Doing:', backlog.show('B1'))
+        self.assertNotIn('- Doing:', backlog.show('B2'))
+        self.assertIn(f'chat {self.review["thread"]}', backlog.show('B3'))
+
+    def test_close_task_counts_and_closes_a_sleeping_member_as_idle(self):
+        thread = self.review['thread']
+        self.review.update(agent='shell', thread=None, writable=False, sleeping={'agent': 'codex', 'thread': thread})
+        self.states['%3'] = 'Sleeping'
+        plan = task_tree_api.close_plan('%1', self.tree())
+        sleeper = next(child for child in plan['idle'] if child['pane'] == '%3')
+        self.assertEqual((sleeper['thread'], sleeper['undo']), (thread, True))
+        self.assertEqual(self.request('close', self.close_request()), (200, {'ok': True, 'closed': ['%3', '%2', '%1'], 'kept': []}))
+        self.assertEqual(self.run.writes, [['kill-pane', '-t', pane] for pane in ('%3', '%2', '%1')])
 
     def test_close_checks_all_selected_threads_before_mutation(self):
         self.states['%3'] = 'Working'
@@ -470,6 +500,8 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.run.writes, [])
 
     def close_with_first_kill_timeout(self, automatic):
+        self.seed_claims()
+
         def lost_acknowledgment(pane):
             steps = undo_store.entries()
             member = steps[0]['actions'][0]['closed'][-1]
@@ -508,6 +540,8 @@ class Routes(unittest.TestCase):
             self.assertEqual([change['pane'] for change in action['kept']], ['%3'])
         self.assertNotIn(expected, self.run.rows)
         self.assertIn('%1', self.run.rows)
+        self.assertNotIn('- Doing:', backlog.show(f'B{expected[1:]}'))
+        self.assertIn(f'chat {self.root["thread"]}', backlog.show('B1'))
 
     def test_partial_manual_close_journals_the_first_kill_and_detached_helper(self):
         self.states['%3'] = 'Working'

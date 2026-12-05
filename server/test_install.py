@@ -643,12 +643,13 @@ class InstallTests(unittest.TestCase):
         on = self.plan('--ask-bridge')
         self.apply(on)
         data = json.loads(settings.read_text())
-        bridge = data['hooks']['PreToolUse'][-1]
-        self.assertEqual(bridge['matcher'], 'AskUserQuestion')
-        self.assertEqual(bridge['hooks'][0]['timeout'], 600)
-        self.assertEqual(bridge['hooks'][0]['statusMessage'], 'Question sent to Tether · back here in 30 s unless answered there')
+        bridge = data['hooks']['PermissionRequest'][-1]
+        self.assertEqual(set(bridge), {'hooks'})
+        self.assertEqual(bridge['hooks'][0]['timeout'], 43200)
+        self.assertNotIn('statusMessage', bridge['hooks'][0])
         self.assertTrue(self.plan()['options']['ask_bridge'])
-        self.assertEqual(data['hooks']['PreToolUse'][:-1], original['hooks']['PreToolUse'])
+        for event, groups in original['hooks'].items():
+            self.assertEqual(data['hooks'][event][:len(groups)], groups)
         for event, groups in original['hooks'].items():
             for group in groups:
                 self.assertEqual(group['hooks'][0].get('timeout'), None if event == 'SubagentStop' else 1)
@@ -659,40 +660,82 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text()), original)
         self.assertFalse(self.plan()['options']['ask_bridge'])
 
-    def test_ask_bridge_independent_of_passive_hooks_and_uninstall(self):
+    def test_ask_bridge_warns_when_completion_hooks_are_partial_but_still_installs(self):
         settings = self.home / '.claude/settings.json'
         settings.parent.mkdir()
-        self.apply(self.plan('--ask-bridge'))
-        data = json.loads(settings.read_text())
-        self.assertEqual(list(data['hooks']), ['PreToolUse'])
-        self.assertEqual(len(data['hooks']['PreToolUse']), 1)
-        self.apply(self.plan('--uninstall'))
-        self.assertEqual(json.loads(settings.read_text()), {'hooks': {}})
+        lifecycle = installer.claude_hook_entries(self.repo)
+        settings.write_text(json.dumps({'hooks': {'PreToolUse': [lifecycle['PreToolUse']],
+                                                  'PostToolUse': [lifecycle['PostToolUse']]}}))
+        warning = "The ask bridge shows cards only in sessions where Tether's Claude hooks run. Install them with --hooks."
+        plan = self.plan('--ask-bridge', '--no-hooks')
+        self.assertIn(warning, plan['warnings'])
+        with mock.patch('builtins.print') as output:
+            installer.print_plan(plan)
+        output.assert_any_call('Warning: ' + warning)
+        self.apply(plan)
+        entry = installer.ask_bridge_entries(self.repo)['PermissionRequest']
+        self.assertIn(entry, json.loads(settings.read_text())['hooks']['PermissionRequest'])
 
-    def test_ask_bridge_wait_clamped_saved_and_existing_hook_updated(self):
+    def test_ask_bridge_keeps_existing_lifecycle_hooks_with_hooks_option_off(self):
+        (self.repo / 'server').mkdir()
+        (self.repo / 'server/claude_hooks.py').touch()
         settings = self.home / '.claude/settings.json'
         settings.parent.mkdir()
-        self.assertEqual(self.plan()['options']['ask_bridge_wait'], 30)
-        for value, seconds in [('1', 5), ('47', 47), ('999', 120)]:
-            plan = self.plan('--ask-bridge', '--ask-bridge-wait', value)
-            self.assertEqual(plan['options']['ask_bridge_wait'], seconds)
-            self.apply(plan)
-            self.assertEqual(self.plan()['options']['ask_bridge_wait'], seconds)
-            groups = json.loads(settings.read_text())['hooks']['PreToolUse']
-            self.assertEqual(len(groups), 1)
-            hook = groups[0]['hooks'][0]
-            self.assertEqual(hook['timeout'], 600)
-            self.assertEqual(hook['statusMessage'], f'Question sent to Tether · back here in {seconds} s unless answered there')
-        old = json.loads(settings.read_text())
-        old['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 40
-        old['hooks']['PreToolUse'][0]['hooks'][0]['statusMessage'] = 'Answer on phone · back here when the phone stops'
-        settings.write_text(json.dumps(old))
-        self.apply(self.plan())
-        hook = json.loads(settings.read_text())['hooks']['PreToolUse'][0]['hooks'][0]
-        self.assertEqual(hook['timeout'], 600)
-        self.assertEqual(hook['statusMessage'], 'Question sent to Tether · back here in 120 s unless answered there')
-        self.apply(self.plan('--no-ask-bridge'))
-        self.assertEqual(json.loads(settings.read_text()), {'hooks': {}})
+        self.apply(self.plan('--ask-bridge', '--hooks'))
+        original = settings.read_text()
+        plan = self.plan('--no-hooks')
+        self.assertTrue(plan['options']['ask_bridge'])
+        self.assertFalse(plan['options']['hooks'])
+        self.assertFalse(any(warning.startswith('The ask bridge') for warning in plan['warnings']))
+        self.apply(plan)
+        self.assertEqual(settings.read_text(), original)
+        self.apply(self.plan('--uninstall'))
+        self.assertEqual(json.loads(settings.read_text())['hooks'], {})
+
+    def test_old_ask_bridge_migrates_with_other_hooks_untouched_and_wait_is_ignored(self):
+        settings = self.home / '.claude/settings.json'
+        settings.parent.mkdir()
+        legacy = installer.obsolete_ask_bridge_entries(self.repo)['PreToolUse']
+        owned = dict(legacy['hooks'][0], timeout=600, statusMessage='Old bridge')
+        user_hook = dict(type='command', command='echo user')
+        shared = dict(legacy, hooks=[owned, user_hook])
+        other_matcher = dict(legacy, matcher='Bash')
+        user_permission = dict(hooks=[user_hook], matcher='Write')
+        settings.write_text(json.dumps({'hooks': {'PreToolUse': [shared, other_matcher],
+                                                   'PermissionRequest': [user_permission]}}))
+        self.apply(self.plan('--ask-bridge', '--no-hooks'))
+        hooks = json.loads(settings.read_text())['hooks']
+        self.assertEqual(hooks['PreToolUse'], [dict(shared, hooks=[user_hook]), other_matcher])
+        self.assertEqual(hooks['PermissionRequest'], [user_permission, installer.ask_bridge_entries(self.repo)['PermissionRequest']])
+        plan = self.plan('--hooks', '--ask-bridge-wait', '47')
+        self.assertNotIn('ask_bridge_wait', plan['options'])
+        self.apply(plan)
+        hooks = json.loads(settings.read_text())['hooks']
+        self.assertEqual(hooks['PreToolUse'][:2], [dict(shared, hooks=[user_hook]), other_matcher])
+        self.assertEqual(hooks['PermissionRequest'][0], user_permission)
+        self.assertEqual(hooks['PermissionRequest'][-1], installer.ask_bridge_entries(self.repo)['PermissionRequest'])
+
+    def test_old_ask_bridge_removed_on_relocation_and_uninstall(self):
+        settings = self.home / '.claude/settings.json'
+        settings.parent.mkdir()
+        self.apply(self.plan('--ask-bridge', '--hooks'))
+        state = self.home / '.config/tether/install.json'
+        old_repo = self.home / 'old repo'
+        current = installer.ask_bridge_entries(self.repo)['PermissionRequest']
+        for event, repo in [('relocate', old_repo), ('uninstall', self.repo)]:
+            saved = json.loads(state.read_text())
+            saved['repo'] = str(repo)
+            state.write_text(json.dumps(saved))
+            settings.write_text(json.dumps({'hooks': {
+                'PermissionRequest': [installer.ask_bridge_entries(repo)['PermissionRequest']],
+                'PreToolUse': [installer.obsolete_ask_bridge_entries(repo)['PreToolUse']]}}))
+            self.apply(self.plan(*(['--uninstall'] if event == 'uninstall' else [])))
+            hooks = json.loads(settings.read_text())['hooks']
+            if event == 'uninstall':
+                self.assertEqual(hooks, {})
+            else:
+                self.assertIn(current, hooks['PermissionRequest'])
+                self.assertNotIn(installer.obsolete_ask_bridge_entries(repo)['PreToolUse'], hooks['PreToolUse'])
 
     def test_claude_hooks_preserve_malformed_configuration(self):
         settings = self.home / '.claude/settings.json'

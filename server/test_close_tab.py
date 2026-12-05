@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import backlog
+import backlog_release
 import server
 import undo_store
 
@@ -24,6 +26,7 @@ class CloseTabTest(unittest.TestCase):
         self.on_kill = lambda _: None
         self.snapshot = self.session_snapshot = None
         directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(server.paths, 'TETHER', Path(directory) / 'tether'))
         self.review_file = Path(directory) / 'review-links.json'
         self.enterContext(patch.object(server.review_links, 'FILE', self.review_file))
 
@@ -89,6 +92,40 @@ class CloseTabTest(unittest.TestCase):
                 self.assertEqual(reply['undo'], step['id'])
                 self.assertEqual(step['actions'][0]['kind'], kind)
                 self.assertNotIn('pending', step['actions'][0])
+
+    def test_single_tab_close_preserves_claim_until_kill_is_confirmed(self):
+        who = 'codex · tmux $1 · pane %1 · chat chat-a'
+        backlog.save(f'- [ ] Close test #B1\n  - Doing: {who}\n', backlog.read()['version'])
+        self.snapshot = {'pane': '%1', 'name': 'Audit Log', 'server': '10:20', 'options': {}, 'session_options': {},
+                         'claims': backlog_release.capture('%1', 'chat-a')}
+
+        def timeout(_):
+            raise subprocess.TimeoutExpired('kill', 5)
+
+        self.on_kill = timeout
+        with patch.object(undo_store, '_ENABLED', True), patch.object(server.undo, 'kill_outcome', return_value=None):
+            (status, reply), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+            self.assertEqual((status, reply['closed'], reply['unknown']), (503, [], ['Audit Log']))
+        self.assertIn(who, backlog.read()['text'])
+
+        self.killed.clear()
+        self.on_kill = lambda _: self.assertIn(who, backlog.read()['text'])
+        (status, _), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+        self.assertEqual(status, 200)
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+
+    def test_session_close_releases_only_the_claims_of_panes_that_end(self):
+        backlog.save(''.join(f'- [ ] Tab {n} #B{n}\n  - Doing: codex · tmux $1 · pane %{n} · chat tab-{n}\n'
+                             for n in (1, 2, 3)), backlog.read()['version'])
+        tabs = [dict(pane=f'%{n}', server='10:20', claims=backlog_release.capture(f'%{n}', f'tab-{n}'))
+                for n in (1, 2, 3)]
+        self.session_snapshot = {'session_id': '$1', 'name': 'Fixture', 'tabs': tabs}
+        (status, _), _ = self.close({'session': '$1'}, '/mobile/api/tmux-sessions')
+        self.assertEqual(status, 200)
+        text = backlog.read()['text']
+        self.assertNotIn('chat tab-1', text)
+        self.assertNotIn('chat tab-2', text)
+        self.assertIn('chat tab-3', text)
 
     def test_audit_records_one_close_with_device_and_skips_failed_kill(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server.paths, 'CONFIG', Path(folder)):

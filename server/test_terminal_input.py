@@ -4,7 +4,7 @@ import io
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from own_time import own_time
 import paths
@@ -362,11 +362,15 @@ class PermissionsAttentionTests(unittest.TestCase):
 
 
 class PermissionsKeyRouteTests(unittest.TestCase):
+    retry_frame = frame('recently_blocked', 'ansi').replace(
+        'No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command').replace(
+        '↓ to select', 'r to retry')
+
     def setUp(self):
         self.entry = {'id': '%12', 'thread': 'chat', 'agent': 'claude', 'writable': True}
         self.enterContext(patch.object(server, 'sessions', return_value=[self.entry]))
         self.verify = self.enterContext(patch.object(server, 'verify'))
-        self.capture = self.enterContext(patch.object(server, 'capture'))
+        self.capture = self.enterContext(patch.object(terminal, 'capture'))
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
 
     def request(self, **extra):
@@ -383,10 +387,11 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         return handler.respond.call_args.args
 
     def test_retry_refused_without_live_recently_blocked_tab(self):
-        for screen in ('❯ ', frame('ask', 'ansi'), frame('recently_blocked')):
+        binding = terminal.screen_key_prompt(self.entry, self.retry_frame)[1]['screenPrompt']
+        for screen in ('❯ ', frame('ask', 'ansi'), frame('recently_blocked'), frame('recently_blocked', 'ansi')):
             with self.subTest(screen=screen[-100:]):
                 self.capture.return_value = screen
-                self.assertEqual(self.request(), (400, {'error': 'Open Recently blocked first.'}))
+                self.assertEqual(self.request(screenPrompt=binding)[0], 409)
                 self.run.assert_not_called()
 
     def test_other_agents_cannot_retry_even_with_dialog_text(self):
@@ -399,16 +404,17 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_retry_uses_verified_live_styled_screen_under_lock(self):
-        def capture(config, styled=False):
+        def capture(config, run, styled=False):
             self.assertIs(config, self.entry)
             self.assertTrue(styled)
             self.assertTrue(server.SEND_LOCK.locked())
             self.verify.assert_called_once_with(self.entry)
-            return frame('recently_blocked', 'ansi')
+            return self.retry_frame
 
         self.capture.side_effect = capture
-        self.assertEqual(self.request(), (200, {'accepted': True}))
-        self.capture.assert_called_once_with(self.entry, styled=True)
+        binding = terminal.screen_key_prompt(self.entry, self.retry_frame)[1]['screenPrompt']
+        self.assertEqual(self.request(screenPrompt=binding), (200, {'accepted': True}))
+        self.capture.assert_called_once_with(self.entry, ANY, styled=True)
         self.run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'r'],
                                          check=True, capture_output=True, timeout=5)
 

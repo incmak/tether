@@ -118,17 +118,24 @@ def _unique_json_object(pairs):
     return row
 
 
-def links_for(pane, store=None):
-    """Read the store once. A missing or unreadable store cannot establish that a pane has no links."""
+def read_rows(store=None, *, allow_missing=False, limit=None):
     store = _store_path() if store is None else Path(store)
     try:
-        rows = json.loads(store.read_text(encoding='utf-8'), parse_constant=_bad_json_constant,
+        if limit is None:
+            data = store.read_text(encoding='utf-8')
+        else:
+            from sleep_files import read_small
+            data = read_small(store, limit)
+        rows = json.loads(data, parse_constant=_bad_json_constant,
                           object_pairs_hook=_unique_json_object)
+    except FileNotFoundError:
+        if allow_missing:
+            return []
+        raise GateRefused('Tether could not read the review store. Ask Mak to check the review links.') from None
     except (OSError, ValueError, RecursionError):
         raise GateRefused('Tether could not read the review store. Ask Mak to check the review links.') from None
     if not isinstance(rows, list):
         raise GateRefused('The review store must contain a list. Ask Mak to check the review links.')
-    links = []
     for row in rows:
         kind = _row_kind(row)
         if kind is None:
@@ -136,9 +143,12 @@ def links_for(pane, store=None):
         if kind == 'link':
             if 'approved_commit' in row and not _full_hash(row['approved_commit']):
                 raise GateRefused('The review store has an invalid approved commit. Ask Mak to check the review links.')
-            if row['worker'] == pane:
-                links.append(row)
-    return links
+    return rows
+
+
+def links_for(pane, store=None):
+    """Read the store once. A missing or unreadable store cannot establish that a pane has no links."""
+    return [row for row in read_rows(store) if _row_kind(row) == 'link' and row['worker'] == pane]
 
 
 def _full_hash(value):

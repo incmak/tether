@@ -19,6 +19,7 @@ import history
 import paths
 import procinfo
 import pane_view
+import sleep_state
 from side_shells import SESSION as SIDE_SHELLS
 
 HOME = paths.HOME
@@ -497,7 +498,7 @@ def pending_codex(entry):
     entry.pop('thread_cwd', None)
 
 
-def bind_codex(connection, entries, run, processes=None, strict=False):
+def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_id=None):
     """Give each live Codex pane its own conversation, or an empty one. Two plain `codex` panes in one folder share the
     app-server daemon (0.169), so neither holds a rollout and the folder and time cannot tell them apart. A guess or a
     tie never takes a thread that another pane is bound to; panes that share a guess or a tie all wait (pending) and
@@ -511,7 +512,7 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
         claim = codex_claim(connection, entry['owner_pid'], entry['process_start'], entry['cwd'])
         if claim['kind'] != 'open':
             if titles is None:
-                titles = pane_titles(run) or {}
+                titles = {pane_id: pane_title(run, pane_id)} if pane_id else pane_titles(run) or {}
                 loaded = daemon_threads(connection, processes if processes is not None else procinfo.table(run), strict)
             claim = codex_claim(connection, entry['owner_pid'], entry['process_start'], entry['cwd'], titles.get(entry['id']), loaded)
         claim['cwd'] = entry['cwd']
@@ -573,6 +574,8 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
         if bound.get(entry['id']) or kind == 'guess' and guesses[rows[0][0]] == 1:
             entry.update(thread=rows[0][0], transcript=rows[0][1], thread_cwd=claim['cwd'], codex_binding=kind,
                          codex_title_read=claim.get('readable', False))
+            if kind == 'title' and loaded is not None and rows[0][0] in loaded:
+                entry['codex_daemon_loaded'] = True
             entry.pop('pending_conversation', None)
             if kind == 'guess' and len(rows) + len(claim.get('also', [])) > 1:
                 # The newest of several threads the pane could show: fine to read, never enough to send or resume.
@@ -589,11 +592,14 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
                 entry['codex_unresolved'] = True
 
 
+def codex_database_path():
+    found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
+    return found[-1] if found else None
+
+
 def codex_database():
     """Codex's thread index (newest state_N.sqlite), read-only; an empty stand-in when Codex has never run on this machine."""
-    found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
-    if found:
-        path = found[-1]
+    if path := codex_database_path():
         try:
             info = path.stat()
             database = (path, (info.st_dev, info.st_ino))
@@ -631,6 +637,24 @@ def claude_transcript(cwd, session):
         return guess  # a new session writes its first line here
     _transcripts[session] = found[0]
     return found[0]
+
+
+def sleeping_transcript(marker, connection):
+    thread = marker['thread']
+    if marker['agent'] == 'claude':
+        found = next(history.transcript_files(thread), None)
+        return str(found[0]) if found else ''
+    try:
+        row = connection.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
+        if row and isinstance(row[0], str) and os.path.isabs(row[0]):
+            path = Path(row[0]).resolve(strict=True)
+            home = paths.CODEX.resolve()
+            if (path.name.endswith('-' + thread + '.jsonl') and path.is_file()
+                    and any(path.is_relative_to(home / folder) for folder in ('sessions', 'archived_sessions'))):
+                return str(path)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        pass
+    return ''
 
 
 def claude_registries(processes):
@@ -678,34 +702,48 @@ def codex_recheck(entry, run):
     return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
 
 
-def discover(config, run, *, repair_zoom=True):
+def discover(config, run, *, repair_zoom=True, pane_id=None):
+    """Discover sessions, or read one pane with a fresh process table for a Wake commit."""
+    observed_at = time.monotonic()
     if repair_zoom:
         pane_view.zoom_repair_all()
-    result = run([paths.TMUX, 'list-panes', '-a', '-F',
-                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'],
+    pane_filter = ['-f', '#{==:#{pane_id},' + pane_id + '}'] if pane_id else []
+    result = run([paths.TMUX, 'list-panes', '-a', *pane_filter, '-F',
+                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'
+                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
+        if pane_id:
+            result.check_returncode()
         return ([{'id': 'saved', 'label': 'Last chat', 'agent': 'codex',
                   'thread': config['thread'], 'transcript': config['transcript'], 'writable': False}] if config.get('thread') else [])
     panes, positions = [], {}
     for line in result.stdout.splitlines():
+        prefix, sep, suffix = line.rpartition('\t@tether_sleep:\t')
+        marked, _, options = suffix.partition('\t')
+        keep_awake, _, _ = options.partition('\t')
+        if sep:
+            line = prefix
         fields = line.split('\t')
-        if len(fields) > 13 and fields.pop() == '1':
-            continue  # #{pane_dead}: tmux can keep panes after their process exits.
+        if pane_id and fields[0] != pane_id:
+            continue
+        dead = len(fields) > 13 and fields.pop() == '1'
+        if dead and marked != '1':
+            continue  # Only a sleeping marker can make a dead pane usable in Tether.
         # @tether_role (delegate.ROLES): a helper tab's job, such as "advisor". Older callers send no such field.
         role = fields.pop() if len(fields) > 12 else ''
         zoom_for = fields.pop() if len(fields) > 9 else ''
         if zoom_for:
             positions[(fields[1], zoom_for)] = fields[3]
             continue  # @zoom_for identifies the placeholder, never a chat.
-        panes.append((fields, role))
-    processes = procinfo.table(run)
+        panes.append((fields, role, marked, keep_awake, dead))
+    processes = procinfo.table(run, fresh=True, strict=True) if pane_id else procinfo.table(run)
     claude = claude_registries(processes)
     children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
-        for fields, role in panes:
+        for fields, role, marked, keep_awake, dead in panes:
             group = fields.pop() if len(fields) > 10 else ''  # @group (groups.py); older callers send no such field
             worktree = fields.pop() if len(fields) > 9 else ''
             pane, tmux_session, label, position, pid = fields[:5]
@@ -724,22 +762,43 @@ def discover(config, run, *, repair_zoom=True):
             else:
                 cwd, pane_name = '\t'.join(fields[5:]), ''
             pane_pid = int(pid)
-            try:
-                pane_start = process_start(pane_pid)
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # The pane process exited after tmux listed it.
-            tree = _descendants(pane_pid, children)
-            registered = _pane_registries(claude, pane, tree)
-            owner, agent = _pane_agent(pane_pid, processes, tree, registered)
+            marker = None
+            if marked == '1':
+                current_pid, current_dead, raw = sleep_state.pane_state(run, pane)
+                if current_pid is not None and (marker := sleep_state.parse(raw)):
+                    pane_pid, dead = current_pid, current_dead
+            pane_start, owner, agent = None, None, None
+            if not dead:
+                try:
+                    pane_start = process_start(pane_pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    if not marker:
+                        continue  # The pane process exited after tmux listed it.
+                if pane_start is not None:
+                    tree = _descendants(pane_pid, children)
+                    registered = _pane_registries(claude, pane, tree)
+                    owner, agent = _pane_agent(pane_pid, processes, tree, registered)
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
                 except (FileNotFoundError, ProcessLookupError):
-                    continue
+                    if not marker:
+                        continue
+                    owner, agent = None, None
             entry = {'id': pane, 'tmux_session': tmux_session, 'label': label, 'position': position,
                      'agent': 'shell', 'writable': False, 'worktree': worktree.strip()[:200], 'group': group.strip()[:16],
                      'pane_pid': pane_pid, 'pane_start': pane_start, 'cwd': cwd, 'pane_name': pane_name.strip()[:40], 'tmux_pane_name': pane_name.strip()[:40], 'full_pane_name': pane_name.strip(), 'pane_icon': icon if ICON.fullmatch(icon) else '',
                      'pane_named_at': int(named_at) if named_at.isdigit() else 0}
+            if keep_awake == '1':
+                entry['keep_awake'] = True
+            if marker:
+                entry['sleep_marker'] = raw
+                entry['sleeping'] = {key: value for key, value in marker.items() if key != 'v'}
+                entry['sleeping']['transcript'] = sleeping_transcript(marker, connection)
+            if dead:
+                if not entry.get('sleeping'):
+                    continue
+                entry.update(dead=True, thread=None)
             if role in ('advisor', 'second-advisor'):
                 entry['role'] = 'advisor'
             elif role == 'reviewer':
@@ -780,14 +839,30 @@ def discover(config, run, *, repair_zoom=True):
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
                 entry.update(antigravity_entry(pids, cwd=cwd))
             entries.append(entry)
-        bind_codex(connection, entries, run, processes)
+        if pane_id:
+            bind_codex(connection, entries, run, processes, strict=True, pane_id=pane_id)
+        else:
+            bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
+    if pane_id:
+        return entries
     counts = Counter(entry['label'] for entry in entries)
     for entry in entries:
         if counts[entry['label']] > 1:
             entry['label'] += ':' + entry['position']
     names = codex_names() if any(e['agent'] == 'codex' and not e.get('pending_conversation') for e in entries) else {}
+    sleepers = [entry for entry in entries if entry.get('sleeping')]
+    if sleepers:
+        import auto_resume
+        saved_names = auto_resume.sleeping_names()
+        for entry in sleepers:
+            identity = (entry['id'], *sleep_state.identity(entry))
+            if identity in saved_names:
+                name, pane_name, named_at = saved_names[identity]
+                if (name and name != pane_name and entry['full_pane_name'] == pane_name
+                        and entry['pane_named_at'] == (int(named_at) if named_at.isdigit() else 0)):
+                    entry.update(agent_name=name, pane_name='')
     for entry in entries:
         if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry['thread']):
             entry['agent_name'], entry['agent_named_at'] = names[entry['thread']]
@@ -796,6 +871,7 @@ def discover(config, run, *, repair_zoom=True):
         # A Tether name saved before tmux-chat kept the time counts as older.
         if entry.get('agent_name') and entry.get('pane_name') and entry.get('agent_named_at', 0) >= entry['pane_named_at']:
             entry['pane_name'] = ''
+    sleep_state.observe_resume_owners(entries, observed_at=observed_at)
     return entries
 
 

@@ -133,7 +133,7 @@ REFUSED = {
     'PATCH': {'live/offer'},
     'POST': {
         # These can type into, start, stop, or reconfigure a terminal or agent.
-        'approval', 'ask-answer', 'ask-engage', 'attention/back', 'attention/digest', 'attention/handled',
+        'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
         'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
@@ -141,7 +141,7 @@ REFUSED = {
         'pane-name', 'pick', 'projects/backlog-start', 'prompt-action', 'quick-tab/move',
         'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
         'review-stop',
-        'side-shell', 'side-shell/end', 'split', 'start', 'stop-task', 'subagent-stop',
+        'side-shell', 'side-shell/end', 'sleep', 'split', 'start', 'stop-task', 'subagent-stop',
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.

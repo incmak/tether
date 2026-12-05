@@ -2,10 +2,12 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import importlib
 import io
+import fnmatch
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -16,6 +18,7 @@ import agents
 import auto_resume
 import paths
 import server
+import sleep_state
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 GROUPS = '[{"id": "g1a2b3c4d", "name": "Docs", "project": ""}]'
@@ -34,6 +37,7 @@ class FakeTmux:
         self.session_options = {}  # session id: options that set-option -t wrote
 
     def add(self, entry, **options):
+        options = {'pane_pid': '100', 'pane_dead': '0'} | options
         self.panes[entry['id']] = dict(pane_id=entry['id'], session_id=entry['tmux_session'],
                                       session_name=entry['label'].split(':')[0], window_id='@' + entry['id'][1:],
                                       pane_current_path=entry['cwd'], window_index=entry['position'].split('.')[0],
@@ -44,8 +48,86 @@ class FakeTmux:
         self.panes.clear()
         self.session_options.clear()
 
+    def pane_guarded(self, argv, run, **kwargs):
+        """if-shell -F -t PANE GUARD COMMAND: B577 pane-state guards."""
+        self.calls.append(argv)
+        self.before(argv)
+        _, _, flag, target, pane, guard, child = argv
+        assert (flag, target) == ('-F', '-t')
+        row = self.panes.get(pane)
+        output = ''
+        if row is not None and self.expand(guard, row) == '1':
+            command = []
+            for word in [*shlex.split(child), ';']:
+                if word == ';':
+                    output += run([argv[0], *command], **kwargs).stdout
+                    command.clear()
+                else:
+                    # shlex leaves an escaped dollar in double quotes. tmux removes the escape.
+                    command.append(word.replace(r'\$', '$'))
+        return subprocess.CompletedProcess(argv, 0, output, '')
+
+    @staticmethod
+    def field(row, name):
+        # tmux gives every pane a pid and a dead flag.
+        return row.get(name, {'pane_pid': '100', 'pane_dead': '0'}.get(name, ''))
+
+    def expand(self, text, row):
+        """The tmux formats the guards use: #{field}, #{==:a,b}, #{&&:a,b}, #{m:pattern,text} and the escapes
+        #{a:35}, ##, #} and #,."""
+        out, index = '', 0
+        while index < len(text):
+            if text.startswith('#{', index):
+                end = self._close(text, index + 2)
+                out += self._item(text[index + 2:end], row)
+                index = end + 1
+            elif text[index] == '#' and text[index + 1:index + 2] in ('#', '}', ','):
+                out, index = out + text[index + 1], index + 2
+            else:
+                out, index = out + text[index], index + 1
+        return out
+
+    @staticmethod
+    def _close(text, index):
+        depth = 0
+        while True:
+            if text.startswith('#{', index):
+                depth, index = depth + 1, index + 2
+            elif text[index] == '#' and text[index + 1:index + 2] in ('#', '}', ','):
+                index += 2
+            elif text[index] == '}':
+                if not depth:
+                    return index
+                depth, index = depth - 1, index + 1
+            else:
+                index += 1
+
+    def _item(self, inner, row):
+        for operator in ('==:', '&&:', 'm:'):
+            if inner.startswith(operator):
+                parts, depth, word, index, body = [], 0, '', 0, inner[len(operator):]
+                while index < len(body):
+                    if body.startswith('#{', index):
+                        depth, word, index = depth + 1, word + '#{', index + 2
+                    elif body[index] == '#' and body[index + 1:index + 2] in ('#', '}', ','):
+                        word, index = word + body[index:index + 2], index + 2
+                    elif body[index] == ',' and not depth:
+                        parts, word, index = parts + [word], '', index + 1
+                    else:
+                        depth -= body[index] == '}'
+                        word, index = word + body[index], index + 1
+                left, right = (self.expand(part, row) for part in [*parts, word])
+                if operator == '==:':
+                    return str(int(left == right))
+                if operator == '&&:':
+                    return str(int(left not in ('', '0') and right not in ('', '0')))
+                return str(int(fnmatch.fnmatchcase(right, left)))
+        return '#' if inner == 'a:35' else self.field(row, inner)
+
     def __call__(self, argv, **kwargs):
         if argv[1] == 'if-shell':
+            if argv[2:4] == ['-F', '-t']:
+                return self.pane_guarded(argv, self, **kwargs)
             result = self.guarded(argv)
         else:
             self.calls.append(argv)
@@ -106,6 +188,8 @@ class FakeTmux:
 
     def execute(self, argv):
         command = argv[1]
+        if command == 'if-shell':  # A pane guard inside a server-bound command list.
+            return self.pane_guarded(argv, self)
         output = ''
         code = 0
         error = ''
@@ -125,15 +209,17 @@ class FakeTmux:
                 if row is None:
                     code, error = 1, 'no target'
                 else:
-                    output = re.sub(r'#\{([^}]+)\}', lambda match: row.get(match[1], ''), argv[-1])
+                    output = re.sub(r'#\{([^}]+)\}', lambda match: self.field(row, match[1]), argv[-1])
         elif command == 'list-panes':
             rows = list(self.panes.values())
             if '-s' in argv:
                 target = argv[argv.index('-t') + 1].lstrip('=').rstrip(':')
                 rows = [row for row in rows if target in (row['session_name'], row['session_id'])]
             fmt = argv[argv.index('-F') + 1]
-            output = '\n'.join(re.sub(r'#\{([^}]+)\}', lambda match: row.get(match[1], ''), fmt) for row in rows)
-            if not rows:
+            output = '\n'.join(re.sub(r'#\{([^}]+)\}', lambda match: self.field(row, match[1]), fmt) for row in rows)
+            if not self.server:
+                code, error = 1, 'error connecting to /tmp/missing.sock (No such file or directory)\n'
+            elif not rows:
                 code, error = 1, 'no panes'
         elif command in ('new-session', 'new-window'):
             self.next_id += 1
@@ -148,7 +234,8 @@ class FakeTmux:
                 row = next(row for row in self.panes.values() if row['window_id'] == window)
                 session_id, name = row['session_id'], row['session_name']
                 position = str(int(row['window_index']) + 1) + '.0'
-            self.add(dict(id=pane, tmux_session=session_id, label=name, cwd=folder, position=position))
+            self.add(dict(id=pane, tmux_session=session_id, label=name, cwd=folder, position=position),
+                     pane_start_command=' '.join(argv[argv.index('-F') + 2:]))
             pid, start = self.server.split(':')
             values = dict(self.panes[pane], pid=pid, start_time=start)
             output = re.sub(r'#\{([^}]+)\}', lambda match: values.get(match[1], ''), argv[argv.index('-F') + 1])
@@ -175,6 +262,7 @@ class FakeTmux:
 
 class AutoResumeTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(sleep_state, '_resume_reservations', {}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.cache = Path(temporary.name)
@@ -182,6 +270,7 @@ class AutoResumeTests(unittest.TestCase):
         self.enterContext(patch.object(auto_resume, '_tombstones', {}))
         self.enterContext(patch.object(auto_resume, '_cache', (None, {})))
         self.enterContext(patch.object(paths, 'SCOPE_TMUX', False))
+        self.enterContext(patch.object(sleep_state, 'process_argv', return_value=()))
         self.prefs = {}
         self.enterContext(patch.object(auto_resume.prefs_sync, 'load', side_effect=lambda: {'prefs': self.prefs}))
         self.find_chat = self.enterContext(patch.object(auto_resume.history, 'find_chat', return_value={'cwd': '/Users/test'}))
@@ -192,6 +281,7 @@ class AutoResumeTests(unittest.TestCase):
                           transcript='/Users/test/chat.jsonl', pane_name='Task', pane_icon='')
         self.entries = [self.entry]
         self.clock = 1000
+        self.enterContext(patch.object(sleep_state, 'monotonic', side_effect=lambda: self.clock))
         self.tmux.add(self.entry)
         self.states = {}
         self.sleeps = []
@@ -1388,6 +1478,7 @@ class AutoResumeTests(unittest.TestCase):
         saved = self.saved()
         saved['tabs'][THREAD]['state'] = 'failed'
         self.store(saved)
+        self.clock += sleep_state.RESUME_RESERVATION_SECONDS
         self.entries = [dict(self.entry, id=pane, agent='shell', thread=None, writable=False)]
         self.assertEqual(auto_resume.retry(), 1)
         self.tick()
@@ -1983,6 +2074,7 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(auto_resume.notice()['tabs'][0]['error'], 'options failed')
         self.assertEqual(len(self.sends()), 2)
         self.assertEqual(auto_resume.retry(), 1)
+        self.clock += sleep_state.RESUME_RESERVATION_SECONDS
         self.tick()
         self.assertEqual(len(self.sends()), 2)
         self.assertEqual([call[1] for call in self.tmux.calls].count('new-session'), 1)

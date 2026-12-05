@@ -239,7 +239,7 @@ class ChromeGrantRegressions(unittest.TestCase):
         broker = mac_browser.Broker(store=Path('/unused-p27-device-store'))
         access = mac_browser.MacAccess(broker)
         url = 'https://example.test/requested-page'
-        device = Mock(closed=False, ended=set())
+        device = Mock(closed=False, ended=set(), busy=Mock(return_value=False))
         device.request.return_value = {'type': 'granted', 'tab': 7, 'target': 'T7',
                                        'expires': (access.clock() + 60) * 1000}
         broker.connections['fake'] = device
@@ -260,7 +260,7 @@ class ChromeGrantRegressions(unittest.TestCase):
     def test_chrome_grant_reads_actual_metadata_and_refreshes_after_navigation(self):
         broker = mac_browser.Broker(store=Path('/unused-p31-device-store'))
         access = mac_browser.MacAccess(broker)
-        device = Mock(closed=False, ended=set())
+        device = Mock(closed=False, ended=set(), busy=Mock(return_value=False))
         broker.connections['fake'] = device
         requested = 'https://example.test/requested-page'
         current = {'id': 1, 'url': 'https://example.test/redirect', 'title': 'Redirect title'}

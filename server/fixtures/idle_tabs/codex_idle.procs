@@ -1,0 +1,11 @@
+200 1 200 200 34818 200 /dev/pts/2 /dev/pts/2 zsh
+201 200 201 200 34818 201 /dev/pts/2 /dev/pts/2 codex
+202 201 202 200 34818 250 pipe:[501] pipe:[502] npm exec shadcn
+203 201 203 200 34818 253 pipe:[503] pipe:[504] MainThread
+204 202 202 200 34818 338 pipe:[501] pipe:[502] sh
+205 204 202 200 34818 470 pipe:[501] pipe:[502] MainThread
+held 201 pipe:[501] pipe:[502] pipe:[503] pipe:[504]
+argv 202 ["npm exec shadcn@latest mcp", "", "", "", "", "", "", "", "", ""]
+argv 203 ["node", "./mcp/server.bundle.mjs"]
+argv 204 ["sh", "-c", "'shadcn' mcp"]
+argv 205 ["node", "/srv/fixture-user/.npm/_npx/21a421/node_modules/.bin/shadcn", "mcp"]

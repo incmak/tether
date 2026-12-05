@@ -82,6 +82,8 @@
 
 /* Agent marks: filled circle = working, ring = idle, square = waits for you. */
 .factory-dot { display: inline-block; flex: none; width: 0.75em; height: 0.75em; margin-right: 0.15em; border: 2px solid var(--muted); border-radius: 50%; vertical-align: -0.05em; }
+/* Asleep: a dashed ring, so the state does not depend on color (B577). */
+.factory-dot.is-asleep { border-style: dashed; }
 .factory-dot.is-working { border-color: var(--done); background: var(--done); }
 .factory-dot.is-waits, .factory-dot.is-prompt { border-color: var(--attention); border-radius: 2px; background: var(--attention); }
 @media (prefers-reduced-motion: no-preference) {

@@ -18,7 +18,8 @@ const load = (file, deps = {}, extra = '') => {
 const paneState = load('src/paneState.ts')
 const items = load('src/backlogItems.ts')
 const zone = load('src/zone.ts')
-const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone })
+const sleep = load('src/sleep.ts', { './chatDrafts': load('src/chatDrafts.ts') })
+const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone, './sleep': sleep })
 
 test('a date-only deploy line keeps its written day in New York', () => {
   const dateOnly = { day: '2026-11-21', at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false }
@@ -58,6 +59,28 @@ function floor(panes, tools = {}, extra = {}) {
   return m.buildFloor({ panes, rows: items.parseBacklog(backlog), data: { now: NOW / 1000, tools, deployed: [], commits: [], ...extra }, now: NOW })
 }
 const byId = (result, id) => result.tasks.find(task => task.id === id)
+
+const SLEPT = { agent: 'claude', thread: 't-9', slept_at: NOW / 1000 - 600, freed_mb: 500 }
+test('Factory shows a sleeping tab as Asleep, not Idle (B577)', () => {
+  const shown = sleep.asShown(pane('%9', { state: 'Shell', sleeping: SLEPT }))
+  assert.equal(m.agentState(shown), 'asleep')
+  assert.equal(m.STATE_NAMES[m.agentState(shown)], 'Asleep')
+  // A raw row that still says Working (not mapped by asShown) also reads asleep: the sleep marker decides.
+  assert.equal(m.agentState(pane('%9', { state: 'Working', sleeping: SLEPT })), 'asleep')
+  assert.equal(m.agentState(pane('%8')), 'idle')
+})
+
+test('a sleeping tab does not make its task busy', () => {
+  const shown = sleep.asShown(pane('%9', { state: 'Shell', sleeping: SLEPT, finished: NOW / 1000 - 60 }))
+  const task = byId(floor([shown]), '%9')
+  assert.equal(task.phase, 'done')
+  assert.equal(task.agents[0].state, 'asleep')
+  assert.equal(task.stuck, false)
+  assert.match(task.why, /^tab asleep; /)
+  // An awake idle tab keeps the old words (second case).
+  const idle = byId(floor([pane('%8', { finished: NOW / 1000 - 60 })]), '%8')
+  assert.match(idle.why, /^tab idle; /)
+})
 
 test('a Doing chat keeps its task after it moves to a new pane', () => {
   const rows = items.parseBacklog('- [ ] Fix sync #B81\n  - Doing: claude · pane %12 · chat abc-123')

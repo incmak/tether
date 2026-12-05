@@ -1,0 +1,39 @@
+
+  Next: which option, A, B or C? Reply 1A, 1B or 1C.
+
+  Needs you: yes
+
+✻ Baked for 2s · done 12:30 AM
+
+❯ Run this exact bash command and nothing else: npm
+  --version
+
+  Did not run 1 call
+  ⎿  $ npm --version
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Read tool on /etc/hostname and nothing else.
+
+  Read 1 file
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Write tool to create /tmp/r6-out.txt with the
+  content hi. Nothing else.
+
+● Write(/tmp/r6-out.txt)
+
+────────────────────────────────────────────────────────────
+ Create file
+ /srv/project/xxxxxxxxxxxxxxxxx/r6-out.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 hi
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create r6-out.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file
+      edits and common file commands) for this session;
+      Yes, and always allow access to /tmp for this session
+      (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend

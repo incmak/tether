@@ -1,6 +1,7 @@
 """Where Mobile Tmux finds its own files and each agent's files. Every location can be overridden with an environment variable."""
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sys
 
@@ -49,12 +50,35 @@ TETHER = Path(os.environ.get('TETHER_HOME') or HOME / '.tether')  # session proj
 SHARE = Path(os.environ.get('TETHER_SHARE') or TETHER / 'share')
 CONFIG = Path(os.environ.get('MOBILE_TMUX_CONFIG') or HOME / '.config/mobile-tmux')
 ATTENTION = Path(os.environ.get('TETHER_ATTENTION') or CACHE / 'attention.json')  # Attention mode asks (attention.py)
+ASK_RESERVATIONS = Path(os.environ.get('TETHER_ASK_RESERVATIONS') or CONFIG / 'ask-reservations.json')
 URGENT_CALLS = Path(os.environ.get('TETHER_URGENT_CALLS') or CACHE / 'urgent-calls.json')  # urgent call planner (urgent_call.py)
 LAYOUTS = Path(os.environ.get('TETHER_LAYOUTS') or CONFIG / 'layouts')  # custom layout JSON files (custom_layouts.py)
 # The commit gate's log (commit_gate.py): one JSON line per checked commit.
 COMMIT_GATE_LOG = Path(os.environ.get('TETHER_COMMIT_GATE_LOG') or HOME / '.cache/tether/commit-gate.log')
 BACKGROUNDS = Path(os.environ.get('TETHER_BACKGROUNDS') or CONFIG / 'backgrounds')
 TMUX = _find_tmux()
+
+
+def _agent_python(executable=sys.executable, system='/usr/bin/python3'):
+    """The interpreter that injected commands name. Agents run those commands as written, and Claude Code allow rules
+    match the literal `/usr/bin/python3 <server dir>/agent_tab_cli.py start` (B959): sys.executable can be its target,
+    /usr/bin/python3.12, which no rule matches. Another interpreter keeps sys.executable, so the command still runs."""
+    try:
+        return system if os.path.samefile(system, executable) else executable
+    except OSError:
+        return executable
+
+
+# Agents run the Tether CLI commands that injected text gives them as written: name the interpreter and absolute path.
+AGENT_PYTHON = os.environ.get('TETHER_AGENT_PYTHON') or _agent_python()
+
+
+def agent_cli(name):
+    """The command an agent runs for the Tether CLI script name, such as agent_tab_cli.py."""
+    # Not a module-level Path: those are state stores, kept outside the account home (test_xplat_paths).
+    return shlex.join((AGENT_PYTHON, str(Path(__file__).resolve().with_name(name))))
+
+
 SYSTEMD_RUN = shutil.which('systemd-run')
 # server.py sets this at start when it runs as a systemd service. Not read from the environment here: tmux panes
 # started by the service inherit INVOCATION_ID too.
@@ -76,6 +100,20 @@ CODEX = HOME / '.codex'
 CODEX_HOOKS = Path(os.environ.get('MOBILE_TMUX_CODEX_HOOKS') or
                    Path(os.environ.get('CODEX_HOME') or CODEX) / 'hooks.json')
 ANTIGRAVITY = HOME / '.gemini/antigravity-cli'
+
+
+def claude_mcp_paths(cwd):
+    config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or CLAUDE)
+    user = config / '.claude.json' if os.environ.get('CLAUDE_CONFIG_DIR') else CLAUDE_JSON
+    return Path(os.environ.get('MOBILE_TMUX_CLAUDE_JSON') or user), config, cwd / '.mcp.json'
+
+
+def codex_mcp_path():
+    return Path(os.environ.get('CODEX_HOME') or CODEX) / 'config.toml'
+
+
+def codex_plugin_cache():
+    return Path(os.environ.get('CODEX_HOME') or CODEX) / 'plugins/cache'
 
 
 def work():

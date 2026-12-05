@@ -472,6 +472,7 @@ button.stop-button:not(:disabled):hover { background: var(--muted); }
 .session-status.approval { color: var(--attention); font-weight: 600; }
 .session-status.done { color: var(--text); }
 .state-background { flex-shrink: 0; color: var(--accent-ink); }
+.state-asleep { flex-shrink: 0; color: var(--muted); }
 .setting-note { margin: -4px 0 8px; font-size: 13px; color: var(--muted); }
 .state-dot.unavailable { background: transparent; border: 1px solid var(--muted); }
 .state-dot.unknown { background: var(--muted); border: 0; width: 8px; height: 8px; animation: none; }
@@ -1213,7 +1214,7 @@ button.live-chip:active { background: var(--line); }
 .notice-card.error .notice-icon { color: var(--error); }
 .notice-icon { flex: none; display: grid; place-items: center; height: 24px; }
 .notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notice-card.open .notice-text, .notice-card.wrap .notice-text { white-space: normal; overflow-wrap: anywhere; }
+.notice-card:is(.open, .wrap) .notice-text { white-space: normal; overflow-wrap: anywhere; }
 .notice-card.open .notice-button[aria-expanded] svg { transform: rotate(180deg); }
 .notice-button { flex: none; display: grid; place-items: center; width: 32px; height: 24px; margin: 0; padding: 0; border: 0; border-radius: var(--radius); background: none; color: var(--muted); }
 .notice-button { position: relative; min-width: 0; min-height: 0; }
@@ -1507,6 +1508,7 @@ button.live-chip:active { background: var(--line); }
 /* Desktop workspace: 1-3 columns or a 2×2 grid of slots. Each slot is a full chat. */
 /* B505: the narrow chat keeps its layout as a direct flex item of the shell. */
 .pane-host, .pane-host-body, .pane-host-slots, .pane-host-slot { display: contents; }
+.slot[hidden], .pane-host-slot[hidden], .panel-column[hidden] { display: none; }
 /* The host boxes vanish, so each pane is a flex item of the box that holds the host. In a column (the tablet workspace)
    the default min-height: auto grows a pane to its whole content and its scroller never scrolls. */
 .pane-host-slot > * { min-height: 0; }

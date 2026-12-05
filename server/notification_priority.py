@@ -229,7 +229,7 @@ def status_line(reply):
     status = None
     if lines:
         # Markdown may wrap the whole line, the label, or the value.
-        plain = re.sub(r'[*`]', '', lines[-1]).strip()
+        plain = re.sub(r'[*_`]', '', lines[-1]).strip()
         match = re.fullmatch(r'Needs you:\s*(yes|no)\.?', plain, re.I)
         if match:
             status = match[1].lower()

@@ -10,6 +10,8 @@ At 120 columns it then changes the model and changes it back through /mobile/api
 Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
 changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked. The model checks
 add no Claude turn in a normal run.
+At Full auto a new refusal also starts one Claude fix tab with a handoff note (canary_fix.py, B973); the server's
+observe loop starts it, never the run child.
 
 Off by default: each run spends tokens. `python3 claude_canary.py enable|disable|status`, or `run --version X`.
 Use `run --version X --only model` for a developer check with one short reply and no alert.
@@ -423,6 +425,8 @@ def _publish_alerts(state, profile=CLAUDE):
                         literal=True, before_write=reserve)
         for version in alert['versions']:
             state['checked'][version]['item'] = alert['reserved']
+        if alert.get('refused'):
+            checked.update(fix={'state': 'pending'}, versions=alert['versions'], fix_dir=checked['dir'])
         notice = {key: alert[key] for key in ('version', 'title', 'body')}
         if state.get('notify'):
             state.setdefault('notices', []).append(notice)
@@ -482,11 +486,16 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     for target in targets:
         record = dict(at=now, result=status, dir=result['dir'])
         if item:
-            record['item'] = checked.get(target, {}).get('item') or item
+            prior = checked.get(target, {})
+            record['item'] = prior.get('item') or item
+            # A rerun can replace the checked result before the original fix tab starts.
+            record.update({key: prior[key] for key in ('fix', 'versions', 'fix_dir') if key in prior})
         checked[target] = record
         previous.pop(target, None)
     if status != 'pass' and not item:
-        checked[owner]['alert'] = dict(profile.alert(owner, result, reasons), versions=sorted(targets))
+        alert = checked[owner]['alert'] = dict(profile.alert(owner, result, reasons), versions=sorted(targets))
+        if status == 'refused':
+            alert['refused'] = True
     # Save the outcome before touching the backlog. Observe can finish an interrupted publication.
     _save(state, profile)
     _publish_alerts(state, profile)
@@ -596,6 +605,67 @@ def _send_notice(send, key, now, profile=CLAUDE):
         print(f'{profile.name} canary notice state failed ({type(exc).__name__})', file=sys.stderr)
 
 
+def _log_fix(profile, version, item, outcome, now):
+    detail = outcome.get('reason') or outcome.get('error') or outcome.get('note') or ''
+    try:
+        with (_store(profile) / 'log.txt').open('a') as log:
+            log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} '
+                      f'fix-{outcome["state"]} {item} {_short(_home(detail))}'.rstrip() + '\n')
+    except OSError as exc:
+        print(f'{profile.name} canary fix log failed: {exc}', file=sys.stderr)
+
+
+def _fix_jobs(state, entries, now, profile):
+    """Claim new items once, and recover an interrupted launch without retrying it."""
+    from canary_fix import tab_name
+
+    records = [(version, record) for version, record in state['checked'].items() if 'fix' in record]
+    claimed = {record['item'] for _, record in records if record['fix']['state'] != 'pending'}
+    jobs, outcomes = [], []
+    for version, record in records:
+        item = record['item']
+        status = record['fix']['state']
+        if status == 'starting':
+            name = tab_name(item, profile.agent, version)
+            entry = next((entry for entry in entries if name in
+                          (entry.get('full_pane_name'), entry.get('pane_name'), entry.get('label'))), None)
+            outcome = dict(state='started', pane=entry['id'], name=name) if entry else dict(state='interrupted')
+        elif status != 'pending':
+            continue
+        elif item in claimed:
+            outcome = dict(state='same-item', item=item)
+        else:
+            claimed.add(item)
+            record['fix'] = dict(state='starting', at=now)
+            jobs.append((version, item, record.get('fix_dir', record['dir'])))
+            continue
+        record['fix'] = outcome
+        outcomes.append((version, item, outcome))
+    if jobs or outcomes:
+        _save(state, profile)
+    for version, item, outcome in outcomes:
+        _log_fix(profile, version, item, outcome, now)
+    return jobs
+
+
+def _start_fixes(fix, jobs, now, profile):
+    """Launch outside the state lock, then persist each outcome separately."""
+    for version, item, directory in jobs:
+        try:
+            outcome = fix(profile.name, profile.agent, version, item, directory, None, now=now)
+        except Exception as exc:
+            outcome = dict(state='failed', reason=str(exc) or type(exc).__name__)
+        try:
+            with _state(profile=profile) as state:
+                record = state['checked'].get(version, {})
+                if record.get('item') == item and record.get('fix', {}).get('state') == 'starting':
+                    record['fix'] = outcome
+                    _save(state, profile)
+            _log_fix(profile, version, item, outcome, now)
+        except (OSError, ValueError, CanaryError) as exc:
+            print(f'{profile.name} canary fix state failed: {exc}', file=sys.stderr)
+
+
 class Canary:
     def __init__(self, profile=CLAUDE):
         self.profile = profile
@@ -603,9 +673,10 @@ class Canary:
         self.seen = set()
         self.child = None
         self.sending = None
+        self.fixing = None
 
     def observe(self, entries, send, *, spawn=subprocess.Popen, clock=time.monotonic, now=time.time,
-                run=subprocess.run):
+                run=subprocess.run, fix=None):
         profile = self.profile
         tick = clock()
         if tick < self.next_check:
@@ -615,6 +686,7 @@ class Canary:
             self.child = None
         if not _enabled(_read(_settings()), profile.agent):
             return
+        jobs = []
         with _state(blocking=False, profile=profile) as state:
             if state is None:
                 return
@@ -626,31 +698,41 @@ class Canary:
                     self.sending = Thread(target=_send_notice, args=(send, _notice_key(notice), observed_at, profile),
                                           daemon=True)
                     self.sending.start()
-            running = state['running']
-            pane = running.get('pane') if running else None
-            self.seen.update(version for entry in entries
-                             if entry.get('agent') == profile.agent and not entry.get('canary')
-                             and entry.get('id') != pane and (version := profile.version(entry)))
-            self.seen.update(state['attempts'])
-            if running and _alive(running):
-                return
-            if running:
-                _interrupted(state, now(), run=run, profile=profile)
-                return
-            candidates = self.seen - state['checked'].keys()
-            if not candidates or not profile.ready():
-                return
-            version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
-            record = dict(version=version, pid=0, started=now())
-            state['running'] = record
-            _save(state, profile)
-            self.child = spawn([sys.executable, str(Path(__file__).with_name(profile.slug.replace('-', '_') + '.py')),
-                                'run', '--version', version],
-                               start_new_session=True, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
-            record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
-            _save(state, profile)
+            self._observe_versions(state, entries, spawn, now, run)
+            if fix is not None and (self.fixing is None or not self.fixing.is_alive()):
+                observed_at = now()
+                jobs = _fix_jobs(state, entries, observed_at, profile)
+        if jobs:
+            self.fixing = Thread(target=_start_fixes, args=(fix, jobs, observed_at, profile), daemon=True)
+            self.fixing.start()
+
+    def _observe_versions(self, state, entries, spawn, now, run):
+        profile = self.profile
+        running = state['running']
+        pane = running.get('pane') if running else None
+        self.seen.update(version for entry in entries
+                         if entry.get('agent') == profile.agent and not entry.get('canary')
+                         and entry.get('id') != pane and (version := profile.version(entry)))
+        self.seen.update(state['attempts'])
+        if running and _alive(running):
+            return
+        if running:
+            _interrupted(state, now(), run=run, profile=profile)
+            return
+        candidates = self.seen - state['checked'].keys()
+        if not candidates or not profile.ready():
+            return
+        version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
+        record = dict(version=version, pid=0, started=now())
+        state['running'] = record
+        _save(state, profile)
+        self.child = spawn([sys.executable, str(Path(__file__).with_name(profile.slug.replace('-', '_') + '.py')),
+                            'run', '--version', version],
+                           start_new_session=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
+        record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
+        _save(state, profile)
 
 
 CANARY = Canary()
@@ -838,13 +920,15 @@ class Trial:
             raise CanaryError('Canary conversation changed')
         return chat
 
-    def post(self, endpoint, *, require_accepted=True, **body):
+    def post(self, endpoint, *, require_accepted=True, hold_epoch=None, **body):
         self.require_owned()
+        if isinstance(hold_epoch, str):
+            body['holdEpoch'] = hold_epoch
         try:
             reply = self.request(API + endpoint, dict(session=self.pane, thread=self.thread, **body))
         except ApiError as exc:
             if exc.code == 409 and exc.hold:
-                raise CanaryError(HOLD) from None
+                raise CanaryError(exc.error or HOLD) from None
             raise
         if require_accepted and reply.get('accepted') is not True:
             raise CanaryError(f'{endpoint} did not accept the request')
@@ -1065,7 +1149,8 @@ class Trial:
                 raise
 
         def options():
-            reply = post('model-options')
+            epoch = self.chat().get('holdEpoch')
+            reply = post('model-options', hold_epoch=epoch)
             models = reply.get('models') if isinstance(reply, dict) else None
             if not isinstance(models, list) or any(not isinstance(item, dict) or not all(
                     isinstance(item.get(field), str) and item[field] for field in ('id', 'label')) for item in models):
@@ -1073,7 +1158,7 @@ class Trial:
             current = [item for item in models if item.get('current') is True]
             if len(current) != 1:
                 raise CanaryError('model-options did not report one current model')
-            return current[0], models
+            return current[0], models, epoch
 
         def read_after_switch():
             nonlocal card
@@ -1083,8 +1168,8 @@ class Trial:
                 raise ModelRefusal('Chat still needs attention or approval after the model switch')
             return chat
 
-        def switch(model, leg):
-            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False)
+        def switch(model, leg, epoch):
+            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False, hold_epoch=epoch)
             row[f'{leg}_confirm'] = 'note' in reply if isinstance(reply, dict) else False  # Claude's "Switch model?"
             if (not isinstance(reply, dict) or reply.get('applied') is not True
                     or not isinstance(reply.get('message'), str) or not reply['message'].strip()):
@@ -1092,7 +1177,7 @@ class Trial:
             # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
             self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
             try:
-                current, _ = options()
+                current, _, next_epoch = options()
             except (ApiError, ModelRefusal):
                 # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
                 read_after_switch()
@@ -1101,18 +1186,19 @@ class Trial:
                 raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
                                    f'after switching to {self.redact(model["label"])}')
             self.require_width(width)
+            return next_epoch
 
         try:
             self.poll(20, lambda: self.idle(self.chat()) or None, 'Claude was not idle before the model check')
-            original, models = options()
+            original, models, epoch = options()
             row['from'] = self.redact(original['label'])
             target = next((item for item in models if item['id'] != original['id'] and item['label'] != original['label']), None)
             if target is None:
                 row.update(status='inconclusive', reason='only one model in the picker')
                 return True
             row['to'] = self.redact(target['label'])
-            switch(target, 'to')
-            switch(original, 'back')
+            epoch = switch(target, 'to', epoch)
+            switch(original, 'back', epoch)
             row['status'] = 'pass'
             return True
         except ModelRefusal as exc:
@@ -1168,7 +1254,7 @@ class Trial:
             card = chat.get('attention') or {}
             if card.get('askBridge') and not row['hook']:
                 row.update(hook=True, hook_seconds=round(self.clock() - started, 2))
-            return card
+            return card, chat.get('holdEpoch')
 
         def native_screen():
             read_card()
@@ -1202,21 +1288,22 @@ class Trial:
 
         def stable():
             nonlocal previous
-            card = read_card()
+            card, epoch = read_card()
             ask = new_ask()
             if card.get('askBridge'):
                 previous = None
                 return None
-            matches, previous = card == previous, card
+            sample = card, epoch
+            matches, previous = sample == previous, sample
             if matches and ask:
-                return card, ask
+                return card, epoch, ask
 
         try:
-            card, (part, question) = self.poll(10, stable, 'Question card did not settle')
+            card, epoch, (part, question) = self.poll(10, stable, 'Question card did not settle')
         except CanaryError as exc:
             if str(exc) == 'Question card did not settle' and not new_ask():
                 raise CanaryError('Claude did not ask') from None
-            if str(exc) == 'Question card did not settle' and read_card().get('askBridge'):
+            if str(exc) == 'Question card did not settle' and read_card()[0].get('askBridge'):
                 raise CanaryError(HOLD) from None
             raise
         self.require_width(width)
@@ -1232,7 +1319,7 @@ class Trial:
             # /key verifies the process, not the question. Leave an unrecognized screen alone.
             return False
         label = question['options'][0]['label']
-        self.answer(card, label, read_card)
+        self.answer(card, label, read_card, epoch)
 
         def answered():
             chat = self.chat()
@@ -1247,10 +1334,10 @@ class Trial:
         row.update(status='pass')
         return True
 
-    def answer(self, card, label, read_card):
+    def answer(self, card, label, read_card, epoch):
         revision = card['menu_verified']
         if not (card.get('ask_current') or {}).get('multi'):
-            self.post('menu', choice=1, label=label, revision=revision)
+            self.post('menu', choice=1, label=label, revision=revision, hold_epoch=epoch)
             return
 
         def checked(current):
@@ -1261,16 +1348,19 @@ class Trial:
             raise CanaryError('Multi-select question already has ticks')
         options = card['options']
         self.post('pick', row=0, labels=[terminal_input.picker_row_key(option) for option in options],
-                  then='Space', heading=card['question'], revision=revision, ticked=False)
+                  then='Space', heading=card['question'], revision=revision, ticked=False, hold_epoch=epoch)
 
         def ticked():
-            current = read_card()
+            current, current_epoch = read_card()
+            if current_epoch != epoch:
+                raise CanaryError('The Claude pane hold changed after the question was read.')
             if current.get('menu_verified') == revision and current.get('ask_current') and checked(current) == {1}:
                 return True
 
         self.poll(10, ticked, 'First multi-select option did not stay ticked')
         # /pick verifies the review's question and selected labels and submits it.
-        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision)
+        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision,
+                  hold_epoch=epoch)
 
     def close(self):
         with _state(profile=self.profile) as state:
