@@ -773,7 +773,7 @@ def _render(pid, settings, home, group=None, backlog_project=None):
         import backlog as backlog_store  # backlog imports this module
         items, count = backlog_store.summary(backlog_project)
         if items:
-            shown = ''.join(f'- {item[:100]}\n' for item in items)
+            shown = ''.join(f'- {item}\n' for item in items)  # backlog.summary bounds each line
             more = f'{count - len(items)} more: run `list`.\n' if count > len(items) else ''
             waiting.append(((3, 0), f'\n### Open backlog items ({count})\n{shown}{more}'))
     project_notes = _note_parts(pid, 'Project')

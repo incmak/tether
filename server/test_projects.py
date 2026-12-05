@@ -377,6 +377,16 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(projects._fit([((4, 0), 'plain\n' + 'body\n' * 100)], 150), [note])
         self.assertEqual(projects._fit([((4, 0), '\n### Project notes\n' + 'body\n' * 100)], len(note) + 5), [note])
 
+    def test_start_text_keeps_the_doing_marker_of_a_long_title(self):
+        import backlog
+        title = 'Long backlog title ' * 5 + 'end'  # 98 characters
+        backlog.add(title, project='tether')
+        backlog.hand('B1', 'claude · tmux $9 · pane %4 · chat first', '%4', 'first')
+        text = projects.render(PID, home=self.home, backlog_project='tether')
+        shown = next(line for line in text.splitlines() if line.startswith('- B1 '))
+        self.assertTrue(shown.endswith(' [doing: claude · pane %4]'), shown)
+        self.assertIn(title[:95], shown)
+
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):
             projects.write_note(PID, f'n{at}.md', f'# Note {at}\n' + f'body {at} ' * 100)

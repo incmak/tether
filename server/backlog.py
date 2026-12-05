@@ -1206,6 +1206,9 @@ def show(query, project=''):
     return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
 
 
+SUMMARY_TITLE, SUMMARY_WORKER = 100, 40  # the start text's item line: the title, then who works on it
+
+
 def summary(project, limit=5):
     """Open items for an agent's start text: the inbox, then its own project, in list order. Returns (first items, count)."""
     try:
@@ -1215,11 +1218,11 @@ def summary(project, limit=5):
     items = []
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
-        item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'
+        item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:SUMMARY_TITLE]
         doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
-        if doing:
-            item += f' [doing: {_worker(doing.split(":", 1)[1].strip())}]'
-        items.append(item[:140])
+        if doing:  # after the cut, so a long title never hides it
+            item += f' [doing: {_worker(doing.split(":", 1)[1].strip())[:SUMMARY_WORKER]}]'
+        items.append(item)
     return items[:limit], len(items)
 
 

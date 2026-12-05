@@ -40,6 +40,16 @@ def _ticker(home, count):
                 raise
 
 
+def _hander(home, barrier, pane, results):
+    paths.TETHER = Path(home)
+    barrier.wait()
+    try:
+        backlog.hand('B1', f'claude · pane {pane} · chat c{pane[1:]}', pane, f'c{pane[1:]}')
+        results.put(pane)
+    except projects.ProjectError:
+        results.put('')
+
+
 class BacklogTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -443,6 +453,26 @@ class BacklogTests(unittest.TestCase):
         with self.assertRaisesRegex(projects.ProjectError, r'B1 is in progress by claude · pane %4\. Take the next item\.'):
             backlog.hand('B1', 'codex · pane %5 · chat second', '%5', 'second')
         self.assertEqual(self.text(), f'{line}\n  - Doing: {who} · handoff to a new tab\n')
+
+    def test_tabs_that_hand_one_item_at_the_same_moment_leave_one_claim(self):
+        # The check and the write share one lock: a check under one lock and a write under another lets two win.
+        context = multiprocessing.get_context('fork')
+        line = backlog.add('Fix login')
+        for round_ in range(5):
+            with self.subTest(round=round_):
+                panes = [f'%{n}' for n in range(1, 9)]
+                barrier, results = context.Barrier(len(panes)), context.Queue()
+                workers = [context.Process(target=_hander, args=(self.home, barrier, pane, results)) for pane in panes]
+                for worker in workers:
+                    worker.start()
+                won = [results.get(timeout=60) for _ in workers]
+                for worker in workers:
+                    worker.join(60)
+                    self.assertEqual(worker.exitcode, 0)
+                winners = [pane for pane in won if pane]
+                self.assertEqual(len(winners), 1)
+                self.assertEqual(self.text(), f'{line}\n  - Doing: claude · pane {winners[0]} · chat c{winners[0][1:]} · handoff to a new tab\n')
+                backlog.release('B1', winners[0], f'c{winners[0][1:]}')
 
     def test_hand_refuses_a_worker_claim_from_another_chat_in_the_same_pane(self):
         backlog.add('Fix login')
