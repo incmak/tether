@@ -1948,6 +1948,16 @@ def landed(data, now=None):
               'landed': worst, 'count': len(commits)}
     if waiting.get('shared') or 'tree' not in waiting:
         record['shared'] = True
+    tree = waiting.get('tree')
+    if commits and tree and os.path.isabs(tree):
+        try:
+            oid = commits[0].oid  # _landed walks the first parents from HEAD.
+            git_dir = _git_path(tree, '--absolute-git-dir')
+            identity = _git_dir_identity(git_dir) if git_dir is not None else None
+            if GIT_OID.fullmatch(oid) and git_dir_key(identity) is not None:
+                record.update(folder=tree, git_dir=identity, commit=oid)
+        except Exception:
+            pass  # Log the verdict even if the review binding could not be read.
     _log(record)
 
 

@@ -25,7 +25,7 @@ HELPER_SESSION = '93a629d1-5df4-47e3-8de2-a56da161ceb4'
 
 class ReviewFolderTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.log = root / 'gate.log'
         self.rotated = self.log.with_name(self.log.name + '.1')
         self.enterContext(patch.object(server.paths, 'CACHE', root / 'cache'))
@@ -80,6 +80,30 @@ class ReviewFolderTests(unittest.TestCase):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
 
+    def tool_line(self, **fields):
+        return (json.dumps({'event': 'landed', 'session': SESSION, 'at': 102, 'count': 1, 'landed': 'missing',
+                            'folder': str(self.work), 'commit': self.git('rev-parse', 'HEAD', cwd=self.work),
+                            'git_dir': self.work_check['git_dir'], **fields}) + '\n').encode()
+
+    def remove_commit_msg_hook(self):
+        (self.start / '.git' / 'hooks' / 'commit-msg').unlink()
+
+    def tool_commit(self, command, at, *, cwd=None):
+        cwd = str(cwd or self.start)
+        data = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': SESSION, 'cwd': cwd,
+                'tool_use_id': f'tool-{at}', 'tool_input': {'command': command}}
+        with (patch.object(server.commit_gate, '_project', return_value=(None, True)),
+              own_time(server.commit_gate, time=lambda: at)):
+            self.assertEqual(server.commit_gate.hook(data), '')
+        subprocess.run(command, shell=True, check=True, cwd=cwd, capture_output=True,
+                       env={**os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+                            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid'})
+        with own_time(server.commit_gate, time=lambda: at + 1):
+            self.assertEqual(server.commit_gate.hook(dict(data, hook_event_name='PostToolUse')), '')
+        row = json.loads(self.log.read_bytes().splitlines()[-1])
+        self.assertEqual((row['event'], row['id'], row['count']), ('landed', data['tool_use_id'], 1))
+        return row
+
     def rotation_marker(self, at, **fields):
         return (json.dumps({'at': at, 'event': 'rotated', **fields}) + '\n').encode()
 
@@ -89,6 +113,102 @@ class ReviewFolderTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'session_id': HELPER_SESSION, 'lineage': lineage}))
         return path
+
+    def test_tool_commits_bind_review_to_the_worktree_root_and_back_to_start(self):
+        self.remove_commit_msg_hook()
+        subdir = self.work / 'subdir'
+        subdir.mkdir()
+        self.git('config', 'commit.gpgsign', 'false')
+        work = shlex.quote(str(self.work))
+        for at, (prefix, cwd, folder) in enumerate((
+                (f'cd {work} && git', self.start, self.work),
+                (f'git -C {work}', self.start, self.work),
+                ('git', subdir, self.work),
+                ('git', self.start, self.start),
+        ), start=101):
+            with self.subTest(prefix=prefix, cwd=cwd):
+                row = self.tool_commit(f'{prefix} commit --allow-empty -qm "Work {at}"', at, cwd=cwd)
+                head = self.git('rev-parse', 'HEAD', cwd=folder)
+                identity = self.work_check['git_dir'] if folder == self.work else self.start_check['git_dir']
+                self.assertEqual((row['folder'], row['git_dir'], row['commit']), (str(folder), identity, head))
+                with patch.object(server.commit_gate, 'record_landed') as record_landed:
+                    self.assertEqual(server._review_target(self.entry), str(folder))
+                    self.assertEqual(server.review_folder(self.entry), str(folder))
+                    self.assertEqual(server.review_commit(self.entry), head)
+                    record_landed.assert_not_called()
+
+    def test_tool_row_is_skipped_where_the_commit_msg_hook_writes_rows(self):
+        self.log.write_bytes(self.line(**self.start_check) + self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_newest_eligible_row_wins_across_both_hook_kinds(self):
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'core.hooksPath', os.devnull, cwd=self.work)
+        self.log.write_bytes(self.line(**self.start_check) + self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        with self.log.open('ab') as stream:
+            stream.write(self.line(at=103, **self.start_check))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_tool_row_holds_when_git_cannot_check_the_hook(self):
+        self.log.write_bytes(self.tool_line())
+        with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
+            self.assert_unconfirmed_target()
+
+    def test_tool_row_holds_when_the_worktree_is_replaced(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        # Keep the old Git directory so its inode cannot be reused by the replacement.
+        self.git('worktree', 'move', str(self.work), str(self.work.parent / 'moved'))
+        self.git('worktree', 'add', '-qb', 'replacement', str(self.work), 'work')
+        self.assert_unconfirmed_target()
+
+    def test_tool_row_falls_back_when_the_worktree_is_removed(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.git('worktree', 'remove', str(self.work))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_old_and_malformed_tool_rows_are_ignored(self):
+        self.remove_commit_msg_hook()
+        old = b'{"event":"landed","count":1,"landed":"verified","at":102,"session":"' + SESSION.encode() + b'"}\n'
+        for fields in ({'count': True}, {'count': 0}, {'count': 1.0}, {'landed': 'no-commit'},
+                       {'folder': 'relative'}, {'folder': str(self.work) + '\0'}, {'commit': 'not a hash'},
+                       {'commit': 1}, {'git_dir': {'path': 'gitdir'}}, {'session': 'not a UUID'}, {'at': float('inf')},
+                       {'at': 0}, {'at': '102'}, {'event': 'check', 'via': 'landed'}):
+            with self.subTest(fields=fields):
+                self.log.write_bytes(old + self.tool_line(**fields))
+                self.assertEqual(server.review_gate_records()[0], {})
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_tool_row_respects_threshold_and_rotation_horizon(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line(at=99) + self.tool_line(at=100))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150) + self.tool_line(at=149))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        with self.rotated.open('ab') as stream:
+            stream.write(self.tool_line(at=150))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_shared_tool_row_binds_to_the_same_claude_session(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line(shared=True))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.assertEqual(server.review_folder({**self.entry, 'agent': 'codex'}), str(self.start))
+
+    def test_tool_row_binds_to_the_helpers_owner_at_landing_time(self):
+        self.remove_commit_msg_hook()
+        self.entry['agent'] = 'codex'
+        self.helper_state({'at': 101, 'chain': [[43, '2345'], [42, '1234']]},
+                          {'at': 103, 'chain': [[43, '2345'], [99, '1234']]})
+        self.log.write_bytes(self.tool_line(session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.log.write_bytes(self.tool_line(at=104, session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
 
     def test_claude_review_binds_to_codex_helper_worktree(self):
         self.helper_state({'at': 100, 'chain': [[43, '2345'], [42, '1234']]})
@@ -600,7 +720,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual(server.review_folder(self.entry), str(self.work))
 
     def test_log_gap_falls_back_in_a_repository_without_the_hook(self):
-        # B553 review: a commit there writes no row, so a hold could never end.
+        # A commit there can leave no row, so a hold may never end.
         self.log.write_bytes(self.rotation_marker(200))
         self.rotated.write_bytes(self.rotation_marker(150))
         self.assert_unconfirmed_target(reason='log')
