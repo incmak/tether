@@ -788,6 +788,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const showTerm = useEffectEvent(() => setTermState(true))
   useEffect(() => onShowTerminal(pane.id, showTerm), [pane.id])
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
+  const pin = useRef<{ top: number; height: number; client: number } | null>(null)
+  const moved = useRef(false)
+  const scrollLimit = useRef(limit)
+  useLayoutEffect(() => { scrollLimit.current = limit }, [limit])
   const anchor = useRef<{ height: number; top: number } | null>(null)
   const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({
     width: 0, anchor: null, restoredTop: null,
@@ -795,16 +799,43 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const readingFrame = useRef<number | null>(null)
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
   const frozen = useRef(false)
+  const recordPin = useCallback((view: HTMLDivElement) => {
+    pin.current = { top: view.scrollTop, height: view.scrollHeight, client: view.clientHeight }
+    moved.current = false
+  }, [])
+  const toBottom = useCallback((view: HTMLDivElement, scrollTo = false) => {
+    if (scrollTo) view.scrollTo({ top: view.scrollHeight })
+    else view.scrollTop = view.scrollHeight
+    recordPin(view)
+  }, [recordPin])
+  // B699/B706: a scroll event can lag content growth, a clamp, or a chat poll. Decide from the geometry the chat
+  // last pinned at the bottom: the reader left only when the view moved 90px up from there on the same layout.
+  // When the layout changed too (a clamp and regrow, or a scroll while content grows), only user input decides.
+  const leftBottom = useCallback((view: HTMLDivElement): boolean => {
+    const { scrollTop, scrollHeight, clientHeight } = view, saved = pin.current
+    const gap = scrollHeight - scrollTop - clientHeight
+    if (!saved) return gap >= 90
+    if (gap < 90 || saved.top - scrollTop < 90) return false
+    if (scrollHeight === saved.height && clientHeight === saved.client) return true
+    return moved.current
+  }, [])
   const followBottom = useCallback(() => {
     if (!sticky.current || anchor.current) return false
+    const view = viewport.current
+    if (view && leftBottom(view)) {
+      sticky.current = false
+      setJump(true)
+      scrollByPane.set(pane.id, { top: view.scrollTop, limit: scrollLimit.current, bottom: false })
+      return false
+    }
     const selection = window.getSelection()
-    frozen.current = !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode)
+    frozen.current = !!selection && !selection.isCollapsed && !!view?.contains(selection.anchorNode)
     if (!frozen.current) {
       reading.current.anchor = null
       reading.current.restoredTop = null
     }
     return !frozen.current
-  }, [])
+  }, [leftBottom, pane.id])
   const rememberReadingPosition = useCallback(() => {
     if (readingFrame.current !== null) return
     readingFrame.current = requestAnimationFrame(() => {
@@ -814,6 +845,26 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       position.anchor = takeReadingAnchor(view)
     })
   }, [followBottom])
+  useEffect(() => {
+    const view = viewport.current
+    if (!view) return
+    const move = () => { moved.current = true }
+    const key = (event: KeyboardEvent) => {
+      if (event.currentTarget === document && document.activeElement !== document.body && !view.contains(document.activeElement)) return
+      if (!['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) return
+      const target = event.target
+      if (target instanceof Element && (target.closest('input, textarea, select') || target.closest<HTMLElement>('[contenteditable]')?.isContentEditable)) return
+      move()
+    }
+    for (const event of ['wheel', 'touchmove', 'pointerdown']) view.addEventListener(event, move, { passive: true })
+    view.addEventListener('keydown', key, { passive: true })
+    document.addEventListener('keydown', key, { passive: true })
+    return () => {
+      for (const event of ['wheel', 'touchmove', 'pointerdown']) view.removeEventListener(event, move)
+      view.removeEventListener('keydown', key)
+      document.removeEventListener('keydown', key)
+    }
+  }, [term])
   const keysRef = useRef<HTMLDivElement>(null)
   // Menus opened from ⋯ hang below it, right-aligned (a popover is 288px wide).
   const menuAnchor = (): Anchor | undefined => { const box = keysRef.current?.getBoundingClientRect(); return box && { x: box.right - 288, y: box.bottom + 4 } }
@@ -1032,13 +1083,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (restore.current && data) {
       // Messages render a moment after the data arrives; keep the saved place while the content grows.
       if (!restore.current.bottom) { const top = restore.current.top; hold.current = { top, until: Date.now() + 2000 }; view.scrollTop = top; setJump(true) }
-      else view.scrollTop = view.scrollHeight
+      else toBottom(view)
       restore.current = null
     } else if (anchor.current && data?.limit === limit) {
       view.scrollTop = anchor.current.top + view.scrollHeight - anchor.current.height
       anchor.current = null
-    } else if (followBottom()) view.scrollTop = view.scrollHeight
-  }, [data, followBottom, limit, term])
+    } else if ((sticky.current && !pin.current) || followBottom()) toBottom(view)  // The first layout may already hold a long transcript.
+  }, [data, followBottom, limit, term, toBottom])
   // After a search pick: once the message is in the page, center it and flash it.
   useEffect(() => {
     const id = target.current, view = viewport.current
@@ -1059,10 +1110,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [data])
   // After a selection clears, the chat catches up with what arrived while it stood still.
   useEffect(() => {
-    const caughtUp = () => { if (frozen.current && viewport.current && followBottom()) viewport.current.scrollTop = viewport.current.scrollHeight }
+    const caughtUp = () => { const view = viewport.current; if (frozen.current && view && followBottom()) toBottom(view) }
     document.addEventListener('selectionchange', caughtUp)
     return () => document.removeEventListener('selectionchange', caughtUp)
-  }, [followBottom])
+  }, [followBottom, toBottom])
   useEffect(() => {
     const view = viewport.current, list = content.current
     if (!view || !list) return
@@ -1078,7 +1129,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           rememberReadingPosition()
         }
       } else if (followBottom()) {
-        view.scrollTop = view.scrollHeight
+        toBottom(view)
       } else if (widthChanged && position.anchor) {
         if (restoreReadingAnchor(view, position.anchor)) {
           // A resize scroll can clamp at either end. Keep the anchor until the reader moves again.
@@ -1100,7 +1151,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       position.anchor = null
       position.restoredTop = null
     }
-  }, [followBottom, rememberReadingPosition, term])
+  }, [followBottom, rememberReadingPosition, term, toBottom])
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
   async function write(path: string, body: object) {
@@ -1242,7 +1293,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       })
     }
     if (deliveryUnknown !== undefined) void refresh()
-    if (accepted || keep) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => viewport.current?.scrollTo({ top: viewport.current.scrollHeight }))) }  // after the bubble renders
+    if (accepted || keep) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => { if (viewport.current) toBottom(viewport.current, true) })) }  // after the bubble renders
     return accepted || (keep && activePane.agent !== 'shell')
   }
   // Retry a "Not sent" bubble. First reload the chat: if the message did arrive after all, the bubble just becomes a normal one.
@@ -1642,10 +1693,24 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
       const position = reading.current
       if (!hold.current && position.anchor && view.clientWidth !== position.width) return
-      if (hold.current || sticky.current || view.scrollTop !== position.restoredTop) {
+      if (sticky.current && !hold.current) {
+        if (leftBottom(view)) {
+          sticky.current = false
+          setJump(true)
+          rememberReadingPosition()
+        } else {
+          // A layout scroll follows the bottom. A small scroll on the same layout stays put: it may add up to 90px.
+          const saved = pin.current, layout = !saved || view.scrollHeight !== saved.height || view.clientHeight !== saved.client
+          setJump(false)
+          if (layout && followBottom()) toBottom(view)
+          scrollByPane.set(pane.id, { top: pin.current?.top ?? view.scrollTop, limit, bottom: true })
+          return
+        }
+      } else if (hold.current || view.scrollTop !== position.restoredTop) {
         hold.current = null
         position.restoredTop = null
         sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90
+        if (sticky.current) recordPin(view)
         setJump(!sticky.current)
         rememberReadingPosition()
       }
@@ -1671,7 +1736,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {state === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}
       {askBar}
-    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onClick={() => { sticky.current = true; setJump(false); viewport.current?.scrollTo({ top: viewport.current.scrollHeight }) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} earlier={data.limit === limit ? data.earlier : 0} onReveal={revealMine} onEarlier={loadEarlier} />}</ThreadPrimitive.Root>
+    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onClick={() => { sticky.current = true; setJump(false); if (viewport.current) toBottom(viewport.current, true) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} earlier={data.limit === limit ? data.earlier : 0} onReveal={revealMine} onEarlier={loadEarlier} />}</ThreadPrimitive.Root>
     {searching && <SearchSheet api={api} pane={activePane} shell={activePane.agent === 'shell'} onClose={() => setSearching(false)} onPick={(match, maxLimit) => {
       setSearching(false); setTerm(false); target.current = match.id; sticky.current = false; anchor.current = null
       const need = Math.min(maxLimit, Math.max(limit, match.from_end + 10))
