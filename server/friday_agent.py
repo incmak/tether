@@ -1165,6 +1165,7 @@ _SEND_YES_VERBS = ('do', 'send', 'start')
 SEND_PHRASE_ENDS = frozenset(('it', 'that', 'this', 'all', 'ahead', 'send', 'start'))
 # Accept complete assent and action phrases. A send has one payload, so "send that" is complete.
 # "Send" or "start" can end the answer because the verb names the action in the read-back.
+# Judgement call: "please do" stays a yes (existing tests need it), though "please do not ..." can follow.
 SEND_YES_ENDINGS = {
     **dict.fromkeys((YES_WORDS | YES_FILLER | {'start'}) - {'you'}, frozenset()),
     **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
@@ -1185,14 +1186,18 @@ SEND_YES_ENDINGS = {
 
 CLOSE_PHRASE_ENDS = frozenset('it this that one chat chats them all both everything these those ahead close'.split())
 # Use the send assent endings and complete close phrases. "Yes, close" is enough because close_yes checks
-# any stated object against the chats in the read-back.
+# any stated object against the chats in the read-back. As on a send, "please do" and "do that" are complete
+# (main accepted them): the answer can only close the chats read back. A delete refuses them, because a free-text
+# title can follow.
 CLOSE_YES_ENDINGS = {
     **dict.fromkeys(CLOSE_YES_WORDS | CLOSE_YES_FILLER | CLOSE_CLOSERS | {'close'}
                     | {word for obj in CLOSE_OBJECTS_MANY | CLOSE_OBJECTS_ONE for word in obj}, frozenset()),
     **{word: SEND_YES_ENDINGS[word] for word in (*_YES_INTERJ, *_YES_PRAISE, 'right', 'ahead')},
     'close': frozenset((word,) for word in _YES_ACTION_PREDECESSORS),
     'it': frozenset({('close',), ('that', 's')}),
-    **dict.fromkeys(('this', 'that', 'these', 'those', 'both', 'everything'), frozenset({('close',)})),
+    **dict.fromkeys(('this', 'these', 'those', 'both', 'everything'), frozenset({('close',)})),
+    'that': frozenset({('close',), ('do',)}),
+    'do': frozenset({('please',)}),
     'one': frozenset({('this',), ('that',)}),
     **dict.fromkeys(('chat', 'chats'), frozenset({('the',)})),
     'them': frozenset({('close',), ('of',)}),

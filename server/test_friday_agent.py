@@ -2876,9 +2876,12 @@ class FridayCloseRulesTests(unittest.TestCase):
 
     def test_close_consent_requires_a_finished_yes(self):
         refused = ('okay so', 'yes and', 'yeah um', 'sure just', 'okay then', 'Yes,', 'Okay…', 'yes close the',
-                   'Yes, close, it.')
-        for names, accepted in ((['docs'], ('uh yes', 'Yes, close it.')),
-                                (['docs', 'api'], ('uh yes', 'Yes, close them.', 'Yes, close.'))):
+                   'Yes, close, it.', 'Yes, do', 'Okay, do that and')
+        # Review of dcebcd1a: main accepts "please do" and "do that" to a close; they stay a yes.
+        kept = ('Yes, please do.', 'Yes, do that.', 'Okay, do that.', 'Yes, please do that.',
+                'Yes, go ahead and do that.')
+        for names, accepted in ((['docs'], ('uh yes', 'Yes, close it.', *kept)),
+                                (['docs', 'api'], ('uh yes', 'Yes, close them.', 'Yes, close.', *kept))):
             targets = [dict(pane=f'%{i}', thread=f't{i}', name=name.title(), refusal=None)
                        for i, name in enumerate(names, 1)]
             pending = replace(friday.close_proposal(names, targets, 0), heard=True)
