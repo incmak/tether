@@ -18,7 +18,7 @@ const load = (file, deps = {}, extra = '') => {
 const paneState = load('src/paneState.ts')
 const items = load('src/backlogItems.ts')
 const zone = load('src/zone.ts')
-const sleep = load('src/sleep.ts')
+const sleep = load('src/sleep.ts', { './chatDrafts': load('src/chatDrafts.ts') })
 const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone, './sleep': sleep })
 
 test('a date-only deploy line keeps its written day in New York', () => {

@@ -1458,6 +1458,8 @@ cwd = "worker"
                     repo = 'project'
                 elif source.startswith('codex') and file.stem == 'idle_50col':
                     cwd, width = '~/work/clients/acme-portal-sites/web-app/releases/2026-11-21/v-candidate-03/frontend/web-ui-01', 50
+                elif source == 'claude_2.1.337_idle':
+                    repo, width = 'project', 60 if '60col' in file.stem else 120  # The footer ends with the folder.
                 elif source == 'codex_0.170.0_queue':
                     cwd = '/tmp/b479'  # The idle capture's folder, as its footer shows.
                 elif source.startswith('codex') and 'working' in source:
@@ -1473,6 +1475,17 @@ cwd = "worker"
                              ('codex', '› Ask Codex to do anything\n\n  Unrecognised\n')):
             with self.subTest(agent=agent), patch.object(terminal_input, 'capture', return_value=frame):
                 self.assertEqual(STATUS_AND_DRAFT(dict(self.entry, agent=agent), self.run)[0]['state'], 'Unknown')
+
+    def test_claude_337_draft_at_60_columns_is_read_and_refuses_sleep(self):
+        # R8: a live 2.1.337 capture at 60 columns with unsent text. The read returns the text, so Sleep refuses.
+        frame = (FIXTURES / 'claude_2.1.337_idle' / 'draft_60col.ansi').read_text()
+        with self.idle_screen_facts('~/project', 'project', width=60), \
+                patch.object(terminal_input, 'capture', return_value=frame):
+            self.assertEqual(STATUS_AND_DRAFT(self.entry, self.run), ({'state': 'Idle', 'approval': None, 'tasks': []},
+                                                                      ['keep this draft']))
+            with patch.object(terminal_input, 'status_and_draft', STATUS_AND_DRAFT), \
+                    self.assertRaisesRegex(sleep_tabs.Refused, 'unsent text'):
+                sleep_tabs._idle_prompt(self.entry, self.run)
 
     def test_sleep_requires_a_visible_turn_boundary(self):
         for agent, file, composer_start in (
@@ -1673,6 +1686,64 @@ cwd = "worker"
                 entry = dict(self.entry, agent=agent)
                 self.assertEqual(STATUS_AND_DRAFT(entry, self.run)[0]['state'], 'Idle')
                 self.assertEqual(STATUS_AND_DRAFT(entry, self.run)[0]['state'], 'Unknown')
+
+    def claude_idle_frame(self, model='Haiku 5.5', draft=''):
+        border = '─' * 60
+        return '\n'.join(('✻ Cooked for 2s · done 7:31 PM', '  ⎿  SessionStart:resume says: Session charter loaded.',
+                          '', border, ('❯ ' + draft) if draft else '❯', border,
+                          f'  {model} | ctx 11% (111k/1000k) | tether | main', '  ⏵⏵ auto mode on (shift+tab to cycle)'))
+
+    def test_screens_with_other_line_breaks_refuse_instead_of_losing_the_draft(self):
+        # str.splitlines() also ends a line at these characters and tmux capture-pane keeps them (review of 4e4b79f5).
+        codex = (FIXTURES / 'codex_0.170.0_working/idle_60col_tip_kept.ansi').read_text()
+        codex = codex.replace('\x1b[2mAsk Codex to do anything\x1b[0m', 'do not lose this draft')
+        self.assertIn('do not lose this draft', codex)
+        plain = terminal_input.prompt_actions.plain(codex).split('\n')
+        codex_row = max(i for i in range(max(i for i, row in enumerate(plain) if row.startswith('  Worked for')))
+                        if plain[i].strip())
+        claude = self.claude_idle_frame(draft='do not lose this draft')
+        cases = (('codex', codex, codex_row, ('~/.cache/b559p', 'tether')),
+                 ('claude', claude, 1, (str(self.cwd), 'tether')))
+        for agent, frame, row, facts in cases:
+            entry = dict(self.entry, agent=agent)
+            with self.idle_screen_facts(*facts), patch.object(terminal_input, 'capture', return_value=frame):
+                self.assertEqual(STATUS_AND_DRAFT(entry, self.run), ({'state': 'Idle', 'approval': None,
+                                                                       **({'tasks': []} if agent == 'claude' else {})},
+                                                                      ['do not lose this draft']))
+            for separator in terminal_input.EXTRA_LINE_BREAKS:
+                lines = frame.split('\n')
+                lines[row] += separator
+                with self.subTest(agent=agent, separator=hex(ord(separator))), self.idle_screen_facts(*facts), \
+                        patch.object(terminal_input, 'capture', return_value='\n'.join(lines)):
+                    self.assertEqual(STATUS_AND_DRAFT(entry, self.run),
+                                     ({'state': 'Unknown', 'reason': 'line-separator'}, None))
+
+    def test_sleep_names_the_line_break_and_does_not_respawn(self):
+        self.final_probe.side_effect = STATUS_AND_DRAFT
+        with self.idle_screen_facts(str(self.cwd), 'tether'), \
+                patch.object(terminal_input, 'capture', return_value=self.claude_idle_frame()):
+            self.tmux.screen = self.claude_idle_frame().replace('Session charter loaded.', 'Session\u2028charter loaded.')
+            with self.assertRaisesRegex(sleep_tabs.Refused, 'line break character'):
+                self.action('sleep')
+        self.assertEqual(self.commands('respawn-pane'), [])
+
+    def test_idle_footer_models_have_a_known_shape_not_a_name_list(self):
+        # Real captures: claude_2.1.336_model_switch/receipt-120.ansi (Fable 5.2), codex_0.172.0_canary (GPT-6-Luna).
+        for model, state in (('Haiku 5.5', 'Idle'), ('Opus 5.5', 'Idle'), ('Fable 5.2', 'Idle'), ('Sonnet 6', 'Idle'),
+                             ('Fable', 'Unknown'), ('5.2', 'Unknown'), ('Fable 5.2; rm', 'Unknown'),
+                             ('fable 5.2', 'Unknown'), ('New tool 5.2', 'Unknown'), ('Fable 5.2x', 'Unknown')):
+            with self.subTest(agent='claude', model=model), self.idle_screen_facts(str(self.cwd), 'tether'), \
+                    patch.object(terminal_input, 'capture', return_value=self.claude_idle_frame(model)):
+                self.assertEqual(STATUS_AND_DRAFT(self.entry, self.run)[0]['state'], state)
+        codex = terminal_input.prompt_actions.plain((FIXTURES / 'codex_0.170.0_working/idle_60col_tip_kept.ansi').read_text())
+        self.assertIn('GPT-6.2-Sol max fast · ', codex)
+        entry = dict(self.entry, agent='codex')
+        for model, state in (('GPT-6.2-Astra high', 'Idle'), ('GPT-6.2-Sol max fast', 'Idle'), ('GPT-6-Luna low fast', 'Idle'),
+                             ('GPT-6.1', 'Idle'), ('GPT-6.2-Sol; rm', 'Unknown'), ('GPT-6.2-Sol turbo', 'Unknown'),
+                             ('GPT-', 'Unknown'), ('New tool active', 'Unknown'), ('gpt-6.2-sol max', 'Unknown')):
+            with self.subTest(agent='codex', model=model), self.idle_screen_facts('~/.cache/b559p', 'tether'), \
+                    patch.object(terminal_input, 'capture', return_value=codex.replace('GPT-6.2-Sol max fast', model, 1)):
+                self.assertEqual(STATUS_AND_DRAFT(entry, self.run)[0]['state'], state)
 
     def test_sleep_does_not_respawn_on_the_reviewed_unknown_claude_field(self):
         border = '─' * 60

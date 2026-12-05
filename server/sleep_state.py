@@ -31,9 +31,28 @@ _POSIX_CD = f'command cd "${WAKE_FOLDER}" && '
 _WAKE_CD = {'bash': _BUILTIN_CD, 'zsh': _BUILTIN_CD, 'fish': _BUILTIN_CD, 'sh': _POSIX_CD, 'dash': _POSIX_CD}
 _PANE_STATE_FORMAT = '#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}'
 _FORMAT_LITERAL = str.maketrans({'#': '#{a:35}', '}': '#}', ',': '#,'})
-_TMUX_QUOTED = str.maketrans({'\\': r'\\', '"': r'\"', '$': r'\$', '\n': r'\n', '\r': r'\r'})
-PLACEHOLDER = str(Path(__file__).resolve().with_name('sleep_placeholder.py'))
+# tmux 3.4 expands ~ at the start of a word even inside double quotes (B577 round 12); \~ is a literal ~.
+_TMUX_QUOTED = str.maketrans({'\\': r'\\', '"': r'\"', '$': r'\$', '~': r'\~', '\n': r'\n', '\r': r'\r'})
 SLEEP_FIELDS = ('slept_at', 'freed_mb')
+_PYTHON_NAME = re.compile(r'python3(?:\.\d+)?')
+
+
+def placeholder_path(server_dir=Path(__file__).resolve().parent, home=None):
+    """The script path Sleep starts the placeholder with, and the only one is_placeholder accepts. A release install
+    names it through its managed `current` link (install.py): an update moves that link and prunes old releases
+    (the tether script), so a tab put to sleep before an update still reads as the placeholder after it."""
+    base = (paths.HOME if home is None else home) / '.local/share/tether'
+    current = base / 'current'
+    try:
+        if (server_dir.parent.parent == (base / 'releases').resolve() and current.is_symlink()
+                and current.resolve() == server_dir.parent):
+            return str(current / 'server' / 'sleep_placeholder.py')
+    except OSError:
+        pass
+    return str(server_dir / 'sleep_placeholder.py')
+
+
+PLACEHOLDER = placeholder_path()
 PUBLIC_FIELDS = ('agent', 'thread', 'profile', *SLEEP_FIELDS)
 FIELDS = frozenset(('v', 'cwd', *PUBLIC_FIELDS))
 _resume_lock = Lock()
@@ -95,11 +114,25 @@ def marker(agent, thread, profile, cwd, stats):
     return _option_json(dict(v=1, agent=agent, thread=thread, profile=profile, cwd=cwd, **stats))
 
 
+def _runs_python(pid, program):
+    """argv[0] names the Python that runs pid. An update can restart Tether with another Python (newer_python in the
+    tether script), so a placeholder started before it may run under a different one: the kernel's exe decides."""
+    if program == os.fsencode(sys.executable):
+        return True
+    try:
+        exe = os.path.realpath(procinfo.exe(pid))
+    except OSError:
+        return False  # No /proc (macOS): only this server's own Python counts.
+    named = os.fsdecode(program)
+    return (os.path.isabs(named) and os.path.realpath(named) == exe
+            and _PYTHON_NAME.fullmatch(os.path.basename(exe)) is not None)
+
+
 def is_placeholder(pid):
     try:
         args = procinfo.argv(pid)
         # tmux execs python directly. A shell or another program carrying the path as data is insufficient.
-        return len(args) >= 2 and args[0] == os.fsencode(sys.executable) and args[1] == os.fsencode(PLACEHOLDER)
+        return len(args) >= 2 and args[1] == os.fsencode(PLACEHOLDER) and _runs_python(pid, args[0])
     except OSError:
         return False
 

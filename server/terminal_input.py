@@ -1961,12 +1961,20 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
     return status
 
 
+# Characters that str.splitlines() treats as line ends besides '\n'. tmux capture-pane keeps them (tmux 3.4).
+EXTRA_LINE_BREAKS = ('\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029')
+
+
 def status_and_draft(entry, run=subprocess.run, *, capture_frame=None):
     """Read live status and the input draft from one styled frame, without changing the pane."""
     if not entry.get('owner_pid') or not entry.get('writable') or not detection_rules.available(entry['agent']):
         return {'state': 'Unknown'}, None
     folders, repo, branch, width = _idle_status_facts(entry, run)
     frame = capture(entry, run, styled=True) if capture_frame is None else capture_frame(entry, run)
+    if any(separator in frame for separator in EXTRA_LINE_BREAKS):
+        # The readers below mix str.splitlines() and split('\n'). With another separator their row numbers
+        # disagree, and a draft row can be skipped. Refuse rather than read an empty draft.
+        return {'state': 'Unknown', 'reason': 'line-separator'}, None
     # Sleep already checked transcript, registry, hook and task state before the send lock.
     screen_entry = {key: entry[key] for key in ('id', 'agent', 'agent_version') if key in entry}
     screen = prompt_actions.plain(frame)
@@ -2010,7 +2018,8 @@ def _claude_interrupt_footer(screen):
 
 
 TURN_DURATION = r'\d+[hms](?: \d+[hms]){0,2}'
-CLAUDE_MODEL = r'(?:Opus|Sonnet|Haiku) \d+\.\d+'
+# A model is one capitalised family word and a dotted version ("Opus 5.5", "Fable 5.2"), not a list of names.
+CLAUDE_MODEL = r'[A-Z][a-z]+ \d+(?:\.\d+)*'
 CLAUDE_EFFORT = r'(?:low|medium|high|xhigh|max)'
 CLAUDE_VERSION = r'Claude Code v\d+\.\d+\.\d+'
 CLAUDE_TURN_COMPLETE = re.compile(
@@ -2041,7 +2050,9 @@ CODEX_STARTUP = re.compile(r'  >_ OpenAI Codex \(v\d+\.\d+\.\d+\)')
 # The complete settled logo in codex_0.170.0_restart/idle.ansi. The left margin changes with pane width.
 CODEX_STARTUP_ART_ROWS = 17
 CODEX_STARTUP_ART_SHA256 = 'f58a7b6c6e311096a01200ebcff7600ab22014dba05bccd9dd7258866221f49c'
-CODEX_IDLE_MODEL = re.compile(r'GPT-6\.2-Sol(?: (?:minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
+# GPT-<dotted version> and optional name words ("GPT-6.2-Sol", "GPT-6-Luna", "GPT-6.1"), then the effort and speed.
+CODEX_IDLE_MODEL = re.compile(r'GPT-\d+(?:\.\d+)*(?:-[A-Z][A-Za-z0-9]*)*'
+                              r'(?: (?:minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
 CODEX_IDLE_STATUS_FIELD = re.compile(
     r'No changes|Ask for approval|Approve for me|granular'
     r'|Context \d+(?:\.\d+)?% (?:used|left)|(?:weekly|5h|7d) \d+(?:\.\d+)?% (?:used|left)')

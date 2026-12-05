@@ -75,9 +75,9 @@ export function TabSelectionBar({ api, panes, sessions, ids, threads, choosing, 
     <div className="tab-select-bar" role="toolbar" aria-label={`Selected ${words.panes}`} ref={bar} onKeyDown={arrows}>
       <span className="tab-select-count" role="status">{status}</span>
       <button type="button" className="secondary" aria-disabled={chosen.length < 1 || !home} title={home ? `Move to a stack` : groupHint}
-        onClick={() => { if (!chosen.length) return; if (!home) setNotice(groupHint); else setAsk('group') }}><FolderInput size={16} aria-hidden="true" />Group…</button>
-      <button type="button" className="secondary" aria-disabled={chosen.length < 1} title="End the agents to free memory. The tabs stay; Wake brings each one back." onClick={() => { if (chosen.length) setAsk('sleep') }}><Moon size={16} aria-hidden="true" />Sleep…</button>
-      <button type="button" className="secondary danger-text" aria-disabled={chosen.length < 1} onClick={() => { if (chosen.length) setAsk('close') }}><Trash2 size={16} aria-hidden="true" />Close…</button>
+        onClick={() => { if (!chosen.length) return; if (!home) setNotice(groupHint); else setAsk('group') }}><FolderInput size={16} aria-hidden="true" /><span className="tab-select-label">Group…</span></button>
+      <button type="button" className="secondary" aria-disabled={chosen.length < 1} title="End the agents to free memory. The tabs stay; Wake brings each one back." onClick={() => { if (chosen.length) setAsk('sleep') }}><Moon size={16} aria-hidden="true" /><span className="tab-select-label">Sleep…</span></button>
+      <button type="button" className="secondary danger-text" aria-disabled={chosen.length < 1} onClick={() => { if (chosen.length) setAsk('close') }}><Trash2 size={16} aria-hidden="true" /><span className="tab-select-label">Close…</span></button>
       <button type="button" className="icon-button tab-select-done" aria-label={choosing ? 'Done selecting' : 'Clear selection'} title={choosing ? 'Done (Esc)' : 'Clear (Esc)'} onClick={onClear}><X size={18} aria-hidden="true" /></button>
       {notice && <p className="tab-select-notice" role="alert">{notice}</p>}
     </div>

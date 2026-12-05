@@ -45,6 +45,8 @@ PROBE_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexErr
                 RecursionError, sqlite3.Error, subprocess.SubprocessError, review_gate.GateRefused)
 GONE = (FileNotFoundError, ProcessLookupError)
 WAKE_TIMEOUT = 8
+SCREEN_SEPARATOR = ('The tab shows a line break character that Tether cannot place, so it did not put the tab '
+                    'to sleep. Open the tab to check its input.')
 SLEEP_TIMEOUT = 9
 CHECK_TIMEOUT = 8
 CHECK_TIMED_OUT = 'Tether could not check this tab in time. Try again.'
@@ -629,6 +631,8 @@ def _idle_prompt(entry, run, *, capture_frame=None):
         raise Refused(_reason('input')) from exc
     except PROBE_ERRORS as exc:
         raise Refused(str(exc) if isinstance(exc, RuntimeError) else 'Tether could not confirm an empty input box.') from exc
+    if status.get('reason') == 'line-separator':
+        raise Refused(SCREEN_SEPARATOR)
     if blocker := next(_status_blockers(status), None):
         if status.get('state') == 'Unknown':
             versioned = {key: entry[key] for key in ('agent', 'agent_version') if key in entry}

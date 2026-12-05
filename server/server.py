@@ -3914,7 +3914,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
-                                 last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body),
+                                 last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
                                  status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
                 return
             if self.path == '/mobile/api/dev-preview':

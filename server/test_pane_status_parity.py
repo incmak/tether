@@ -38,7 +38,7 @@ def fingerprints():
                                                    'claude_2.1.337_model_picker',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
-                                                   'claude_2.1.332_idle', 'idle_tabs'))
+                                                   'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
