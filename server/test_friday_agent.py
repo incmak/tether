@@ -1423,6 +1423,31 @@ class FridayRulesTests(unittest.TestCase):
                 check(('yes', predecessor, word))
                 check((predecessor, word))
 
+    def check_yes_endings(self, endings, phrase_ends, vocabulary):
+        self.assertEqual(endings.keys(), vocabulary)
+        closer_words = {closer[0] for closer in friday.DROP_YES_CLOSERS if len(closer) == 1}
+        for word, predecessors in endings.items():
+            with self.subTest(word=word):
+                self.assertIsInstance(predecessors, frozenset)
+                for predecessor in predecessors:
+                    self.assertIsInstance(predecessor, tuple)
+                    self.assertTrue(set(predecessor) <= vocabulary | {''})
+                if not predecessors and word not in closer_words:
+                    self.assertFalse(friday.finished_yes('yes ' + word, endings, phrase_ends))
+
+    def test_send_yes_endings_cover_the_word_set(self):
+        vocabulary = (friday.YES_WORDS | friday.YES_FILLER | {'start'}) - {'you'}
+        self.check_yes_endings(friday.SEND_YES_ENDINGS, friday.SEND_PHRASE_ENDS, vocabulary)
+
+    def test_approval_yes_endings_cover_the_word_set(self):
+        vocabulary = friday.APPROVAL_YES_WORDS | friday.APPROVAL_FILLER | {'approve', 'allow', 'deny', 'reject', 'go', 'ahead'}
+        self.check_yes_endings(friday.APPROVAL_YES_ENDINGS, friday.APPROVAL_PHRASE_ENDS, vocabulary)
+
+    def test_close_yes_endings_cover_the_word_set(self):
+        vocabulary = (friday.CLOSE_YES_WORDS | friday.CLOSE_YES_FILLER | friday.CLOSE_CLOSERS | {'close'}
+                      | {word for obj in friday.CLOSE_OBJECTS_MANY | friday.CLOSE_OBJECTS_ONE for word in obj})
+        self.check_yes_endings(friday.CLOSE_YES_ENDINGS, friday.CLOSE_PHRASE_ENDS, vocabulary)
+
     def test_drop_readback_names_the_topic_and_note_count_or_the_first_40_words(self):
         topics = [dict(id='T8', title='Auth', state='open')]
         for count, words in ((1, 'its note'), (2, 'all 2 of its notes')):
@@ -1725,6 +1750,32 @@ class FridayRulesTests(unittest.TestCase):
                 proposal = friday.SendProposal(name, 'docs', payload, 0, heard=True)
                 self.assertEqual(friday.confirms(proposal, answer), confirms)
                 self.assertEqual(friday.declines(proposal, answer), declines)
+
+    def test_approval_consent_requires_a_finished_yes(self):
+        accepted = ('Yes', 'Go ahead', 'uh yes')
+        refused = ('yes and', 'yeah um', 'sure just', 'Yes,', 'Okay…', 'yes thank', 'Yes, go, ahead.')
+        required = friday.APPROVAL_CONFIRM_REQUIRED
+        ambiguous = 'The user did not give unambiguous consent for this decision.'
+        for decision, refusal, extra_accepted, extra_refused in (
+                ('approve', required, ('Yes, approve it', 'Yes, approve it, thank you.', 'Approve that one.'),
+                 {'approve it and': required, 'deny the': friday.APPROVAL_DECLINED}),
+                ('deny', ambiguous, ('Deny',), {'approve it and': ambiguous, 'deny the': required, 'Deny and': required})):
+            proposal = friday.SendProposal('answer_approval', 'Docs', decision, 0, heard=True, target=APPROVAL_TARGET)
+            readback = friday.send_readback(proposal)
+            args = {'chat': 'Docs', 'decision': decision}
+            grant = dict(args, **APPROVAL_BINDING)
+            answers = dict.fromkeys((*accepted, *extra_accepted))
+            answers.update(dict.fromkeys(refused, refusal) | extra_refused)
+            for answer, reason in answers.items():
+                with self.subTest(decision=decision, answer=answer):
+                    self.assertEqual(friday.confirms(proposal, answer), reason is None)
+                    self.assertEqual(friday.confirmed_args(proposal.name, args, answer, readback, proposal, 1),
+                                     grant if reason is None else args)
+                    self.assertEqual(friday.check_tool(proposal.name, grant, 'speech', answer, set(), readback,
+                                                       proposal, 1), reason)
+            if decision == 'deny':
+                self.assertFalse(friday.declines(proposal, 'Deny and'))
+                self.assertFalse(friday.bare_decline(proposal, 'Deny and'))
 
     def test_approval_consent(self):
         cases = [('what was the response?', 'approve', False),
@@ -2242,6 +2293,42 @@ class FridayRulesTests(unittest.TestCase):
                     reworded = dict(args, **{key: '5'})
                     self.assertEqual(friday.confirmed_args(tool, reworded, answer, previous, proposal, 1),
                                      args if allowed else reworded)
+
+    def test_delivery_consent_requires_a_finished_yes(self):
+        refused = (
+            'okay so', 'Okay, so, and then just', 'yes and', 'yeah um', 'sure just', 'okay then', 'yes then',
+            'sure so', 'yes the', 'Yes,', 'Okay…', 'yes, send it and', "That's okay", "yes that's", 'yes sounds',
+            'yes thank', 'yes go', 'yes do', 'Yes, right—', 'Yes, go, ahead.', 'Yes, send it right, now.',
+            'Yes, send it to the chat session tab.',
+        )
+        accepted = ('Yes.', 'uh yes', 'Yes, go ahead.')
+        send_accepted = (
+            'Yes, please do.', 'Okay, go ahead.', 'Yes please send it.', 'Yeah, do it. Thanks.', 'yeah send it',
+            'Yes, that sounds good', 'Correct, send it', "Correct, that's it", 'Go right ahead', 'Yes, thank you.',
+            'so okay', 'yes just send it', 'Yes, send that.', 'Send.', 'yes please', 'Yes, send it now.',
+        )
+        send = {'chat': 'Docs', 'prompt': 'Rerun'}
+        backlog = {'chat': 'Docs', 'item': 'B12'}
+        prompt = {'topic': 'Auth', 'chat': 'API Server'}
+        new_chat = {'name': 'Docs', 'agent': 'codex', 'prompt': 'Check the header.'}
+        for proposal, args, grant, extra_accepted in (
+                (friday.SendProposal.from_args('send_to_chat', send, 0, target=SEND_TARGET),
+                 send, dict(send, **SEND_BINDING), send_accepted),
+                (friday.SendProposal.from_args('backlog_send', backlog, 0, target=SEND_TARGET),
+                 backlog, dict(backlog, **SEND_BINDING), send_accepted),
+                (draft_proposal(), prompt, dict(prompt, id='T1', rev=1, pane='%42', thread='api-thread', read_all=False), ()),
+                (friday.SendProposal.from_args('new_chat', new_chat, 0), new_chat, new_chat, ('Yes, start it.',))):
+            proposal = replace(proposal, heard=True)
+            readback = friday.send_readback(proposal)
+            for answer in (*refused, *accepted, *extra_accepted):
+                with self.subTest(tool=proposal.name, answer=answer):
+                    allowed = answer not in refused
+                    self.assertEqual(friday.confirms(proposal, answer), allowed)
+                    # For new_chat, the exact request is its binding, so confirmed_args leaves it intact.
+                    self.assertEqual(friday.confirmed_args(proposal.name, args, answer, readback, proposal, 1),
+                                     grant if allowed else args)
+                    self.assertEqual(friday.check_tool(proposal.name, grant, 'speech', answer, set(), readback,
+                                                       proposal, 1), None if allowed else friday.READBACK_REQUIRED)
 
     def test_unclear_yes_to_a_transcript_send_gets_a_fresh_readback(self):
         args = {'chat': 'Docs', 'prompt': 'Rerun', 'attach_call': True, **SEND_BINDING}
@@ -2786,6 +2873,26 @@ class FridayCloseRulesTests(unittest.TestCase):
                               ('Close web.', friday.READBACK_REQUIRED)):
             with self.subTest(words=words):
                 self.assertEqual(self.check(words, {'chats': ['docs', 'api']}, pending), reason)
+
+    def test_close_consent_requires_a_finished_yes(self):
+        refused = ('okay so', 'yes and', 'yeah um', 'sure just', 'okay then', 'Yes,', 'Okay…', 'yes close the',
+                   'Yes, close, it.')
+        for names, accepted in ((['docs'], ('uh yes', 'Yes, close it.')),
+                                (['docs', 'api'], ('uh yes', 'Yes, close them.', 'Yes, close.'))):
+            targets = [dict(pane=f'%{i}', thread=f't{i}', name=name.title(), refusal=None)
+                       for i, name in enumerate(names, 1)]
+            pending = replace(friday.close_proposal(names, targets, 0), heard=True)
+            readback = friday.send_readback(pending)
+            args = {'chats': names}
+            grant = dict(args, targets=[[target['pane'], target['thread'], target['name']] for target in targets])
+            for answer in (*refused, *accepted):
+                with self.subTest(names=names, answer=answer):
+                    allowed = answer in accepted
+                    self.assertEqual(friday.confirms(pending, answer), allowed)
+                    self.assertEqual(friday.confirmed_args(pending.name, args, answer, readback, pending, 1),
+                                     grant if allowed else args)
+                    self.assertEqual(friday.check_tool(pending.name, grant, 'speech', answer, set(), readback,
+                                                       pending, 1), None if allowed else friday.READBACK_REQUIRED)
 
     def test_a_yes_that_names_or_points_at_one_chat_does_not_close_the_read_back(self):
         # Review of 64e8db7e: each of these passed as a yes and closed every chat read back.
