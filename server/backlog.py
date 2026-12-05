@@ -7,6 +7,7 @@ paths.TETHER/backlog/
   last-id      the highest ID ever saved, so no ID is given twice
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
   ops.json     outbox intents, receipts and discards, written under .lock
+  saves.json   recent backlog save keys, written under .lock
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.
@@ -42,6 +43,8 @@ LIMIT = 400000
 ARCHIVE_AT, ARCHIVE_TO = 48000, 36000
 ARCHIVE_READ = 32 * 1024 * 1024  # the server compares DONE.md up to this size (B303); it is about 220 KB in 2026
 VERSIONS = 50
+SAVE_KEY_AGE = 3600
+SAVE_KEYS = 256
 # The patterns below run on every line of a text the browser sends. Each runs in linear time: no match can start
 # inside a run of spaces, and nothing lazy meets a trailing \s*. Long runs of spaces took seconds before (15 Nov 2026).
 HEADING = re.compile(r'#{1,6}\s+(\S(?:.*\S)?|)\s*$')
@@ -599,19 +602,52 @@ def numbered():
         return read()
 
 
-def save(text, version):
-    """Save only over the version the person last saw. Items written as text get their IDs here."""
+def _save_receipts(path, now):
+    try:
+        data = json.loads(op_log.read_regular(path))
+        receipts = data.get('saves') if isinstance(data, dict) else None
+        if not isinstance(receipts, dict) or any(
+            not op_log.UUID.fullmatch(key) or type(at) not in (int, float) or not 0 <= at < float('inf')
+            for key, at in receipts.items()
+        ):
+            raise ValueError('Invalid save receipts.')
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        LOG.warning('Ignoring unreadable backlog saves.json (%s).', type(exc).__name__)
+        return {}
+    return {key: at for key, at in receipts.items() if at > now - SAVE_KEY_AGE}
+
+
+def save(text, version, key=None):
+    """Replay a known save, or save over the version the person last saw and assign item IDs."""
     if not isinstance(text, str):
         raise invalid('Invalid backlog text.')
     if not isinstance(version, str):
         raise invalid('Reload the backlog and try again.')
+    if key is not None and (not isinstance(key, str) or not op_log.UUID.fullmatch(key)):
+        raise invalid('Invalid backlog save key.')
     if len(text) > LIMIT and _kept(text) > LIMIT:  # before the lock and the ID pass; finished items can move to DONE.md
         raise invalid(f'The backlog is full ({LIMIT:,} characters). Delete some items first.')
     with _locked():
+        if key is not None:
+            path = folder() / 'saves.json'
+            now = time.time()
+            receipts = _save_receipts(path, now)
+            if key in receipts:
+                return dict(read(), replayed=True)
         current = read()
         if current['version'] != version:
             raise ProjectError(409, 'The backlog changed while you were editing.')
-        return _replace(current['text'], with_ids(text, current['text']), audit_before=current['text'])
+        saved = _replace(current['text'], with_ids(text, current['text']), audit_before=current['text'])
+        if key is not None:
+            receipts[key] = now
+            newest = sorted(receipts, key=receipts.__getitem__)[-SAVE_KEYS:]
+            try:
+                op_log.save(path, {'saves': {key: receipts[key] for key in newest}})
+            except OSError as exc:
+                LOG.warning('Could not write backlog saves.json (%s).', type(exc).__name__)
+        return saved
 
 
 def archive_done(dry_run=False):

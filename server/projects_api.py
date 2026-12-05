@@ -113,7 +113,7 @@ def post(handler, home=None):
 
     def work():
         if name == 'backlog':  # one list for the app, with no project id or revision
-            return backlog.save(body.get('text'), body.get('version'))
+            return backlog.save(body.get('text'), body.get('version'), key=body.get('save'))
         if name == 'backlog-start':  # Friday sent an item to a chat: mark who works on it
             return {'line': backlog.start(body.get('item'), body.get('who'))}
         pid = body.get('project')

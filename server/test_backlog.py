@@ -8,6 +8,7 @@ import re
 import time
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +69,80 @@ class BacklogTests(unittest.TestCase):
         self.assertFalse(backlog.folder().exists())
         saved = backlog.save('- [ ] First\n', empty['version'])
         self.assertEqual(backlog.read(), saved)
+        self.assertFalse((backlog.folder() / 'saves.json').exists())
+
+    def test_a_save_key_replays_the_current_state_without_writing(self):
+        version = backlog.read()['version']
+        text = '- [ ] First\n'
+        key = str(uuid.uuid4())
+        with self.assertNoLogs(backlog.LOG, 'WARNING'):  # no saves.json yet is the normal start
+            saved = backlog.save(text, version, key=key)
+        self.assertEqual(saved['text'], '- [ ] First #B1\n')
+
+        with mock.patch.object(backlog, '_replace') as replace, mock.patch.object(backlog.op_log, 'save') as save:
+            self.assertEqual(backlog.save(text, version, key=key), dict(saved, replayed=True))
+            replace.assert_not_called()
+            save.assert_not_called()
+
+        backlog.add('From an agent')
+        replay = backlog.save(text, version, key=key)
+        self.assertEqual(replay, dict(backlog.read(), replayed=True))
+        self.assertEqual(replay['text'], '- [ ] First #B1\n- [ ] From an agent #B2\n')
+        with self.assertRaises(projects.ProjectError) as caught:
+            backlog.save(text, version, key=str(uuid.uuid4()))
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_expired_save_key_checks_the_version_again(self):
+        before = backlog.read()
+        key = str(uuid.uuid4())
+        text = '- [ ] First\n'
+        now = time.time()
+        with mock.patch.object(backlog.time, 'time', return_value=now):
+            backlog.save(text, before['version'], key=key)
+        with mock.patch.object(backlog.time, 'time', return_value=now + backlog.SAVE_KEY_AGE):
+            with self.assertRaises(projects.ProjectError) as caught:
+                backlog.save(text, before['version'], key=key)
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_invalid_save_keys_are_refused(self):
+        for key in (42, '', 'not-a-uuid', str(uuid.uuid4()) + '\n'):
+            with self.subTest(key=key), self.assertRaises(projects.ProjectError) as caught:
+                backlog.save('First\n', backlog.read()['version'], key=key)
+            self.assertEqual(caught.exception.status, 400)
+
+    def test_corrupt_save_receipts_are_treated_as_empty(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        for contents in ('{', '{"saves":[]}', '{"saves":{"bad-key":true}}'):
+            with self.subTest(contents=contents):
+                path.write_text(contents)
+                key = str(uuid.uuid4())
+                with self.assertLogs(backlog.LOG, 'WARNING') as logs:
+                    saved = backlog.save('First\n', backlog.read()['version'], key=key)
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(saved['text'], 'First\n')
+                self.assertEqual(set(json.loads(path.read_text())['saves']), {key})
+
+    def test_save_receipts_keep_only_the_newest_live_keys(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        now = time.time()
+        expired, oldest, newest = (str(uuid.uuid4()) for _ in range(3))
+        kept = {str(uuid.uuid4()): now - 1 for _ in range(backlog.SAVE_KEYS - 1)}
+        path.write_text(json.dumps({'saves': {oldest: now - 2, expired: now - backlog.SAVE_KEY_AGE, **kept}}))
+        with mock.patch.object(backlog.time, 'time', return_value=now):
+            backlog.save('First\n', backlog.read()['version'], key=newest)
+        self.assertEqual(json.loads(path.read_text()), {'saves': {**kept, newest: now}})
+
+    def test_receipt_write_failure_does_not_fail_the_backlog_save(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        path.mkdir()  # a directory cannot be replaced with the receipt file
+        with self.assertLogs(backlog.LOG, 'WARNING') as logs:
+            saved = backlog.save('First\n', backlog.read()['version'], key=str(uuid.uuid4()))
+        self.assertEqual(saved['text'], 'First\n')
+        self.assertEqual(self.text(), saved['text'])
+        self.assertIn('saves.json', logs.output[-1])
 
     def test_a_stale_save_changes_nothing(self):
         seen = backlog.save('- [ ] First\n', backlog.read()['version'])
@@ -322,6 +397,15 @@ class BacklogTests(unittest.TestCase):
         bad = Handler('/mobile/api/projects/backlog', {'text': 5, 'version': got.body['version']})
         projects_api.post(bad)
         self.assertEqual(bad.status, 400)
+
+    def test_save_route_replays_a_known_save_key(self):
+        payload = {'text': '- [ ] A\n', 'version': backlog.read()['version'], 'save': str(uuid.uuid4())}
+        saved = Handler('/mobile/api/projects/backlog', payload)
+        projects_api.post(saved)
+        self.assertEqual(saved.status, 200)
+        retry = Handler('/mobile/api/projects/backlog', payload)
+        projects_api.post(retry)
+        self.assertEqual((retry.status, retry.body), (200, dict(saved.body, replayed=True)))
 
     def test_long_runs_of_spaces_save_fast(self):
         """A full list of spaces once held the backlog lock for minutes: the patterns ran in quadratic time."""
