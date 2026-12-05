@@ -790,6 +790,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
   const pin = useRef<{ top: number; height: number; client: number } | null>(null)
   const moved = useRef(false)
+  // The terminal view replaces the scroller; a new one starts at the top, so the old pin does not apply to it.
+  useLayoutEffect(() => () => { pin.current = null }, [term])
   const scrollLimit = useRef(limit)
   useLayoutEffect(() => { scrollLimit.current = limit }, [limit])
   const anchor = useRef<{ height: number; top: number } | null>(null)
@@ -800,7 +802,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
   const frozen = useRef(false)
   const recordPin = useCallback((view: HTMLDivElement) => {
-    pin.current = { top: view.scrollTop, height: view.scrollHeight, client: view.clientHeight }
+    // The bottom itself, not the current top: a re-stick 80px short must not move the 90px threshold.
+    pin.current = { top: view.scrollHeight - view.clientHeight, height: view.scrollHeight, client: view.clientHeight }
     moved.current = false
   }, [])
   const toBottom = useCallback((view: HTMLDivElement, scrollTo = false) => {
