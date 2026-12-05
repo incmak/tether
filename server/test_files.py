@@ -552,6 +552,143 @@ files.duplicate(sys.argv[1], sys.argv[2])
                 self.assertEqual(set(folder.iterdir()), before)
                 self.assertEqual((self.root / 'proj' / 'app.py').read_bytes(), b'print(1)\n')
 
+    def test_browsing_reclaims_unrecorded_copies_only_after_the_writer_stops(self):
+        program = """
+import sys
+import files
+
+open_destination = files.open_copy_destination
+
+def pause():
+    print('staged', flush=True)
+    sys.stdin.read(1)
+
+def pause_at_stage(folder, name, st):
+    top_level = name.startswith(files.COPY_STAGE_PREFIX)
+    if top_level and sys.argv[3] == 'before':
+        pause()
+    fd = open_destination(folder, name, st)
+    if top_level and sys.argv[3] == 'after':
+        pause()
+    return fd
+
+files.open_copy_destination = pause_at_stage
+files.duplicate(sys.argv[1], sys.argv[2])
+"""
+        project = self.root / 'proj'
+        source = {p: p.read_bytes() for p in project.rglob('*') if p.is_file()}
+        for path, folder, when in (('~/proj/app.py', project, 'after'),
+                                    ('~/proj', self.root, 'after'),
+                                    ('~/proj/app.py', project, 'before')):
+            with self.subTest(path=path, when=when):
+                before = set(folder.iterdir())
+                folder_text = files.shown(folder, self.root)
+                names = self.names(folder_text)
+                with subprocess.Popen([sys.executable, '-c', program, path, str(self.root), when],
+                                      cwd=Path(files.__file__).parent, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True) as worker:
+                    try:
+                        readable, _, _ = select.select([worker.stdout], [], [], 5)
+                        self.assertTrue(readable, 'copy did not reach stage creation')
+                        self.assertEqual(worker.stdout.readline().strip(), 'staged')
+                        added = set(folder.iterdir()) - before
+                        lease, = (p for p in added if p.name.endswith(files.COPY_LEASE_SUFFIX))
+                        self.assertEqual(lease.read_bytes(), b'')
+                        stage = lease.with_name(lease.name.removesuffix(files.COPY_LEASE_SUFFIX))
+                        self.assertEqual(added, {lease, stage} if when == 'after' else {lease})
+                        if when == 'after':
+                            if path == '~/proj':
+                                self.assertEqual(list(stage.iterdir()), [])
+                            else:
+                                self.assertEqual(stage.read_bytes(), b'')
+                        self.assertEqual(self.names(folder_text), names)
+                        self.assertEqual(set(folder.iterdir()), before | added)
+                    finally:
+                        worker.kill()
+                        worker.wait(timeout=5)
+                self.assertEqual(set(folder.iterdir()), before | added)
+                self.assertEqual(self.names(folder_text), names)
+                self.assertEqual(set(folder.iterdir()), before)
+                self.assertEqual({p: p.read_bytes() for p in project.rglob('*') if p.is_file()}, source)
+
+    def test_browsing_preserves_stages_without_proof_they_can_be_reclaimed(self):
+        payload = b'keep these bytes'
+        folder = self.root / 'dest'
+        folder.mkdir()
+        for index, kind in enumerate(('non-empty file', 'non-empty directory', 'symlink', 'invalid record')):
+            with self.subTest(kind=kind):
+                case = folder / str(index)
+                case.mkdir()
+                stage = case / (files.COPY_STAGE_PREFIX + '1' * 32)
+                lease = stage.with_name(stage.name + files.COPY_LEASE_SUFFIX)
+                record = b'garbage' if kind == 'invalid record' else b''
+                lease.write_bytes(record)
+                lease.chmod(0o600)
+                if kind == 'non-empty file':
+                    stage.write_bytes(payload)
+                elif kind == 'non-empty directory':
+                    stage.mkdir()
+                    (stage / 'leaf').write_bytes(payload)
+                elif kind == 'symlink':
+                    stage.symlink_to(self.outside / 'loot.txt')
+                else:
+                    stage.touch()
+
+                self.assertEqual(self.names(files.shown(case, self.root)), [])
+                self.assertEqual(set(case.iterdir()), {stage, lease})
+                self.assertEqual(lease.read_bytes(), record)
+                if kind == 'non-empty directory':
+                    self.assertEqual((stage / 'leaf').read_bytes(), payload)
+                elif kind == 'symlink':
+                    self.assertEqual(stage.readlink(), self.outside / 'loot.txt')
+                    self.assertEqual(stage.read_bytes(), b'outside')
+                else:
+                    self.assertEqual(stage.read_bytes(), b'' if record else payload)
+
+    def test_copy_refuses_a_reclaimed_lease_and_keeps_any_replacement(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        path = '~/proj/app.py'
+        replacement = b'other lease'
+        real_open = os.open
+
+        for action, folder in (('copy', target), ('duplicate', self.root / 'proj')):
+            for replace in (False, True):
+                with self.subTest(action=action, replace=replace):
+                    before = set(folder.iterdir())
+                    leases = []
+
+                    def reclaim_first(name, flags, mode=0o777, *, dir_fd=None):
+                        fd = real_open(name, flags, mode, dir_fd=dir_fd)
+                        if isinstance(name, str) and name.endswith(files.COPY_LEASE_SUFFIX) and flags & os.O_EXCL:
+                            try:
+                                lease = folder / name
+                                leases.append(lease)
+                                self.names(files.shown(folder, self.root))
+                                if replace:
+                                    with lease.open('xb') as other:
+                                        other.write(replacement)
+                            except Exception:
+                                os.close(fd)
+                                raise
+                        return fd
+
+                    with mock.patch.object(files.os, 'open', side_effect=reclaim_first), \
+                         mock.patch.object(files, 'open_copy_destination', wraps=files.open_copy_destination) as open_destination:
+                        if action == 'copy':
+                            result = files.transfer([path], '~/dest', False)
+                            self.assertEqual(result['done'], [])
+                            self.assertEqual(result['failed'], [{'path': path,
+                                                                 'error': 'Another program held the copy. Try again.'}])
+                        else:
+                            self.assertEqual(self.assertCode('busy', files.duplicate, path).status, 409)
+                        open_destination.assert_not_called()
+
+                    lease, = leases
+                    self.assertEqual(set(folder.iterdir()), before | ({lease} if replace else set()))
+                    if replace:
+                        self.assertEqual(lease.read_bytes(), replacement)
+
     def test_stale_copy_lease_does_not_remove_a_replacement(self):
         stage = self.root / ('.tether-copy-' + '1' * 32)
         stage.write_bytes(b'old stage')
