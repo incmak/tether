@@ -1,0 +1,50 @@
+
+[38;5;246m[48;5;237m❯[39m [38;5;231m/effort[39m
+[38;5;246m[49m  ⎿  [39mCancelled
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mPlugins[0m [1;7m Discover [0m  Installed   Built-in   Marketplaces   Errors   Stats
+
+  [38;5;246m⌕ Search plugins…[39m
+
+   [1m[38;5;153mAll 6213[0m[38;5;246m · Anthropic Directory 3847 · claude-community 2283 · claude-plugins-official 313 · +1 more  (ctrl+s to [39m
+   [38;5;246mfilter by marketplace)[39m
+
+  [38;5;153m❯[39m [ ] [38;5;153mfrontend-design[39m                                      [38;5;246mAnthropic Directory · 1.3M installs[39m
+        [38;5;246mFrontend design skill for UI/UX implementation[39m
+    [ ] Superpowers                                          [38;5;246mAnthropic Directory · 1.2M installs[39m
+        [38;5;246mCore skills library for Claude Code: TDD, debugging, collaboration patterns, and proven techniques[39m
+    [ ] code-review                                          [38;5;246mAnthropic Directory · 482.5K installs[39m
+        [38;5;246mAutomated code review for pull requests using multiple specialized agents with confidence-based scoring[39m
+    [ ] context7                                             [38;5;246mAnthropic Directory · 444.8K installs[39m
+        [38;5;246mUpstash Context7 MCP server for up-to-date documentation lookup. Connects to Context7's hosted remote MCP s…[39m
+    [ ] skill-creator                                        [38;5;246mAnthropic Directory · 433.1K installs[39m
+        [38;5;246mCreate new skills, improve existing skills, and measure skill performance. Use when users want to create a …[39m
+    [ ] code-simplifier                                      [38;5;246mAnthropic Directory · 373.8K installs[39m
+        [38;5;246mAgent that simplifies and refines code for clarity, consistency, and maintainability while preserving funct…[39m
+    [ ] playwright                                           [38;5;246mAnthropic Directory · 366.9K installs[39m
+        [38;5;246mBrowser automation and end-to-end testing MCP server by Microsoft. Enables Claude to interact with web page…[39m
+    [ ] github                                               [38;5;246mAnthropic Directory · 347.4K installs[39m
+        [38;5;246mOfficial GitHub MCP server for repository management. Create issues, manage pull requests, review code, sea…[39m
+    [ ] Vercel                                               [38;5;246mAnthropic Directory · 331K installs[39m
+        [38;5;246mBuild and deploy web apps and agents[39m
+    [ ] claude-md-management                                 [38;5;246mAnthropic Directory · 316.4K installs[39m
+        [38;5;246mTools to maintain and improve CLAUDE.md files - audit quality, capture session learnings, and keep project …[39m
+    [ ] Security Guidance                                    [38;5;246mAnthropic Directory · 275.1K installs[39m
+        [38;5;246mSecurity review for Claude-generated code. Pattern-based warnings on edits, LLM-powered diff review on Stop…[39m
+    [ ] feature-dev                                          [38;5;246mAnthropic Directory · 271.1K installs[39m
+        [38;5;246mComprehensive feature development workflow with specialized agents for codebase exploration, architecture d…[39m
+    [ ] typescript-lsp                                       [38;5;246mclaude-plugins-official · 237.1K installs[39m
+        [38;5;246mTypeScript/JavaScript language server for enhanced code intelligence[39m
+    [ ] claude-code-setup                                    [38;5;246mAnthropic Directory · 229.3K installs[39m
+        [38;5;246mAnalyze codebases and recommend tailored Claude Code automations such as hooks, skills, MCP servers, and su…[39m
+    [ ] ralph-loop                                           [38;5;246mAnthropic Directory · 199.9K installs[39m
+        [38;5;246mContinuous self-referential AI loops for interactive iterative development, implementing the Ralph Wiggum t…[39m
+    [ ] figma                                                [38;5;246mclaude-plugins-official · 193.7K installs[39m
+        [38;5;246mFigma design platform integration. Access design files, extract component information, read design tokens, …[39m
+    [ ] commit-commands                                      [38;5;246mAnthropic Directory · 179.7K installs[39m
+        [38;5;246mStreamline your git workflow with simple commands for committing, pushing, and creating pull requests[39m
+    [ ] chrome-devtools-mcp                                  [38;5;246mclaude-plugins-official · 133.4K installs[39m
+        [38;5;246mControl and inspect a live Chrome browser from your coding agent. Record performance traces, analyze networ…[39m
+    [38;5;246m↓ 6195 more[39m
+
+  [38;5;246m↑/↓ to navigate · ←/→ to switch · Space to toggle · / to search · Enter to select · Esc to close[39m

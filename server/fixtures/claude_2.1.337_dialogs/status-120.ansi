@@ -1,0 +1,50 @@
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/apps/tether[39m
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSettings[0m [1m[38;5;16m[48;5;153m Status [0m  Config   Usage   Stats
+
+  [1mVersion:[0m           2.1.337
+  [1mSession name:[0m      [38;5;246m/rename to add a name[39m
+  [1mSession ID:[0m        00000000-0000-0000-0000-000000000000
+  [1mSession kind:[0m      interactive
+  [1mPeer address:[0m      uds:/run/user/1000/cc-socks/0000000.sock
+  [1mcwd:[0m               /srv/user/apps/tether
+  [1mLogin method:[0m      Claude Ultra account
+  [1mOrganization:[0m      Example Workspace's Organization
+  [1mEmail:[0m             ab@example.invali
+  [1mCloud sessions:[0m    GitHub connected
+  [1m [0m
+  [1mModel:[0m             Default (Opus 5.5 · Best for everyday, complex tasks)
+  [1mMCP servers:[0m       [38;5;114m10 connected[39m, [38;5;220m2 need auth[39m [38;5;246m· /mcp[39m
+  [1mSetting sources:[0m
+  [1mAuto mode server:[0m  Enabled
+
+  [38;5;246m←/→ to switch · Esc to close
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[39m
+
+
+
+
+
+
+
+

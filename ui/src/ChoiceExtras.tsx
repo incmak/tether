@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react'
 import { Check } from 'lucide-react'
 import { ASK_NO_LONGER_WAITING, bridgePromptText } from './api'
 import type { AskAnswer, AskBridge, ChoiceState } from './api'
+import { MAX_ANSWER, pythonJsonLength } from './askAnswerSize'
 import { rovingRows, useRovingStop } from './rovingRows'
 import { pickRowKey } from './pickKeys'
 import './ChoiceExtras.css'
@@ -92,7 +93,17 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
     if (ask.questions[at].multiSelect) return typed ? [...labels, typed].join(', ') : labels
     return typed || labels[0] || ''
   }
-  const missing = ask.questions.findIndex((_, at) => { const value = answerOf(at); return Array.isArray(value) ? !value.length : !value })
+  const values = ask.questions.map((_, at) => answerOf(at))
+  const missing = values.findIndex(value => {
+    const text = Array.isArray(value) ? value.join(', ') : value
+    // eslint-disable-next-line no-control-regex -- Python str.strip also strips U+001C through U+001F.
+    return text === '(notes only)' || !/[^\p{White_Space}\x1c-\x1f]/u.test(text)
+  })
+  const answers = Object.fromEntries(ask.questions.map((item, at) => [item.question, values[at]]))
+  const tooLong = missing === -1 && pythonJsonLength(answers) > MAX_ANSWER
+  const ready = missing === -1 && !tooLong
+  const hint = tooLong ? 'Your answers are too long to send. Shorten your own answer.'
+    : missing !== -1 && ask.questions.length > 1 ? `Answer question ${missing + 1} to send.` : ''
   const toggle = (at: number, label: string, multi: boolean) => {
     setPicked(old => { const now = old[at] ?? []; return { ...old, [at]: multi ? now.includes(label) ? now.filter(item => item !== label) : [...now, label] : [label] } })
     if (!multi) setOther(old => ({ ...old, [at]: '' }))
@@ -100,9 +111,7 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
   const off = disabled || !!busy
   return <form className="ask-form" onSubmit={event => {
     event.preventDefault()
-    if (!off && missing === -1) onAnswer({
-      choice: 'answer', answers: Object.fromEntries(ask.questions.map((item, at) => [item.question, answerOf(at)])),
-    })
+    if (!off && ready) onAnswer({ choice: 'answer', answers })
   }}>
     {ask.questions.map((item, at) => {
       const multi = !!item.multiSelect
@@ -125,11 +134,11 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
       </fieldset>
     })}
     <div className="ask-form-actions">
-      <button type="submit" className="primary" disabled={off || missing !== -1}>{busy === 'answer' ? 'Sending…' : ask.questions.length > 1 ? 'Send answers' : 'Send answer'}</button>
+      <button type="submit" className="primary" disabled={off || !ready}>{busy === 'answer' ? 'Sending…' : ask.questions.length > 1 ? 'Send answers' : 'Send answer'}</button>
       <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'deny' })}>{busy === 'deny' ? 'Sending…' : 'Chat about this'}</button>
       <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'handoff' })}>{busy === 'handoff' ? 'Sending…' : 'Answer in the terminal'}</button>
     </div>
-    {missing !== -1 && ask.questions.length > 1 && <p className="ask-form-hint">Answer question {missing + 1} to send.</p>}
+    {hint && <p className="ask-form-hint">{hint}</p>}
   </form>
 }
 
