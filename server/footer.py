@@ -8,7 +8,7 @@ import time
 
 from model_picker import codex_effort_id
 from choice_state import terminal_columns
-from terminal_input import ANSI_SGR, dim_prompt_text
+from terminal_input import ANSI_SGR, claude_input_box_bottom, dim_prompt_text
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -268,8 +268,8 @@ def _mode_like(stripped):
 
 
 def mode_screen(styled):
-    """parse() for the mode switch, which presses Shift+Tab. The input box ends in a plain border as wide as its top
-    border, with only draft rows (empty or indented) before it. Under that border every capture has the status rows
+    """parse() for the mode switch, which presses Shift+Tab. The input box must pass the shared Claude input box check.
+    Under its closing rule every capture has the status rows
     (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
     must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
     end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
@@ -279,18 +279,14 @@ def mode_screen(styled):
         return result
     plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
     at = input_anchor(plain)
-    width = terminal_columns(plain[at - 1])
-    # The bottom border: the first row of only '─' as wide as the top border. Each row before it is a draft row
-    # (empty or indented two spaces), as in every capture. parse() must have used the same border.
-    bottom = next((index for index in range(at + 1, len(plain)) if not (plain[index] == '' or plain[index].startswith('  '))),
-                  None)
-    if bottom is None or not re.fullmatch('─+', plain[bottom]) or terminal_columns(plain[bottom]) != width:
-        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
+    # The shared input box check (terminal_input.claude_input_box): a top rule, a closing rule as wide, no input or
+    # menu hint inside or under the box. parse() must have read the footer under the same closing rule.
+    bottom = claude_input_box_bottom(plain, at)
+    loose = next((index for index in range(at + 1, len(plain)) if RULE.match(plain[index].strip())), None)
+    if bottom is None or loose != bottom:
+        result['mode_problem'] = 'Tether cannot verify the Claude input box.'
         return result
-    loose = next(index for index in range(at + 1, len(plain)) if RULE.match(plain[index].strip()))
-    if loose != bottom:
-        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
-        return result
+    width = terminal_columns(plain[bottom])
     rows = [line for line in plain[bottom + 1:] if line.strip()]
     agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
     modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
@@ -299,7 +295,7 @@ def mode_screen(styled):
         return result
     if any(RULE.match(line.strip()) for line in rows[:modes[0] if modes else len(rows)]):
         # A border among the status rows: a taller input box or another dialog, not a footer in any capture.
-        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
+        result['mode_problem'] = 'Tether cannot verify the Claude input box.'
         return result
     if modes and not all(agent[modes[0] + 1:]):
         extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])

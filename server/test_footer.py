@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import footer
+import terminal_input
 import server
 
 DIM, UNDIM = '\x1b[2m', '\x1b[22m'
@@ -675,13 +676,21 @@ class ModeTests(unittest.TestCase):
         rule = '─' * 120
         refused = (
             (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n─── not a border\n'),
-             '^The input box does not end in a border Tether knows. Claude Code 2.1.340 may have changed it'),
+             '^Tether cannot verify the Claude input box. Claude Code 2.1.340 may have changed it'),
             (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n' + rule + '\n'),
-             '^The input box does not end in a border Tether knows.'),
+             '^Tether cannot verify the Claude input box.'),
             (manual.replace(rule + '\n  Haiku', '─' * 100 + '\n  Haiku'),
-             '^The input box does not end in a border Tether knows.'),
+             '^Tether cannot verify the Claude input box.'),
             (manual.replace('  ⏸ manual mode on', '  ⏸ manual mode on\n  Pasted text · paste again to expand'),
              "^Unknown row under the permission mode: 'Pasted text · paste again to expand'"),
+            # Review of a10bf32d: a top border that is text starting with '─', and a menu hint under the box.
+            (manual.replace(rule + '\n❯', '─' * 10 + 'x' * 110 + '\n❯'),
+             '^Tether cannot verify the Claude input box. Claude Code 2.1.340 may have changed it'),
+            (manual.replace('  ⏸ manual mode on', '  Enter to select · Esc to cancel\n  ⏸ manual mode on'),
+             '^Tether cannot verify the Claude input box.'),
+            # A draft row that quotes the bottom border (draft rows are indented).
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n  ' + '─' * 118 + '\n'),
+             '^Tether cannot verify the Claude input box.'),
             (manual.replace('⏸ manual mode on', 'Manual permissions active'),
              '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
              '2.1.337.'),
@@ -695,6 +704,12 @@ class ModeTests(unittest.TestCase):
                         footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
                                         version='2.1.340')
                     press.assert_not_called()
+        # The input row itself may quote a border: it is the draft, and the footer under the box still decides.
+        quoted = manual.replace('\n❯\xa0\n', '\n❯\xa0' + '─' * 50 + '\n')
+        self.assertNotEqual(quoted, manual)
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(quoted), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
         for target in ('bypass', 'dontAsk', ''):
             with self.subTest(target=target):
                 press = Mock()
@@ -744,11 +759,16 @@ class ModeTests(unittest.TestCase):
         for file in sorted(fixtures.rglob('*')):
             if file.suffix not in ('.ansi', '.txt') or not file.parent.name.startswith('claude'):
                 continue
-            result = footer.mode_screen(file.read_text(errors='replace'))
+            text = file.read_text(errors='replace')
+            result = footer.mode_screen(text)
             if result['observed'] and result['mode']:
-                checked += 1
+                plain = [terminal_input.ANSI_SGR.sub('', line).rstrip() for line in text.splitlines()]
+                box = terminal_input.claude_input_box(plain, footer.input_anchor(plain))
+                checked += box
+                # The mode switch trusts the shared input box check: a box it refuses (such as 2.1.325's usage limit
+                # countdown with 'Esc to cancel' under the box) is refused here too.
                 with self.subTest(file=file.relative_to(fixtures)):
-                    self.assertNotIn('mode_problem', result)
+                    self.assertEqual('mode_problem' in result, not box)
         self.assertGreaterEqual(checked, 60)
 
     def test_mode_screen_rows_around_the_mode_row(self):

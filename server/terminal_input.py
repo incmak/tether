@@ -959,24 +959,30 @@ def claude_input_box(lines, row):
     Claude 2.1.330 draws the session name in the top rule. A narrow pane drops the
     leading dashes and cuts the name with ….
     """
-    if row < 0:
-        return False
+    return claude_input_box_bottom(lines, row) is not None
+
+
+def claude_input_box_bottom(lines, row):
+    """The index of the verified input box's closing rule, or None (see claude_input_box)."""
+    if row is None or row < 0:
+        return None
     above = next((line for line in reversed(lines[:row]) if line.strip()), '')
     if not above or not (RULE_LINE.match(above) or CLAUDE_NAMED_RULE.match(above)):
-        return False
+        return None
     for index in range(row + 1, len(lines)):
         line = lines[index]
         if INPUT_HINT.search(line) or MENU_HINT_START.match(line):
-            return False
+            return None
         if line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')):
             closing = line.rstrip()  # no indent: spaces must not make up for missing dashes
             if (not closing or closing.strip('─')
                     or _terminal_columns(line.rstrip()) != _terminal_columns(above.rstrip())):
-                return False
+                return None
             after = lines[index + 1:]
-            return not (any(INPUT_HINT.search(line) for line in after)
-                        or INPUT_HINT.search(joined_lines(after)))
-    return False
+            if any(INPUT_HINT.search(line) for line in after) or INPUT_HINT.search(joined_lines(after)):
+                return None
+            return index
+    return None
 
 
 def menu_question(lines, agent=None):
