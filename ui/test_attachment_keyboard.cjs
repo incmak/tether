@@ -121,7 +121,10 @@ async function main() {
       check(`${width}px Up Arrow from the trigger opens at the last action`, await hasFocus(items.last()))
       await key('Shift+Tab')
       await menu.waitFor({ state: 'detached' })
-      check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
+      // The desktop one-row box shows + before the message box, so Shift+Tab goes on to what comes before the composer.
+      if (width === 1280) check(`${width}px Shift+Tab closes the menu and continues before the leading +`,
+        await page.evaluate(() => !document.querySelector('form.composer').contains(document.activeElement) && document.activeElement !== document.body))
+      else check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
       await key('Tab')
       await key('Space')
       await menu.waitFor()
