@@ -50,6 +50,7 @@ def press(entry, *keys, run=subprocess.run):
 LEVEL_IN_NAME = detection_rules.pattern('common', 'MODEL_LEVEL_IN_NAME')
 CLAUDE_HINT = 'enter to set as default · s to use this session only · '
 CLAUDE_SAVE_HINT = 's to use this session only · enter to save · '
+CLAUDE_NAVIGATE_HINT = '↑/↓ to navigate · '
 CLAUDE_EXPAND_HINT = 'enter to expand · '
 RULE_LINE = detection_rules.pattern('common', 'RULE_LINE')
 CLAUDE_DIALOG_RULE = detection_rules.pattern('claude', 'DIALOG_RULE')
@@ -658,7 +659,7 @@ MORE = detection_rules.pattern('claude', 'MODEL_MORE', groups=1)
 MORE_ABOVE = detection_rules.pattern('claude', 'MODEL_MORE_ABOVE', groups=1)
 MORE_BELOW = detection_rules.pattern('claude', 'MODEL_MORE_BELOW', groups=1)
 CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. Check the terminal view.'
-CHECKED_CLAUDE_PICKER = '2.1.332'
+CHECKED_CLAUDE_PICKER = '2.1.337'
 
 
 def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_CLAUDE_PICKER):
@@ -674,12 +675,17 @@ def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_C
 def claude_window(entry, lines):
     """Read row counts from one window. The last row can be a model or More models."""
     layout = []
-    for line in lines:
+    for index, line in enumerate(lines):
         if match := MORE_ABOVE.fullmatch(line):
             layout.append(('above', int(match[1])))
         elif match := MORE_BELOW.fullmatch(line):
             layout.append(('below', int(match[1])))
         elif line.lstrip().startswith(('↑', '↓')):
+            if line.lstrip().startswith('↑/↓'):
+                tail = ' '.join(' '.join(lines[index:]).lower().split())
+                if any(tail == CLAUDE_NAVIGATE_HINT + hint + 'esc to cancel'
+                       for hint in (CLAUDE_HINT, CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT)):
+                    break
             raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
@@ -1221,7 +1227,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
             return {**result, 'message': message}
     message = 'Could not confirm the model change. Check the terminal view.'
     if agent == 'claude':
-        raise claude_picker_error(entry, message, checked='2.1.336')
+        raise claude_picker_error(entry, message)
     raise PickerError(message)
 
 
