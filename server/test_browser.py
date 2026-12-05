@@ -23,6 +23,7 @@ class FakeChrome:
         self.to_chrome_r, self.to_chrome_w = os.pipe()
         self.from_chrome_r, self.from_chrome_w = os.pipe()
         self.commands = []
+        self.layout_metrics = {}
         self.targets = ['T0']  # the hidden start-up page
         self.lock = threading.Lock()
         self.handed_out = False  # the launcher gave our Connection ends to a Browser, which closes them
@@ -70,6 +71,8 @@ class FakeChrome:
             return {'targetInfo': {'targetId': params['targetId'], 'type': 'page', 'url': 'https://b.test/', 'title': 'Title set by script'}}
         if method == 'Page.getNavigationHistory':
             return {'currentIndex': 1, 'entries': [{'id': 10}, {'id': 11}, {'id': 12}]}
+        if method == 'Page.getLayoutMetrics':
+            return self.layout_metrics
         return {}
 
     def sent(self, method):
@@ -591,6 +594,76 @@ class FakePipeTests(unittest.TestCase):
         self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')], ['mouseWheel'])
         self.assertFalse(self.fake.sent('Emulation.setEmitTouchEventsForMouse')[-1]['params']['enabled'])
 
+    def test_input_scales_wheel_points_once_per_batch(self):
+        self.browser.list_tabs()
+        wheel = {'type': 'wheel', 'x': 21, 'y': 42, 'dx': -9, 'dy': 120, 'modifiers': 8}
+        cases = ((2, 1, 10.5, 21), (1.5, 1, 14, 28), (1, 1, 21, 42),
+                 (1, 1.5, 14, 28), (2, 1.5, 7, 14), (2, 'bad zoom', 10.5, 21))
+        for count, (scale, zoom, x, y) in enumerate(cases, 1):
+            with self.subTest(scale=scale, zoom=zoom):
+                self.fake.layout_metrics = {'cssVisualViewport': {
+                    'scale': scale, 'zoom': zoom, 'offsetX': 24, 'offsetY': 45}}
+                self.browser.input('T1', [wheel, wheel])
+                params = {'type': 'mouseWheel', 'x': x, 'y': y, 'deltaX': -9, 'deltaY': 120, 'modifiers': 8}
+                sent = self.fake.sent('Input.dispatchMouseEvent')
+                self.assertEqual([command['params'] for command in sent[-2:]], [params, params])
+                metrics = self.fake.sent('Page.getLayoutMetrics')
+                self.assertEqual([command['sessionId'] for command in metrics], ['S-T1'] * count)
+                self.assertLess(self.fake.commands.index(metrics[-1]), self.fake.commands.index(sent[-2]))
+
+    def test_input_scales_mouse_and_touch_points(self):
+        self.browser.list_tabs()
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2}}
+        events = [{'type': 'down', 'x': 20, 'y': 40},
+                  {'type': 'move', 'x': 24, 'y': 44, 'buttons': 1},
+                  {'type': 'up', 'x': 24, 'y': 44}]
+        self.browser.input('T1', events)
+        mouse = [command['params'] for command in self.fake.sent('Input.dispatchMouseEvent')]
+        self.assertEqual([(p['type'], p['x'], p['y']) for p in mouse],
+                         [('mousePressed', 10, 20), ('mouseMoved', 12, 22), ('mouseReleased', 12, 22)])
+        self.browser.set_device('T1', 'pixel')
+        self.browser.input('T1', events)
+        touch = [command['params'] for command in self.fake.sent('Input.dispatchTouchEvent')]
+        self.assertEqual([(p['type'], p['touchPoints']) for p in touch],
+                         [('touchStart', [{'x': 10, 'y': 20}]), ('touchMove', [{'x': 12, 'y': 22}]), ('touchEnd', [])])
+
+    def test_input_key_and_text_only_do_not_query_layout(self):
+        self.browser.list_tabs()
+        start = len(self.fake.commands)
+        self.browser.input('T1', [{'type': 'keydown', 'key': 'Enter'}, {'type': 'text', 'text': 'hi'}])
+        methods = [command['method'] for command in self.fake.commands[start:]]
+        self.assertEqual(methods, ['Input.dispatchKeyEvent', 'Input.insertText'])
+
+    def test_input_defaults_missing_or_invalid_scale_to_one(self):
+        self.browser.list_tabs()
+        wheel = {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 9, 'dy': 30}
+        cases = [{}, {'cssVisualViewport': {}}, {'cssVisualViewport': None}]
+        cases.extend({'cssVisualViewport': {'scale': scale}}
+                     for scale in (None, 0, -2, True, '2', [], float('nan'), float('inf'), 10 ** 400))
+        for index, metrics in enumerate(cases, 1):
+            with self.subTest(metrics=metrics):
+                self.fake.layout_metrics = metrics
+                self.browser.input('T1', [wheel])
+                self.assertEqual(self.fake.sent('Input.dispatchMouseEvent')[-1]['params'],
+                                 browser.input_command(wheel)[1])
+                self.assertEqual(len(self.fake.sent('Page.getLayoutMetrics')), index)
+
+    def test_input_layout_error_stops_whole_batch(self):
+        self.browser.list_tabs()
+        conn = self.browser.conn
+        call = conn.call
+
+        def fail_layout(method, *args, **kwargs):
+            if method == 'Page.getLayoutMetrics':
+                raise browser.BrowserError('layout failed')
+            return call(method, *args, **kwargs)
+
+        with patch.object(conn, 'call', side_effect=fail_layout):
+            with self.assertRaisesRegex(browser.BrowserError, 'layout failed'):
+                self.browser.input('T1', [{'type': 'text', 'text': 'hi'},
+                                          {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 0, 'dy': 30}])
+        self.assertFalse([command for command in self.fake.commands if command['method'].startswith('Input.')])
+
     def test_device_preset_mobile(self):
         self.browser.list_tabs()
         row = self.browser.set_device('T1', 'pixel')
@@ -785,6 +858,111 @@ class RouteTests(unittest.TestCase):
                      'Set TETHER_REAL_BROWSER_TEST=1 to run the real Chromium test')
 @unittest.skipUnless(browser.find_chrome(), 'Chromium is not installed')
 class RealChromiumSmokeTest(unittest.TestCase):
+    def test_panned_pinch_zoom_wheel_hits_displayed_target(self):
+        html = '''<style>
+        body { margin: 0; width: 2000px; height: 2000px }
+        div { position: absolute; top: 20px; height: 340px }
+        #one { left: 72px; width: 56px; background: green }
+        #two { left: 128px; width: 180px; background: blue }
+        </style><div id="one"></div><div id="two"></div>'''
+
+        def wait_for(read, ready):
+            deadline = time.monotonic() + 3
+            while True:
+                value = read()
+                if ready(value):
+                    return value
+                if time.monotonic() >= deadline:
+                    self.fail(f'Browser condition did not hold. Last value: {value!r}')
+
+        with tempfile.TemporaryDirectory() as folder:
+            real = browser.Browser(profile=Path(folder) / 'profile')
+            try:
+                for scale in (2, 1.5):
+                    with self.subTest(scale=scale):
+                        target = real.new_tab()['id']
+                        session = real.tab(target).session
+
+                        def call(method, params=None):
+                            return real.conn.call(method, params, session, timeout=5)
+
+                        def evaluate(expression):
+                            result = call('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
+                            return result['result'].get('value')
+
+                        def viewport():
+                            return call('Page.getLayoutMetrics')['cssVisualViewport']
+
+                        frame = call('Page.getFrameTree')['frameTree']['frame']['id']
+                        call('Page.setDocumentContent', {'frameId': frame, 'html': html})
+                        call('Emulation.setPageScaleFactor', {'pageScaleFactor': scale})
+                        wait_for(viewport, lambda v: v['scale'] == scale)
+                        call('Input.dispatchMouseEvent',
+                             {'type': 'mouseWheel', 'x': 5, 'y': 5, 'deltaX': 48, 'deltaY': 90})
+                        metrics = wait_for(viewport, lambda v: v['offsetX'] > 0 and v['offsetY'] > 0)
+                        self.assertEqual(metrics['scale'], scale)
+                        self.assertGreater(metrics['offsetX'], 0)
+                        self.assertGreater(metrics['offsetY'], 0)
+
+                        point = evaluate('''(() => {
+                            addEventListener('wheel', event => {
+                                event.preventDefault();
+                                window.wheelHit = event.target.id || event.target.tagName;
+                            }, {once: true, passive: false});
+                            const box = document.querySelector('#one').getBoundingClientRect();
+                            const v = visualViewport;
+                            return {x: (box.x + box.width / 2 - v.offsetLeft) * v.scale,
+                                    y: (box.y + box.height / 2 - v.offsetTop) * v.scale};
+                        })()''')
+                        real.input(target, [{'type': 'wheel', **point, 'dx': 0, 'dy': 96}])
+                        self.assertEqual(wait_for(lambda: evaluate('window.wheelHit'), bool), 'one')
+            finally:
+                real.stop()
+
+    def test_pixel_without_viewport_meta_taps_displayed_target(self):
+        html = '''<!doctype html><style>
+        body { margin: 0; touch-action: manipulation }
+        div { position: absolute; top: 40px; height: 180px }
+        #one { left: 72px; width: 56px; background: green }
+        #two { left: 128px; width: 180px; background: blue }
+        </style><div id="one"></div><div id="two"></div>'''
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        real = browser.Browser(profile=Path(folder) / 'profile')
+        self.addCleanup(real.stop)
+        target = real.new_tab()['id']
+        real.set_device(target, 'pixel')
+        session = real.tab(target).session
+
+        def call(method, params=None):
+            return real.conn.call(method, params, session, timeout=5)
+
+        frame_id = call('Page.getFrameTree')['frameTree']['frame']['id']
+        call('Page.setDocumentContent', {'frameId': frame_id, 'html': html})
+        metrics = call('Page.getLayoutMetrics')['cssVisualViewport']
+        self.assertGreater(metrics['scale'], 0)
+        self.assertLess(metrics['scale'], 1)
+        tab = real.watch(target, 640, 480)
+        position = call('Runtime.evaluate', {'expression': '''(() => {
+            document.body.style.background = '#f7f7f7';
+            window.tapHit = new Promise(resolve => addEventListener('click',
+                event => resolve(event.target.id || event.target.tagName), {once: true}));
+            const box = document.querySelector('#one').getBoundingClientRect();
+            const v = visualViewport;
+            return {x: (box.x + box.width / 2 - v.offsetLeft) / v.width,
+                    y: (box.y + box.height / 2 - v.offsetTop) / v.height};
+        })()''', 'returnByValue': True})['result']['value']
+        frame = real.first_frame(tab, 3)
+        self.assertIsNotNone(frame)
+        metadata = frame[1]
+        self.assertAlmostEqual(metadata['pageScaleFactor'], metrics['scale'])
+        point = {'x': round(position['x'] * metadata['deviceWidth']),
+                 'y': round(position['y'] * metadata['deviceHeight'])}
+        real.input(target, [{'type': 'down', **point}, {'type': 'up', **point}])
+        hit = call('Runtime.evaluate', {'expression': 'window.tapHit', 'awaitPromise': True,
+                                        'returnByValue': True})['result']['value']
+        self.assertEqual(hit, 'one')
+
     def test_close_front_with_ambiguous_headless_focus(self):
         with tempfile.TemporaryDirectory() as folder:
             real = browser.Browser(profile=Path(folder) / 'profile')
