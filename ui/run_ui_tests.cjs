@@ -2,7 +2,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn, spawnSync } = require('node:child_process')
+const { spawn } = require('node:child_process')
 
 const [mode, option, ...extra] = process.argv.slice(2)
 const parallel = mode === '--browser' && option === '--parallel'
@@ -20,41 +20,84 @@ const tests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(nam
   return mode === '--browser' ? browser : !browser
 })
 
-const childOptions = { cwd: __dirname, timeout: 10 * 60 * 1000 }
-// In parallel mode a file must end well inside the CI job limit, so a hung file is killed, its log printed and
-// a FAIL line recorded. The slowest file took 203 s on the hosted runner.
-const parallelFileTimeout = 5 * 60 * 1000
-const failures = []
-function record(test, { status, signal, error }) {
-  if (status !== 0 || error) failures.push(`FAIL ${test}: ${error?.message || signal || `exit ${status}`}`)
+function envMilliseconds(name, fallback) {
+  const value = Number(process.env[name])
+  // setTimeout treats delays above 2^31 - 1 ms as 1 ms.
+  return Number.isSafeInteger(value) && value > 0 && value < 2 ** 31 ? value : fallback
 }
 
-function runBuffered(test, artifacts) {
+// Parallel files must end well inside the CI job limit.
+const fileTimeout = envMilliseconds('UI_TEST_FILE_TIMEOUT_MS', (parallel ? 5 : 10) * 60 * 1000)
+const killGrace = envMilliseconds('UI_TEST_KILL_GRACE_MS', 10 * 1000)
+const liveGroups = new Set()
+const failures = []
+
+function killGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal)
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error
+  }
+}
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => {
+    for (const pid of liveGroups) killGroup(pid, 'SIGKILL')
+    process.exit(128 + os.constants.signals[signal])
+  })
+}
+
+function record(test, { status, signal, error, timedOut }) {
+  if (timedOut) failures.push(`FAIL ${test}: timed out after ${fileTimeout / 1000} s`)
+  else if (status !== 0 || error) failures.push(`FAIL ${test}: ${error?.message || signal || `exit ${status}`}`)
+}
+
+function runFile(test, options) {
+  const child = spawn(process.execPath, [path.join(__dirname, test)], { ...options, cwd: __dirname, detached: true })
+  return new Promise(resolve => {
+    let error
+    let timedOut = false
+    const { pid } = child
+    if (pid) liveGroups.add(pid)
+    let graceTimer
+    const fileTimer = pid && setTimeout(() => {
+      timedOut = true
+      // Give Playwright time to close the browser and print the failure.
+      killGroup(pid, 'SIGTERM')
+      graceTimer = setTimeout(() => killGroup(pid, 'SIGKILL'), killGrace)
+    }, fileTimeout)
+    child.once('error', cause => { error = cause })
+    child.once('exit', () => {
+      clearTimeout(fileTimer)
+      clearTimeout(graceTimer)
+      // A timed-out file can exit while its descendants still run.
+      if (timedOut) killGroup(pid, 'SIGKILL')
+      liveGroups.delete(pid)
+    })
+    child.once('close', (status, signal) => resolve({ status, signal, error, timedOut }))
+  })
+}
+
+async function runBuffered(test, artifacts) {
   const shots = path.join(artifacts, path.basename(test, '.cjs'))
   fs.mkdirSync(shots)
   const log = path.join(shots, 'test.log')
   const fd = fs.openSync(log, 'w')
   const start = performance.now()
-  let child
+  let result
   try {
     // A fresh local Chromium profile per process. No worker uses the desktop CDP browser.
     const env = { ...process.env, TETHER_CDP_URL: '', MOBILE_TMUX_CONFIG: shots, SHOTS: shots }
-    child = spawn(process.execPath, [path.join(__dirname, test)], { ...childOptions, timeout: parallelFileTimeout, env, stdio: ['ignore', fd, fd] })
+    result = runFile(test, { env, stdio: ['ignore', fd, fd] })
   } finally {
     fs.closeSync(fd)
   }
-  return new Promise(resolve => {
-    let error
-    child.once('error', cause => { error = cause })
-    child.once('close', (status, signal) => {
-      const seconds = ((performance.now() - start) / 1000).toFixed(2)
-      console.log(`\n=== ${test} ===`)
-      process.stdout.write(fs.readFileSync(log))
-      console.log(`\n${test}: ${seconds}s`)
-      record(test, { status, signal, error })
-      resolve()
-    })
-  })
+  const outcome = await result
+  const seconds = ((performance.now() - start) / 1000).toFixed(2)
+  console.log(`\n=== ${test} ===`)
+  process.stdout.write(fs.readFileSync(log))
+  console.log(`\n${test}: ${seconds}s`)
+  record(test, outcome)
 }
 
 async function main() {
@@ -81,7 +124,7 @@ async function main() {
   } else {
     for (const test of tests) {
       console.log(`\n=== ${test} ===`)
-      record(test, spawnSync(process.execPath, [path.join(__dirname, test)], { ...childOptions, stdio: 'inherit' }))
+      record(test, await runFile(test, { stdio: ['ignore', 'inherit', 'inherit'] }))
     }
   }
   for (const failure of failures.sort()) console.log(failure)
