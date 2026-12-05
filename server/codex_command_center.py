@@ -330,8 +330,9 @@ def _parse(styled_frame):
     rows = choice_state._rows(styled_frame)
     while rows and not rows[-1][0]:
         rows.pop()
-    if rows and rows[-1][0] == LOCK_KEYS:
-        # The previous chat can remain visible above the lock. Only the lock's trailing block is chrome.
+    if rows and rows[-1][0] == LOCK_KEYS and _blocked_card(rows):
+        # The previous chat can remain visible above the lock. Only the lock's trailing block is chrome. The text
+        # alone is not the card: a draft can hold it word for word, so the card's styling must be there too (review 21).
         lock = [text for text, _ in rows if text][-3:]
         if len(lock) == 3 and LOCK.fullmatch(lock[0]) and lock[1] == '      ' + LOCK_NEXT:
             return _frame('locked', message=f'{LOCK_TEXT}.')  # the card words the next step itself

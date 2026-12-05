@@ -527,6 +527,13 @@ def chat_with_draft(*draft, footer=None):
 
 ULTRA = (Path(__file__).with_name('test_fixtures') / 'pickers' / 'codex_0.170.0_receipt_ultra_120x40.txt').read_text()
 LOCK_ROW = '  🔒  This conversation is open in another app'
+
+
+def pasted_card(name):
+    """A live capture's card and key rows as plain text, as a paste into the composer shows them."""
+    rows = prompt_actions.plain(frame(name)).rstrip().split('\n')
+    return rows[next(at for at, row in enumerate(rows) if '🔒' in row):]
+
 # Review 19 R8: a live draft that holds a 🔒 row is a chat, not a blocked card.
 DRAFTS = {
     'Ultra draft, 🔒 on line 2': ULTRA.replace('» Ask Codex to do anything', '» quoting the card:\n' + LOCK_ROW),
@@ -547,6 +554,10 @@ DRAFTS = {
         '› next step:', '', LOCK_ROW, footer=[f'  {B}tab{E} to queue message' + ' ' * 69 + 'Plan mode · 98% context left']),
     'draft quoting the key row too': chat_with_draft(
         '› quoting the card:', '', LOCK_ROW, footer=['   r retry   f fork   ←/esc command center   ^c/q exit']),
+    # Review 21 R8: the whole live card pasted into an unsent draft with tui.status_line = [] (no footer under it). At
+    # 120 columns its text equals the known lock card exactly. Neighbor: the same paste at 44 columns.
+    'pasted lock card, 120 columns': chat_with_draft('› quoting the card:', *pasted_card('thread_locked_120'), footer=[]),
+    'pasted lock card, 44 columns': chat_with_draft('› quoting the card:', *pasted_card('thread_locked_44'), footer=[]),
 }
 
 
