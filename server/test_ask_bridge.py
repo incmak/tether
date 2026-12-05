@@ -447,10 +447,18 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(detail['truncated'])
         self.assertEqual(detail['preview'], 'query: ' + 'x' * 300)
 
+    def test_pending_poll_survives_server_stall_until_lease_expires(self):
+        handle = self.register()
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+        self.now += 10.5
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+        self.now += bridge.LEASE_SECONDS
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
     def test_lease_death_and_hard_timeout_retire_without_output(self):
         renewed = self.register()
         expired = self.register()
-        self.now += 4
+        self.now += bridge.LEASE_SECONDS - 1
         self.store.poll(ENTRY, renewed)
         self.now += 1
         self.assertEqual(self.store.poll(ENTRY, expired), {'state': 'retired'})
@@ -597,7 +605,7 @@ class HookTests(unittest.TestCase):
         return stdout.getvalue(), stderr.getvalue()
 
     def test_server_down_hook_makes_one_bounded_request_and_never_sleeps(self):
-        # Register uses one request with a 2 s timeout. Retries start only after registration.
+        # Register uses one request with the stall budget as its timeout.
         port = 8000
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         token = home / 'token'
@@ -618,7 +626,7 @@ class HookTests(unittest.TestCase):
                     patch('sys.stdin', io.StringIO(json.dumps(BASH))), \
                     contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
                 bridge.main()
-            connect.assert_called_once_with('127.0.0.1', port, timeout=2)
+            connect.assert_called_once_with('127.0.0.1', port, timeout=bridge.STALL_SECONDS)
             transport.request.assert_called_once()
             method, path, payload = transport.request.call_args.args
             self.assertEqual((method, path, json.loads(payload)['action']), ('POST', bridge.HOOK_PATH, 'register'))
@@ -857,7 +865,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(stdout, json.dumps(output({'behavior': 'allow'})) + '\n')
         self.assertEqual([call['action'] for call in calls], ['register', *['poll'] * 5, 'retire'])
 
-    def test_poll_gives_up_after_four_seconds_without_a_verified_reply(self):
+    def test_poll_gives_up_after_stall_budget_without_a_verified_reply(self):
         now = [0]
         def wait(delay):
             now[0] += delay
@@ -865,11 +873,12 @@ class HookTests(unittest.TestCase):
         poll = Mock(side_effect=bridge.Transient)
         stdout, calls = self.run_hook(BASH, poll, wait=wait, clock=lambda: now[0])
         self.assertEqual(stdout, '')
-        self.assertEqual(now[0], 4)
-        self.assertEqual([call['action'] for call in calls], ['register', *['poll'] * 8, 'retire'])
+        self.assertEqual(now[0], bridge.STALL_SECONDS)
+        polls = int(bridge.STALL_SECONDS / bridge.POLL_INTERVAL)
+        self.assertEqual([call['action'] for call in calls], ['register', *['poll'] * polls, 'retire'])
 
         def late():
-            now[0] += 4
+            now[0] += bridge.STALL_SECONDS
             return {'state': 'answered', 'decision': {'behavior': 'allow'}}
         self.assertEqual(self.run_hook(BASH, late, clock=lambda: now[0])[0], '')
 

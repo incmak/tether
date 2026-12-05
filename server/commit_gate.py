@@ -1948,6 +1948,19 @@ def landed(data, now=None):
               'landed': worst, 'count': len(commits)}
     if waiting.get('shared') or 'tree' not in waiting:
         record['shared'] = True
+    tree = waiting.get('tree')
+    if commits and isinstance(tree, str) and os.path.isabs(tree):
+        try:
+            # B688: name the worktree for a review only where the commit-msg hook writes no row, and only when the
+            # commits were read in that worktree: the command can turn the folder into a new worktree.
+            oid = commits[0].oid  # _landed walks the first parents from HEAD.
+            if GIT_OID.fullmatch(oid) and _tree(waiting['folder']) == tree and hook_writes_rows(tree) is False:
+                git_dir = _git_path(tree, '--absolute-git-dir')
+                identity = _git_dir_identity(git_dir) if git_dir is not None else None
+                if git_dir_key(identity) is not None:
+                    record.update(folder=tree, git_dir=identity, commit=oid)
+        except Exception:
+            pass  # Log the verdict even if the review binding could not be read.
     _log(record)
 
 

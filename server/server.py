@@ -46,6 +46,7 @@ import subagent_stop
 import activity
 import broadcast
 import catalog
+import canary_fix
 import claude_probe
 import claude_canary
 import codex_canary
@@ -354,7 +355,7 @@ REVIEW_GATE_LEGACY_SLACK = 600
 
 
 def _review_gate_horizon(current, rotated):
-    """B553: the time before which commit-msg rows may be missing from the two logs (0: none ever discarded)."""
+    """B553: the time before which review binding rows may be missing from the two logs (0: none discarded)."""
     if rotated is None:
         marker = commit_gate.log_marker(current or b'')
         return marker['at'] if marker else 0  # A marker with no older file: that older file was removed.
@@ -379,7 +380,7 @@ def _review_gate_horizon(current, rotated):
 
 
 def review_gate_records():
-    """Return complete commit-msg records by identity and the time before which history may be missing."""
+    """Return review binding rows by identity and the time before which history may be missing."""
     global REVIEW_GATE_LOG_CACHE
     path = commit_gate.log_path()
     sources = (path, path.with_name(path.name + '.1'))
@@ -412,25 +413,38 @@ def review_gate_records():
             continue
         # Drop a partial last line and break ties by newest log order.
         for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):
-            if b'commit-msg' not in line:
+            if b'commit-msg' not in line and b'"landed"' not in line:
                 continue
             try:
                 row = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(row, dict) or row.get('via') != 'commit-msg' or row.get('verdict') == 'block':
+            if not isinstance(row, dict):
                 continue
-            source, session, folder, at, head = (row.get(field) for field in ('source', 'session', 'folder', 'at', 'head'))
+            tool = row.get('event') == 'landed'
+            source = 'claude' if tool else row.get('source')
+            session, folder, at = (row.get(field) for field in ('session', 'folder', 'at'))
             if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
                     or not isinstance(folder, str) or not os.path.isabs(folder)
-                    or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0
-                    or head is not None and not isinstance(head, str)):
+                    or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0):
                 continue
+            if tool:
+                count, oid = row.get('count'), row.get('commit')
+                if (type(count) is not int or count < 1 or row.get('landed') not in ('verified', 'none', 'unknown', 'missing')
+                        or '\0' in folder or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid)
+                        or commit_gate.git_dir_key(row.get('git_dir')) is None):
+                    continue
+            else:
+                head = row.get('head')
+                if (row.get('via') != 'commit-msg' or row.get('verdict') == 'block'
+                        or head is not None and not isinstance(head, str)):
+                    continue
             cache_key = hashlib.sha256(line).digest()
             if cache_key in seen:
                 continue
             seen.add(cache_key)
-            records.setdefault((source, session), []).append(dict(row, cache_key=cache_key))
+            records.setdefault((source, session), []).append(dict(row, kind='tool' if tool else 'commit-msg',
+                                                               cache_key=cache_key))
     for rows in records.values():
         rows.sort(key=lambda row: row['at'], reverse=True)
     result = records, _review_gate_horizon(current, rotated)
@@ -527,17 +541,33 @@ def _review_target(entry):
             for record in rows:
                 if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
-                landed = _review_gate_landed(record, deadline=deadline)
+                candidate = record['folder']
+                if record['kind'] == 'tool':
+                    # commit_gate.landed() names the worktree only where the commit-msg hook wrote no row, so the
+                    # row decides without a Git call. Its Git directory must still be the one the commit landed in.
+                    landed = commit_gate.cached_git_dir_matches(candidate, commit_gate.git_dir_key(record['git_dir']))
+                    if not landed:
+                        try:
+                            os.stat(candidate)
+                        except FileNotFoundError:
+                            # The landing is known, but its worktree is gone. Use the usual fallback.
+                            gap = False
+                            break
+                        except (OSError, ValueError):
+                            pass
+                        landed = None
+                else:
+                    landed = _review_gate_landed(record, deadline=deadline)
                 if landed is False:
                     continue
                 if landed is not True:
                     return review_links.ScopeUnconfirmed(record['cache_key'].hex())
-                if follow_up or review_scope.head(record['folder']):
-                    return record['folder']  # the scope read checks this exact worktree
+                if follow_up or review_scope.head(candidate):
+                    return candidate  # the scope read checks this exact worktree
                 gap = False  # The newest landed row is after the gap; the gap does not decide this request.
                 break
-            # Hold only where a commit writes a row, so that a new commit can end the hold. In a repository without
-            # the ready hook the log never names the work, and the old fallback stays.
+            # A gap can hide Claude tool rows even without the ready hook. Keep the folder fallback for repositories
+            # without that hook, where commits do not reliably write a binding row.
             if gap and commit_gate.hook_writes_rows(folder or agent_folder(entry), deadline=deadline) is not False:
                 return review_links.ScopeUnconfirmed(f'log:{horizon!r}', reason='log')
     return folder if after is not None else folder or agent_folder(entry)
@@ -770,6 +800,8 @@ def task_answer(body, tree):
 
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
+    start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
+                               repo=Path(__file__).resolve().parent.parent)
     while True:
         try:
             entries = current_sessions()
@@ -778,12 +810,13 @@ def monitor_notices():
             time.sleep(2)
             continue
         _observe_push(entries)
+        fix = partial(start_canary_fix, entries=entries)
         try:
-            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
         except Exception as exc:
             print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
         try:
-            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
         except Exception as exc:
             print(f'Codex canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
