@@ -182,8 +182,11 @@ class RestartTests(unittest.TestCase):
             ({'subagents': [{'name': 'Archimedes'}, {'name': 'Atlas'}]},
              '2 Codex subagents are still working, including Archimedes. '
              'A restart ends them. Wait until they finish.'),
-            ({'cells': [{'cell': '1'}], 'hooks': [{'pid': 42}]},
+            ({'cells': [{'thread': THREAD, 'name': None, 'cell': '1'}], 'hooks': [{'pid': 42}]},
              'Codex has not collected Code Mode cell 1: a restart loses it. Ask Codex to wait for cell 1, then restart.'),
+            ({'cells': [{'thread': 'child', 'name': 'Archimedes', 'cell': '1'}]},
+             'Codex subagent Archimedes has not collected Code Mode cell 1: a restart loses it. '
+             'Ask Codex to have Archimedes wait for cell 1, then restart.'),
             ({'hooks': [{'pid': 42}]},
              'A Codex hook is still running: a restart ends it. Try again when it finishes.'),
         ]:

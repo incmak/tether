@@ -18,8 +18,20 @@ for that row.
 Tests also use synthetic records for cases such as mismatched turn IDs, failed waits,
 and children tagged as terminals.
 
-The check can miss ephemeral subagents, recorders that have yet to open their rollout,
-hooks through a remote executor, and queued hooks with no process. Work can start
-between the last check and the restart. The new checks require an embedded runtime
-with a writable root rollout. In the daemon-client path, work runs in the daemon and
-Tether keeps its existing tagged terminal check. macOS was not checked.
+- An embedded runtime must hold the root rollout open for writing. The check also reads
+  the indexed rollouts of descendants at any depth without a held writer. A descendant
+  with no indexed rollout is skipped. An unreadable indexed rollout blocks restart.
+- The daemon path requires a live Codex daemon that holds the indexed root rollout open.
+  It checks tagged terminals in the owner's process tree and in the daemon path.
+- Every own response item must be within a recognised turn. Tagged user goal updates and
+  Guardian's tagged developer reminder can appear between turns. A line without a final
+  newline blocks restart.
+  Joined Code Mode results must use a known status or dispatcher cancellation. A
+  cancelled wait leaves the cell uncollected.
+- A live host and an uncollected yield may still represent work when their timestamps
+  disagree. An old open child turn also blocks restart. Legacy child history with no
+  fork ordinal can contain copied parent work. An open turn or a cell that may be live
+  in that history blocks restart without assigning it to the child.
+- A local hook is a direct session-leader child without a nonempty `CODEX_TOOL_CALL_ID`.
+  Ephemeral work with no indexed rollout, remote hooks, and hooks with no process can
+  escape the check. Work can start between the check and the restart. macOS is unverified.

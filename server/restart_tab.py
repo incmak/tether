@@ -106,8 +106,12 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                                    'A restart ends them. Wait until they finish.')
             label = f' ({name})' if name else ''
             raise Refused(409, f'A Codex subagent{label} is still working: a restart ends it. Wait until it finishes.')
-        if work['cells']:
-            cell = work['cells'][0]['cell']
+        if cells := work['cells']:
+            cell = cells[0]['cell']
+            if cells[0]['thread'] != thread:
+                name = cells[0]['name'] or cells[0]['thread']
+                raise Refused(409, f'Codex subagent {name} has not collected Code Mode cell {cell}: a restart loses it. '
+                                   f'Ask Codex to have {name} wait for cell {cell}, then restart.')
             raise Refused(409, f'Codex has not collected Code Mode cell {cell}: a restart loses it. '
                                f'Ask Codex to wait for cell {cell}, then restart.')
         if work['hooks']:

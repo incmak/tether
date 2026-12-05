@@ -2,8 +2,10 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from datetime import datetime
 from functools import partial
+from io import BytesIO
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -24,13 +26,22 @@ THREAD = '01a22294-1111-7222-8333-123456789abc'
 class CodexTasksTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(procinfo, 'pids', side_effect=AssertionError('live scan')))
-        self.stats = self.enterContext(patch.object(procinfo, 'stat_fields', side_effect=AssertionError('live stat')))
+        self.stats = self.enterContext(patch.object(procinfo, 'stat_fields', side_effect=lambda pid: [
+            self.rows[pid]['state'], str(self.rows[pid]['ppid']), '1', '1']))
         self.enterContext(patch.object(procinfo, 'comm', side_effect=lambda pid: self.rows[pid]['comm']))
         self.enterContext(patch.object(procinfo, 'argv', side_effect=lambda pid: self.rows[pid].get('argv', [b'codex'])))
         self.env = self.enterContext(patch.object(procinfo, 'environ', side_effect=self.environ))
+        self.enterContext(patch.object(procinfo, 'uid', side_effect=lambda pid: self.rows[pid].get('uid', 1000)))
         self.rollout = '/sessions/rollout-test.jsonl'
-        self.fds = self.enterContext(patch.object(procinfo, 'fd_targets', return_value=[('7', self.rollout)]))
-        self.enterContext(patch.object(procinfo, 'fd_flags', return_value=0))
+        self.fds = self.enterContext(patch.object(procinfo, 'fd_targets', side_effect=self.fd_targets))
+        self.enterContext(patch.object(procinfo, 'fd_flags', return_value=1))
+        self.enterContext(patch.object(procinfo, 'open_fd_file', side_effect=lambda *_: BytesIO(
+            json.dumps(dict(type='session_meta', timestamp='2026-12-05T07:00:00Z',
+                            payload={'id': THREAD})).encode() + b'\n')))
+        self.enterContext(patch.object(procinfo, 'start_ticks', return_value=100))
+        self.enterContext(patch.object(procinfo, 'start_ms', return_value=1000))
+        self.owner_holds_root = True
+        self.daemon_holds_root = True
         db = agents.codex_database()
         self.addCleanup(db.close)
         db.execute('INSERT INTO threads (id, rollout_path, archived, source) VALUES (?, ?, 0, ?)',
@@ -46,6 +57,12 @@ class CodexTasksTests(unittest.TestCase):
         if 'error' in row:
             raise row['error']
         return [f'{key}={value}'.encode() for key, value in row['tags'].items()]
+
+    def fd_targets(self, pid, *, strict=False):
+        if self.rows[pid].get('uid', 1000) != 1000:
+            raise PermissionError(pid)
+        held = self.daemon_holds_root if pid == 101 else self.owner_holds_root
+        return [('7', self.rollout)] if held else []
 
     def check(self, fixture='background_terminal', *, edits=None):
         capture = json.loads((FIXTURES / (fixture + '.json')).read_text())
@@ -113,13 +130,32 @@ class CodexTasksTests(unittest.TestCase):
                               tags={'CODEX_TOOL_CALL_ID': 'exec-5', 'CODEX_THREAD_ID': 'unrelated'})
 
     def test_daemon_client_checks_its_thread_tree_and_its_own_descendants(self):
-        self.fds.return_value = []
+        self.owner_holds_root = False
         self.assertEqual(self.check('after_stop', edits=self.daemon_rows),
                          [{'pid': 102, 'command': 'sleep'}, {'pid': 104, 'command': 'sleep'},
                           {'pid': 105, 'command': 'tail'}])
 
+    def test_daemon_fallback_skips_daemons_of_other_users(self):
+        def edits(owner):
+            self.daemon_rows(owner)
+            self.rows[107] = dict(ppid=1, state='S', comm='codex', tags={}, uid=1001,
+                                  argv=[b'codex', b'app-server', b'--listen', b'unix://'])
+            self.rows[108] = dict(ppid=107, state='S', comm='sleep', uid=1001,
+                                  tags={'CODEX_TOOL_CALL_ID': 'exec-6', 'CODEX_THREAD_ID': THREAD})
+
+        self.owner_holds_root = False
+        self.assertEqual(self.check('after_stop', edits=edits),
+                         [{'pid': 102, 'command': 'sleep'}, {'pid': 104, 'command': 'sleep'},
+                          {'pid': 105, 'command': 'tail'}])
+
+    def test_daemon_fallback_requires_a_live_daemon_holding_the_root(self):
+        self.owner_holds_root = False
+        self.daemon_holds_root = False
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'could not find the Codex history writer'):
+            self.check('after_stop', edits=self.daemon_rows)
+
     def test_daemon_client_without_spawn_edges_is_unchecked(self):
-        self.fds.return_value = []
+        self.owner_holds_root = False
         self.db.execute('DROP TABLE thread_spawn_edges')
         with self.assertRaises(codex_tasks.Unchecked):
             self.check('after_stop', edits=self.daemon_rows)
@@ -129,7 +165,7 @@ class CodexTasksTests(unittest.TestCase):
             self.daemon_rows(owner)
             self.rows[101]['error'] = FileNotFoundError()
 
-        self.fds.return_value = []
+        self.owner_holds_root = False
         with self.assertRaises(codex_tasks.Unchecked):
             self.check('after_stop', edits=edits)
 
@@ -175,8 +211,17 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.enterContext(patch.object(procinfo, 'start_ms', partial(procinfo.start_ms, proc=folder)))
         self.enterContext(patch.object(procinfo.os, 'sysconf', return_value=capture['clock_ticks_per_second']))
         self.folder = folder
+        self.db_path = folder / 'state.sqlite'
+        db = sqlite3.connect(self.db_path)
+        db.executescript('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, source TEXT);'
+                         'CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT);')
+        db.execute("INSERT INTO threads VALUES (?, ?, 0, 'cli')", (self.thread, str(self.root)))
+        db.commit()
+        db.close()
+        self.enterContext(patch.object(agents, 'codex_database', side_effect=lambda: sqlite3.connect(self.db_path)))
         self.stats = self.enterContext(patch.object(procinfo, 'stat_fields', side_effect=self.stat_fields))
         self.env = self.enterContext(patch.object(procinfo, 'environ', side_effect=self.environ))
+        self.enterContext(patch.object(procinfo, 'uid', side_effect=lambda pid: self.rows[pid].get('uid', 1000)))
         self.enterContext(patch.object(procinfo, 'comm', side_effect=lambda pid: self.rows[pid]['comm']))
         self.enterContext(patch.object(procinfo, 'argv', side_effect=lambda pid: [
             arg.encode() for arg in self.rows[pid].get('argv', [])]))
@@ -223,21 +268,40 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.child.write_bytes((BUSY / 'rollout-subagent-finished.jsonl').read_bytes())
 
     def wait_cell(self, output, cell='1'):
+        turn = 'wait-turn'
+        self.append(self.root, 'event_msg', dict(type='task_started', turn_id=turn))
         self.append(self.root, 'response_item', dict(type='function_call', name='wait', call_id='wait-call',
                                                     arguments=json.dumps({'cell_id': cell})))
         self.append(self.root, 'response_item', dict(type='function_call_output', call_id='wait-call', output=output))
+        self.append(self.root, 'event_msg', dict(type='task_complete', turn_id=turn))
+
+    def test_read_only_root_fd_without_daemon_refuses(self):
+        (self.fdinfo / '67').write_text('flags:\t0\n')
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'could not find the Codex history writer'):
+            self.check()
+
+    def test_missing_writer_for_a_grandchild_reads_its_rollout(self):
+        del self.paths['80']
+        with sqlite3.connect(self.db_path) as db:
+            db.executemany("INSERT INTO thread_spawn_edges VALUES (?, ?, 'open')",
+                           [(self.thread, 'ephemeral'), ('ephemeral', self.subagent)])
+            db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (self.subagent, str(self.child)))
+        self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
+        self.child.unlink()
+        with self.assertRaises(codex_tasks.Unchecked):
+            self.check()
 
     def test_capture_shows_running_subagent_and_yield_with_no_async_hooks(self):
         self.assertEqual(self.check(), {
             'terminals': [], 'subagents': [{'thread': self.subagent, 'name': 'Archimedes'}],
-            'cells': [{'thread': self.thread, 'cell': '1'}], 'hooks': [],
+            'cells': [{'thread': self.thread, 'name': None, 'cell': '1'}], 'hooks': [],
         })
 
     def test_finished_subagent_clears_but_uncollected_cell_stays_busy(self):
         self.load_after_capture()
         self.assertEqual(self.check(), {
             'terminals': [], 'subagents': [],
-            'cells': [{'thread': self.thread, 'cell': '1'}], 'hooks': [],
+            'cells': [{'thread': self.thread, 'name': None, 'cell': '1'}], 'hooks': [],
         })
 
     def test_finished_subagent_clears_even_with_an_inherited_unmatched_start(self):
@@ -273,12 +337,21 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.write(self.child, [*self.records(self.child), dict(own_start, ordinal=boundary)])
         self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
 
-    def test_stale_unmatched_subagent_start_is_clear(self):
+    def test_stale_unmatched_subagent_start_refuses(self):
         records = self.records(self.child)
         for record in records:
             record['timestamp'] = '2026-12-05T07:00:00.000Z'
         self.write(self.child, records)
-        self.assertEqual(self.check()['subagents'], [])
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'old Codex subagent turn'):
+            self.check()
+
+    def test_forward_clock_step_refuses_for_child_and_cell(self):
+        self.now += 5 * 60
+        with self.assertRaises(codex_tasks.Unchecked):
+            self.check()
+        self.load_after_capture()
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'old Codex Code Mode cell'):
+            self.check()
 
     def test_wait_collection_headers_including_missing_cell(self):
         finish = ['Script terminated', 'Script failed', 'Script failed\n'
@@ -290,19 +363,30 @@ class EmbeddedWorkTests(unittest.TestCase):
                 self.wait_cell([{'type': 'input_text', 'text': header}])
                 self.assertEqual(self.check()['cells'], [])
 
-    def test_unrelated_waits_generic_errors_and_abort_do_not_collect(self):
+    def test_unrelated_waits_and_abort_do_not_collect(self):
         self.wait_cell('Script completed', cell='2')
-        self.wait_cell('Transport error\nScript completed')
+        self.wait_cell('aborted before dispatch')
+        self.wait_cell('aborted by user after 1.2s')
         self.wait_cell('Script running with cell ID 1\nWall time: 0.0 seconds')
         self.append(self.root, 'event_msg', {'type': 'turn_aborted', 'turn_id': 'later-turn'})
-        self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'cell': '1'}])
+        self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'name': None, 'cell': '1'}])
 
     def test_cell_ids_are_scoped_to_the_rollout(self):
         self.append(self.child, 'response_item', dict(type='custom_tool_call', name='exec', call_id='child-exec'))
         self.append(self.child, 'response_item', dict(type='custom_tool_call_output', call_id='child-exec',
                                                      output='Script running with cell ID 1'))
         self.wait_cell('Script completed')
-        self.assertEqual(self.check()['cells'], [{'thread': self.subagent, 'cell': '1'}])
+        self.assertEqual(self.check()['cells'], [{'thread': self.subagent, 'name': 'Archimedes', 'cell': '1'}])
+
+    def test_legacy_fork_with_copied_cell_refuses_attribution(self):
+        self.load_after_capture()
+        records = self.records(self.root)
+        self.root.write_bytes((BUSY / 'rollout-root-collected.jsonl').read_bytes())
+        meta = self.records(self.child)[0]
+        del meta['payload']['subagent_history_start_ordinal']
+        self.write(self.child, [meta, *records[1:]])
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'legacy Codex subagent'):
+            self.check()
 
     def test_yield_without_a_host_is_clear(self):
         self.rows[self.host]['state'] = 'Z'
@@ -313,30 +397,74 @@ class EmbeddedWorkTests(unittest.TestCase):
     def test_host_generation_bound_with_two_hosts(self):
         earlier = self.rows[self.host].copy()
         self.rows[self.host]['start_ticks'] += 1000
-        self.assertEqual(self.check()['cells'], [])
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'old Codex Code Mode cell'):
+            self.check()
         self.rows[99] = earlier
-        self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'cell': '1'}])
+        self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'name': None, 'cell': '1'}])
 
-    def test_unknown_root_turn_format_and_running_root_turn_refuse(self):
+    def test_renamed_turn_start_refuses_even_with_an_old_pair(self):
         records = self.records(self.root)
-        for kinds in ({'task_started', 'task_complete'}, {'task_complete'}):
-            with self.subTest(kinds=kinds):
-                self.write(self.root, [r for r in records if r['payload'].get('type') not in kinds])
-                message = 'no matching turn' if 'task_started' in kinds else 'running turn'
-                with self.assertRaisesRegex(codex_tasks.Unchecked, message):
+        last_start = next(r for r in reversed(records) if r['payload'].get('type') == 'task_started')
+        last_start['payload']['type'] = 'new_turn_start'
+        self.write(self.root, records)
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'outside a known turn.*0\\.172\\.0'):
+            self.check()
+
+    def test_only_known_context_fragments_can_appear_between_turns(self):
+        records = self.records(self.root)
+        records[0]['payload']['thread_source'] = 'guardian_review'
+        self.write(self.root, records)
+        reminder = dict(type='message', role='developer', content=[{'type': 'input_text', 'text': 'Reminder'}],
+                        internal_chat_message_metadata_passthrough={
+                            'content_item_kinds': ['guardian.followup_review_reminder']})
+        self.append(self.root, 'response_item', reminder)
+        self.append(self.root, 'response_item', dict(reminder, role='user',
+                                                    internal_chat_message_metadata_passthrough={
+                                                        'content_item_kinds': ['user.goal.omitted']}))
+        self.assertEqual(self.check()['cells'][0]['cell'], '1')
+        self.append(self.root, 'response_item', dict(reminder, role='user'))
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'outside a known turn'):
+            self.check()
+
+    def test_running_root_turn_refuses_but_a_crash_leftover_can_clear(self):
+        self.append(self.root, 'event_msg', {'type': 'task_started', 'turn_id': 'later'})
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'running turn'):
+            self.check()
+        self.load_after_capture()
+        self.now += 300
+        del self.rows[self.host]
+        self.assertEqual(self.check()['cells'], [])
+
+    def test_unknown_code_mode_output_refuses_even_without_a_host(self):
+        records = self.records(self.root)
+        output = next(r['payload'] for r in records if r['payload'].get('type') == 'custom_tool_call_output')
+        del self.rows[self.host]
+        for invalid_output in ('Cell 1 is running', [{'type': 'input_image'}]):
+            with self.subTest(output=invalid_output):
+                output['output'] = invalid_output
+                self.write(self.root, records)
+                with self.assertRaisesRegex(codex_tasks.Unchecked, 'Code Mode output.*0\\.172\\.0'):
                     self.check()
 
-    def test_complete_malformed_record_refuses_and_partial_tail_is_skipped(self):
-        with self.root.open('ab') as stream:
-            stream.write(b'{"type":"event_msg","payload":{"type":"task_started"')
-        self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'cell': '1'}])
-        with self.root.open('ab') as stream:
-            stream.write(b'\n{}\n')
-        with self.assertRaises(codex_tasks.Unchecked):
-            self.check()
+    def test_partial_tail_and_initial_metadata_refuse(self):
+        self.load_after_capture()
+        for path, prefix in ((self.child, self.child.read_bytes()), (self.root, b'')):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(prefix + b'{"type":"event_msg","payload":{"type":"task_started"')
+                with self.assertRaisesRegex(codex_tasks.Unchecked, 'incomplete record'):
+                    self.check()
+                path.write_bytes(saved)
 
     def test_complete_relevant_record_with_bad_shape_refuses(self):
         self.append(self.child, 'event_msg', {'type': 'task_complete', 'turn_id': []})
+        with self.assertRaises(codex_tasks.Unchecked):
+            self.check()
+
+    def test_malformed_complete_envelope_refuses(self):
+        with self.root.open('ab') as stream:
+            stream.write(b'{"timestamp":"2026-12-05T07:16:40.000Z","type":"event_msg",'
+                         b'"payload":{"type":"token_count",invalid}}\n')
         with self.assertRaises(codex_tasks.Unchecked):
             self.check()
 
@@ -362,6 +490,13 @@ class EmbeddedWorkTests(unittest.TestCase):
         work = self.check()
         self.assertEqual(work['hooks'], [])
         self.assertEqual(work['terminals'], [{'pid': 99, 'command': 'hook'}])
+
+    def test_session_leader_with_empty_tool_tag_is_a_hook(self):
+        self.rows[99] = dict(ppid=self.owner, state='S', comm='hook', sid=99, start_ticks=76825000,
+                             tags={'CODEX_TOOL_CALL_ID': ''})
+        work = self.check()
+        self.assertEqual(work['hooks'], [{'pid': 99, 'command': 'hook'}])
+        self.assertEqual(work['terminals'], [])
 
     def test_vanished_child_is_skipped_and_permission_error_refuses(self):
         self.rows[99] = dict(ppid=self.owner, state='S', comm='hook', sid=99, start_ticks=76825000, tags={})
