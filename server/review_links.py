@@ -3081,8 +3081,20 @@ def _claim_upgrade_alerts(rows, entries, unavailable):
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
-            worker_reply=None, turn_reply=None):
+            worker_reply=None, turn_reply=None, turn_open=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
+    if turn_open is not None:
+        def with_turn_state(read_status):
+            def read(entry):
+                result = read_status(entry)
+                if isinstance(result, dict) and result.get('state') == 'Idle' and _call(turn_open, entry) is True:
+                    return dict(result, state='Working')
+                return result
+            return read
+
+        status = with_turn_state(status)
+        if fresh is not None:
+            fresh = with_turn_state(fresh)
     try:
         by_pane = {entry['id']: entry for entry in entries}
         if not any(isinstance(pane, str) and pane.startswith('%') for pane in by_pane):

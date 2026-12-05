@@ -348,6 +348,24 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.read()['tasks'], self.screen['tasks'])
         self.assertNotIn('task_details', self.read())
 
+    def test_compact_keeps_claude_turn_and_background_state(self):
+        self.feed('Stop', 99, background_tasks=[{'id': 'shell', 'type': 'shell'}],
+                  session_crons=[{'id': 'cron'}])
+        self.feed('UserPromptSubmit')
+        self.feed('PreToolUse', 101, tool_name='Bash', tool_use_id='one')
+        self.feed('PostToolUse', 102, tool_use_id='one')
+        self.feed('SubagentStart', 103, agent_id='child')
+        self.feed('PreToolUse', 104, tool_name='Read', tool_use_id='two')
+        self.feed('PermissionRequest', 105, tool_name='Read')
+        before = claude_hooks.read_state(self.config['thread'])
+
+        self.feed('SessionStart', 106, source='compact')
+        after = claude_hooks.read_state(self.config['thread'])
+        self.assertTrue(after['busy'])
+        self.assertTrue(after['waiting'])
+        for field in ('tools', 'agents', 'started', 'background_tasks', 'session_crons', 'tasks_at'):
+            self.assertEqual(after[field], before[field], field)
+
     def test_background_shell_start_is_replaced_and_keeps_elapsed_origin(self):
         command = 'printf "line one\\nline two" ' + 'x' * 300
         self.feed('PreToolUse', tool_name='Bash', tool_use_id='one',

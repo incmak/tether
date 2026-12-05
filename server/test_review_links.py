@@ -169,7 +169,7 @@ class ReviewLinksTests(unittest.TestCase):
                 joined.append(row)
         return saved + joined
 
-    def observe(self, *, entries=None, elapsed=6, **states):
+    def observe(self, *, entries=None, elapsed=6, turn_open=None, **states):
         self.clock.return_value += elapsed
         self.states.update(states)
         review_links.observe(entries if entries is not None else self.entries,
@@ -177,7 +177,7 @@ class ReviewLinksTests(unittest.TestCase):
                              review_reply=self.review_reply, turn_source=self.turn_source,
                              level=self.level, parent=self.parent,
                              scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
-                             turn_reply=self.turn_reply, request_send=self.request_send)
+                             turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open)
 
     def test_idle_review_forwards_anchored_reply_before_unrelated_turn(self):
         path, request = self.review_transcript()
@@ -2143,6 +2143,61 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_review()
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_open_codex_feedback_turn_does_not_request_review_on_false_idle(self):
+        self.request_review()
+        self.finish_review()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        self.send.reset_mock()
+        self.observe(**{'%13': 'Working'})
+
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        feedback = cap['feedback_turn']
+        self.assertEqual(feedback['phase'], 'working')
+        cap['review_prompts'] = [['review-feedback', feedback['sent_at']]]
+        self.file.write_text(json.dumps(rows))
+        self.turn_source = Mock(return_value='review-feedback')
+        turn_open = Mock(side_effect=lambda entry: entry == self.worker)
+
+        self.observe(turn_open=turn_open, **{'%13': 'Idle'})
+        self.send.assert_not_called()
+        current = next(row for row in self.rows() if row.get('cap'))
+        for field in ('counts', 'feedback_turn', 'review_prompts'):
+            self.assertEqual(current[field], cap[field], field)
+
+        turn_open.side_effect = None
+        turn_open.return_value = False
+        self.observe(turn_open=turn_open)
+        self.observe(turn_open=turn_open)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn('finished a turn.', self.send.call_args.args[1])
+
+    def test_invalid_turn_open_result_leaves_idle_unchanged(self):
+        for turn_open in (Mock(side_effect=OSError('rollout unreadable')), Mock(return_value=1)):
+            with self.subTest(turn_open=turn_open):
+                self.add()
+                self.send.reset_mock()
+                self.observe(**{'%13': 'Working'})
+                self.observe(turn_open=turn_open, **{'%13': 'Idle'})
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_open_codex_reviewer_turn_defers_reply_delivery(self):
+        self.reviewer['agent'] = 'codex'
+        self.request_review()
+        self.send.reset_mock()
+        self.reply.return_value = 'APPROVED'
+
+        self.observe(turn_open=lambda entry: entry == self.reviewer)
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['awaiting'])
+
+        self.observe(turn_open=lambda entry: False)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.worker)
 
     def test_claude_compaction_during_feedback_preserves_the_review_cap(self):
         self.worker['agent'] = 'claude'
@@ -9125,6 +9180,32 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[0], self.worker)
         self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
 
+    def test_bound_approval_waits_for_codex_turn_open_at_fresh_status(self):
+        self.bind()
+        self.request_review()
+        self.send.reset_mock()
+        self.anchored_reply = f'APPROVED {self.HASH}'
+        fresh_result = {'state': 'Idle', 'approval': None}
+        turn_open = Mock(return_value=False)
+
+        def fresh(entry):
+            turn_open.return_value = True  # The turn starts after the cached status read.
+            return fresh_result
+
+        self.fresh = Mock(side_effect=fresh)
+        self.observe(turn_open=turn_open)
+        self.fresh.assert_called_once_with(self.worker)
+        self.assertEqual(fresh_result, {'state': 'Idle', 'approval': None})
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['awaiting'])
+
+        self.fresh = Mock(return_value=fresh_result)
+        turn_open.return_value = False
+        self.observe(turn_open=turn_open)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
+
     def test_unbound_approval_still_reaches_a_working_claude_worker(self):
         self.worker['agent'] = 'claude'
         self.request_review()
@@ -10491,7 +10572,7 @@ class ServerWatcherTests(unittest.TestCase):
                                    scope=server.review_scope_of, commit=server.review_commit,
                                    fresh=server.fresh_status, folder=server.review_folder,
                                    request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                   turn_reply=server.review_worker_reply)
+                                   turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -10516,7 +10597,7 @@ class ServerWatcherTests(unittest.TestCase):
                                         scope=server.review_scope_of, commit=server.review_commit,
                                         fresh=server.fresh_status, folder=server.review_folder,
                                         request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                        turn_reply=server.review_worker_reply)
+                                        turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 
