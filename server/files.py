@@ -995,6 +995,33 @@ def _load_exclusive_rename():
 
 
 _rename_exclusive, _RENAME_EXCLUSIVE = _load_exclusive_rename()
+UNSUPPORTED_RENAME_MESSAGE = (
+    'This disk cannot rename items without a risk of replacing another item, so Tether changed nothing. '
+    'Some network and FUSE disks, such as sshfs, work this way.'
+)
+
+
+def _noreplace_unsupported(dir_fd) -> bool:
+    probe = '.tether-rn-' + secrets.token_hex(6)
+    probe2 = probe + '-dst'
+    try:
+        fd = os.open(probe, NEW_FILE_FLAGS, 0o600, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+        if _rename_exclusive(dir_fd, os.fsencode(probe), dir_fd, os.fsencode(probe2), _RENAME_EXCLUSIVE) == 0:
+            probe = probe2
+            return False
+        return ctypes.get_errno() == errno.EINVAL
+    except OSError:
+        return False
+    finally:
+        # Remove the file at its current name. A failed rename may leave someone else's file at probe2.
+        try:
+            os.unlink(probe, dir_fd=dir_fd)
+        except OSError:
+            pass
 
 
 def rename_noreplace(source, target, *, src_dir_fd, dst_dir_fd):
@@ -1005,8 +1032,10 @@ def rename_noreplace(source, target, *, src_dir_fd, dst_dir_fd):
         return
     else:
         error = ctypes.get_errno()
-    if error in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-        raise FilesError(500, 'failed', 'Tether could not rename safely on this filesystem.')
+    if error in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP) or (
+        error == errno.EINVAL and _noreplace_unsupported(dst_dir_fd)
+    ):
+        raise FilesError(500, 'failed', UNSUPPORTED_RENAME_MESSAGE)
     raise OSError(error, os.strerror(error))
 
 

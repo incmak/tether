@@ -1,5 +1,6 @@
 """Files explorer (files.py) against a temporary root. No network, no tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import ctypes
 import errno
 import io
 import json
@@ -17,6 +18,12 @@ from unittest import mock
 
 import files
 import prefs_sync
+
+
+UNSUPPORTED_RENAME_MESSAGE = (
+    'This disk cannot rename items without a risk of replacing another item, so Tether changed nothing. '
+    'Some network and FUSE disks, such as sshfs, work this way.'
+)
 
 
 class FakeHandler:
@@ -707,11 +714,120 @@ files.duplicate(sys.argv[1], sys.argv[2])
         target = project / 'existing.py'
         target.write_bytes(b'other writer')
         with mock.patch.object(files, '_rename_exclusive', None):
-            self.assertCode('failed', files.rename, '~/proj/app.py', target.name)
-            self.assertCode('failed', files.duplicate, '~/proj/app.py')
+            for action, args in ((files.rename, (target.name,)), (files.duplicate, ())):
+                with self.subTest(action=action.__name__):
+                    error = self.assertCode('failed', action, '~/proj/app.py', *args)
+                    self.assertEqual((error.status, str(error)), (500, UNSUPPORTED_RENAME_MESSAGE))
         self.assertEqual(target.read_bytes(), b'other writer')
         self.assertEqual((project / 'app.py').read_bytes(), b'print(1)\n')
         self.assertNotIn('app (2).py', self.names('~/proj'))
+
+    def test_einval_from_exclusive_rename_and_probe_reports_unsupported(self):
+        project = self.root / 'proj'
+        destination = self.root / 'dest'
+        destination.mkdir()
+        (destination / 'app.py').write_bytes(b'other writer')
+        before = {folder: sorted(os.listdir(folder)) for folder in (project, destination)}
+        source = '~/proj/app.py'
+
+        def unsupported(*args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+        with mock.patch.object(files, '_rename_exclusive', side_effect=unsupported):
+            for action, args in ((files.rename, ('new.py',)), (files.duplicate, ())):
+                with self.subTest(action=action.__name__):
+                    error = self.assertCode('failed', action, source, *args)
+                    self.assertEqual((error.status, str(error)), (500, UNSUPPORTED_RENAME_MESSAGE))
+                    self.assertEqual(sorted(os.listdir(project)), before[project])
+            for move in (True, False):
+                with self.subTest(move=move):
+                    result = files.transfer([source], '~/dest', move)
+                    self.assertEqual(result['done'], [])
+                    self.assertEqual(result['failed'], [{'path': source, 'error': UNSUPPORTED_RENAME_MESSAGE}])
+                    for folder, entries in before.items():
+                        self.assertEqual(sorted(os.listdir(folder)), entries)
+        self.assertEqual((project / 'app.py').read_bytes(), b'print(1)\n')
+        self.assertEqual((destination / 'app.py').read_bytes(), b'other writer')
+
+    def test_einval_from_exclusive_rename_with_successful_probe_stays_generic(self):
+        if files._rename_exclusive is None:
+            self.skipTest('No exclusive rename symbol')
+        rename = files._rename_exclusive
+        project = self.root / 'proj'
+        before = sorted(os.listdir(project))
+
+        def invalid_name(src_fd, source, dst_fd, target, flags):
+            if target == b'new.py':
+                ctypes.set_errno(errno.EINVAL)
+                return -1
+            return rename(src_fd, source, dst_fd, target, flags)
+
+        with mock.patch.object(files, '_rename_exclusive', side_effect=invalid_name) as exclusive:
+            error = self.assertCode('failed', files.rename, '~/proj/app.py', 'new.py')
+        self.assertEqual(exclusive.call_count, 2)
+        self.assertIn('Invalid argument', str(error))
+        self.assertEqual(sorted(os.listdir(project)), before)
+
+    def test_einval_from_exclusive_rename_with_failed_probe_create_stays_generic(self):
+        open_file = os.open
+        project = self.root / 'proj'
+        before = sorted(os.listdir(project))
+
+        def refuse_probe(name, *args, **kwargs):
+            if os.fsdecode(name).startswith('.tether-rn-'):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return open_file(name, *args, **kwargs)
+
+        def invalid_name(*args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+        with mock.patch.object(files.os, 'open', side_effect=refuse_probe), \
+                mock.patch.object(files, '_rename_exclusive', side_effect=invalid_name) as exclusive:
+            error = self.assertCode('failed', files.rename, '~/proj/app.py', 'new.py')
+        exclusive.assert_called_once()
+        self.assertIn('Invalid argument', str(error))
+        self.assertEqual(sorted(os.listdir(project)), before)
+
+    def test_einval_probe_does_not_remove_an_existing_probe_destination(self):
+        if files._rename_exclusive is None:
+            self.skipTest('No exclusive rename symbol')
+        rename = files._rename_exclusive
+        project = self.root / 'proj'
+        probe_target = project / '.tether-rn-0123456789ab-dst'
+        probe_target.write_bytes(b'other writer')
+        before = sorted(os.listdir(project))
+
+        def invalid_name(src_fd, source, dst_fd, target, flags):
+            if target == b'new.py':
+                ctypes.set_errno(errno.EINVAL)
+                return -1
+            return rename(src_fd, source, dst_fd, target, flags)
+
+        with mock.patch.object(files.secrets, 'token_hex', return_value='0123456789ab'), \
+                mock.patch.object(files, '_rename_exclusive', side_effect=invalid_name) as exclusive:
+            error = self.assertCode('failed', files.rename, '~/proj/app.py', 'new.py')
+        self.assertEqual(exclusive.call_count, 2)
+        self.assertIn('Invalid argument', str(error))
+        self.assertEqual(sorted(os.listdir(project)), before)
+        self.assertEqual(probe_target.read_bytes(), b'other writer')
+
+    def test_einval_from_renaming_a_folder_into_itself_stays_generic(self):
+        if files._rename_exclusive is None:
+            self.skipTest('No exclusive rename symbol')
+        project = self.root / 'proj'
+        subfolder = project / 'sub'
+        before = sorted(os.listdir(subfolder))
+        src_fd = os.open(project, files.DIR_FLAGS)
+        self.addCleanup(os.close, src_fd)
+        dst_fd = os.open(subfolder, files.DIR_FLAGS)
+        self.addCleanup(os.close, dst_fd)
+
+        with self.assertRaises(OSError) as caught:
+            files.rename_noreplace('sub', 'inner', src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        self.assertEqual(caught.exception.errno, errno.EINVAL)
+        self.assertEqual(sorted(os.listdir(subfolder)), before)
 
     def test_copy_across_filesystems_and_refuse_move(self):
         try:
