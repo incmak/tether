@@ -1065,10 +1065,21 @@ class RealChromiumSmokeTest(unittest.TestCase):
             return {x: (box.x + box.width / 2 - v.offsetLeft) / v.width,
                     y: (box.y + box.height / 2 - v.offsetTop) / v.height};
         })()''', 'returnByValue': True})['result']['value']
+        # A frame painted before the emulated viewport applied can report scale 1 or the window size.
+        # Wait for the panel's real case: a frame of the Pixel viewport at the page's scale.
+        def matches(frame):
+            meta = frame[1]
+            return (meta.get('deviceWidth') == browser.PRESETS['pixel']['width']
+                    and abs((meta.get('pageScaleFactor') or 0) - metrics['scale']) < 1e-6)
+
+        deadline = time.monotonic() + 5
         frame = real.first_frame(tab, 3)
-        self.assertIsNotNone(frame)
+        while frame is None or not matches(frame):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail('No Pixel frame at page scale %r. Last frame: %r' % (metrics['scale'], frame and frame[1]))
+            frame = real.wait_frame(tab, frame[0] if frame else 0, remaining)
         metadata = frame[1]
-        self.assertAlmostEqual(metadata['pageScaleFactor'], metrics['scale'])
         point = {'x': round(position['x'] * metadata['deviceWidth']),
                  'y': round(position['y'] * metadata['deviceHeight'])}
         real.input(target, [{'type': 'down', **point}, {'type': 'up', **point}])
