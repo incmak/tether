@@ -35,7 +35,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const choicePrompt = child.state === 'Approval' && approval?.actionable && approval.id ? approval : menu
   const options = (choicePrompt?.options ?? []).filter(option => !option.free && (option.kind ? option.kind !== 'chat' : option.text !== 'Chat about this'))
   const question = approval?.text || native?.question || menu?.question || child.ask?.next || child.needs?.text || child.attention?.question || 'Open the helper to review its request.'
-  const prompt = approval?.id || (native && bridge?.nonce) || child.answer_digest
+  const prompt = (approval?.text_id ?? approval?.id) || (native && bridge?.nonce) || child.answer_digest
   const answered = !!prompt && sent === prompt
   const draftPrompt = native ? JSON.stringify([bridge?.id, bridge?.nonce, native.question]) : child.answer_digest
   const staleDraft = !!draft.text.trim() && draft.prompt !== draftPrompt

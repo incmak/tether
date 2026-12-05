@@ -38,14 +38,14 @@ def _anchor(entry):
     return 'none'
 
 
-def _record(entry, text, *, answered=False):
+def _record(entry, text, *, answered=False, anchored=True):
     global _epoch
     pane = entry.get('id')
     if pane is None:
         return None
     key = (pane, entry.get('pane_pid'), entry.get('pane_start'))
     with _lock:
-        anchor = _anchor(entry) if text else 'none'
+        anchor = _anchor(entry) if text and anchored else 'none'
         context = (entry.get('agent'), entry.get('thread'), entry.get('owner_pid'), entry.get('process_start'), anchor)
         seen = _sightings.get(key)
         if answered or seen is None or seen['text'] != text or seen['context'] != context:
@@ -60,9 +60,12 @@ def _record(entry, text, *, answered=False):
     return None
 
 
-def observe(entry, text):
-    """Return the instance ID, or record that no approval was visible."""
-    return _record(entry, text)
+def observe(entry, text, *, anchored=True):
+    """Return the instance ID, or record that no approval was visible.
+
+    A folder-trust prompt is not a tool request: no hook fires for it, and Antigravity writes its first transcript
+    records while it waits (B679 live probe). It is bound by the server epoch and the process context only."""
+    return _record(entry, text, anchored=anchored)
 
 
 def answered(entry):

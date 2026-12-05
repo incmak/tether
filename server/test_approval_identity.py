@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, TimeoutExpired
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import approval_identity
 import claude_hooks
+import coordinator
 import file_lock
 from own_time import own_time
 import paths
@@ -138,6 +139,23 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.assertNotEqual(replacement, original)
         self.assertEqual(self.identifier(), replacement)
 
+    def test_trust_prompt_keeps_its_id_while_the_transcript_grows(self):
+        """Antigravity 1.5.24 writes its first transcript records while the folder-trust prompt waits (live probe).
+        A trust prompt is not a tool request, so only the server epoch and the process context bind it."""
+        self.use_agent('antigravity')
+        self.screen = (FIXTURES / 'antigravity_1.5.24_trust' / 'trust_50.txt').read_text()
+        transcript = self.cache / 'transcript.jsonl'
+        transcript.write_text('{"type":"USER_INPUT","step_index":0}\n')
+        self.entry['transcript'] = str(transcript)
+        original = self.identifier()
+        with transcript.open('a') as stream:
+            stream.write('{"type":"PLANNER_RESPONSE","step_index":1}\n')
+        self.assertEqual(self.identifier(), original)
+        trust = next(option['id'] for option in self.status()['approval']['options'] if option['text'].startswith('Yes'))
+        terminal.respond_approval(self.entry, original, choice=trust, run=self.run_tmux)
+        self.assertEqual(self.keys[-1], 'Enter')
+        self.assertNotEqual(self.identifier(), original)  # answered: the same screen gets a new id
+
     def test_fallback_changes_id_after_gap_and_after_enter(self):
         for fallback in ('missing', 'session mismatch', 'ambiguous', 'invalid JSON'):
             with self.subTest(fallback=fallback):
@@ -246,18 +264,56 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.assertEqual(captures, 2)
         self.assertEqual(self.keys, [])
 
-    def test_enter_failure_keeps_the_current_id(self):
+    def test_enter_failure_invalidates_the_current_id(self):
         self.screen = PLAIN_APPROVAL
-        identifier = self.identifier()
+        for error in (TimeoutExpired('tmux', 5), CalledProcessError(1, 'tmux')):
+            with self.subTest(error=type(error).__name__):
+                identifier = self.identifier()
 
-        def run(command, **kwargs):
-            if command[-1] == 'Enter':
-                raise CalledProcessError(1, command)
-            return self.run_tmux(command, **kwargs)
+                def run(command, **kwargs):
+                    if command[-1] == 'Enter':
+                        self.run_tmux(command, **kwargs)
+                        raise error
+                    return self.run_tmux(command, **kwargs)
 
-        with self.assertRaises(CalledProcessError):
-            terminal.respond_approval(self.entry, identifier, action='approve', run=run)
-        self.assertEqual(self.identifier(), identifier)
+                self.keys.clear()
+                with self.assertRaises(type(error)):
+                    terminal.respond_approval(self.entry, identifier, action='approve', run=run)
+                with self.assertRaisesRegex(RuntimeError, 'approval changed'):
+                    terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
+                self.assertEqual(self.keys, ['Enter'])
+                self.assertNotEqual(self.identifier(), identifier)
+
+    def test_coordinator_reports_the_same_request_once_across_nonce_changes(self):
+        now = 0
+        feed = coordinator.Feed()
+        entry = dict(self.entry, transcript='/t', tmux_session='s')
+        outcome = Mock(return_value={'kind': None, 'identity': None, 'open': False, 'text': ''})
+        self.assertIsNone(feed._event(entry, {'state': 'Working'}, outcome, now))
+        reports = []
+        identifiers = set()
+        for step in range(3):
+            self.feed(agent_id=f'subagent-{step}')
+            info = self.status()
+            identifiers.add(info['approval']['id'])
+            for _ in range(2):
+                event = feed._event(entry, info, outcome, now)
+                if event:
+                    reports.append(event)
+                now += coordinator.SETTLE + 1
+        self.assertEqual(len(identifiers), 3)
+        self.assertEqual([event['kind'] for event in reports], ['needs'])
+
+    def test_queued_identical_requests_share_one_id(self):
+        """Known limit: screen path cannot tell queued same-text requests apart; real fix: bind to the hook-held request id from hook-first-prompts."""
+        self.feed()  # R, main agent
+        self.feed(agent_id='subagent-1')  # R', same text, queued behind R
+        consent_for_r = self.identifier()
+        # R is answered in the terminal and R' appears without a new hook or a gap on screen.
+        self.feed('PostToolUse', tool_use_id='toolu_R')
+        self.assertEqual(self.identifier(), consent_for_r)
+        terminal.respond_approval(self.entry, consent_for_r, action='approve', run=self.run_tmux)
+        self.assertEqual(self.keys, ['Enter'])
 
     def test_push_dedupes_identical_text_but_uses_the_instance_for_quick_actions(self):
         self.screen = PLAIN_APPROVAL
@@ -277,3 +333,25 @@ class ApprovalIdentityTests(unittest.TestCase):
         notifier.observe(self.entry, third)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args.args[0]['approval'], third['approval']['id'])
+
+
+class CapturePathTests(unittest.TestCase):
+    def test_both_capture_paths_give_one_text_id(self):
+        """live_status reads `capture-pane -e` and strips styles; respond_approval reads `capture-pane -p`.
+        At 50 columns the styled read keeps a trailing space at a style boundary (Claude 2.1.337, live probe)."""
+        folder = FIXTURES / 'claude_2.1.337_approval_narrow'
+        plain = terminal.approval((folder / 'permission_50_plain.txt').read_text())
+        styled = terminal.approval((folder / 'permission_50_styled_plain.txt').read_text())
+        self.assertIsNotNone(plain)
+        self.assertIsNotNone(styled)
+        self.assertTrue(plain['actionable'])
+        self.assertEqual(plain['id'], styled['id'])
+
+    def test_trailing_spaces_never_change_the_text_id(self):
+        screen = (FIXTURES / 'claude_2.1.337_approval_narrow' / 'permission_50_plain.txt').read_text()
+        padded = '\n'.join(line + '   ' for line in screen.splitlines())
+        self.assertEqual(terminal.approval(screen)['id'], terminal.approval(padded)['id'])
+
+
+if __name__ == '__main__':
+    unittest.main()

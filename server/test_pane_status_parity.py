@@ -26,7 +26,9 @@ def fingerprints():
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
     # test_agy_working checks them.
     fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
-                      and path.parent.name != 'antigravity_1.5.22_working')
+                      and path.parent.name not in ('antigravity_1.5.22_working',
+                                                   # B679's live captures: test_approval_identity checks them.
+                                                   'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
@@ -69,9 +71,10 @@ def fingerprints():
                 now += terminal_input.ATTENTION_DELAY + 1
                 statuses = [first, terminal_input.live_status(pane, capture)]
                 for status in statuses:
-                    # The baseline covers the parser output, before the live request identity.
-                    if text_id := status.pop('_approval_text_id', None):
-                        status['approval']['id'] = text_id
+                    # B679: the approval id names one request instance, and its text part ignores trailing spaces.
+                    # The baseline masks it and compares the rest of the parser output with origin/main.
+                    if (card := status.get('approval')) and card.pop('text_id', None):
+                        card['id'] = 'masked'
                 observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()

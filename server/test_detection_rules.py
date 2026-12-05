@@ -485,7 +485,9 @@ class InputGuardTests(unittest.TestCase):
                 self.assertEqual(result['state'], 'Approval')
                 self.assertRegex(result['approval']['id'], r'^[0-9a-f]{64}$')
                 self.assertNotEqual(result['approval']['id'], expected['id'])
-                self.assertEqual(dict(result['approval'], id=result['_approval_text_id']),
+                card = dict(result['approval'])
+                card['id'] = card.pop('text_id')
+                self.assertEqual(card,
                                  {key: value for key, value in expected.items() if not key.startswith('_')})
                 run.assert_called_once()
                 self.assertIn('capture-pane', run.call_args.args[0])
