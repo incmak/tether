@@ -344,12 +344,18 @@ def _utc_day(at):
 
 
 def _append(path, line):
-    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags, 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('Invalid audit log file.')
+        if info.st_size and os.pread(fd, 1, info.st_size - 1) != b'\n':
+            line = b'\n' + line
         written = os.write(fd, line)
         if written != len(line):
             # Remove the failed fragment so the next append starts on a new line.
-            os.ftruncate(fd, os.fstat(fd).st_size - written)
+            os.ftruncate(fd, info.st_size)
             raise OSError('Short audit write.')
     finally:
         os.close(fd)
@@ -377,6 +383,14 @@ def _spool_files(folder):
     return sorted(path for path in (folder / _SPOOL).glob('*') if path.suffix in ('.json', '.landing'))
 
 
+def _warn_spool_once(path, message):
+    with _SPOOL_WARN_LOCK:
+        if path.name in _SPOOL_WARNED:
+            return
+        _SPOOL_WARNED.add(path.name)
+    _warn(message)
+
+
 def _spool_entry(path, *, follow_claim=False):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -396,11 +410,7 @@ def _spool_entry(path, *, follow_claim=False):
         return None
     except (OSError, ValueError, RecursionError):
         pass
-    with _SPOOL_WARN_LOCK:
-        if path.name in _SPOOL_WARNED:
-            return None
-        _SPOOL_WARNED.add(path.name)
-    _warn(f'could not read spool file {path.name}.')
+    _warn_spool_once(path, f'could not read spool file {path.name}.')
     return None
 
 
@@ -447,30 +457,33 @@ def _replay_spool(folder, lock, cutoff, ids_by_day):
     files = _spool_files(folder)
     leftover_ids = {path.stem for path in files if path.suffix == '.landing'}
     for path in files:
-        entry = _spool_entry(path)
-        if entry is None:
-            continue
-        day = _utc_day(entry['at'])
-        if day < cutoff:
-            path.unlink()
-            continue
-        day_log = folder / f'{day}.jsonl'
-        if path.suffix == '.landing':
-            if day not in ids_by_day:
-                ids_by_day[day] = {row['id'] for row in _entries(day_log) if row['id'] in leftover_ids}
-            if entry['id'] in ids_by_day[day]:
+        try:
+            entry = _spool_entry(path)
+            if entry is None:
+                continue
+            day = _utc_day(entry['at'])
+            if day < cutoff:
                 path.unlink()
                 continue
-        else:
-            if path.stem in leftover_ids:
-                continue  # Preserve a leftover file with the same id for recovery.
-            landing = path.with_suffix('.landing')
-            os.replace(path, landing)
-            path = landing
+            day_log = folder / f'{day}.jsonl'
+            if path.suffix == '.landing':
+                if day not in ids_by_day:
+                    ids_by_day[day] = {row['id'] for row in _entries(day_log) if row['id'] in leftover_ids}
+                if entry['id'] in ids_by_day[day]:
+                    path.unlink()
+                    continue
+            else:
+                if path.stem in leftover_ids:
+                    continue  # Preserve a leftover file with the same id for recovery.
+                landing = path.with_suffix('.landing')
+                os.replace(path, landing)
+                path = landing
 
-        _mark_clock_reversal(lock, day_log, entry)  # reads the last line only: a spooled entry may predate it
-        _append(day_log, (json.dumps(entry) + '\n').encode('utf-8'))
-        path.unlink()
+            _mark_clock_reversal(lock, day_log, entry)  # reads the last line only: a spooled entry may predate it
+            _append(day_log, (json.dumps(entry) + '\n').encode('utf-8'))
+            path.unlink()
+        except Exception as exc:
+            _warn_spool_once(path, f'could not replay spool file {path.name} ({type(exc).__name__}).')
 
 
 def _build_entry(kind, summary, *, project, actor, detail, old=MISSING, new=MISSING, undo=False):
@@ -512,8 +525,11 @@ def record(kind, summary, *, old=MISSING, new=MISSING, project=None, actor=None,
             at = float(time.time())
             if lock is not None:
                 day = _utc_day(at)
-                _replay(folder, lock, day)
-                _prune(folder, day)
+                try:
+                    _replay(folder, lock, day)
+                    _prune(folder, day)
+                except Exception as exc:
+                    _warn(f'could not replay or prune ({type(exc).__name__}).')
             entry.update(id=f'{int(at * 1000):016d}-{secrets.token_hex(3)}', at=at)
             line = (json.dumps(entry, allow_nan=False) + '\n').encode('utf-8')
             if lock is None:

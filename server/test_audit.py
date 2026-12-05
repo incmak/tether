@@ -25,6 +25,30 @@ DAY = 86400
 CHROME = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/128.0.0.0 Safari/537.36'
 
 
+@contextmanager
+def fifo_watchdog(path):
+    finished = threading.Event()
+    needed = threading.Event()
+
+    def release_blocked_writer():
+        if finished.wait(3):
+            return
+        needed.set()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            finished.wait(10)
+        finally:
+            os.close(fd)
+
+    watchdog = threading.Thread(target=release_blocked_writer, daemon=True)
+    watchdog.start()
+    try:
+        yield needed
+    finally:
+        finished.set()
+        watchdog.join()
+
+
 class AuditTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -43,6 +67,7 @@ class AuditTests(unittest.TestCase):
         self.pending = self.folder / '.pending.jsonl'
         self.spool = self.folder / '.spool'
         self.today = self.folder / f'{TODAY}.jsonl'
+        self.yesterday = self.folder / f'{TODAY - timedelta(days=1)}.jsonl'
 
     @contextmanager
     def hold_legacy_lock(self):
@@ -326,6 +351,126 @@ class AuditTests(unittest.TestCase):
         full_reads = [call for call in entries.call_args_list
                       if call.args[0] == self.today and not call.kwargs.get('newest_first')]
         self.assertEqual(full_reads, [mock.call(self.today)])  # one full read for the leftovers; tail reads are cheap
+
+    def test_record_continues_when_spool_replay_finds_a_fifo(self):
+        self.clock.return_value = AT - DAY
+        queued = audit.record_soon('tab.close', 'Closed yesterday')
+        os.mkfifo(self.yesterday)
+        self.clock.return_value = AT
+
+        with (redirect_stderr(StringIO()), mock.patch.object(audit, '_SPOOL_WARNED', set()),
+              fifo_watchdog(self.yesterday) as watchdog):
+            new = audit.record('tab.start', 'Started today')
+        self.assertFalse(watchdog.is_set(), 'record blocked on the FIFO during replay')
+        self.assertIsNotNone(new)
+        self.assertEqual(list(audit._entries(self.today)), [new])
+        self.assertEqual(list(self.spool.iterdir()), [self.spool / (queued['id'] + '.landing')])
+
+        self.yesterday.unlink()
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.yesterday)), [queued])
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_record_continues_when_spool_replay_finds_a_directory(self):
+        self.clock.return_value = AT - DAY
+        queued = audit.record_soon('tab.close', 'Closed yesterday')
+        self.yesterday.mkdir()
+        self.clock.return_value = AT
+        landing = self.spool / (queued['id'] + '.landing')
+
+        warnings = StringIO()
+        with redirect_stderr(warnings), mock.patch.object(audit, '_SPOOL_WARNED', set()):
+            new = audit.record('tab.start', 'Started today')
+            audit.prune()
+        self.assertIsNotNone(new)
+        self.assertEqual(list(audit._entries(self.today)), [new])
+        self.assertEqual(list(self.spool.iterdir()), [landing])
+        self.assertEqual(warnings.getvalue().count(landing.name), 1)
+
+        self.yesterday.rmdir()
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.yesterday)), [queued])
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_spool_replay_continues_after_one_file_fails(self):
+        self.clock.return_value = AT - DAY
+        blocked = audit.record_soon('tab.close', 'Closed yesterday')
+        self.yesterday.mkdir()
+        self.clock.return_value = AT
+        ready = audit.record_soon('tab.close', 'Closed today')
+
+        with redirect_stderr(StringIO()), mock.patch.object(audit, '_SPOOL_WARNED', set()):
+            audit.prune()
+
+        self.assertEqual(list(audit._entries(self.today)), [ready])
+        self.assertEqual(list(self.spool.iterdir()), [self.spool / (blocked['id'] + '.landing')])
+
+    def test_replay_appends_a_landing_file_on_its_own_line(self):
+        queued = audit.record_soon('tab.close', 'Closed today')
+        spool_file = self.spool / (queued['id'] + '.json')
+        landing = spool_file.rename(spool_file.with_suffix('.landing'))
+        fragment = b'{"id": "17'
+        self.today.write_bytes(fragment)
+
+        audit.prune()
+
+        self.assertEqual(self.today.read_bytes(), fragment + b'\n' + (json.dumps(queued) + '\n').encode())
+        self.assertEqual(list(audit._entries(self.today)), [queued])
+        self.assertFalse(landing.exists())
+        self.assertEqual(audit.query()['entries'], [queued])
+
+    def test_replay_recovers_landing_files_after_append_interruptions(self):
+        for state in ('before', 'within', 'after'):
+            with (self.subTest(state=state), tempfile.TemporaryDirectory(dir=self.folder.parent) as temporary,
+                  mock.patch.object(audit, '_folder', return_value=Path(temporary))):
+                folder = Path(temporary)
+                queued = audit.record_soon('tab.close', 'Closed today')
+                spool_file = folder / '.spool' / (queued['id'] + '.json')
+                landing = spool_file.rename(spool_file.with_suffix('.landing'))
+                day_log = folder / self.today.name
+                line = landing.read_bytes()
+                if state == 'within':
+                    day_log.write_bytes(line[:len(line) // 2])
+                elif state == 'after':
+                    day_log.write_bytes(line)
+
+                audit.prune()
+
+                self.assertEqual(list(audit._entries(day_log)), [queued])
+                self.assertFalse(landing.exists())
+
+    def test_record_appends_after_a_partial_line(self):
+        self.folder.mkdir()
+        fragment = b'{"id": "17'
+        self.today.write_bytes(fragment)
+
+        entry = audit.record('tab.start', 'Started today')
+
+        self.assertIsNotNone(entry)
+        self.assertEqual(self.today.read_bytes(), fragment + b'\n' + (json.dumps(entry) + '\n').encode())
+        self.assertEqual(audit.query()['entries'], [entry])
+
+    @unittest.skipIf(audit.fcntl is None, 'requires legacy pending replay')
+    def test_record_continues_when_pending_replay_fails(self):
+        self.clock.return_value = AT - DAY
+        queued = audit.record('tab.close', 'Closed yesterday')
+        self.yesterday.unlink()
+        self.yesterday.mkdir()
+        self.pending.write_text(json.dumps(queued) + '\n')
+        self.clock.return_value = AT
+
+        warnings = StringIO()
+        with redirect_stderr(warnings):
+            new = audit.record('tab.start', 'Started today')
+        self.assertIsNotNone(new)
+        self.assertTrue(warnings.getvalue())
+        self.assertEqual(list(audit._entries(self.today)), [new])
+        self.assertEqual(list(audit._entries(self.pending)), [queued])
+
+        self.yesterday.rmdir()
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.yesterday)), [queued])
+        self.assertEqual(self.pending.read_bytes(), b'')
 
     def test_readers_include_spool_and_landing_files_without_double_counting(self):
         appended = audit.record('tab.close', 'Already appended')

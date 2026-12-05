@@ -1,7 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from itertools import product
 import os
@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch
 import helper_close
 import undo
 import undo_store
+from test_audit import fifo_watchdog
 from test_review_links import ApprovalTurnTimingFixture
 
 OWNER_THREAD = '11111111-1111-4111-8111-111111111111'
@@ -259,6 +260,44 @@ class CloserTests(unittest.TestCase):
         self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its review ended',
                                            actor={'source': 'server'}, pane='%2', condition='unlinked',
                                            role='reviewer', owner='%1', link='ended')
+
+    def test_review_hold_and_helper_sweep_continue_when_audit_replay_finds_a_fifo(self):
+        audit = helper_close.audit
+        links = helper_close.review_links
+        today = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        yesterday = today - timedelta(days=1)
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        threads = {'%2': OTHER_THREAD}
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(links, 'FILE', Path(temporary) / 'review-links.json'),
+              patch.object(links, 'link_states', wraps=self.real_link_states),
+              patch.object(links, '_read', wraps=self.read_review_store),
+              patch.object(audit, '_folder', return_value=Path(temporary) / 'audit'),
+              patch.object(audit, '_PRUNED', set()),
+              patch.object(audit, '_SPOOL_WARNED', set()),
+              patch.object(audit.time, 'time', return_value=today.timestamp()) as clock,
+              audit.acting('server')):
+            links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                      reviewer_thread=OTHER_THREAD, seen_working=True)
+            self.assertEqual(self.sweep(tmux, threads=threads), [])
+            clock.return_value = yesterday.timestamp()
+            queued = self.record_soon('tab.close', 'Closed yesterday')
+            self.assertIsNotNone(queued)
+            fifo = audit._folder() / f'{yesterday.date()}.jsonl'
+            os.mkfifo(fifo)
+            clock.return_value = today.timestamp()
+
+            with patch('sys.stderr'), fifo_watchdog(fifo) as watchdog:
+                held = links.hold('%1', '%2')
+                closed = self.sweep(tmux, after=helper_close.IDLE, threads=threads)
+
+            self.assertFalse(watchdog.is_set(), 'hold or sweep blocked on the FIFO during replay')
+            self.assertTrue(held)
+            self.assertEqual(links.link_states(), {'%1': {'%2': 'held'}})
+            self.assertEqual(closed, [('%3', 'the advisor has been idle for 30 minutes')])
+            self.assertEqual(tmux.killed, ['%3'])
+            self.assertEqual([entry['kind'] for entry in audit._entries(audit._folder() / f'{today.date()}.jsonl')],
+                             ['review.link', 'review.hold'])
 
     def test_linked_reviewer_waits_for_a_working_worker(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record())})
