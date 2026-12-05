@@ -48,10 +48,12 @@ def arguments(argv):
                        help='1 to 3 words that name the new tab. A helper opens in its owner’s stack. '
                             'Use Unstacked or Main for no stack. --group is the old name.')
     start.add_argument('task', nargs='?', default='')
-    for action, help_text in (('stop', 'end a review'),
-                              ('hold', 'pause new review requests and keep the link'),
-                              ('resume', 'restart review requests on a held link')):
-        command = actions.add_parser(action, help=help_text)
+    stop_text = ('End a review. Tether then closes the reviewer tab soon after it goes quiet and nobody views '
+                 'it. To pause a review and keep the reviewer, use hold.')
+    for action, help_text, about in (('stop', 'end a review and close the reviewer tab; to pause, use hold', stop_text),
+                                     ('hold', 'pause new review requests and keep the link', None),
+                                     ('resume', 'restart review requests on a held link', None)):
+        command = actions.add_parser(action, help=help_text, description=about)
         command.add_argument('--worker', required=True)
         command.add_argument('--reviewer')
     escalate = actions.add_parser('escalate', help='hand a helper tab’s paused review to Mak')
