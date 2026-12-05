@@ -125,7 +125,7 @@ class Parse(unittest.TestCase):
         found = dialog('stats_body')
         self.assertEqual(keys(found), ['Up', 'r', 'C-s'])
         self.assertEqual(found['hints'][0]['effect'], 'tabs')
-        self.assertEqual(claude_dialog.allowed(found), {'Up', 'r', 'C-s', 'Escape'})
+        self.assertEqual(claude_dialog.allowed(found), {'Up', 'r', 'C-s', 'Tab'})
         self.assertIsNone(claude_dialog.hints('↓ 16 more'))  # a list's overflow row is no key hint
         self.assertIsNone(claude_dialog.hints('← opens agents true'))
 
@@ -203,7 +203,7 @@ class Parse(unittest.TestCase):
         cut = next(index for index, line in enumerate(lines) if 'backslash' in line)
         found = claude_dialog.parse('\n'.join(lines[:cut + 1]))
         self.assertEqual(found['hints'], [])
-        self.assertEqual(claude_dialog.allowed(found), {'Escape', 'Left', 'Right'})
+        self.assertEqual(claude_dialog.allowed(found), {'Left', 'Right'})
 
     def test_plugin_marks_and_wrapped_tab_row(self):
         for name in ('plugin', 'plugin_narrow'):
@@ -414,12 +414,16 @@ def moved(source, selected):
 
 
 class Act(unittest.TestCase):
-    def act(self, terminal, mode=None, **body):
+    def act(self, terminal, mode=None, *, require_binding=False, **body):
         # The card echoes the mode of the dialog it showed; these tests act on the frame the terminal shows first.
         if mode is None and body.get('action') in ('key', 'filter'):
             found = claude_dialog.parse(terminal.frames[terminal.shown])
             mode = found['mode'] if found else 'none'
-        return claude_dialog.act(ENTRY, {**body, 'mode': mode}, run=terminal, sleep=lambda _: None)
+        if require_binding:
+            _, binding = terminal_input.screen_key_prompt(ENTRY, terminal.frames[terminal.shown], terminal)
+            body['screenPrompt'] = binding['screenPrompt']
+        return claude_dialog.act(ENTRY, {**body, 'mode': mode}, run=terminal, sleep=lambda _: None,
+                                 require_binding=require_binding)
 
     def test_key_goes_only_to_the_screen_the_person_saw(self):
         # Enter selects in the search box of /config and changes a setting in its list. Both have the title "Settings".
@@ -528,7 +532,7 @@ class Act(unittest.TestCase):
         frames = [tab('Marketplaces'), tab('Errors', True), tab('Stats', True), plugin]
         self.assertEqual([claude_dialog.parse(text)['tab'] for text in frames], ['Marketplaces', 'Errors', 'Stats', 'Discover'])
         terminal = Terminal(frames, {(0, 'Tab'): 1, (1, 'Tab'): 2, (2, 'Tab'): 3, (1, 'Left'): 0})
-        self.act(terminal, title='Plugins', action='tab', tab='Discover')
+        self.act(terminal, title='Plugins', action='tab', tab='Discover', require_binding=True)
         self.assertEqual(terminal.sent, [['Tab']] * 3)
 
     def test_tab_key_is_not_pressed_where_it_changes_a_value(self):

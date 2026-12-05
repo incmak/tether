@@ -419,7 +419,7 @@ class LaunchTests(unittest.TestCase):
                     patch.object(delegate.review_links, 'add') as add:
                 delegate.start(entry(thread=thread), body(review='source'), '/project', run=Mock())
             add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=None,
-                                        name='Fix the bug', agent='claude')
+                                        name='Fix the bug', agent='claude', source=True)
 
     def test_name_and_cwd_overrides_and_reviewer_default_names(self):
         for request, source, expected in (
@@ -638,7 +638,8 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(calls[4][1:], ['send-keys', '-t', '%13', '-l', f'claude "$(cat {shlex.quote(str(path))})"'])
         self.assertEqual(calls[5][1:], ['send-keys', '-t', '%13', 'Enter'])
         self.assertEqual(len(calls), 6)
-        add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=THREAD, name=name, agent='claude')
+        add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=THREAD, name=name, agent='claude',
+                                    source=True)
 
     def test_user_placement_is_marked_before_launch(self):
         source_group = 'g0123abcd'

@@ -28,7 +28,10 @@ import history
 import injected_prompts
 from own_time import own_time
 import paths
+import review_links
 import terminal_input as terminal
+
+REVIEWER_SEND_ERROR = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
 
 
 class Tmux:
@@ -152,6 +155,8 @@ class World:
 
 class Commands(unittest.TestCase):
     def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'))
         self.world = World()
 
     def test_claim_marks_the_tab_and_lists_only_its_session(self):
@@ -227,6 +232,45 @@ class Commands(unittest.TestCase):
                 self.world.act('%1', action='send', pane=pane, message='x')
         with self.assertRaisesRegex(ValueError, 'control characters'):
             self.world.act('%1', action='send', pane='%2', message='a\x1bb')
+
+    def test_send_refuses_linked_reviewer_and_delivers_to_normal_tab(self):
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread='0f8fad5b-d9cb-469f-a165-70867728950e',
+                         name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+        for thread in ('0f8fad5b-d9cb-469f-a165-70867728950e', None):
+            with self.subTest(thread=thread):
+                self.world.entries[1]['thread'] = thread
+                with self.assertRaises(ValueError) as error:
+                    self.world.act('%1', action='send', pane='%2', message='Review this.')
+                self.assertEqual(str(error.exception), REVIEWER_SEND_ERROR)
+        self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Fix this.')['sent'])
+        self.assertEqual(self.world.sent, [('%3', 'Fix this.')])
+
+    def test_send_delivers_to_a_tab_that_reviews_its_own_helper(self):
+        self.world.entries[2]['record'] = json.dumps(dict(owner_pane='%2', sent_at=1000))
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread=None, name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+
+        self.assertTrue(self.world.act('%1', action='send', pane='%2', message='Follow up')['sent'])
+        self.assertEqual(self.world.sent, [('%2', 'Follow up')])
+
+    def test_send_refuses_a_reviewer_when_worker_ownership_is_unreadable(self):
+        self.world.entries[2]['record'] = OSError  # The tmux read times out.
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread=None, name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+
+        with self.assertRaises(ValueError) as error:
+            self.world.act('%1', action='send', pane='%2', message='Review this.')
+        self.assertEqual(str(error.exception), REVIEWER_SEND_ERROR)
+        self.assertEqual(self.world.sent, [])
+
+    def test_send_checks_reviewer_role_on_the_fresh_target(self):
+        self.world.act('%1', action='claim')
+        entries = self.world.fresh()
+        self.world.entries[1]['helper'] = 'reviewer'
+        with self.assertRaisesRegex(ValueError, 'That tab is a reviewer'):
+            self.world.act('%1', entries=entries, action='send', pane='%2', message='Review this.')
+        self.assertEqual(self.world.sent, [])
 
     def test_send_refuses_a_tab_that_waits_on_a_prompt(self):
         self.world.act('%1', action='claim')
@@ -1816,6 +1860,8 @@ def post_coordinator_send(result, moved):
     target = tab('%2', transcript='target.jsonl')
     fresh = [caller, dict(target, tmux_session='$1') if moved else target]
     with result, HTTPServer(('127.0.0.1', 0), server.Handler) as httpd, \
+            tempfile.TemporaryDirectory() as temporary, \
+            patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'), \
             patch.object(server.auth, 'token', return_value='test-token'), \
             patch.object(caller_pane, 'verify'), \
             patch.object(server, 'sessions', return_value=[caller, target]), \
@@ -1881,6 +1927,8 @@ class HookRouteTests(unittest.TestCase):
     def setUp(self):
         import server
 
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'))
         self.server = server
         self.world = World()
         self.world.entries[0]['coordinator'] = 'all'

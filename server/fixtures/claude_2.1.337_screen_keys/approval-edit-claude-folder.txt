@@ -1,0 +1,40 @@
+      1 +# sample file
+      2  alpha beta gamma
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ Run the Bash command touch probe-3 once with Bash. Then say done.
+
+  Did not run 1 call
+  ⎿  $ touch probe-3
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Run the Bash command touch probe-4 once with Bash. Then say done.
+
+  Did not run 1 call
+  ⎿  $ touch probe-4
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Edit tool to change the word one to two in .claude/notes.md. Nothing else.
+
+  Read 1 file
+
+● Update(.claude/notes.md)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ .claude/notes.md
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1 -note: one
+ 1 +note: two
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to notes.md?
+ ❯ 1. Yes
+   2. Yes, and allow Claude to edit files in this project's .claude folder for this session
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt
+──────────────────────────────────────────────────────────────────────────────────────────────── add-comment-to-sample ─

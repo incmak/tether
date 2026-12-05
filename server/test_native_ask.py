@@ -137,7 +137,17 @@ class NativeAskTests(unittest.TestCase):
                         self.assertEqual(payload['ask_current']['index'], 0)
 
 
-class NativeAskKeyRouteTests(unittest.TestCase):
+class ScreenPromptKeyRouteTests(unittest.TestCase):
+    entry = {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True, 'agent_version': '2.1.337'}
+    screen = (Path(__file__).parent / 'fixtures/claude_2.1.337_screen_keys/approval-bash-120.ansi').read_text()
+
+    def body(self, key, **payload):
+        return {'session': self.entry['id'], 'thread': self.entry['thread'], 'key': key,
+                'holdEpoch': server.ask_bridge.pending.epoch(self.entry['id']), **payload}
+
+    def binding(self, entry=None):
+        return terminal.screen_key_prompt(self.entry if entry is None else entry, self.screen)[1]['screenPrompt']
+
     def request(self, body, entries):
         handler = object.__new__(server.Handler)
         handler.path = '/mobile/api/key'
@@ -151,26 +161,98 @@ class NativeAskKeyRouteTests(unittest.TestCase):
             handler.do_POST()
         return handler.respond.call_args.args
 
-    def test_phone_digit_reaches_selected_pane_once_without_card_focus_chord(self):
+    def test_matching_visible_approval_sends_one_key_to_selected_pane(self):
         entries = [{'id': '%11', 'thread': 'other', 'agent': 'claude', 'writable': True},
-                   {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True}]
+                   dict(self.entry)]
+        body = self.body('Enter', screenPrompt=self.binding(entries[1]))
+
+        def fresh_frame(entry, run, styled=False):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(styled)
+            self.assertIs(entry, entries[1])
+            return self.screen
+
         with patch.object(server, 'verify') as verify, patch.object(server, 'card_key') as card, \
+                patch.object(terminal, 'capture', side_effect=fresh_frame), \
                 patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
-            self.assertEqual(self.request({'session': '%12', 'thread': 'ask', 'key': '1'}, entries),
-                             (200, {'accepted': True}))
+            self.assertEqual(self.request(body, entries), (200, {'accepted': True}))
             verify.assert_called_once_with(entries[1])
             card.assert_not_called()
-            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', '1'],
+            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Enter'],
                                         check=True, capture_output=True, timeout=5)
             run.reset_mock()
-            self.assertEqual(self.request({'session': '%12', 'thread': 'old', 'key': '1'}, entries)[0], 409)
+            self.assertEqual(self.request(dict(body, thread='old'), entries)[0], 409)
             run.assert_not_called()
 
+    def test_old_page_and_disappeared_prompt_refuse_before_sending_a_key(self):
+        binding = self.binding()
+        body = self.body('Enter')
+        with patch.object(server, 'verify'), patch.object(terminal, 'capture', return_value='❯ draft') as capture, \
+                patch.object(server.subprocess, 'run') as run:
+            code, payload = self.request(body, [self.entry])
+            self.assertEqual(code, 409)
+            self.assertIn('The terminal prompt changed', payload['error'])
+            self.assertIn('Claude Code 2.1.337', payload['error'])
+            capture.assert_not_called()
+            self.assertEqual(self.request(dict(body, screenPrompt=binding), [self.entry])[0], 409)
+            run.assert_not_called()
+
+    def test_hold_epoch_is_checked_before_screen_binding(self):
+        body = self.body('Enter', screenPrompt=self.binding(), holdEpoch='prior-hold')
+        with patch.object(server, 'verify') as verify, patch.object(terminal, 'capture') as capture, \
+                patch.object(server.subprocess, 'run') as run:
+            code, payload = self.request(body, [self.entry])
+            self.assertEqual(code, 409)
+            self.assertTrue(payload['hold'])
+            verify.assert_not_called()
+            capture.assert_not_called()
+            run.assert_not_called()
+
+    def test_escape_requires_binding_on_claude_permission_or_composer(self):
+        body = self.body('Escape')
+        binding = self.binding()
+        with patch.object(server, 'verify'), patch.object(terminal, 'capture') as capture, \
+                patch.object(server.subprocess, 'run') as run, patch.dict(terminal._escape_seen, clear=True):
+            for frame in (self.screen, '──────────\n❯ \n──────────\n'):
+                with self.subTest(frame=frame):
+                    capture.return_value = frame
+                    self.assertEqual(self.request(body, [self.entry])[0], 409)
+            capture.assert_not_called()
+            run.assert_not_called()
+            capture.return_value = self.screen
+            self.assertEqual(self.request(dict(body, screenPrompt=binding), [self.entry]), (200, {'accepted': True}))
+            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+                                        check=True, capture_output=True, timeout=5)
+
+    def test_identical_screen_after_transcript_change_refuses_old_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            transcript.write_text('{}\n')
+            entry = dict(self.entry, transcript=transcript)
+            binding = self.binding(entry)
+            transcript.write_text('{}\n{}\n')
+            with patch.object(server, 'verify'), patch.object(terminal, 'capture', return_value=self.screen), \
+                    patch.object(server.subprocess, 'run') as run:
+                self.assertEqual(self.request(self.body('Enter', screenPrompt=binding), [entry])[0], 409)
+                run.assert_not_called()
+
     def test_owner_refusal_does_not_report_success_or_send_a_key(self):
-        entry = {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True}
+        body = self.body('Enter', screenPrompt=self.binding())
         with patch.object(server, 'verify', side_effect=RuntimeError('The agent restarted.')), \
-                patch.object(server.subprocess, 'run') as run, patch('builtins.print'):
-            self.assertEqual(self.request({'session': '%12', 'thread': 'ask', 'key': '1'}, [entry])[0], 503)
+                patch.object(terminal, 'capture') as capture, patch.object(server.subprocess, 'run') as run, \
+                patch('builtins.print'):
+            self.assertEqual(self.request(body, [self.entry])[0], 503)
+            capture.assert_not_called()
+            run.assert_not_called()
+
+    def test_stale_heads_up_binding_refuses_before_reading_or_writing_the_draft(self):
+        body = self.body('1', card=True, screenPrompt='old-heads-up')
+        send = terminal.card_key
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=self.screen), \
+                patch.object(terminal, 'prompt_draft') as draft, patch.object(server.subprocess, 'run') as run, \
+                patch.object(server, 'card_key', side_effect=lambda *args, **kw: send(*args, run=run, **kw)):
+            self.assertEqual(self.request(body, [self.entry])[0], 409)
+            draft.assert_not_called()
             run.assert_not_called()
 
 

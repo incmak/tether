@@ -509,7 +509,7 @@ def numbered_prompt(frame, agent):
     return {'question': question, 'options': choice['items']}
 
 
-def ask_current(frame):
+def ask_current(frame, include_hints=False):
     """Claude's native question from a structurally complete frame.
 
     This is display state, not write authority. Never fill gaps from a
@@ -603,6 +603,7 @@ def ask_current(frame):
         question, *(tab['label'] for tab in tabs), *(o[field] for o in numbered for field in ('label', 'description'))]
     return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
             'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            **({'hints': hints} if include_hints else {}),
             **({'preview': True} if preview else {}),
             'ellipsis': any('…' in value or '...' in value for value in visible_text),
             'keys': [str(o['id']) for o in numbered] + ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}

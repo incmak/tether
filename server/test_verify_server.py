@@ -286,7 +286,7 @@ COMPUTED_ROUTES = {
     ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, next)'): ('audit',),
     ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, zone, next)'): ('audit',),
     ('Autonomy.tsx', 'GET', 'api', 'path'): ('autonomy',),
-    ('Chat.tsx', 'GET', 'usePolling', 'streamPath'): ('stream',),
+    ('Chat.tsx', 'GET', 'usePolling', 'onScreen ? streamPath : undefined'): ('stream',),  # B693: only a chat in view streams
     ('ClaudeAdvisor.tsx', 'GET', 'api', 'path'): ('claude-advisor',),
     ('CodexLevel.tsx', 'GET', 'api', 'path'): ('codex-level',),
     ('CommitGate.tsx', 'GET', 'api', 'path'): ('commit-gate',),

@@ -11,6 +11,8 @@ import terminal_input as terminal
 
 
 BOX = '──────────\n❯\n──────────'
+REAL_DROP = terminal.drop_double_escape
+SCREENS = Path(__file__).with_name('fixtures') / 'claude_2.1.337_screen_keys'
 
 
 class StopTurnTests(unittest.TestCase):
@@ -217,6 +219,20 @@ class StopTurnTests(unittest.TestCase):
             self.assertEqual(self.stop(), {'restored': ''})
         self.run.assert_not_called()
         self.clear.assert_not_called()
+
+    def test_only_a_sent_stop_counts_toward_double_escape(self):
+        with patch.object(terminal, '_escape_seen', {}), patch.object(terminal.time, 'monotonic', return_value=10), \
+                patch.object(terminal, 'drop_double_escape', REAL_DROP), patch.object(terminal, 'prompt_draft', return_value=[]):
+            for name in ('idle', 'approval-bash-120', 'permissions-open-120'):
+                self.capture.return_value = (SCREENS / (name + '.ansi')).read_text()
+                with self.subTest(name=name), self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.stop_turn(self.entry, run=self.run, sleep=self.sleep, require_working=True)
+                self.run.assert_not_called()
+                self.assertEqual(terminal._escape_seen, {})
+            self.capture.return_value = (SCREENS / 'working.ansi').read_text()
+            for _ in range(2):
+                terminal.stop_turn(self.entry, run=self.run, sleep=self.sleep, require_working=True)
+            self.run.assert_called_once()
 
     def test_other_agents_are_rejected(self):
         for agent in ('codex', 'antigravity'):

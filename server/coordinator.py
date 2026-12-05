@@ -4,7 +4,8 @@ A tab becomes the coordinator through Tether or when its agent runs `agent_coord
 @tether_role (coordinator, coordinator-needs or coordinator-off: which updates it gets) marks it. Session discovery
 reads that option (entry['coordinator']) and a resumed pane keeps it.
 The coordinator reads only the state and the last reply of each tab (tabs, reply), never a transcript. It may send a
-message to any agent tab of its own session (send). To start a tab it uses agent_tab_cli.py as every tab does.
+message to agent tabs in its own session (send), except reviewer tabs. To start a tab it uses agent_tab_cli.py as every
+tab does.
 
 Feed.observe runs in the server monitor. When a tab finishes a turn, fails, or waits on the user, the feed sends
 the coordinator one short status message, so the coordinator can tell the user without polling. It sends only while the
@@ -34,6 +35,7 @@ import needs
 import parser_store
 import paths
 import push
+import review_links
 import sleep_state
 import undo_store
 
@@ -57,6 +59,7 @@ MAX_EVENTS = 20
 FINISHED = ('done', 'asks', 'failed')
 KNOWN = ('Idle', 'Working', 'Approval', 'Input needed')   # other states (Unknown, Unavailable) may change back
 CLAIM_FIRST = 'This tab is not the coordinator. Run claim first, when the user asked this tab to coordinate.'
+COORDINATOR_REVIEWER_SEND = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
 
 
 def cli():
@@ -347,6 +350,7 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
             if not _same_chat(target, session, target_chat) or target.get('agent') not in AGENTS:
                 raise ValueError('That tab moved or started a new chat. Run tabs again.')
             state = _send_state(target, fresh_status)
+            review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
             delivery = send(target, message, state)
         return 200, {'sent': True, 'pane': target['id'], 'name': name_of(target), 'delivery': delivery}
     raise ValueError('Unknown action.')

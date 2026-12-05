@@ -26,26 +26,30 @@ export interface PickRow { text: string; detail?: string; selected?: boolean; ch
 // cursor and checks the row before it presses a key. Without `onPick` the list is read only.
 // `labels`: the key of each row (pickRowKey) as the server's own parser reads it. The server refuses when the list on screen
 // differs, so a row index never lands on a look-alike row.
-export function PickList({ rows, labels, label, more_above, more_below, multi, disabled, onPick }: { rows: PickRow[]; labels?: string[]; label: string; more_above: number; more_below: number; multi?: boolean; disabled?: boolean; onPick?: (row: number, labels: string[], then: PickKey) => Promise<unknown> }) {
+export function PickList({ rows, labels, label, more_above, more_below, multi, disabled, allows, onPick }: { rows: PickRow[]; labels?: string[]; label: string; more_above: number; more_below: number; multi?: boolean; disabled?: boolean; allows?: (key: string) => boolean; onPick?: (row: number, labels: string[], then: PickKey) => Promise<unknown> }) {
   const [busy, setBusy] = useState<string>('')
   const names = labels ?? rows.map(pickRowKey)
   const roving = useRovingStop()
   const live = !!onPick && names.length === rows.length && rows.length > 0
   const off = disabled || !!busy
+  const marked = rows.findIndex(row => row.selected)
+  const canPick = (row: number, key: PickKey) =>
+    !allows || allows(key) && (row === marked || allows(row > marked ? 'Down' : 'Up'))
   const pick = async (id: string, row: number, then: PickKey) => {
-    if (!live || off) return
+    if (!live || off || !canPick(row, then)) return
     setBusy(id)
     try { await onPick!(row, names, then) } finally { setBusy('') }
   }
-  const marked = Math.max(0, rows.findIndex(row => row.selected))
   const keys = [...more_above !== 0 ? ['more-↑'] : [], ...rows.map((_, at) => `row-${at}`), ...more_below !== 0 ? ['more-↓'] : []]
-  const tab = (key: string) => roving.tabFor(key, keys, `row-${marked}`)
+  const tab = (key: string) => roving.tabFor(key, keys, `row-${Math.max(0, marked)}`)
   const moreRow = (count: number, arrow: '↑' | '↓') => {
     const text = count === -1 ? `Show more ${arrow === '↑' ? 'above' : 'below'}` : `Show ${count} more ${arrow === '↑' ? 'above' : 'below'}`
     const id = `more-${arrow}`
+    const row = arrow === '↑' ? 0 : rows.length - 1
+    const key = arrow === '↑' ? 'Up' : 'Down'
     return <li className="picker-more">{live
-      ? <button type="button" data-row={id} tabIndex={tab(id)} aria-disabled={off || undefined} aria-busy={busy === id || undefined}
-          onClick={() => void pick(id, arrow === '↑' ? 0 : rows.length - 1, arrow === '↑' ? 'Up' : 'Down')}>{busy === id ? 'Loading…' : `${arrow} ${text}`}</button>
+      ? <button type="button" data-row={id} tabIndex={tab(id)} aria-disabled={off || !canPick(row, key) || undefined} aria-busy={busy === id || undefined}
+          onClick={() => void pick(id, row, key)}>{busy === id ? 'Loading…' : `${arrow} ${text}`}</button>
       : more(count, arrow)}</li>
   }
   return <ul className={live ? 'picker-list pick-list' : 'picker-list'} aria-label={label} onKeyDown={live ? rovingRows : undefined} onFocus={live ? roving.onFocus : undefined}>
@@ -54,11 +58,12 @@ export function PickList({ rows, labels, label, more_above, more_below, multi, d
       const body = <>{row.checked !== undefined && <Box checked={row.checked} multi={!!multi} />}
         <span className="choice-item-text">{row.text}{row.detail && <small>{row.detail}</small>}</span>
         {busy === `row-${at}` && <span className="pick-busy" aria-hidden="true">…</span>}</>
+      const key = multi ? 'Space' : 'Enter'
       const cls = [row.selected ? 'current' : '', row.disabled ? 'disabled' : ''].filter(Boolean).join(' ')
       return <li key={at} className={live ? undefined : cls} aria-current={!live && row.selected || undefined}>{live
         ? <button type="button" data-row={`row-${at}`} tabIndex={tab(`row-${at}`)} className={cls || undefined} aria-current={row.selected || undefined}
-            aria-disabled={off || row.disabled || undefined} aria-busy={busy === `row-${at}` || undefined}
-            onClick={() => { if (!row.disabled) void pick(`row-${at}`, at, multi ? 'Space' : 'Enter') }}>{body}</button>
+            aria-disabled={off || row.disabled || !canPick(at, key) || undefined} aria-busy={busy === `row-${at}` || undefined}
+            onClick={() => { if (!row.disabled) void pick(`row-${at}`, at, key) }}>{body}</button>
         : body}</li>
     })}
     {more_below !== 0 && moreRow(more_below, '↓')}
@@ -66,8 +71,8 @@ export function PickList({ rows, labels, label, more_above, more_below, multi, d
 }
 
 // The server's choice record for a picker: the mark, the ticked boxes and the hidden rows.
-export function ChoiceList({ choice, label, labels, disabled, onPick }: { choice: ChoiceState; label: string; labels?: string[]; disabled?: boolean; onPick?: (row: number, labels: string[], then: PickKey) => Promise<unknown> }) {
-  return <PickList rows={choice.items} labels={labels} label={label} more_above={choice.more_above} more_below={choice.more_below} multi={choice.selection === 'multi'} disabled={disabled} onPick={onPick} />
+export function ChoiceList({ choice, label, labels, disabled, allows, onPick }: { choice: ChoiceState; label: string; labels?: string[]; disabled?: boolean; allows?: (key: string) => boolean; onPick?: (row: number, labels: string[], then: PickKey) => Promise<unknown> }) {
+  return <PickList rows={choice.items} labels={labels} label={label} more_above={choice.more_above} more_below={choice.more_below} multi={choice.selection === 'multi'} disabled={disabled} allows={allows} onPick={onPick} />
 }
 
 // decorative: the form's real input already tells assistive tech its state.

@@ -53,6 +53,9 @@ SAVED_CAP_TTL = 24 * 60 * 60
 GRANT_PENDING_TTL = 7 * 24 * 3600
 CAP_BLOCKED = 'This worker reached the review round cap. Mak or the parent must decide before linking a reviewer.'
 CAP_ERROR = f'{CAP_BLOCKED} Mak can allow 2 more rounds from the paused review in Tether.'
+REVIEWER_SEND = ('That tab is a reviewer. Tether sends each review request and counts the round. '
+                 'Commit your work and end your turn with a clean tree; Tether then asks the reviewer. '
+                 'To pause the review, use hold.')
 UPGRADE_PAUSE = 'upgrade'
 UPGRADE_ERROR = 'The review state from the upgrade needs attention. Stop any existing review link, then link the tabs again in the browser.'
 DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
@@ -162,7 +165,8 @@ def _sanitize(row):
         (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
-          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work'),
+          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
+          'source'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt'), lambda value: isinstance(value, str)),
     ):
@@ -651,9 +655,13 @@ def _adopt_orphaned_counts(cap, links):
         _move_counts(cap, max(counts, key=severity), reviewer)
 
 
-def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False):
+def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False,
+        source=False):
+    """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it)."""
     link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread,
                 name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
+    if source:
+        link['source'] = True
     key = _cap_key(link)
     with _lock:
         rows = _read()
@@ -693,6 +701,29 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
 
 def reviewed_by():
     return _reviewers()
+
+
+def reviews(pane, thread, run):
+    """Whether a live or held link makes this pane a reviewer tab for the given conversation."""
+    with _lock:
+        for row in _read():
+            if not (_is_link(row) and row['reviewer'] == pane
+                    and (thread is None or row.get('reviewer_thread') in (None, thread))):
+                continue
+            if row.get('source'):
+                continue  # a work tab that reviews the tab it opened: its helper cannot send to it
+            try:
+                found, record = helper_tabs.load(row['worker'], run)
+            except (RuntimeError, ValueError):
+                return True  # Ownership could not be verified.
+            if not found or record is None or record['owner_pane'] != pane:
+                return True
+        return False
+
+
+def check_agent_send(entry, run, *, error=REVIEWER_SEND):
+    if entry.get('helper') == 'reviewer' or reviews(entry['id'], helper_tabs._thread(entry), run):
+        raise ValueError(error)
 
 
 def link_states():
