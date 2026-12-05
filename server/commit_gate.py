@@ -1271,8 +1271,8 @@ def reflog_position_key(start):
     return offset, ino, dev
 
 
-def _head_reflog_entries(path, start, *, replacement=False):
-    """Read (old, new, message) HEAD entries since start. In a replaced reflog, read the bounded tail with timestamps."""
+def _head_reflog_entries(path, start):
+    """Read all (old, new, message) HEAD entries since start, or None if the reflog cannot be read."""
     if path is None or (position := reflog_position_key(start)) is None:
         return None
     offset, ino, dev = position
@@ -1284,38 +1284,28 @@ def _head_reflog_entries(path, start, *, replacement=False):
             found = os.fstat(source.fileno())
             if not stat_module.S_ISREG(found.st_mode):
                 return None
-            replaced = ino is not None and (found.st_ino, found.st_dev) != (ino, dev)
-            if replacement != replaced:
+            length = found.st_size - offset
+            if not 0 <= length <= REFLOG_BYTES:
                 return None
-            if replacement:
-                length = min(found.st_size, REFLOG_BYTES)
-                offset = found.st_size - length
-                source.seek(offset)
-                tail = source.read(length)
-            else:
-                length = found.st_size - offset
-                if not 0 <= length <= REFLOG_BYTES:
+            if ino is not None and (found.st_ino, found.st_dev) != (ino, dev):
+                return None  # The file was replaced, even if it was empty.
+            if offset:
+                source.seek(offset - 1)
+                if source.read(1) != b'\n':
                     return None
-                if offset:
-                    source.seek(offset - 1)
-                    if source.read(1) != b'\n':
-                        return None
-                tail = source.read(length + 1)
+            tail = source.read(length + 1)
         if len(tail) != length or (tail and not tail.endswith(b'\n')):
             return None
-        if replacement and offset:
-            tail = tail.partition(b'\n')[2]
         entries = []
         for line in tail.split(b'\n')[:-1]:
             old, new, ident = line.split(b' ', 2)
             old, new = old.decode('ascii'), new.decode('ascii')
             if not GIT_OID.fullmatch(old) or not GIT_OID.fullmatch(new):
                 return None
-            parsed = re.fullmatch(rb'[^<>\0]* <[^<>\0]*> (\d+) [+-]\d{4}(?:\t([^\0]*))?', ident)
+            parsed = re.fullmatch(rb'[^<>\0]* <[^<>\0]*> \d+ [+-]\d{4}(?:\t([^\0]*))?', ident)
             if parsed is None:
                 return None
-            entry = (old, new, parsed[2] or b'')
-            entries.append(entry + (int(parsed[1]),) if replacement else entry)
+            entries.append((old, new, parsed[1] or b''))
         return entries
     except (OSError, ValueError):
         return None
@@ -1377,31 +1367,13 @@ def _confirm_landing(row, *, deadline):
     if git_dir is None or git_dir_key(_git_dir_identity(git_dir)) != identity:
         return None
     # Git's files backend stores logs/HEAD in the per-worktree directory.
-    path, start = git_dir / 'logs' / 'HEAD', row.get('reflog')
-    entries = _head_reflog_entries(path, start)
-    replacement = entries is None
-    if replacement:
-        at = row.get('at')
-        if (time.monotonic() >= deadline or type(at) not in (int, float)
-                or type(at) is float and not math.isfinite(at) or at < 0):
-            return None
-        tail = _head_reflog_entries(path, start, replacement=True)
-        if tail is None:
-            return None
-        earliest = math.floor(at)
-        entries = []
-        for old, new, message, timestamp in tail:
-            # A return to the hook's HEAD could precede this attempt, even in the same second or after clock rollback.
-            if head is not None and new == head:
-                entries.clear()
-            if timestamp >= earliest:
-                entries.append((old, new, message))
+    entries = _head_reflog_entries(git_dir / 'logs' / 'HEAD', row.get('reflog'))
     if entries is None or time.monotonic() >= deadline:
         return None
     # Check non-commit moves in the same batch. A matching tree on one of those makes the result uncertain.
     candidates = dict.fromkeys(new for old, new, _ in entries if old == (head or '0' * len(old)))
     if not candidates and head is None:
-        return None if replacement else False
+        return False
     current = worktree_head(folder, deadline=deadline)
     if current is None:
         return None
@@ -1424,11 +1396,6 @@ def _confirm_landing(row, *, deadline):
                 # Git can append the entry before the corresponding ref update succeeds.
                 if _matches_hook_commit(commit, _commit_digest(key, commit), hook, lambda: (
                         replaced is not None and replaced.parent_list == commit.parent_list)):
-                    if replacement:
-                        # Expiry can remove the reset that took HEAD away from this commit.
-                        ancestry = _git(folder, 'merge-base', '--is-ancestor', new, current, deadline=deadline)
-                        if ancestry is None or ancestry.returncode != 0 or time.monotonic() >= deadline:
-                            return None
                     return True
                 uncertain = True  # The repo's commit-msg hook may have rewritten the message after Tether read it.
         later_heads.add(old)
@@ -1436,8 +1403,7 @@ def _confirm_landing(row, *, deadline):
         # A detached same-OID amend lands with no reflog entry, and a repo hook can restore the old message, so
         # Git cannot prove that this attempt did not land.
         return None
-    # A replaced reflog can have pruned the landing. Its entries can confirm a match but cannot prove an abort.
-    return None if uncertain or replacement else False
+    return None if uncertain else False
 
 
 def _could_be_same_oid_amend(replaced, hook, row, tree):

@@ -17,6 +17,7 @@ import sqlite3
 import stat
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 import time
 import zlib
@@ -329,8 +330,10 @@ def review_turn_source(entry):
 
 
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
-REVIEW_GATE_LANDED = {}  # digest of the log row for confirmed landings
-REVIEW_GATE_LANDED_MAX = 256
+REVIEW_GATE_LANDED = None  # loaded on the first read; maps confirmed log-row digests to True
+REVIEW_GATE_LANDED_FILE = paths.CACHE / 'review-gate-landed.json'
+REVIEW_GATE_LANDED_MAX = 4096
+REVIEW_GATE_LANDED_BYTES = REVIEW_GATE_LANDED_MAX * 80 + 2  # 64 hex digits, the value, and JSON punctuation per entry
 REVIEW_GATE_LANDED_LOCK = threading.Lock()
 REVIEW_GATE_SECONDS = 1.5
 
@@ -500,20 +503,66 @@ def review_gate_rows(entry, source, thread, threshold):
     return sorted(rows.values(), key=lambda row: row['at'], reverse=True), horizon
 
 
+def _read_review_gate_landed():
+    try:
+        with open(REVIEW_GATE_LANDED_FILE, 'rb',
+                  opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > REVIEW_GATE_LANDED_BYTES:
+                return {}
+            data = stream.read(REVIEW_GATE_LANDED_BYTES + 1)
+        rows = json.loads(data) if len(data) <= REVIEW_GATE_LANDED_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(rows, dict):
+        return {}
+    cache = {bytes.fromhex(key): True for key, value in rows.items()
+             if value is True and re.fullmatch(r'[0-9a-fA-F]{64}', key)}
+    return dict(list(cache.items())[-REVIEW_GATE_LANDED_MAX:])
+
+
+def _write_review_gate_landed():
+    path = REVIEW_GATE_LANDED_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='ascii', dir=path.parent,
+                                             prefix=path.name + '.', delete=False) as stream:
+                temporary = Path(stream.name)
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump({key.hex(): True for key in REVIEW_GATE_LANDED}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    except OSError:
+        pass  # The landing remains confirmed in memory.
+
+
 def _review_gate_landed(row, *, deadline):
     """True, False, None or 'pending' (commit_gate.record_landed). Only a confirmed landing is cached."""
+    global REVIEW_GATE_LANDED
     if time.monotonic() >= deadline:
         return None
     folder = row['folder']
     key = row['cache_key']
-    if key in REVIEW_GATE_LANDED:
+    with REVIEW_GATE_LANDED_LOCK:
+        if REVIEW_GATE_LANDED is None:
+            REVIEW_GATE_LANDED = _read_review_gate_landed()
+        cached = key in REVIEW_GATE_LANDED
+    if cached:
         return True if commit_gate.cached_git_dir_matches(folder, commit_gate.git_dir_key(row.get('git_dir'))) else None
     landed = commit_gate.record_landed(row, deadline=deadline)
     if landed is True:
         with REVIEW_GATE_LANDED_LOCK:
-            if key not in REVIEW_GATE_LANDED and len(REVIEW_GATE_LANDED) >= REVIEW_GATE_LANDED_MAX:
-                del REVIEW_GATE_LANDED[next(iter(REVIEW_GATE_LANDED))]
-            REVIEW_GATE_LANDED[key] = True
+            if key not in REVIEW_GATE_LANDED:
+                if len(REVIEW_GATE_LANDED) >= REVIEW_GATE_LANDED_MAX:
+                    del REVIEW_GATE_LANDED[next(iter(REVIEW_GATE_LANDED))]
+                REVIEW_GATE_LANDED[key] = True
+                _write_review_gate_landed()
     return landed
 
 

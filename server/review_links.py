@@ -168,7 +168,7 @@ def _sanitize(row):
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent'),
          lambda value: isinstance(value, str)),
-        (('scope_retry_seen',), lambda value: _is_time(value) or isinstance(value, str)),
+        (('scope_retry_seen',), _is_time),
     ):
         for field in fields:
             if field in row and not check(row[field]):
@@ -236,10 +236,10 @@ def _sanitize(row):
             row.pop(field, None)
     recovery = row.pop('scope_recovery', None)
     if (_is_cap(row) and not row.get('unreadable') and isinstance(recovery, dict)
-            and recovery.keys() == {'token', 'commit', 'folder', 'repo', 'turn'}
+            and recovery.keys() == {'token', 'commit', 'folder', 'repo', 'turn', 'created'}
             and all(isinstance(recovery[field], str) and recovery[field] for field in ('token', 'commit', 'folder'))
             and FULL.fullmatch(recovery['commit']) and _is_repo(recovery['repo'])
-            and (_is_time(recovery['turn']) or isinstance(recovery['turn'], str))):
+            and _is_time(recovery['turn']) and _is_time(recovery['created']) and recovery['created'] >= 0):
         row['scope_recovery'] = recovery
     stage = row.pop('parent_stage', None)
     if (isinstance(stage, dict) and isinstance(stage.get('pane'), str) and isinstance(stage.get('notice'), str)
@@ -1405,17 +1405,21 @@ def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, 
         else:
             link['scope_reset'] = reset
     elif settle:
-        # A user turn or an agent turn that names a clean commit can retry the scope read.
-        for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
-                    'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', *SCOPE_RETRY_FIELDS):
-            link.pop(key, None)
-        cap['unreadable'] = True
-        cap.pop('scope_recovery', None)
+        _pause_unreadable_scope(link, cap)
         link['seen_working'] = False
         if unconfirmed:
             _clear_follow_up(link)
             reply_effect['unconfirmed_scope'] = reason or True
     return link
+
+
+def _pause_unreadable_scope(link, cap):
+    # A user turn or an agent turn that names a clean commit can retry the scope read.
+    for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
+                'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', *SCOPE_RETRY_FIELDS):
+        link.pop(key, None)
+    cap['unreadable'] = True
+    cap.pop('scope_recovery', None)
 
 
 def _clear_follow_up(link):
@@ -1623,21 +1627,25 @@ def _drop_scope_recovery(cap):
         cap['scope_reset'] = secrets.token_hex(8)  # Retry timers for the old completion must expire with it.
 
 
+def _scope_recovery_expired(cap):
+    recovery = cap['scope_recovery']
+    now = time.time()
+    created = min(recovery['created'], now)  # Clamp a saved time if the clock moved back.
+    if created != recovery['created']:
+        cap['scope_recovery'] = {**recovery, 'created': created}
+    return now >= created + SCOPE_WAIT
+
+
 def _expected_repository(link, worker):
     return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
 
 
 def _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at):
     """A completed turn can establish a review target by naming its repository's clean HEAD."""
-    seen = link.get('scope_retry_seen')
-    if _is_time(finished_at) and seen == finished_at:
+    if not _is_time(finished_at) or link.get('scope_retry_seen') == finished_at:
         return None
+    link['scope_retry_seen'] = finished_at
     reply = _call(turn_reply, worker)
-    reply = reply if isinstance(reply, str) else None
-    completion = finished_at if _is_time(finished_at) else _digest(reply)
-    if seen == completion:
-        return None
-    link['scope_retry_seen'] = completion
     named = set(FULL_IN_REPLY.findall(reply.lower())) if isinstance(reply, str) else set()
     if not named:
         return None
@@ -2191,7 +2199,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
     can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
-    if key in turn_reads and turn_reads[key] is None and not can_probe:
+    recovery = cap.get('scope_recovery')
+    pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
+    if key in turn_reads and turn_reads[key] is None and not (can_probe or pending_recovery):
         raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
     # Only the correction's own pending turn is not a work turn. A marker left by another turn must not block reviews.
@@ -2201,38 +2211,35 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
-    recovery = cap.get('scope_recovery')
-    pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
-    read_turn = state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working']
-                                    or resumed_work and cap.get('unreadable')
-                                    or link.get('approved_turn') or cap.get('review_prompts')
-                                    or cap.get('feedback_turn') or turn in sources or pending_recovery)
+    read_turn = pending_recovery or state == 'Idle' and (
+        between_ticks or 'restart' in cap or link['seen_working'] or resumed_work and cap.get('unreadable')
+        or link.get('approved_turn') or cap.get('review_prompts') or cap.get('feedback_turn') or turn in sources)
     if read_turn and key not in turn_reads:
         turn_reads[key] = None
         try:
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
         except injected_prompts.ReceiptsUnreadable:
             # A state probe can still run. Leave the cap's turn markers for the next readable tick.
-            if not can_probe:
+            if not (can_probe or pending_recovery):
                 raise
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
     turn_unavailable = key in turn_reads and turn_reads[key] is None
-    same_recovery_turn = False
-    if read_turn and not turn_unavailable:
-        if recovery is not None:
-            completion = turn_reads[key][2]
-            if not _is_time(completion):
-                reply = _call(turn_reply, worker)
-                completion = _digest(reply) if isinstance(reply, str) else None
-            previous = recovery['turn']
-            same_recovery_turn = completion == previous
-            if _is_time(completion) and _is_time(previous):
-                superseded = completion > previous
-            else:
-                superseded = completion is not None and not same_recovery_turn
-            if superseded:
-                _drop_scope_recovery(cap)
+    if pending_recovery:
+        candidate, started, finished = turn_reads[key] or (None, None, None)
+        if any(_is_time(stamp) and stamp > recovery['turn'] for stamp in (started, finished)):
+            _drop_scope_recovery(cap)
+            if state == 'Idle':
+                link['seen_working'] = True
+        elif state != 'Idle' or not _is_time(finished) or finished != recovery['turn']:
+            if not _scope_recovery_expired(cap):
+                return link
+            _drop_scope_recovery(cap)
+            link['seen_working'] = True
+            if turn_unavailable or candidate == injected_prompts.UNKNOWN_RECEIPT:
+                _pause_unreadable_scope(link, cap)
+                return link
+    if state == 'Idle' and read_turn and not turn_unavailable:
         if upgrade_paused:
             # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
             with _lock:
@@ -2328,7 +2335,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
             cap['agent_prompt'] = time.time()
     if state == 'Working':
-        _drop_scope_recovery(cap)
         feedback = cap.get('feedback_turn')
         if feedback is not None:
             if feedback['phase'] == 'pending':
@@ -2666,11 +2672,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         probe_folder, target = None, None
         turn_trigger = resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn'))
         recovery = cap.get('scope_recovery')
-        if recovery is not None:
-            if link.get('scope_recovery_sent') == recovery['token']:
-                recovery = None
-            elif not same_recovery_turn:
-                return link
+        if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
+            recovery = None
         if ((turn_trigger or can_probe or recovery is not None) and not cap.get('unreadable')
                 and 'scope_retry_at' in link and link.get('scope_reset') == cap.get('scope_reset')):
             now = time.time()
@@ -2678,7 +2681,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                 return link
         follow_up = turn_trigger and link.get('approved_turn')
-        retry_named_scope = turn_trigger and not probe_only and cap.get('unreadable')
+        retry_named_scope = turn_trigger and not probe_only and cap.get('unreadable') and _is_time(finished_at)
 
         def read_follow_up():
             found = _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at)
@@ -2719,7 +2722,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             _clear_unreadable_scope(cap)
             recovery = cap['scope_recovery'] = dict(token=secrets.token_hex(8), commit=target['commit'],
                                                    folder=target['folder'], repo=target['repo'],
-                                                   turn=link.pop('scope_retry_seen'))
+                                                   turn=link.pop('scope_retry_seen'), created=time.time())
             for key in SCOPE_RETRY_FIELDS:
                 link.pop(key, None)
         if not turn_trigger and recovery is None:
@@ -2740,8 +2743,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
-        if not (reviewer_state == 'Idle' or reviewer_state == 'Working' and reviewer.get('agent') == 'claude') \
-                or not clear(link['reviewer']):
+        ready = reviewer_state == 'Idle' or (
+            recovery is None and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
+        if not ready or not clear(link['reviewer']) or recovery is not None and not reviewer.get('writable'):
+            if recovery is not None and _scope_recovery_expired(cap):
+                _drop_scope_recovery(cap)
+                link['seen_working'] = True
             return link
         delivered = False
         if reviewer.get('writable'):
