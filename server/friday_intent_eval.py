@@ -239,6 +239,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             fields['target'] = APPROVAL_TARGET
         elif fields['name'] in friday.SEND_TOOLS:
             fields['target'] = SEND_TARGET
+        elif fields['name'] == friday.CLOSE_TOOL:
+            fields['target'] = tuple(tuple(item) for item in fields['target'])
         elif 'target' in fields:
             fields['target'] = tuple(fields['target'])
         pending = friday.SendProposal(**fields, turn=0, heard=True)
@@ -433,8 +435,11 @@ def load_fixture(path):
             is_new_chat = isinstance(pending, dict) and pending.get('name') == 'new_chat'
             if is_new_chat:
                 keys = base | {'target'}
+            is_close = isinstance(pending, dict) and pending.get('name') == friday.CLOSE_TOOL
+            if is_close:
+                keys = base | {'target', 'requested_chat'}
             if (not isinstance(pending, dict) or pending.keys() != keys
-                    or pending['name'] not in (*friday.DELIVERY_TOOLS, 'answer_approval')
+                    or pending['name'] not in (*friday.DELIVERY_TOOLS, 'answer_approval', friday.CLOSE_TOOL)
                     or not all(isinstance(pending[key], str) for key in base)):
                 raise ValueError(f'{label}: pending must specify a read-back tool name, chat and payload')
             if pending['name'] == 'answer_approval' and pending['payload'] not in ('approve', 'deny'):
@@ -444,6 +449,12 @@ def load_fixture(path):
                 if (not isinstance(target, list) or len(target) != 2 or target[0] not in ('claude', 'codex')
                         or not isinstance(target[1], str) or not friday.new_chat_has_prompt({'prompt': pending['payload']})):
                     raise ValueError(f'{label}: invalid pending new-chat proposal')
+            if is_close:
+                target = pending['target']
+                if (not isinstance(target, list) or not target or not isinstance(pending['requested_chat'], str)
+                        or not all(isinstance(item, list) and len(item) == 3
+                                   and all(isinstance(part, str) and part for part in item) for item in target)):
+                    raise ValueError(f'{label}: invalid pending close proposal')
             if is_draft:
                 target = pending['target']
                 if (not isinstance(target, list) or len(target) != 5 or not isinstance(target[0], str)

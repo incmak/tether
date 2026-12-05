@@ -26,7 +26,9 @@ export async function closeChats(api: Api, agents: Pane[], targets: unknown, tit
       await closeTab(api, { id, thread }, { ifIdle: true })
       closed.push(title(pane))
     } catch (failure) {
-      failed.push({ chat: name, error: errorText(failure) })
+      // Friday speaks only the reasons: each one names its chat ("This task has helpers." does not).
+      const reason = errorText(failure)
+      failed.push({ chat: name, error: reason.includes(name) ? reason : `${name} stayed open. ${reason}` })
     }
   }
   if (!closed.length) return { error: failed.map(item => item.error).join(' ') }

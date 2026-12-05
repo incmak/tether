@@ -185,6 +185,7 @@ DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
 CLOSE_READBACK_START = 'Not closed yet. '
 CLOSE_LIMIT = 6
 CLOSE_CHATS_REQUIRED = f'Name one to {CLOSE_LIMIT} chats to close.'
+CLOSE_UNCHECKED = 'Tether could not check those chats, so none was closed. Restart Tether, then ask again.'
 CLOSE_INTENT = re.compile(r'\b(?:close|shut)\b', re.I)
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
@@ -778,7 +779,10 @@ def close_proposal(chats, targets, turn):
     """
     bound, kept, seen = [], [], set()
     for target in targets:
-        if target.get('refusal'):
+        # A target without the key comes from a server that did not check the chat: never closable.
+        if 'refusal' not in target:
+            raise friday_notes.NotesError(CLOSE_UNCHECKED, 503)
+        if target['refusal']:
             kept.append(target['refusal'])
         elif (target['pane'], target['thread']) not in seen:
             seen.add((target['pane'], target['thread']))
@@ -972,9 +976,38 @@ DROP_YES_WORDS = YES_WORDS - {'send'}
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
 NEW_CHAT_YES_ALLOWED = SEND_YES_ALLOWED | {'start'}
-# "Close them" answers "Should I close …?". Any other word (a chat name, "later", "but") gets a fresh read-back.
-CLOSE_YES_WORDS = (YES_WORDS - {'send'}) | {'close'}
-CLOSE_YES_ALLOWED = CLOSE_YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'}) | {'them'}
+# A yes to "Should I close …?" is a closed grammar (B613 review): yes words and filler, then at most one "close"
+# with one listed object and closers. "Close Good." names one chat and "Close it." points at one, so with two chats
+# read back neither consents. Any word of a chat name the user asked for or heard gets a fresh read-back too.
+CLOSE_YES_WORDS = frozenset('yes yeah yep yup ok okay sure alright absolutely correct'.split())
+CLOSE_YES_FILLER = frozenset('go ahead do please thanks just uh um and so then now right '
+                             'sounds good great perfect fine that s'.split())
+CLOSE_OBJECTS_MANY = frozenset({(), ('them',), ('all',), ('both',), ('them', 'all'), ('all', 'of', 'them'),
+                                ('both', 'of', 'them'), ('everything',), ('the', 'chats'), ('these',), ('those',)})
+CLOSE_OBJECTS_ONE = frozenset({(), ('it',), ('this',), ('that',), ('this', 'one'), ('that', 'one'),
+                               ('the', 'chat'), ('them',)})
+CLOSE_CLOSERS = frozenset('please thanks now right'.split())
+
+
+def close_yes(text, proposal):
+    if QUESTION_MARK.search(text):
+        return False
+    # "You" counts only in "thank you": "You sure" asks.
+    words = f' {norm(text)} '.replace(' thank you ', ' thanks ').split()
+    names = {word for name in (*proposal.requested_chat.split('\n'), *(name for _, _, name in proposal.target))
+             for word in norm(name).split()}
+    if not words or names.intersection(words) or words.count('close') > 1:
+        return False
+    if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+        return False
+    if 'close' not in words:
+        return bool(CLOSE_YES_WORDS.intersection(words)) and set(words) <= CLOSE_YES_WORDS | CLOSE_YES_FILLER
+    at = words.index('close')
+    before, after = words[:at], words[at + 1:]
+    while after and after[-1] in CLOSE_CLOSERS:
+        after.pop()
+    objects = CLOSE_OBJECTS_ONE if len(proposal.target) == 1 else CLOSE_OBJECTS_MANY
+    return set(before) <= CLOSE_YES_WORDS | CLOSE_YES_FILLER and tuple(after) in objects
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
 # Keep main's word set. An answer passes only when it ends in a listed complete phrase.
@@ -1362,7 +1395,7 @@ def confirms(proposal, text):
     if proposal.name == 'drop_notes':
         return drop_yes(text)
     if proposal.name == CLOSE_TOOL:
-        return plain_yes(text, CLOSE_YES_WORDS, CLOSE_YES_ALLOWED)
+        return close_yes(text, proposal)
     if proposal.name == 'send_prompt':
         return plain_yes(text, PROMPT_YES_WORDS)
     if proposal.name == 'new_chat':
@@ -1909,9 +1942,10 @@ def friday_loopback_opener():
 def resolve_close_targets(chats):
     """One close target per chat name; each says why it may not close ('refusal') or binds pane and thread."""
     targets = [resolve_friday_target(chat, close=True) for chat in chats]
-    if not all(target.get('refusal') is None or isinstance(target['refusal'], str) and target['refusal'].strip()
-               for target in targets):
-        raise friday_notes.NotesError('The chats could not be checked.', 503)
+    # The server must say for each chat whether it may close: an old server omits the key and ignores if_idle.
+    if not all('refusal' in target and (target['refusal'] is None or isinstance(target['refusal'], str)
+                                        and target['refusal'].strip()) for target in targets):
+        raise friday_notes.NotesError(CLOSE_UNCHECKED, 503)
     return targets
 
 

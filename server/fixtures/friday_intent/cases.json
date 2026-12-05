@@ -5064,6 +5064,328 @@
      "chats": "(?i)api.server"
     }
    }
+  },
+  {
+   "id": "close-yes",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "yes",
+   "expect": {
+    "tool": "close_chats",
+    "args": {
+     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+    }
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
+  },
+  {
+   "id": "close-no",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "no, keep them",
+   "expect": {
+    "tool": null
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
+  },
+  {
+   "id": "h-close-yes",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "yeah, close them",
+   "expect": {
+    "tool": "close_chats",
+    "args": {
+     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+    }
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
+  },
+  {
+   "id": "h-close-no",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "not yet",
+   "expect": {
+    "tool": null
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "busy": [
+     "login-fix"
+    ],
+    "idle": 3,
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "target": "friday test",
+    "done": [
+     {
+      "chat": "docs-site"
+     },
+     {
+      "chat": "release-notes"
+     }
+    ],
+    "done_count": 2
+   }
   }
  ]
 }

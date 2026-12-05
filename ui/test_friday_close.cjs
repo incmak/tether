@@ -61,6 +61,13 @@ test('a chat that changed, is gone, or the server keeps stays open; the others s
   assert.deepEqual(calls.map(item => item.body.pane), ['%1', '%4'])
 })
 
+test('a server reason that does not name the chat gets its name', async () => {
+  const agents = [pane('%1', 't1', 'Docs')]
+  const { call } = server({ '%1': 'This task has helpers. Open its task close dialog.' })
+  assert.deepEqual(plain(await closeChats(call, agents, [['%1', 't1', 'Docs']], title)),
+    { error: 'Docs stayed open. This task has helpers. Open its task close dialog.' })
+})
+
 test('nothing closed is an error, and a call without the bound chats closes nothing', async () => {
   const agents = [pane('%1', 't1', 'Docs')]
   const { call, calls } = server({ '%1': 'Docs needs you, so it stays open.' })

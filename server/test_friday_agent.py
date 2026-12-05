@@ -2754,6 +2754,44 @@ class FridayCloseRulesTests(unittest.TestCase):
             with self.subTest(words=words):
                 self.assertEqual(self.check(words, {'chats': ['docs', 'api']}, pending), reason)
 
+    def test_a_yes_that_names_or_points_at_one_chat_does_not_close_the_read_back(self):
+        # Review of 64e8db7e: each of these passed as a yes and closed every chat read back.
+        def proposal(*names):
+            targets = [{'pane': f'%{i}', 'thread': f't{i}', 'name': name, 'refusal': None}
+                       for i, name in enumerate(names, 1)]
+            return replace(friday.close_proposal([name.casefold() for name in names], targets, 0), heard=True)
+
+        for names, words in ((('Good', 'API'), 'Close Good.'), (('Docs', 'API'), 'Close it.'),
+                             (('Docs', 'API'), 'Close this.'), (('All', 'Docs'), 'Close All.'),
+                             (('Sounds Good', 'API', 'Web'), 'Just close Sounds Good.'),
+                             (('Sounds Good', 'API'), 'Yes, sounds good.'),
+                             (('Docs', 'API'), 'Yes, close them and API.'), (('Docs',), 'Close Docs.'),
+                             (('Docs', 'API'), 'You sure'), (('Docs', 'API'), 'Close them, close it.')):
+            with self.subTest(names=names, words=words):
+                pending = proposal(*names)
+                chats = [name.casefold() for name in names]
+                self.assertFalse(friday.confirms(pending, words))
+                self.assertEqual(self.check(words, {'chats': chats}, pending), friday.READBACK_REQUIRED)
+        for names, words in ((('Docs',), 'Close it.'), (('Docs',), 'Yes, close that one.'),
+                             (('Docs', 'API'), "That's fine, close both."), (('Docs', 'API'), 'Yes, thank you.')):
+            with self.subTest(names=names, words=words):
+                pending = proposal(*names)
+                self.assertIsNone(self.check(words, {'chats': [name.casefold() for name in names]}, pending))
+
+    def test_a_target_without_a_server_check_is_never_closable(self):
+        unchecked = {'pane': '%5', 'thread': 't5', 'name': 'Web', 'agent': 'claude'}
+        with self.assertRaises(friday.friday_notes.NotesError) as raised:
+            friday.close_proposal(['web'], [unchecked], 0)
+        self.assertEqual(str(raised.exception), friday.CLOSE_UNCHECKED)
+        for target in (unchecked, dict(unchecked, refusal=''), dict(unchecked, refusal=3)):
+            with self.subTest(target=target), patch.object(friday, 'resolve_friday_target', return_value=target):
+                with self.assertRaises(friday.friday_notes.NotesError) as raised:
+                    friday.resolve_close_targets(['web'])
+                self.assertEqual(str(raised.exception), friday.CLOSE_UNCHECKED)
+        with patch.object(friday, 'resolve_friday_target', return_value=dict(unchecked, refusal=None)) as resolve:
+            self.assertEqual(friday.resolve_close_targets(['web']), [dict(unchecked, refusal=None)])
+        resolve.assert_called_once_with('web', close=True)
+
     def test_the_binding_comes_only_from_the_heard_proposal(self):
         pending = self.proposal()
         forged = [['%9', 'x', 'Docs']]

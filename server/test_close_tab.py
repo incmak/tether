@@ -131,11 +131,12 @@ class CloseTabTest(unittest.TestCase):
         forget.assert_not_called()
         self.assertEqual(self.killed, ['%1'])
 
-    def close_if_idle(self, status, *, ask=None, browser_asks=(), body=None):
+    def close_if_idle(self, status, *, ask=None, browser_asks=(), body=None, escalated=()):
         proxy = Mock()
         proxy.state.return_value = {'asks': list(browser_asks)}
         with patch.object(server, 'fresh_status', return_value=status) as fresh, \
                 patch.object(server.attention.STORE, 'ask', return_value=ask), \
+                patch.object(server.review_links, 'escalated', return_value=set(escalated)), \
                 patch.object(server.browser_cdp, 'PROXY', proxy):
             result = self.close(body or {'pane': '%1', 'thread': 'chat-a', 'if_idle': True})[0]
         return result, fresh
@@ -160,7 +161,14 @@ class CloseTabTest(unittest.TestCase):
                 (code, body), _ = self.close_if_idle(status, ask=ask, browser_asks=browser)
                 self.assertEqual((code, body), (409, {'error': reason}))
                 self.assertEqual(self.killed, [])
-        # Another pane's browser ask does not hold this one.
+        # A review escalated to Mak waits on him, as in a group close.
+        (code, body), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%1'})
+        self.assertEqual((code, body), (409, {'error': 'Audit Log needs you, so it stays open.'}))
+        self.assertEqual(self.killed, [])
+        # Another pane's browser ask or escalated review does not hold this one.
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%2'})
+        self.assertEqual(code, 200)
+        self.killed.clear()
         (code, _), _ = self.close_if_idle({'state': 'Idle'}, browser_asks=({'pane': '%2'},))
         self.assertEqual(code, 200)
 
