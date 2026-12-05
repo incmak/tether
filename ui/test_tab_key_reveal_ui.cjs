@@ -6,7 +6,7 @@ const path = require('node:path')
 const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
-const tabs = '.workspace-tabs > .pane-tabs'
+const tabs = '.workspace-tabs > .pane-tabs', phoneTabs = '.app-shell.phone-tabs .pane-tabs'
 const toolbar = '.recent-tabs[role="toolbar"]'
 const names = ['Deploy fix', 'Docs pass for the release notes', 'Review the parser change', 'Automation tether', 'BriskBot daily', 'Voice worker on CPU', 'Backlog detail pane', 'Header strips scroll', 'Sidebar fuzzy search', 'Release notes draft', 'Usage limits page', 'Agent map layout']
 const stacks = ['Ship', 'Automation tether', 'BriskBot website', 'Voice and dictation', 'Backlog and planning', 'Release work', 'Design system', 'Research notes', 'Ops and deploys', 'Customer follow-ups']
@@ -19,6 +19,9 @@ const many = {
   sessions: [...panes, ...stacks.slice(1).map((name, i) => pane(i + 20, `${name} tab`, `g${i + 1}`)), pane(40, 'Loose end')],
   default_thread: 't1', groups: { $1: stacks.map((name, i) => ({ id: `g${i}`, name, project: '' })) },
 }
+// No stacks: the strip itself is the tablist.
+const flat = { sessions: names.map((name, i) => pane(i + 1, name)), default_thread: 't1' }
+let sessions = many
 const fixture = {
   ...emptyApiFixtures,
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -118,7 +121,7 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
-        if (endpoint === 'sessions') return route.fulfill({ json: many })
+        if (endpoint === 'sessions') return route.fulfill({ json: sessions })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: {
           messages: [], busy: false, thread: 't2', agent: 'claude', writable: true, session: '%2', earlier: 0, limit: 100, state: 'Idle', approval: null,
         } })
@@ -129,17 +132,17 @@ async function main() {
     await page.addInitScript(ids => {
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tether.openStacks.$1', JSON.stringify(['g0']))
-      const recent = new URL(location.href).searchParams.has('recent')
+      const query = new URL(location.href).searchParams, recent = query.has('recent')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({
-        theme: 'system', voiceOff: true, voiceSound: false, tabFit: 'scroll',
+        theme: 'system', voiceOff: true, voiceSound: false, tabFit: query.has('squeeze') ? 'squeeze' : 'scroll',
         recentTabs: ids, recentStrip: recent, recentMode: recent ? 'strip' : 'picker',
       }))
     }, panes.map(tab => tab.id))
 
-    const workspaceTab = id => page.locator(`${tabs} [role="tab"][data-pane="%${id}"]`).first()
-    const open = async (width, recent = false) => {
+    const workspaceTab = (id, strip = tabs) => page.locator(`${strip} [role="tab"][data-pane="%${id}"]`).first()
+    const open = async (width, query = '') => {
       await page.setViewportSize({ width, height: 800 })
-      await page.goto(`${origin}/chat/?session=%252${recent ? '&recent' : ''}`, { waitUntil: 'load' })
+      await page.goto(`${origin}/chat/?session=%252${query}`, { waitUntil: 'load' })
       const shell = width >= 900 ? '.app-shell.with-rail' : '.app-shell.phone-tabs'
       await page.locator(`${shell} [role="tab"][data-pane="%2"][aria-selected="true"]`).first().waitFor()
     }
@@ -168,20 +171,35 @@ async function main() {
     }
 
     await check('recent toolbar End', async () => {
-      await open(1280, true)
+      await open(1280, '&recent')
       const chips = page.locator(`${toolbar} .recent-open`)
       await chips.nth(panes.length - 1).waitFor()
       assert.ok(await page.locator(toolbar).evaluate(strip => strip.scrollWidth > strip.clientWidth), 'recent toolbar must overflow')
       await press(toolbar, chips.nth(panes.length - 2), chips.nth(panes.length - 1), 'End', 'right')
     })
 
+    // The same keys on the phone header strip (a hardware keyboard on a phone or small tablet). No cell wraps a tab there.
     await open(320)
-    if (await page.locator(`${tabs} [role="tab"]`).count()) {
-      await check('workspace 320px End %11 to %12', () =>
-        press(tabs, workspaceTab(11), workspaceTab(12), 'End', 'right'))
-    } else {
-      console.log('ok 320px phone shell has no workspace tab strip')
+    await check('phone strip overflows at 320px', async () =>
+      assert.ok(await page.locator(phoneTabs).evaluate(el => el.scrollWidth > el.clientWidth), 'phone strip must overflow'))
+    for (const [key, from, to, edge] of [['End', 11, 12, 'right'], ['ArrowLeft', 7, 6, 'left']]) {
+      await check(`phone 320px ${key} %${from} to %${to}`, () =>
+        press(phoneTabs, workspaceTab(from, phoneTabs), workspaceTab(to, phoneTabs), key, edge))
     }
+
+    // Squeeze to fit: the cells shrink, and at 1000 px the row still overflows.
+    await open(1000, '&squeeze')
+    await check('squeeze strip overflows at 1000px', async () =>
+      assert.ok(await page.locator(tabs).evaluate(el => el.closest('[data-tab-fit="squeeze"]') && el.scrollWidth > el.clientWidth), 'squeeze strip must overflow'))
+    await check('squeeze 1000px End %11 to %12', () => press(tabs, workspaceTab(11), workspaceTab(12), 'End', 'right'))
+
+    // No stacks: the strip itself is the tablist.
+    sessions = flat
+    await open(1000)
+    await check('no stacks: the strip is the tablist', async () =>
+      assert.equal(await page.locator(tabs).getAttribute('role'), 'tablist'))
+    await check('no stacks 1000px End %11 to %12', () => press(tabs, workspaceTab(11), workspaceTab(12), 'End', 'right'))
+    await check('no stacks 1000px Home %2 to %1', () => press(tabs, workspaceTab(2), workspaceTab(1), 'Home', 'left'))
   } finally {
     try {
       try { await page?.unrouteAll({ behavior: 'ignoreErrors' }) } finally { await context?.close() }
