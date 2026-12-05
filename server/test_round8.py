@@ -28,6 +28,11 @@ import server
 import terminal_input
 
 
+# B695: a Claude screen key names the card it answers. These tests check the hold epoch, which runs before the
+# binding check, so the binding itself is stubbed (test_screen_key_proof covers it).
+SCREEN = 'b' * 64
+
+
 class PaneGuardTests(unittest.TestCase):
     registration = fixtures.StoreTests.registration
     register = fixtures.StoreTests.register
@@ -39,6 +44,7 @@ class PaneGuardTests(unittest.TestCase):
         fixtures.StoreTests.setUp(self)
         self.enterContext(patch.object(bridge, 'pending', self.store))
         self.enterContext(patch.object(bridge, 'enabled', return_value=True))
+        self.enterContext(patch.object(server, 'verify_screen_key'))
 
     def assert_blocked(self):
         with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(ENTRY):
@@ -62,14 +68,14 @@ class PaneGuardTests(unittest.TestCase):
         with patch.object(server, 'verify'), patch.object(server.subprocess, 'run') as run:
             status = self.sampled_status(native)
             self.assertEqual(status['holdEpoch'], before)
-            code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})
+            code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': before})
             self.assertEqual(code, 409)
             self.assertIn('Claude is applying the answer', payload['error'])
             run.assert_not_called()
             self.now += bridge.SETTLE_SECONDS
             fresh = self.sampled_status(native)['holdEpoch']
             self.assertNotEqual(fresh, before)
-            self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': fresh})[0], 200)
+            self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': fresh})[0], 200)
             run.assert_called_once()
 
     def test_pending_lease_expiry_keeps_live_hook_reserved(self):
@@ -108,7 +114,7 @@ class PaneGuardTests(unittest.TestCase):
                 self.resolution = ([], 0)
 
     def test_guard_conflicts_are_marked_but_thread_conflicts_are_not(self):
-        key = {'key': 'Enter'}
+        key = {'key': 'Enter', 'screenPrompt': SCREEN}
         with patch.object(server, 'verify'), patch.object(server.subprocess, 'run') as run:
             with self.subTest(guard='epoch'):
                 code, payload = self.post('/mobile/api/key', key)
@@ -190,7 +196,7 @@ class PaneGuardTests(unittest.TestCase):
                     self.assertEqual(during['state'], 'Working')
                     for field in set(native) - {'state'}:
                         self.assertIsNone(during[field], field)
-                    code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': epoch})
+                    code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': epoch})
                     self.assertEqual(code, 409)
                     self.assertIn('Claude is applying the answer', payload['error'])
                     run.assert_not_called()
@@ -204,9 +210,9 @@ class PaneGuardTests(unittest.TestCase):
                     after = self.sampled_status(native)
                     self.assertEqual(after['attention'], native['attention'])
                     self.assertNotEqual(after['holdEpoch'], epoch)
-                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': epoch})[0], 409)
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': epoch})[0], 409)
                     run.assert_not_called()
-                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': after['holdEpoch']})[0], 200)
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': after['holdEpoch']})[0], 200)
                     run.assert_called_once()
                     self.assertEqual(json.loads(path.read_text()), [])
 
@@ -392,8 +398,8 @@ class PaneGuardTests(unittest.TestCase):
                     self.answer(handle, 'allow')
                     before = self.store.epoch(ENTRY['id'])
                     self.store = bridge.Pending()
-                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})[0], 409)
-                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter'}), (409, {'error': missing, 'hold': True}))
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN, 'holdEpoch': before})[0], 409)
+                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'screenPrompt': SCREEN}), (409, {'error': missing, 'hold': True}))
                 run.assert_not_called()
 
     def test_nested_reservation_checks_the_nested_epoch(self):
@@ -447,14 +453,14 @@ class PaneGuardTests(unittest.TestCase):
 
     def test_screen_routes_hold_missing_and_current_epoch(self):
         routes = [
-            ('key', {'key': 'Enter'}, server.subprocess, 'run'),
-            ('key', {'key': 'f'}, server.subprocess, 'run'),
+            ('key', {'key': 'Enter', 'screenPrompt': SCREEN}, server.subprocess, 'run'),
+            ('key', {'key': 'f', 'screenPrompt': SCREEN}, server.subprocess, 'run'),
             ('key', {'key': 'Escape', 'stop': True}, terminal_input, 'stop_turn'),
-            ('key', {'key': '1', 'card': True}, server, 'card_key'),
+            ('key', {'key': '1', 'card': True, 'screenPrompt': SCREEN}, server, 'card_key'),
             ('approval', {'approval': 'visible', 'choice': 1}, server, 'respond_approval'),
             ('menu', {'choice': 2, 'revision': 'a' * 64, 'answer': 'Custom'}, server, 'menu_choose'),
-            ('pick', {'row': 1, 'then': 'Space'}, server, 'picker_choose'),
-            ('dialog', {'action': 'key', 'key': 'Enter'}, claude_dialog, 'act'),
+            ('pick', {'row': 1, 'then': 'Space', 'screenPrompt': SCREEN}, server, 'picker_choose'),
+            ('dialog', {'action': 'key', 'key': 'Enter', 'screenPrompt': SCREEN}, claude_dialog, 'act'),
             ('type', {'text': 'code', 'enter': True, 'login_url': 'https://claude.example/code'}, server, 'type_text'),
             ('mode', {'mode': 'default'}, server.footer, 'set_mode'),
             ('model', {'model': 'opus', 'label': 'Opus'}, server.model_picker, 'apply'),
