@@ -4,15 +4,18 @@ Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for
 
 ## Test pause (Mak, 2026-12-05, until 2026-12-26)
 
-Until 2026-12-26, or until Mak ends it earlier, this section overrides every rule below about tests.
+Mak: "do the manual testing definitely, live validate UI and functionality. But don't run long test cases again
+and again if they are slowing you down." Until 2026-12-26, or until Mak ends it earlier, this section overrides
+the rules below where they differ.
 
-- Do not write, update or run automated tests: unit tests, test suites, `verify.cjs` screenshots or benchmarks.
-  Run a test only when Mak asks for it.
-- Builds still run: a UI deploy needs `npx tsc -b` and the Vite build.
-- Leave existing tests in place. A test that a change breaks stays broken until the pause ends; list it in the
-  commit message.
-- Stamp commits and deploys `Verified: none (tests paused until 2026-12-26)`, plus any live check you did.
-- The other rules still hold, such as the rules for screens, auth, secrets, writes and deployment.
+1. Live validation is required. Check every fix live on a throwaway tab or in the test browser, and exercise the
+   real behavior end to end. Where the UI changes, check it at 320 px and 1280 px. Report what you checked.
+2. Long test runs: do not rerun the full suite again and again. Run focused tests while you work. Run the full
+   server suite at most once per change, before the push. You can still write a focused test for changed behavior.
+3. Reviews: one round, and only for fixes that press keys in terminals or touch login, security or deploy. Put
+   findings after that round in the backlog; they do not block. Other fixes get no reviewer tab.
+4. Stamp commits and deploys with what you checked, for example
+   `Verified: live(2.1.337 throwaway tab: switch to Default and back at 120 and 60) tests(focused 40 ok)`.
 
 ## Layout and checks
 
