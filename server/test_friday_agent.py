@@ -4972,6 +4972,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.pending_proposal.target, ('T1', 1, '%42', 'api-thread', full))
                 self.assertEqual(session.pending_proposal.payload, text)
                 self.assertFalse(session.pending_proposal.heard)
+                # Only the summary path asks for a receipt; an exact receipt marks the draft shown.
+                self.assertEqual(session.pending_proposal.draft_shown, not full)
                 self.assertTrue(session.pending_proposal.follows(expected))
                 request = opener.call_args.args[0]
                 self.assertEqual(request.get_method(), 'GET')
@@ -4997,6 +4999,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                                  'Say yes to send it, or no.')
                 self.assertTrue(session.pending_proposal.follows(speech))
                 self.assertFalse(session.pending_proposal.heard)
+                self.assertFalse(session.pending_proposal.draft_shown)
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
                 self.assertIsNone(session._draft_display)
 
