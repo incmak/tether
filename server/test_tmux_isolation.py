@@ -134,10 +134,13 @@ def _wait_for_server(child, path):
     raise TimeoutError(f'tmux did not listen on {path}')
 
 
+_LIBC = ctypes.CDLL(None, use_errno=True)  # Loaded here: the forked tmux child only calls it.
+
+
 def _adopt_pane_orphans():
     # Keep double-forked pane processes under tmux until shutdown.
     pr_set_child_subreaper = 36
-    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+    if _LIBC.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
 
@@ -775,6 +778,27 @@ while True:
                 mock.patch.object(procinfo, '_darwin_snapshot', side_effect=[first, current]), \
                 mock.patch.object(procinfo, 'start_ticks', side_effect=str):
             self.assertEqual(_snapshot_descendants(10), [(12, '12')])
+
+    def test_signal_checks_identity_before_it_signals(self):
+        for darwin in (False, True):
+            with self.subTest(darwin=darwin):
+                child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+                self.addCleanup(child.wait, 5)
+                self.addCleanup(child.kill)
+                ticks = procinfo.start_ticks(child.pid)
+                # Darwin reads its start time from sysctl; on this host keep the /proc value.
+                with mock.patch.object(procinfo, 'DARWIN', darwin), \
+                        mock.patch.object(procinfo, 'start_ticks', return_value=ticks), \
+                        mock.patch.object(os, 'kill', wraps=os.kill) as kill, \
+                        mock.patch.object(signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as send:
+                    _signal_process(child.pid, ticks + '0', signal.SIGTERM)
+                    self.assertFalse(kill.called or send.called, 'A pid with other start ticks got a signal.')
+                    self.assertIsNone(child.poll())
+                    _signal_process(child.pid, ticks, signal.SIGTERM)
+                    self.assertTrue(send.called != darwin and kill.called == darwin)
+                self.assertEqual(child.wait(5), -signal.SIGTERM)
+                # A gone pid is not an error.
+                _signal_process(child.pid, ticks, signal.SIGTERM)
 
     def test_tag_scan_matches_exact_entries_and_skips_unreadable_pids(self):
         env = {10: [b'TMUX_TMPDIR=/private'], 11: [b'TMUX=/private/tmux.sock,11,0'],
