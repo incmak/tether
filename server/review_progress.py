@@ -1,0 +1,100 @@
+"""Structured evidence for automatic review grants. Missing proof leaves the normal cap in place."""
+import re
+
+from notification_priority import status_line
+
+FINDING = re.compile(r'[a-z][a-z0-9-]{0,39}')
+GRANT = re.compile(r'(?:please\s+)?(?:tap\s+)?[“"]?allow 2 more rounds[”"]?(?: in tether)?\.?', re.I)
+HEADING = re.compile(r'^(?:#{1,6}[ \t]+)?[*_]*What I need from you[*_]*:[*_]*[ \t]*(.*)$', re.I)
+NEXT = re.compile(r'^Next:[ \t]*', re.I)
+ITEM = re.compile(r'^(?:[0-9]+[.)]|[-*+•])[ \t]+(\S.*)$')
+NEEDS_MAK = re.compile(r'^Needs Mak:[ \t]*yes\.?[ \t]*$', re.I)
+MAX_IDS = 16
+
+
+def terms(previous):
+    prior = ', '.join(previous) if _ids(previous) and previous else 'none'
+    return (
+        f'\nFor a blocking verdict use stable finding IDs. Previous open IDs: {prior}. '
+        'Keep the same ID when a finding stays open or returns. Mark an ID fixed only after checking this commit. '
+        'Use up to 16 unique lowercase IDs with letters, digits or hyphens. Add these three lines before Needs you:\n'
+        'Open finding IDs: <comma-separated IDs>\n'
+        'Fixed finding IDs: <comma-separated previous IDs, or none>\n'
+        'Needs Mak: <yes or no>\n'
+    )
+
+
+def _ids(value):
+    return (isinstance(value, list) and len(value) <= MAX_IDS
+            and all(isinstance(item, str) and item != 'none' and FINDING.fullmatch(item) for item in value)
+            and len(set(value)) == len(value))
+
+
+def needs_mak(reply):
+    return any(NEEDS_MAK.fullmatch(re.sub(r'[*_`]', '', line).strip()) for line in reply.splitlines())
+
+
+def parse(reply):
+    _, lines = status_line(reply)
+    if not lines or re.match(r'\s*(?:APPROVED|DEFERRED)\b', lines[0], re.I):
+        return None
+    fields = '\n'.join(lines).rstrip().rsplit('\n', 3)
+    if len(fields) != 4 or not fields[0].strip():
+        return None
+    prefixes = ('Open finding IDs: ', 'Fixed finding IDs: ', 'Needs Mak: ')
+    if not all(line.startswith(prefix) for line, prefix in zip(fields[1:], prefixes)):
+        return None
+    opened, fixed, ask = (line[len(prefix):].rstrip(' \t') for line, prefix in zip(fields[1:], prefixes))
+    opened, fixed = opened.split(', '), [] if fixed == 'none' else fixed.split(', ')
+    if _ids(opened) and _ids(fixed) and not set(opened) & set(fixed) and ask in ('yes', 'no'):
+        return set(opened), set(fixed), needs_mak(reply)
+    return None
+
+
+def ready(reply):
+    """A reply asking Mak for input can qualify only if its entire request is the plain grant."""
+    if not isinstance(reply, str) or not reply.strip():
+        return False
+    status, lines = status_line(reply)
+    if status != 'yes':
+        return True
+    grant = False
+    for line in lines:
+        if not line.strip():
+            continue
+        plain = line.replace('**', '').replace('`', '').strip()
+        if heading := HEADING.fullmatch(plain):
+            plain = heading[1].strip()
+            if not plain:
+                continue
+        plain = NEXT.sub('', plain, count=1)
+        if item := ITEM.fullmatch(plain):
+            plain = item[1]
+        if not GRANT.fullmatch(plain.strip('*_').strip()):
+            return False
+        grant = True
+    return grant
+
+
+def advance(previous, binding, report, empty):
+    """Track one verified worktree per reviewer. A gap keeps the rest of this task manual."""
+    if not isinstance(previous, dict) or not binding or not report:
+        return None, False
+    head, folder, repo = binding
+    if previous and (previous.get('folder') != folder or previous.get('repo') != repo
+                     or not _ids(previous.get('open'))):
+        return None, False
+    opened, fixed, ask = report
+    known = set(previous.get('open', ()))
+    heads = previous.get('heads', [])
+    closed = previous.get('fixed', [])
+    if not isinstance(heads, list) or not isinstance(closed, list) or len(heads) >= 64:
+        return None, False
+    new_head = not empty and head not in heads
+    verified = (known & fixed) if new_head else set()
+    remaining = (known - verified) | opened
+    if len(remaining) > MAX_IDS or not opened.isdisjoint(closed) or ask:
+        return None, False
+    progress = bool(known and new_head and known == fixed)
+    return dict(folder=folder, repo=repo, open=sorted(remaining), fixed=sorted(set(closed) | verified),
+                heads=[*heads, head] if head not in heads else heads, head=head), progress
