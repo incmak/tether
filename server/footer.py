@@ -222,9 +222,9 @@ MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
 
 
 def mode_key(mode):
-    """'⏵⏵ accept edits on' -> 'accept'; no mode line means Claude's default mode."""
+    """Return the key for a parsed Claude mode. Manual and an absent label mean default."""
     text = (mode or '').lower()
-    if text in ('', 'default', 'dontask'):
+    if mode == '⏸ manual mode on' or text in ('', 'default', 'dontask'):
         return 'default'
     return next((key for key in MODES[1:] if re.search(r'\b' + key + r'\b', text)), None)
 
@@ -236,9 +236,13 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6):
         raise ValueError('Unknown mode.')
     def current_mode():
         result = read()
-        current = mode_key(result.get('mode'))
-        if result.get('observed') is False or current is None:
+        if result.get('observed') is False:
             raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
+        mode = result.get('mode')
+        current = mode_key(mode)
+        if current is None:
+            raise RuntimeError(f'Unknown permission mode {mode!r}. A new Claude Code version may have changed it. '
+                               'Use the terminal view.')
         return current
 
     current = current_mode()

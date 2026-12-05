@@ -7,12 +7,13 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import footer
 import server
 
 DIM, UNDIM = '\x1b[2m', '\x1b[22m'
+MODE_SCREENS = Path(__file__).parent / 'fixtures' / 'claude_2.1.337_modes'
 
 
 def screen(prompt, above='', below=''):
@@ -512,18 +513,60 @@ class ModeTests(unittest.TestCase):
         def press():
             state['presses'] += 1
             state['at'] = (state['at'] + 1) % len(cycle)
-        read = lambda: {'mode': cycle[state['at']]}
+        read = lambda: cycle[state['at']]
         return footer.set_mode(read, press, target, sleep=lambda _: None), state['presses']
 
     def test_reaches_target(self):
-        cycle = [None, '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on']
+        cycle = [{'mode': mode} for mode in (None, '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on')]
         self.assertEqual(self.run_cycle(cycle, 3, 'plan'), ({'mode': 'plan'}, 3))
         self.assertEqual(self.run_cycle(cycle, 0, 'default'), ({'mode': 'default'}, 0))
 
     def test_missing_mode_stops_after_one_round(self):
-        cycle = [None, '⏵⏵ accept edits on', '⏸ plan mode on']
+        cycle = [{'mode': mode} for mode in (None, '⏵⏵ accept edits on', '⏸ plan mode on')]
         with self.assertRaisesRegex(RuntimeError, 'not offered'):
             self.run_cycle(cycle, 0, 'auto')
+
+    def test_claude_337_mode_screens(self):
+        for name, mode in (('manual', 'default'), ('accept_edits', 'accept'), ('plan', 'plan'), ('auto', 'auto')):
+            for width in (120, 60):
+                for ext in ('ansi', 'txt'):
+                    file = MODE_SCREENS / f'idle_{name}_{width}col.{ext}'
+                    with self.subTest(file=file.name):
+                        result = footer.parse(file.read_text())
+                        self.assertIs(result['observed'], True)
+                        self.assertEqual(footer.mode_key(result['mode']), mode)
+
+    def test_manual_mode_label_is_exact_after_parsing(self):
+        for suffix in (' · esc to interrupt', ' · ← for agents'):
+            with self.subTest(suffix=suffix):
+                parsed = footer.parse(screen('❯', below='  ⏸ manual mode on' + suffix))
+                self.assertEqual(footer.mode_key(parsed['mode']), 'default')
+        for label in ('⏸ manual mode o…', '⏸ manual mode off', 'manual mode on ⏸',
+                      '⏸ manualmode on', '⏸ Manual mode on'):
+            with self.subTest(label=label):
+                self.assertIsNone(footer.mode_key(footer.parse(screen('❯', below='  ' + label))['mode']))
+
+    def test_claude_337_mode_cycle(self):
+        cycle = [footer.parse((MODE_SCREENS / f'idle_{name}_120col.ansi').read_text())
+                 for name in ('auto', 'manual', 'accept_edits', 'plan')]
+        for start, target, presses in ((0, 'default', 1), (1, 'plan', 2), (3, 'default', 2)):
+            with self.subTest(start=start, target=target):
+                self.assertEqual(self.run_cycle(cycle, start, target), ({'mode': target}, presses))
+
+    def test_set_mode_explains_why_the_footer_cannot_be_used(self):
+        cases = (
+            (screen('❯', below='  ⏸ foo mode on'),
+             "Unknown permission mode '⏸ foo mode on'. A new Claude Code version may have changed it. Use the terminal view."),
+            ('No input box', 'Cannot read the permission mode. Widen the pane or use the terminal view.'),
+        )
+        for frame, message in cases:
+            with self.subTest(frame=frame):
+                press = Mock()
+                with self.assertRaises(RuntimeError) as raised:
+                    footer.set_mode(lambda: footer.parse(frame), press, 'auto')
+                self.assertEqual(str(raised.exception), message)
+                press.assert_not_called()
+
 
 class PermissionDialogTests(unittest.TestCase):
     def test_a_permission_dialog_is_not_read_as_the_footer(self):

@@ -2465,7 +2465,8 @@ CLAUDE_RESTART_OUTPUT = re.compile(
 CLAUDE_IDLE_STATUS = re.compile(rf'  {CLAUDE_MODEL} \| ctx \d+% \(\d+(?:\.\d+)?[kM]?/\d+(?:\.\d+)?[kM]?\)')
 CLAUDE_IDLE_QUOTA = re.compile(r'(?:5h|7d) \d+%')
 CLAUDE_IDLE_MODE = re.compile(
-    r"  ⏵⏵ (?:auto mode|accept edits|don't ask) on \(shift\+tab to cycle\)(?: · (?:← for agents|← for …))?")
+    r"  (?:⏵⏵ (?:auto mode|accept edits|don't ask) on \(shift\+tab to cycle\)|⏸ manual mode on)"
+    r"(?: · (?:← for agents|← for …))?")
 
 CODEX_TURN_COMPLETE = re.compile(
     # Codex 0.170 prefixes a turn from an earlier day with "%b %-d at " and one from an earlier year with "%b %-d, %Y at ".
@@ -2542,6 +2543,9 @@ def _claude_idle_status(row, repo, branch, width):
         if fields and fields[0].startswith(quota) and CLAUDE_IDLE_QUOTA.fullmatch(fields[0]):
             fields.pop(0)
     clipped = 0 <= width - _terminal_columns(row) <= 2
+    # At the pane edge Claude can clip the branch and its leading space to a single ellipsis.
+    if clipped and repo and branch and len(fields) == 1 and fields[0].endswith(' |…'):
+        return fields[0].removesuffix(' |…') == repo
     return len(fields) <= 2 and all(_idle_value(field, fact, clipped and index == len(fields) - 1)
                                     for index, (field, fact) in enumerate(zip(fields, (repo, branch))))
 
