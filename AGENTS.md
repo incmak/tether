@@ -2,6 +2,18 @@
 
 Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for desktop, tablet, and phone.
 
+## Test pause (Mak, 2026-12-05, until 2026-12-26)
+
+Until 2026-12-26, or until Mak ends it earlier, this section overrides every rule below about tests.
+
+- Do not write, update or run automated tests: unit tests, test suites, `verify.cjs` screenshots or benchmarks.
+  Run a test only when Mak asks for it.
+- Builds still run: a UI deploy needs `npx tsc -b` and the Vite build.
+- Leave existing tests in place. A test that a change breaks stays broken until the pause ends; list it in the
+  commit message.
+- Stamp commits and deploys `Verified: none (tests paused until 2026-12-26)`, plus any live check you did.
+- The other rules still hold, such as the rules for screens, auth, secrets, writes and deployment.
+
 ## Layout and checks
 
 - `server/`: Python standard-library server, agent adapters, fixtures, and tests.

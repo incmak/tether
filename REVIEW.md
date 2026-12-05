@@ -7,6 +7,12 @@ Read this file from `origin/main`, not from the worker's branch: a branch must n
 git -C WORKER_FOLDER show origin/main:REVIEW.md
 ```
 
+## Test pause (Mak, 2026-12-05, until 2026-12-26)
+
+Until 2026-12-26, or until Mak ends it earlier: do not run tests, and do not ask for tests or test output.
+A missing test, or a test that a change breaks, does not block approval. Review by reading the code and the
+worker's live evidence. Everything else in this file still applies.
+
 ## What you review
 
 The request names the commit under review and the worker's folder. Review that commit, not a later one.
