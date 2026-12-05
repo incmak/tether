@@ -193,6 +193,8 @@ class Grant:
         self.identity = None
         self.misses = 0
         self.emulation = {}  # Shared across reconnects and concurrent sockets; used by the p12 handoff.
+        # Serialize this grant's agent commands in arrival order. End, expiry, the panel and the reader never take it.
+        self.command_lock = threading.Lock()
 
 
 WATCH_GRACE_SECONDS = 10  # five live-view polls: a panel open at the end still counts as watching
@@ -657,7 +659,7 @@ class Client(cdp.AgentClient):
         return True
 
     def handle(self, message):
-        with self.proxy.browser.lock:
+        with self.grant.command_lock:
             self._handle(message)
 
     def _handle(self, message):
@@ -673,8 +675,11 @@ class Client(cdp.AgentClient):
             self.error(message, 'Outside this signed browser grant.')
             return
         try:
-            if method.startswith('Target.'):
-                self.target_command(message, method, params, session)
+            if method == 'Target.createTarget' and not session:
+                self.create_target(message, params)
+            elif method.startswith('Target.'):
+                with self.proxy.browser.lock:
+                    self.target_command(message, method, params, session)
             elif not session and method == 'Browser.getVersion':
                 self.result(message, self.conn.call(method))
             elif not session and method == 'Browser.setDownloadBehavior':
@@ -686,24 +691,28 @@ class Client(cdp.AgentClient):
                     raise ValueError('Cookie reads use this page only; omit urls.')
                 if method == 'Page.navigate':
                     params['url'] = browser.normalize_url(params.get('url'))
+                emulation = (method.startswith(('Emulation.', 'Network.emulate')) or method in browser.AGENT_EMULATION
+                             or method in ('Network.setUserAgentOverride', 'Network.overrideNetworkState'))
                 # Serialize emulation with the existing panel Take over / Give back path.
                 with self.proxy.browser.lock:
                     if not self.proxy.valid(self.grant):
                         self.revoke()
                         return
                     target = self.sessions[session]
+                    real = self.real_sessions[session]
                     tab = self.proxy.browser.tabs.get(target)
                     if self.proxy.browser_id == 'chrome' and tab and tab.controller == 'user':
                         raise ValueError('The user controls this tab. Give back control first.')
-                    emulation = (method.startswith(('Emulation.', 'Network.emulate'))
-                                 or method in ('Network.setUserAgentOverride', 'Network.overrideNetworkState'))
                     if emulation and tab and tab.controller == 'user':
                         raise ValueError('The user controls this tab. Give back control first.')
-                    result = self.conn.call(method, params, self.real_sessions[session])
-                    if method in browser.AGENT_EMULATION:
-                        self.emulation.setdefault(target, {})[browser.AGENT_EMULATION[method]] = (method, params)
-                    elif method == 'Network.setUserAgentOverride':
-                        self.emulation.setdefault(target, {})['ua'] = ('Emulation.setUserAgentOverride', params)
+                    if emulation:
+                        result = self.conn.call(method, params, real)
+                        if method in browser.AGENT_EMULATION:
+                            self.emulation.setdefault(target, {})[browser.AGENT_EMULATION[method]] = (method, params)
+                        elif method == 'Network.setUserAgentOverride':
+                            self.emulation.setdefault(target, {})['ua'] = ('Emulation.setUserAgentOverride', params)
+                if not emulation:
+                    result = self.conn.call(method, params, real)
                 self.result(message, result)
             else:
                 self.error(message, 'Not allowed through signed browser access.', -32601)
@@ -747,29 +756,30 @@ class Client(cdp.AgentClient):
             if self.proxy.browser_id == 'chrome' and self.proxy.browser.tab(params['targetId']).controller == 'user':
                 raise ValueError('The user controls this tab. Give back control first.')
             self.result(message, self.conn.call(method, {'targetId': params['targetId']}))
-        elif method == 'Target.createTarget' and not session:
-            with self.proxy.browser.lock:
-                if not self.proxy.valid(self.grant):
-                    raise ValueError('That grant has ended.')
-                if self.grant.extra >= 2:
-                    raise ValueError('Extra tab limit (2) for this grant.')
-                # Do not forward window/context/target switches supplied by the client.
-                url = browser.normalize_url(params.get('url', 'about:blank'))
-                result = self.conn.call(method, {'url': 'about:blank'})
-                target = result['targetId']
-                self.grant.extra += 1
-                with self.proxy.lock:
-                    self.grant.targets.add(target)
-                self.proxy.adopt(self.grant, target)
-                if url != 'about:blank':
-                    self.proxy.browser.navigate(target, url)
-                info = self.info(target)
-                for client in list(self.proxy.clients):
-                    if client.grant is self.grant:
-                        client.target_event('Target.targetCreated', {'targetInfo': info})
-                self.result(message, result)
         else:
             self.error(message, 'Not allowed through signed browser access.', -32601)
+
+    def create_target(self, message, params):
+        with self.proxy.browser.lock:
+            if not self.proxy.valid(self.grant):
+                raise ValueError('That grant has ended.')
+            if self.grant.extra >= 2:
+                raise ValueError('Extra tab limit (2) for this grant.')
+            # Do not forward window/context/target switches supplied by the client.
+            url = browser.normalize_url(params.get('url', 'about:blank'))
+            result = self.conn.call('Target.createTarget', {'url': 'about:blank'})
+            target = result['targetId']
+            self.grant.extra += 1
+            with self.proxy.lock:
+                self.grant.targets.add(target)
+            self.proxy.adopt(self.grant, target)
+        if url != 'about:blank' and self.proxy.valid(self.grant) and not self.closed:
+            self.proxy.browser.navigate(target, url)
+        info = self.info(target)
+        for client in list(self.proxy.clients):
+            if client.grant is self.grant:
+                client.target_event('Target.targetCreated', {'targetInfo': info})
+        self.result(message, result)
 
     def target_event(self, method, params):
         if self.closed or not self.proxy.valid(self.grant):
