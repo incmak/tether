@@ -366,6 +366,8 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.input_receive_lock = threading.Lock()
+        self.input_received = self.input_applied = 0
         self.input_lock = threading.Lock()
         self.input_scale = 1  # the last successful layout lookup's scale times zoom
         self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
@@ -981,16 +983,36 @@ class Browser:
         tab.fullscreen_viewport = None
 
     # input -----------------------------------------------------------------------------------------------------
-    def input(self, target, events):
+    def input_ticket(self, target):
+        """Number a batch when it arrives, independently of CDP dispatch."""
+        tab = self.tab(target)
+        with tab.input_receive_lock:
+            tab.input_received += 1
+            return tab.input_received
+
+    def input(self, target, events, ticket=None):
         """Replay panel events with positions in displayed, device-independent visual viewport pixels."""
         if not isinstance(events, list) or len(events) > 200:
             raise ValueError('Invalid input.')
+        if ticket is None:
+            ticket = self.input_ticket(target)
         self.ensure()
         tab = self.tab(target)
         conn = self.conn
         with tab.input_lock:
-            tab.last_input = self.clock()
-            commands = [input_command(event) for event in events]
+            stale = ticket < tab.input_applied
+            if stale:
+                events = (event for event in events if isinstance(event, dict) and event.get('type') in ('up', 'keyup'))
+            else:
+                tab.input_applied = ticket
+                tab.last_input = self.clock()
+            commands = []
+            for event in events:
+                try:
+                    commands.append(input_command(event))
+                except (ValueError, TypeError):
+                    if not stale:
+                        raise
             layout_error = None
             if any('x' in params for _, params in commands):
                 try:
@@ -1000,9 +1022,10 @@ class Browser:
                 else:
                     viewport = metrics.get('cssVisualViewport') or {}
                     tab.input_scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
+            releases_only = stale or layout_error is not None
             touch = PRESETS[tab.preset]['mobile']
             for method, params in commands:
-                if layout_error is not None and params.get('type') not in ('mouseReleased', 'keyUp'):
+                if releases_only and params.get('type') not in ('mouseReleased', 'keyUp'):
                     continue
                 if 'x' in params:
                     params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], tab.input_scale)
@@ -1013,10 +1036,10 @@ class Browser:
                 try:
                     conn.call(method, params, tab.session, timeout=5)
                 except BrowserError:
-                    if layout_error is None:
+                    if not releases_only:
                         raise
-                    # Try the rest of the releases and report the original lookup error.
-            if layout_error is not None:
+                    # Try the rest of the releases even if one fails.
+            if layout_error is not None and not stale:
                 raise layout_error
         return {'ok': True}
 
