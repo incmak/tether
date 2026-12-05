@@ -525,8 +525,9 @@ def fork_chat(entry, entries, cwd, run=subprocess.run):
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 
 
-def capture(entry, run=subprocess.run, styled=False):
-    text = run([paths.TMUX, 'capture-pane', *(['-e'] if styled else []), '-p', '-t', entry['id']],
+def capture(entry, run=subprocess.run, styled=False, *, join_wrapped=False):
+    text = run([paths.TMUX, 'capture-pane', *(['-e'] if styled else []), *(['-J'] if join_wrapped else []),
+                '-p', '-t', entry['id']],
                check=True, capture_output=True, text=True, timeout=5).stdout
     return OSC.sub('', text) if styled else text
 
@@ -3081,28 +3082,12 @@ def codex_input_box(lines, start, end, *, slash_menu=False):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_SCREEN_CHANGED = ' An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'
-
-
-def antigravity_input_box(lines):
-    """Return the framed composer bounds when the composer can receive input."""
-    rules = [index for index, line in enumerate(lines) if re.fullmatch(r'─{3,}', line.rstrip())]
-    if len(rules) < 2:
-        return None
-    top, end = rules[-2:]
-    start = top + 1
-    if start >= end or lines[top].rstrip() != lines[end].rstrip() or not re.match(r'^>(?:\s|$)', lines[start]):
-        return None
-    below = [line for line in lines[end + 1:] if line.strip()]
-    # Slash completion belongs to the composer. A chooser can take focus
-    # while the composer is still visible above it.
-    completion = (below and below[0].startswith(('> /', '  /')) and below[-1].startswith('esc to cancel')
-                  and any(line.startswith('  ↑/↓ Navigate · enter Select') for line in below[1:-1]))
-    if not completion and (any(line.startswith('>') for line in below) or INPUT_HINT.search(joined_lines(below))):
-        return None
-    return start, end
-
-
+AGY_SCREEN_CHANGED = ' An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.'
+AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
+                      'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
+AGY_WORKING = 'Antigravity is working. Send the command when it finishes.'
+AGY_BUSY_HINT = 'esc to cancel'
+AGY_QUEUE_HINT = ' (alt+m to send immediately)'
 AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
 AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
@@ -3110,40 +3095,88 @@ AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
 
 
-def antigravity_screen_working(plain_screen):
-    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
-    rows = [row.rstrip() for row in plain_screen.splitlines()]
-    while rows and not rows[-1]:
-        rows.pop()
-    if not rows:
-        return None
-    if not re.fullmatch(r'─{3,}', rows[-1]):
-        if not AGY_FOOTER.fullmatch(rows[-1]):
+def _antigravity_composer(rows):
+    """Locate the composer and optional task block and footer in plain, right-trimmed rows."""
+    index = len(rows) - 1
+    while index >= 0 and not rows[index]:
+        index -= 1
+    footer = ''
+    if index >= 0 and not re.fullmatch(r'─{3,}', rows[index]):
+        footer = rows[index]
+        if not AGY_FOOTER.fullmatch(footer):
             return None
-        rows.pop()
-    if not rows or not re.fullmatch(r'─{3,}', rows[-1]):
+        index -= 1
+    if index < 0 or not re.fullmatch(r'─{3,}', rows[index]):
         return None
-    rule = rows[-1]
-    index = len(rows) - 2
+    rule = rows[index]
+    index -= 1
     if index >= 0 and AGY_TASK_ROW.match(rows[index]):
         while index >= 0 and AGY_TASK_ROW.match(rows[index]):
             index -= 1
         if index < 0 or rows[index] != rule:
             return None
         index -= 1
+    end = index + 1
     while index >= 0 and (not rows[index] or rows[index].startswith('  ')):
         index -= 1
     if index < 1 or not re.match(r'^>(?: |$)', rows[index]) or rows[index - 1] != rule:
         return None
+    return index, end, footer
 
+
+def _antigravity_queue_rows(rows, start):
+    end = start - 1  # The rule directly above the composer.
+    index = end
+    while index > 0 and rows[index - 1].startswith('▸ '):
+        index -= 1
+    return rows[index:end]
+
+
+def _antigravity_working_above(rows, start):
     # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
-    index -= 2
+    index = start - 2
     if index >= 0 and AGY_QUEUED_LAST.match(rows[index]):
-        while index >= 0 and rows[index].startswith('▸ '):
-            index -= 1
+        index -= len(_antigravity_queue_rows(rows, start))
     while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
         index -= 1
     return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+
+
+def antigravity_screen_working(plain_screen):
+    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    if box := _antigravity_composer(rows):
+        return _antigravity_working_above(rows, box[0])
+    return None
+
+
+def antigravity_input_box(lines, *, busy_ok=False):
+    """Return the framed composer bounds when the composer can receive input."""
+    rows = [row.rstrip() for row in lines]
+    if box := _antigravity_composer(rows):
+        start, end, footer = box
+        working = _antigravity_working_above(rows, start)
+        if working and not busy_ok:
+            return None
+        if footer.startswith(AGY_BUSY_HINT):
+            if not working:
+                return None
+            footer = footer.removeprefix(AGY_BUSY_HINT)
+        if not INPUT_HINT.search(footer):
+            return start, end
+        return None
+
+    # Slash completion belongs to the composer. Other choosers can take focus.
+    end = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'─{3,}', rows[i])), None)
+    if end is None:
+        return None
+    below = [row for row in rows[end + 1:] if row]
+    if (below and below[0].startswith(('> /', '  /')) and below[-1].startswith(AGY_BUSY_HINT)
+            and any(row.startswith('  ↑/↓ Navigate · enter Select') for row in below[1:-1])):
+        if (box := _antigravity_composer(rows[:end + 1])) and box[1] == end:
+            if not _antigravity_working_above(rows, box[0]):
+                return box[:2]
+    return None
 
 
 def _unverified_restart_prompt(entry, *, action='restart the tab'):
@@ -3158,14 +3191,17 @@ class UnverifiedBox(RuntimeError):
     """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
 
 
-def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False, _size_retry=True):
+def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
+                 busy_ok=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
-    styled = capture(entry, run, styled=True)
+    # tmux joins physical wraps so they cannot be mistaken for unframed composer rows.
+    styled = capture(entry, run, styled=True, join_wrapped=entry['agent'] == 'antigravity')
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                           _size_retry=_size_retry)
+                           busy_ok=busy_ok, _size_retry=_size_retry)
 
 
-def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False, _size_retry=True):
+def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
+                    busy_ok=False, _size_retry=True):
     screen = ANSI_SGR.sub('', styled)
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
@@ -3185,17 +3221,19 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             # Tether owns agent window sizes (window_size.py); a small client may have shrunk this one.
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
-            return prompt_draft(entry, run, verified_box=verified_box, raw_codex=raw_codex, _size_retry=False)
+            return prompt_draft(entry, run, verified_box=verified_box, raw_codex=raw_codex,
+                                busy_ok=busy_ok, _size_retry=False)
         name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
     if agent == 'antigravity':
-        box = antigravity_input_box(lines)
+        box = antigravity_input_box(lines, busy_ok=busy_ok)
         if box is None:
+            if not busy_ok and antigravity_input_box(lines, busy_ok=True):
+                raise RuntimeError(AGY_WORKING)
             if read_only:
                 raise _unverified_restart_prompt(entry)
-            raise RuntimeError('Cannot verify the Antigravity input box on screen. '
-                               'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
+            raise RuntimeError(AGY_UNVERIFIED_BOX)
         start, end = box
     claude_box = agent == 'claude' and claude_input_box(lines, start)
     if (agent != 'antigravity' and not claude_box
@@ -3601,17 +3639,17 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
     return {'restored': ''}
 
 
-def empty_prompt(entry, run=subprocess.run, *, read_only=False):
+def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
     if not read_only:
         close_agy_panel(entry, run)
     try:
-        draft = prompt_draft(entry, run, read_only=read_only)
+        draft = prompt_draft(entry, run, read_only=read_only, busy_ok=busy_ok)
     except PaneTooSmall:
         raise
     except RuntimeError as exc:
         if read_only or 'input box' not in str(exc) or not close_info_panel(entry, run):
             raise
-        draft = prompt_draft(entry, run)
+        draft = prompt_draft(entry, run, busy_ok=busy_ok)
     if any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
 
@@ -3795,8 +3833,25 @@ class DeliveryUnknown(RuntimeError):
         self.evidence = evidence
 
 
+def _antigravity_queue_matches(row, message):
+    if not row.endswith(AGY_QUEUE_HINT):
+        return False
+    preview = row.removeprefix('▸ ').removesuffix(AGY_QUEUE_HINT)
+    shown = ' '.join(preview.split())
+    lines = message.replace('\t', '    ').strip().splitlines()
+    if not lines:
+        return False
+    first = ' '.join(lines[0].split())
+    if shown == first:
+        return True
+    if shown.endswith('...'):
+        prefix = shown[:-3].rstrip()
+        return bool(prefix and first.startswith(prefix) and (len(first) > len(prefix) or len(lines) > 1))
+    return False
+
+
 def antigravity_submit(entry, message, run):
-    """Send Enter once. A fresh native user step in the selected conversation confirms delivery."""
+    """Send Enter once and look for a native user step or a matching new queue row."""
     time.sleep(.2)  # Let the bracketed paste finish before Enter.
     verify(entry, run)
     pid = entry['owner_pid']
@@ -3809,23 +3864,45 @@ def antigravity_submit(entry, message, run):
     stamp, after = None, None
     if same_process and live['thread'] == thread:
         stamp, after, _ = antigravity.delivery_log(live['transcript'])
+    screen = capture(entry, run, join_wrapped=True)
+    if approval(screen):
+        raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+    lines = screen.splitlines()
+    box = antigravity_input_box(lines, busy_ok=True)
+    if box is None:
+        raise RuntimeError(AGY_UNVERIFIED_BOX)
+    was_working = antigravity_screen_working(screen) is True
+    queued_before = len(_antigravity_queue_rows(lines, box[0])) if was_working else 0
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-        if after is not None:
-            for _ in range(8):
-                time.sleep(.5)
-                live = antigravity.live_entry([pid])
-                if live.get('process_start') != entry['process_start']:
-                    break
-                if live.get('pending_conversation'):
-                    continue
+        for _ in range(8 if after is not None or was_working else 0):
+            time.sleep(.5)
+            live = antigravity.live_entry([pid])
+            if live.get('process_start') != entry['process_start']:
+                break
+            if not live.get('pending_conversation'):
                 if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
                     break
-                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
-                if confirmed:
-                    verify({**entry, **live, 'pending_conversation': False}, run)
-                    return 'submitted'
+                if after is not None:
+                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                    if confirmed:
+                        verify({**entry, **live, 'pending_conversation': False}, run)
+                        return 'submitted'
+            if not was_working:
+                continue
+            styled = capture(entry, run, styled=True, join_wrapped=True)
+            lines = ANSI_SGR.sub('', styled).splitlines()
+            if approval(styled) or (box := antigravity_input_box(lines, busy_ok=True)) is None:
+                continue
+            queue = _antigravity_queue_rows(lines, box[0])
+            if len(queue) != queued_before + 1:
+                continue
+            last = queue[-1].rstrip()
+            if (AGY_QUEUED_LAST.fullmatch(last) and _antigravity_queue_matches(last, message)
+                    and not any(_prompt_draft_rows(entry, styled, lines, *box))):
+                verify(entry, run)
+                return 'queued'
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise DeliveryUnknown(evidence) from exc
     raise DeliveryUnknown(evidence)
@@ -3893,15 +3970,13 @@ def submit(entry, message, run=subprocess.run):
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=part.encode(), check=True, capture_output=True, timeout=5)
             verify(entry, run, leave_copy_mode=not index)
             if not index:
-                empty_prompt(entry, run)
+                empty_prompt(entry, run, busy_ok=agy_prompt)
             elif approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
             buffer_pending = False
         verify(entry, run)
         if agy_prompt:
-            if approval(capture(entry, run)):
-                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             return antigravity_submit(entry, message, run)
         # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
         poll = entry['agent'] in ENTER_POLL

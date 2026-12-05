@@ -2613,7 +2613,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     else:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check)
-    return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
+    return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):
