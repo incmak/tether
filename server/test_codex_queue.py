@@ -5,6 +5,7 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -174,6 +175,8 @@ class PullBackTests(unittest.TestCase):
     def setUp(self):
         self.entry = {'id': '%42', 'agent': 'codex', 'agent_version': '0.172.0', 'thread': 'queue-fixture'}
         self.verify = self.enterContext(patch.object(terminal_input, 'verify'))
+        self.package_version = self.enterContext(patch.object(terminal_input, '_codex_package_version',
+                                                              return_value='0.172.0+build'))
         self.enterContext(own_time(terminal_input, sleep=Mock()))
 
     def run_tmux(self, *frames, width=120, cursor=36, probe=None):
@@ -185,6 +188,8 @@ class PullBackTests(unittest.TestCase):
             if argv[1] == 'capture-pane':
                 self.assertIn('-e', argv)
                 stdout = screens.popleft()
+                if isinstance(stdout, Exception):
+                    raise stdout
             elif argv[1] == 'display':
                 if argv[-1] == '#{cursor_x} #{cursor_y}':
                     stdout = '{} {}\n'.format(*probe())
@@ -225,9 +230,10 @@ class PullBackTests(unittest.TestCase):
 
         return cursor
 
-    def synthetic_pull(self, rows, *, edit_hint='shift+←'):
-        before = (f'• Queued follow-up inputs\n  ↳ {rows[0]}\n'
-                  + ''.join(f'    {row}\n' for row in rows[1:])
+    def synthetic_pull(self, rows, *, preview=None, edit_hint='shift+←'):
+        preview = rows if preview is None else preview
+        before = (f'• Queued follow-up inputs\n  ↳ {preview[0]}\n'
+                  + ''.join(f'    {row}\n' for row in preview[1:])
                   + f'    {edit_hint} edit last queued message\n\n› \n\n  ? for shortcuts\n')
         start = 4
         after = ('\n' * start + f'› {rows[0]}\n' + ''.join(f'  {row}\n' for row in rows[1:])
@@ -334,11 +340,112 @@ class PullBackTests(unittest.TestCase):
         before, after, _, start = self.synthetic_pull(rows)
         cursor = self.cursor_model(start, rows, (0, 1))
         run = self.run_tmux(before, *([after] * 7), width=60, probe=cursor)
+        self.package_version.return_value = '0.173.0'
         with self.assertRaisesRegex(terminal_input.DraftKept, r'Codex 0\.173\.0'):
             codex_queue.pull_back(dict(self.entry, agent_version='0.173.0'),
                                   NEAR_EDGE + ' ' + TAIL, 1, run, Mock())
         self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'Left', 'Home', 'End', 'Right', 'End'])
         self.assertEqual(cursor(), (11, start + 1))
+
+    def test_does_not_trust_home_from_the_version_at_transcript_start(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        transcript = folder / 'resumed.jsonl'
+        transcript.write_text('{"type":"session_meta","payload":{"cli_version":"0.172.0"}}\n')
+        entry = {key: value for key, value in self.entry.items() if key != 'agent_version'}
+        entry['transcript'] = str(transcript)
+        self.package_version.return_value = None
+        self.assertEqual(terminal_input._agent_version(entry), '0.172.0')
+        rows = [NEAR_EDGE, TAIL]
+        before, after, _, start = self.synthetic_pull(rows)
+        run = self.run_tmux(before, *([after] * 7), width=60, probe=self.cursor_model(start, rows, (0, 1)))
+        with self.assertRaises(terminal_input.DraftKept):
+            codex_queue.pull_back(entry, NEAR_EDGE + ' ' + TAIL, 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'Left', 'Home', 'End', 'Right', 'End'])
+
+    def test_keeps_draft_when_rows_do_not_prove_the_exact_text(self):
+        cases = (
+            (['def f():', '    return 1'], None, None),
+            (['  title'], None, None),
+            (['tab here  two'], ['tabhere  two'], None),
+            (['a  |  b', 'c'], ['a |  b', 'c'], None),
+            (['line one', 'line two'], None, ('  line two', ' line two')),
+            (['line one'], None, ('› line one', '›line one')),
+            (['line one ↑', 'line two'], None, None),
+            (['line one', 'line two↓'], None, None),
+            (['line one↓', 'line two'], None, None),
+        )
+        for rows, preview, change in cases:
+            with self.subTest(rows=rows, preview=preview, change=change):
+                before, after, _, _ = self.synthetic_pull(rows, preview=preview)
+                if change:
+                    after = after.replace(*change)
+                expect = codex_queue.parse(before, 120)[-1]['text']
+                run = self.run_tmux(before, *([after] * 11))
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, expect, 1, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_soft_wrap_requires_a_space_between_the_boundary_characters(self):
+        allowed = [('a', 'b'), ('a', '2'), ('9', 'b'), ('9', '2'),
+                   *[(char, 'a') for char in ',.:;'],
+                   (')', 'a'), (']', '2'), ('a', '('), ('9', '['), ('"', '!'), ('/', "'")]
+        refused = [('-', 'a'), ('/', 'a'), ('!', 'a'), ('?', 'a'), ('汉', '汉'), ('a', 'é')]
+        for pair in allowed + refused:
+            with self.subTest(pair=pair):
+                upper, lower = 'word ' * 22 + pair[0], pair[1] + 'continuation  tail'
+                rows = [upper, lower]
+                before, after, empty, start = self.synthetic_pull(rows)
+                expect = codex_queue.parse(before, 120)[-1]['text']
+                run = self.run_tmux(before, *([after] * 4), empty, probe=self.cursor_model(start, rows, (0,)))
+                if pair in allowed:
+                    self.assertEqual(codex_queue.pull_back(self.entry, expect, 1, run, Mock()), upper + ' ' + lower)
+                    self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'End', 'C-e', 'C-u'])
+                else:
+                    with self.assertRaises(terminal_input.DraftKept):
+                        codex_queue.pull_back(self.entry, expect, 1, run, Mock())
+                    self.assertNotIn('C-u', self.send_keys(run))
+
+    def test_keeps_long_or_scrolled_draft_before_clear(self):
+        rows = ['- item'] * 45
+        for shown, preview in ((rows, rows), (rows, rows[:3] + ['…']),
+                               (['- item ↑', *rows[-29:]], rows[:3] + ['…'])):
+            with self.subTest(visible=len(shown), preview=len(preview)):
+                before, after, _, _ = self.synthetic_pull(shown, preview=preview)
+                expect = codex_queue.parse(before, 120)[-1]['text']
+                run = self.run_tmux(before, *([after] * 4), cursor=3 + len(shown))
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, expect, 1, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left'])
+
+    def test_keeps_draft_when_request_budget_expires(self):
+        for rows, width, expiry_key, expected_keys in (
+                (['simple draft'], 120, None, ['S-Left']),
+                ([NEAR_EDGE, TAIL], 60, 'Home', ['S-Left', 'Home']),
+                ([NEAR_EDGE, TAIL], 60, 'End', ['S-Left', 'Home', 'End'])):
+            with self.subTest(expiry_key=expiry_key):
+                before, after, _, start = self.synthetic_pull(rows)
+                run = self.run_tmux(before, *([after] * 5), width=width, probe=self.cursor_model(start, rows, (0,)))
+
+                def clock():
+                    expired = expiry_key is None or expiry_key in self.send_keys(run)
+                    return 104.01 if expired else 104.0
+
+                expect = codex_queue.parse(before, width)[-1]['text']
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, expect, 1, run, Mock(), started=100.0, clock=clock)
+                self.assertEqual(self.send_keys(run), expected_keys)
+
+    def test_returns_verified_text_when_clear_is_interrupted(self):
+        before, after, _, start = self.synthetic_pull(['say hi'])
+        approval = 'Would you like to run the following command?\n\n  1. Yes, proceed\n  2. No, cancel\n'
+        for failure in (approval + after[start:], terminal_input.DraftChanged(), terminal_input.DraftError(),
+                        OSError(), subprocess.TimeoutExpired('tmux capture-pane', 5), ValueError()):
+            with self.subTest(failure=type(failure).__name__):
+                run = self.run_tmux(before, after, after, failure)
+                with self.assertRaisesRegex(codex_queue.ClearIncomplete, 'message may go twice') as caught:
+                    codex_queue.pull_back(self.entry, 'say hi', 1, run, Mock())
+                self.assertEqual(caught.exception.text, 'say hi')
+                self.assertEqual(self.send_keys(run), ['S-Left', 'C-e', 'C-u'])
 
     def test_edit_key_only_accepts_arrows_and_distinct_modifiers(self):
         cases = {'shift+←': 'S-Left', 'alt+↑': 'M-Up', 'ctrl+shift+→': 'C-S-Right',
@@ -348,12 +455,10 @@ class PullBackTests(unittest.TestCase):
             with self.subTest(hint=hint):
                 self.assertEqual(codex_queue.edit_key(hint), key)
 
-    def test_recovers_multiline_wrapped_and_partial_text_and_clears_draft(self):
-        self.assertEqual(len(PASTE), 1499)
+    def test_recovers_multiline_and_wrapped_text_and_clears_draft(self):
         captures = (
             ('queued_three_60col', 'after_pull_multiline_60col', 60, 3, MULTILINE, MULTILINE, None),
             ('queued_two', 'after_pull_wrapped', 120, 2, WRAPPED, WRAPPED, 35),
-            ('queued_paste', 'after_pull_paste', 120, 2, PASTE_PREVIEW, PASTE, 23),
         )
         for before, after, width, count, expect, recovered, first_probe_row in captures:
             with self.subTest(frame=before):
@@ -375,6 +480,17 @@ class PullBackTests(unittest.TestCase):
                 self.assertEqual(sleep.call_args_list, [call(.15)] * 2 + [call(.03)] * len(keys))
                 self.assertEqual(self.verify.call_args_list,
                                  [call(self.entry, run, leave_copy_mode=True), call(self.entry, run)])
+
+    def test_keeps_partial_paste_after_the_composer_shows_it_without_clearing(self):
+        # The "cancelled" message needs proof that the entry left the queue: the composer must show text first.
+        queued = styled_frame('queued_paste', PULL_FIXTURES)
+        pasted = styled_frame('after_pull_paste', PULL_FIXTURES)
+        run = self.run_tmux(queued, pasted)
+        sleep = Mock()
+        with self.assertRaisesRegex(terminal_input.DraftKept, 'queue preview shows in full'):
+            codex_queue.pull_back(self.entry, PASTE_PREVIEW, 2, run, sleep)
+        self.assertEqual(sleep.call_args_list, [call(.15)])
+        self.assertEqual(self.send_keys(run), ['S-Left'])
 
     def test_uses_a_remapped_edit_key(self):
         queued = styled_frame('queued_two', PULL_FIXTURES).replace('shift+←', 'alt+↑')
@@ -423,22 +539,13 @@ class PullBackTests(unittest.TestCase):
                     codex_queue.pull_back(self.entry, expect, count, run, Mock())
                 self.assertEqual(self.send_keys(run), [])
 
-    def test_keeps_draft_when_text_or_cursor_cannot_be_confirmed(self):
+    def test_keeps_draft_when_text_cannot_be_confirmed(self):
         queued = styled_frame('queued_three_60col', PULL_FIXTURES)
         draft = styled_frame('after_pull_multiline_60col', PULL_FIXTURES)
-        queued_paste = styled_frame('queued_paste', PULL_FIXTURES)
-        pasted = styled_frame('after_pull_paste', PULL_FIXTURES)
-        cases = (
-            (queued, draft.replace('  line two', '  different'), 60, MULTILINE, 3, 36),
-            (queued_paste, pasted.replace('word000', 'word999'), 120, PASTE_PREVIEW, 2, 36),
-            (queued_paste, pasted, 120, PASTE_PREVIEW, 2, 35),
-        )
-        for before, after, width, expect, count, cursor in cases:
-            with self.subTest(width=width, cursor=cursor):
-                run = self.run_tmux(before, after, after, width=width, cursor=cursor, probe=lambda: (37, cursor))
-                with self.assertRaisesRegex(terminal_input.DraftKept, r'could not copy it exactly.*Codex 0\.172\.0'):
-                    codex_queue.pull_back(self.entry, expect, count, run, Mock())
-                self.assertEqual(self.send_keys(run), ['S-Left'])
+        run = self.run_tmux(queued, draft.replace('  line two', '  different'), width=60)
+        with self.assertRaisesRegex(terminal_input.DraftKept, r'could not copy it exactly.*Codex 0\.172\.0'):
+            codex_queue.pull_back(self.entry, MULTILINE, 3, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left'])
 
     def test_keeps_attachment_placeholders_even_if_the_preview_matches(self):
         for placeholder in ('[Pasted Content 1499 chars]', '[Image #1]'):
@@ -454,10 +561,12 @@ class PullBackTests(unittest.TestCase):
     def test_keeps_draft_if_it_changes_before_clear(self):
         queued = styled_frame('queued_three_60col', PULL_FIXTURES)
         draft = styled_frame('after_pull_multiline_60col', PULL_FIXTURES)
-        run = self.run_tmux(queued, draft, draft.replace('  line two', '  line three'), width=60)
-        with self.assertRaises(terminal_input.DraftKept):
-            codex_queue.pull_back(self.entry, MULTILINE, 3, run, Mock())
-        self.assertEqual(self.send_keys(run), ['S-Left'])
+        for replacement in ('  line three', '    line two'):
+            with self.subTest(replacement=replacement):
+                run = self.run_tmux(queued, draft, draft.replace('  line two', replacement), width=60)
+                with self.assertRaises(terminal_input.DraftKept):
+                    codex_queue.pull_back(self.entry, MULTILINE, 3, run, Mock())
+                self.assertEqual(self.send_keys(run), ['S-Left'])
 
     def test_stops_polling_after_ten_reads_of_an_empty_or_unreadable_composer(self):
         queued, draft, empty, _ = self.synthetic_pull(['before', '', 'after'])

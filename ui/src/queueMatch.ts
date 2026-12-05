@@ -5,6 +5,9 @@ const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
 // Claude stores "!ls" as "! ls". Compare with the "!" marks joined, as Chat.tsx does.
 const normal = (text: string) => squash(text).replace(/^(?:!\s*)+/, '!')
 
+/** True when a local bubble and a queue entry hold the same prompt, by the rule foreignQueued uses. */
+export const sameQueued = (local: string, entry: string) => normal(local) === normal(entry)
+
 /** Each local bubble accounts for one queue entry with the same text (whitespace aside). Only an exact match counts:
  *  two prompts can share a long start, and hiding another sender's prompt is worse than showing one twice. The server's
  *  display text equals the sent text in all 2124 queued prompts in local transcripts (B331 check, 21 Nov 2026).

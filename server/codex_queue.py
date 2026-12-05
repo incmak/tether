@@ -24,6 +24,16 @@ LOGICAL_HOME_VERSIONS = {'0.172.0'}
 PROBE_KEYS = {'Home', 'Left', 'End', 'Right'}
 KEPT = ('Draft kept in Codex. The queued text is back in Codex’s input box; Tether could not copy it exactly. '
         'Open the tab in Terminals to edit or send it.')
+PARTIAL_KEPT = ('Cancelled. The queued message is back in Codex’s input box. Tether copies only a message that '
+                'the queue preview shows in full, so open the tab in Terminals to edit or send it.')
+CLEAR_WARNING = ('The queued text is in your message box. Tether could not finish clearing Codex’s input, '
+                 'so check the terminal before you send, or the message may go twice.')
+
+
+class ClearIncomplete(RuntimeError):
+    def __init__(self, text, message):
+        super().__init__(message)
+        self.text = text
 
 _refusals = set()
 _refusal_lock = threading.Lock()
@@ -54,17 +64,20 @@ def _join_rows(rows, wraps):
                              for index, row in enumerate(rows[1:], start=1))
 
 
-def _entry(index, rows, cut, width):
+def _entry(index, rows, cut, width, *, include_rows):
     available = width - len(INDENT) if width is not None else None
-    # Codex wraps at spaces, so a full row is normal. It clips only a token too long for one row (a URL).
+    # A full row can be an ordinary wrap. An unbroken token can also be clipped at the edge (a URL).
     partial = cut or (available is not None and any(
         ' ' not in row and _terminal_columns(row) >= available for row in rows if row))
     text = _join_rows(rows, _wrap_rows(rows, available)) + ('…' if partial else '')
-    return {'id': index, 'text': text, 'time': None, 'partial': partial}
+    entry = {'id': index, 'text': text, 'time': None, 'partial': partial}
+    if include_rows:
+        entry['rows'] = rows
+    return entry
 
 
-def _parse_with_key(plain_screen, width):
-    """Return (entries, key text), or a short refusal reason."""
+def _parse_with_key(plain_screen, width, *, include_rows=False):
+    """Return (entries, key text), or a short refusal reason. Optionally keep each entry's unjoined preview rows."""
     lines = plain_screen.splitlines()
     composer = codex_composer_row(lines)
     if composer is None:
@@ -103,7 +116,7 @@ def _parse_with_key(plain_screen, width):
             if rows:
                 if not rows[-1] and not cut:
                     return 'unexpected blank row'
-                entries.append(_entry(len(entries), rows, cut, width))
+                entries.append(_entry(len(entries), rows, cut, width, include_rows=include_rows))
             rows, cut = [row[len(ENTRY):]], False
         elif not rows or cut:
             return 'unexpected row'
@@ -113,7 +126,7 @@ def _parse_with_key(plain_screen, width):
             rows.append(row[len(INDENT):])
     if not rows or (not rows[-1] and not cut):
         return 'unexpected blank row'
-    entries.append(_entry(len(entries), rows, cut, width))
+    entries.append(_entry(len(entries), rows, cut, width, include_rows=include_rows))
     return entries[-50:], hint[1]
 
 
@@ -146,17 +159,9 @@ def _draft_start(entry, draft, run):
     lines = screen.splitlines()
     start = codex_composer_row(lines)
     if (start is not None and not terminal_input.approval(screen)
-            and terminal_input.codex_draft_rows(entry, styled, lines, start) == draft):
+            and terminal_input.codex_draft_rows(entry, styled, lines, start, raw=True) == draft):
         return start
     return None
-
-
-def _cursor_ends_draft(entry, draft, run):
-    try:
-        start = _draft_start(entry, draft, run)
-        return start is not None and _pane_number(entry, '#{cursor_y}', run) == start + len(draft) - 1
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
 
 
 def _draft_kept(entry):
@@ -165,7 +170,7 @@ def _draft_kept(entry):
     return terminal_input.DraftKept(message)
 
 
-def _logical_line_starts(entry, draft, run, sleep):
+def _logical_line_starts(entry, draft, run, sleep, check_budget):
     """Read logical line starts and verify that the cursor returns to the original end."""
     start = None
     row_ends = [(2 + _terminal_columns(row), index) for index, row in enumerate(draft)]
@@ -186,6 +191,7 @@ def _logical_line_starts(entry, draft, run, sleep):
             before = cursor()
             if before != expected:
                 raise _draft_kept(entry)
+            check_budget()
             run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
             for _ in range(20):
                 sleep(.03)
@@ -217,8 +223,11 @@ def _logical_line_starts(entry, draft, run, sleep):
             raise _draft_kept(entry)
         if next_row < len(draft) and move('Right', end) != (2, next_row):
             raise _draft_kept(entry)
-    if not home_changed_rows and _agent_version(entry) not in LOGICAL_HOME_VERSIONS:
-        raise _draft_kept(entry)
+    if not home_changed_rows:
+        version = terminal_input._codex_package_version(entry)
+        core = re.fullmatch(r'v?(\d+\.\d+\.\d+)(?:[-+][\w.-]+)?', version or '')
+        if core is None or core[1] not in LOGICAL_HOME_VERSIONS:
+            raise _draft_kept(entry)
     return set(starts)
 
 
@@ -230,10 +239,27 @@ def _split_word(upper, lower, available):
     return _terminal_columns(upper.rsplit(' ', 1)[-1]) + _terminal_columns(lower.split()[0]) > available
 
 
-def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep) -> str:
+def _wrap_requires_space(upper, lower):
+    """Allow ASCII AL/NU, IS, CP, OP and straight QU pairs per UAX #14 LB19, LB23, LB28, LB29 and LB30."""
+    u, l = upper[-1], lower[0]
+    upper_alnum = u.isascii() and u.isalnum()
+    lower_alnum = l.isascii() and l.isalnum()
+    quotes = "\"'"
+    return (u in quotes or l in quotes
+            or upper_alnum and (lower_alnum or l in '([')
+            or u in ',.:;' and l.isascii() and l.isalpha()
+            or u in ')]' and lower_alnum)
+
+
+def _row_key(rows):
+    return ' '.join(row.strip() for row in rows)
+
+
+def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, started=None, clock=time.monotonic) -> str:
     """Pull back the last queued prompt while the server holds its send lock.
 
     If a screen row break could be a soft wrap, verify the logical line starts with cursor movement.
+    Both views trim whitespace at row breaks. A double space or a tab exactly at a soft wrap comes back as one space.
     """
     if entry['agent'] != 'codex':
         raise ValueError('Only Codex queues can be pulled back here.')
@@ -256,7 +282,7 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep) -> str
     if start is not None and any(terminal_input.codex_draft_rows(entry, styled, lines, start)):
         raise terminal_input.DraftError('There is an unsent draft in the Codex input. Tether pulls a queued message '
                                         'back only into an empty input, because Codex replaces the draft.')
-    result = 'unverified composer' if start is None else _parse_with_key(screen, width)
+    result = 'unverified composer' if start is None else _parse_with_key(screen, width, include_rows=True)
     if isinstance(result, str):
         version = _agent_version(entry) or 'unknown version'
         raise RuntimeError(f'Codex {version} shows its queue in a layout Tether does not know ({result}). '
@@ -273,47 +299,62 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep) -> str
         raise RuntimeError('The Codex queue changed. Check the queued messages, then try again.')
 
     run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
+
+    def check_budget():
+        if started is not None and clock() - started > 4.0:
+            raise _draft_kept(entry)
+
     for _ in range(10):
         sleep(.15)
         try:
-            draft = terminal_input.prompt_draft(entry, run, verified_box=True)
+            draft = terminal_input.prompt_draft(entry, run, raw_codex=True)
         except terminal_input.PaneTooSmall:
             raise
         except RuntimeError:
             continue
-        if any(draft):
+        if draft is None or any(draft):
             break
     else:
-        raise RuntimeError('Tether could not read the Codex input after the pull-back. '
-                           'The queued text may be in Codex’s input box; check the terminal.')
+        raise terminal_input.DraftKept('Tether could not read the Codex input after the pull-back. '
+                                       'The queued text may be in Codex’s input box; check the terminal.')
+    if last['partial']:
+        # The composer now shows text, so the entry left the queue. Only the cut preview cannot prove all of it.
+        raise terminal_input.DraftKept(PARTIAL_KEPT)
 
-    normalized = ' '.join(' '.join(draft).split())
-    partial = last['partial'] and expect.endswith('…')
-    if partial:
-        if not normalized.startswith(' '.join(expect[:-1].split())):
-            raise _draft_kept(entry)
-    elif normalized != ' '.join(last['text'].split()):
+    if (draft is None or len(draft) > 30 or any(row and row[0].isspace() for row in draft)
+            or _row_key(draft) != _row_key(last['rows'])):
         raise _draft_kept(entry)
     # The composer has a 2-column prompt and keeps the last column free: a 117-column row fits at 120, 118 wraps.
     available = width - 3
     wraps = _wrap_rows(draft, available)
     if wraps:
-        if key in PROBE_KEYS or len(draft) > 30 or any(_split_word(draft[i - 1], draft[i], available) for i in wraps):
+        if key in PROBE_KEYS or any(_split_word(draft[i - 1], draft[i], available) for i in wraps):
             raise _draft_kept(entry)
-        starts = _logical_line_starts(entry, draft, run, sleep)
+        starts = _logical_line_starts(entry, draft, run, sleep, check_budget)
         confirmed_wraps = set(range(1, len(draft))) - starts
-        if not confirmed_wraps <= wraps:
+        if (not confirmed_wraps <= wraps
+                or any(not _wrap_requires_space(draft[i - 1], draft[i]) for i in confirmed_wraps)):
             raise _draft_kept(entry)
         wraps = confirmed_wraps
-    elif partial and not _cursor_ends_draft(entry, draft, run):
-        raise _draft_kept(entry)
     text = _join_rows(draft, wraps)
     if '[Pasted Content ' in text or '[Image #' in text:
         raise _draft_kept(entry)
+
+    clearing = False
+
+    def before_clear():
+        nonlocal clearing
+        check_budget()
+        clearing = True
+
     try:
-        terminal_input.clear_draft(entry, run, expect=draft)
-    except terminal_input.DraftChanged:
-        raise _draft_kept(entry) from None
+        terminal_input.clear_draft(entry, run, expect=draft, raw_codex=True, before_clear=before_clear)
+    except Exception as exc:
+        if clearing:
+            raise ClearIncomplete(text, CLEAR_WARNING) from exc
+        if isinstance(exc, terminal_input.DraftKept):
+            raise
+        raise _draft_kept(entry) from exc
     return text
 
 

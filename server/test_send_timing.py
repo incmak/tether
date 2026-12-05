@@ -147,14 +147,20 @@ class UnqueueRouteTests(MessageHandler, unittest.TestCase):
         self.unqueue = self.enterContext(patch.object(server, 'unqueue'))
 
     def test_dispatches_both_agents_under_the_send_lock(self):
-        def restored(*_):
+        def restored(*_, **_kwargs):
             self.assertTrue(self.lock.locked())
             return 'recovered prompt'
 
         self.pull_back.side_effect = self.unqueue.side_effect = restored
-        status, _, body = self.post('unqueue', expect='queued prompt', count=2)
+
+        def request_start():
+            self.assertFalse(self.lock.locked())
+            return 123.0
+
+        with own_time(server, monotonic=request_start):
+            status, _, body = self.post('unqueue', expect='queued prompt', count=2)
         self.assertEqual((status, body), (200, {'text': 'recovered prompt'}))
-        self.pull_back.assert_called_once_with(self.entry, 'queued prompt', 2)
+        self.pull_back.assert_called_once_with(self.entry, 'queued prompt', 2, started=123.0)
         self.unqueue.assert_not_called()
 
         self.entry = dict(self.entry, agent='claude')
@@ -177,6 +183,12 @@ class UnqueueRouteTests(MessageHandler, unittest.TestCase):
                 status, _, body = self.post('unqueue', expect='queued prompt', count=2)
                 self.assertEqual((status, body), (expected_status, expected_body))
                 self.unqueue.assert_not_called()
+
+    def test_returns_text_with_warning_on_incomplete_clear(self):
+        self.pull_back.side_effect = server.codex_queue.ClearIncomplete('recovered prompt', 'Check the terminal')
+        status, _, body = self.post('unqueue', expect='queued prompt', count=2)
+        self.assertEqual((status, body), (200, {'text': 'recovered prompt', 'kept': 'Check the terminal'}))
+        self.unqueue.assert_not_called()
 
 
 class CachedMessageTests(MessageHandler, unittest.TestCase):

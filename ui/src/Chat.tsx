@@ -88,7 +88,7 @@ import { codexRunItems, useCodexRuns } from './CodexRuns'
 import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
-import { foreignQueued } from './queueMatch'
+import { foreignQueued, sameQueued } from './queueMatch'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
@@ -859,6 +859,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Codex pulls back only its last queued entry (B637), so only that bubble gets a ×.
   const codexQueue = activePane.agent === 'codex' ? data?.queued ?? [] : []
   const codexLast = codexQueue[codexQueue.length - 1]
+  // A prompt this box sent can land last in the Codex queue. Its own bubble then offers the pull-back.
+  const codexLastLocal = codexLast && !otherQueued.includes(codexLast)
+    ? [...queued].reverse().find(item => !item.failed && item.deliveryUnknown === undefined && sameQueued(item.text, codexLast.text))
+    : undefined
   const queueLabel = [waitingAll ? `${waitingAll} queued` : '', notSent ? `${notSent} not sent` : '',
     uncertain ? `${uncertain} ${uncertain === 1 ? 'delivery' : 'deliveries'} unknown` : ''].filter(Boolean).join(' · ')
   const setPending = useCallback((update: (list: Pending[]) => Pending[]) => setPendingState(list => { const next = update(list); pendingByPane.set(pane.id, next); savePending(); return next }), [pane.id])
@@ -1100,7 +1104,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Antigravity: Tether does not pull back its queue, so the × only hides a bubble this box sent.
   // id null: an entry another sender queued. Claude returns the whole queue, so it lands in the message box the same way.
   async function unqueue(id: number | null) {
-    const codex = activePane.agent === 'codex' && id === null
+    const codex = activePane.agent === 'codex' && (id === null || id === codexLastLocal?.id)
     if (activePane.agent !== 'claude' && !codex) { setPending(list => list.filter(other => other.id !== id)); return }
     // Codex: the server refuses unless this is still the last entry of a queue this long.
     const body = !codex ? { session: pane.id, thread: draftThread }
@@ -1109,11 +1113,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try {
       const { text, kept } = await api<{ text: string; kept?: string }>('unqueue', body)
       if (!codex) clearRecoveredQueue()
+      else if (id !== null) setPending(list => list.filter(other => other.id !== id))
       if (text) setDraft(current => current ? `${current}\n${text}` : text)
       if (shownDraft.current === draftMount) setToast(kept ?? 'Cancelled. The queued text is back in your message box.')
     } catch (error) {
       if (shownDraft.current !== draftMount) return
-      setPending(list => list.filter(other => other.id !== id))
+      if (!codex) setPending(list => list.filter(other => other.id !== id))  // a Codex entry is still queued
       setToast(`Not cancelled: ${errorText(error)}`)
     }
   }
@@ -1622,7 +1627,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         {item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}
         <button type="button" className="failed-action" onClick={() => editFailed(item)}><Pencil size={13} />Edit</button>
         <button type="button" aria-label={item.deliveryUnknown !== undefined ? 'Dismiss this message' : 'Delete this unsent message'} onClick={() => setPending(list => list.filter(other => other.id !== item.id))}><X size={12} /></button></small></div>
-      : <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} />{/^\/btw\s/.test(item.text.trim()) ? 'Asking…' : state === 'Working' ? 'Queued' : 'Sending…'}<button type="button" aria-label={cancelLabel} title={cancelLabel} onClick={() => void unqueue(item.id)}><X size={12} /></button></small></div>)}
+      : <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} />{/^\/btw\s/.test(item.text.trim()) ? 'Asking…' : state === 'Working' ? 'Queued' : 'Sending…'}<button type="button" aria-label={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} title={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(item.id)}><X size={12} /></button></small></div>)}
         {otherQueued.map((entry, index) => <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />Queued{(activePane.agent === 'claude' || entry === codexLast) && <button type="button" aria-label={entry === codexLast ? 'Cancel this queued message' : cancelLabel} title={entry === codexLast ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(null)}><X size={12} /></button>}</small></div>)}</> },
       { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ran in the terminal` : `${notes.length} commands ran in the terminal`, active: notes.length > 0, content: notes.map(item => {
         const command = commandOf(item.text)

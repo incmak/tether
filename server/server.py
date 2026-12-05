@@ -3399,6 +3399,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @send_timing.timed_post
     def do_POST(self):
+        started = time.monotonic() if self.path == '/mobile/api/unqueue' else None
         if self.path in ('/mobile/api/office/open', '/mobile/api/files/save'):
             text_save = self.path == '/mobile/api/files/save'
             if self.deny():
@@ -4332,9 +4333,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK:
                         if config['agent'] == 'codex':
-                            text = codex_queue.pull_back(config, body.get('expect'), body.get('count'))
+                            text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
                         else:
                             text = unqueue(config)
+                except codex_queue.ClearIncomplete as exc:
+                    self.respond(200, {'text': exc.text, 'kept': str(exc)})
                 except DraftKept as exc:
                     self.respond(200, {'text': '', 'kept': str(exc)})
                 else:
