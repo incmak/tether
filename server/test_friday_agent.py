@@ -5494,14 +5494,69 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                                  ['That did not go through.'])
                 self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
 
-    async def test_successful_action_after_failure_keeps_the_reply(self):
-        failed = ('switch_chat', {'chat': 'Docs'}, {'error': 'No chat called Docs.'})
+    async def test_successful_action_after_failure_keeps_the_reply_and_names_the_failure(self):
+        failed = ('switch_chat', {'chat': 'Docs'}, {'error': 'No chat called Docs. Ask which one.'})
         shown = ('show_chat', {'chat': 'API'}, {'ok': True, 'chat': 'API'})
-        reply = 'Showing API.'
-        _, frames = await self.tool_flow('Switch to Docs and show API', [
-            ('', 1, [failed, shown]), (reply, 1, [])])
-        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [reply])
-        self.assertFalse(any(isinstance(f, self.rt.TTSSpeakFrame) for f in frames))
+        for reply in ('Showing API.', ['Showing API. I could', ' not switch to Docs.']):
+            with self.subTest(reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow('Switch to Docs and show API', [
+                    ('', 1, [failed, shown]), (reply, 1, [])])
+                self.assertEqual(''.join(f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)),
+                                 ''.join(reply))
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 ['No chat called Docs.'])
+
+    async def test_mixed_turn_never_speaks_a_claim_of_the_refused_or_failed_action(self):
+        # B635: switch_chat succeeds and reminder_add is refused; the reply claims both.
+        switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
+        reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]},
+                    {'ok': True, 'set': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]})
+        refused_reminder = ['Switched to Docs.', 'I did not add that reminder.']
+        backlog = ('backlog_add', {'text': 'Fix docs'}, {'ok': True, 'id': 'B12'})
+        shown = ('show_chat', {'chat': 'API'}, {'error': 'No chat called API.'})
+        cases = (
+            ('Switch to Docs', [switched, reminder],
+             ['Switched to Docs, and I have ', 'set a reminder for nine.'], refused_reminder),
+            ('Switch to Docs', [reminder, switched], 'Switched to Docs and set a reminder.', refused_reminder),
+            ('Switch to Docs', [switched, reminder], "Switched to Docs. Your reminder's set, anything else?",
+             refused_reminder),
+            ('Switch to Docs', [switched, reminder], 'Done.', refused_reminder),
+            ('Switch to Docs', [switched, reminder], 'All set!', refused_reminder),
+            # A second input of the same kind: a browser failure, not a refusal, beside a success.
+            ('Add fix docs to the backlog and show API', [backlog, shown], 'Added B12 and opened API.',
+             ['Added B12.', 'No chat called API.']),
+        )
+        for user, actions, reply, spoken in cases:
+            with self.subTest(reply=reply), patch('sys.stderr') as stderr:
+                _, frames = await self.tool_flow(user, [('', 1, actions), (reply, 1, [])])
+                self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], spoken)
+                self.assertIn('Friday corrected a mixed-turn claim',
+                              ''.join(c.args[0] for c in stderr.write.call_args_list))
+
+    async def test_mixed_turn_keeps_an_honest_reply_and_adds_the_refused_action(self):
+        switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
+        reminder = ('reminder_add', {'reminders': [{'text': 'Check Docs', 'when': 'tomorrow 9am'}]}, {'ok': True})
+        for reply in ('Switched to Docs.', 'Switched to Docs. I could not set a reminder.',
+                      "Switched to Docs, but I didn't set the reminder.", 'Switched to Docs. Should I set a reminder?'):
+            with self.subTest(reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow('Switch to Docs', [('', 1, [switched, reminder]), (reply, 1, [])])
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [reply])
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 ['I did not add that reminder.'])
+
+    def test_mixed_claim_reads_each_clause(self):
+        failed = {'reminder_add'}
+        for text in ('I have set a reminder.', 'Switched to Docs and set it.', "Your reminder's set, anything else?",
+                     'Done.', 'All set.', 'That went through.', 'Reminder scheduled for nine.'):
+            self.assertTrue(friday.mixed_claim(text, failed), text)
+        for text in ('Switched to Docs.', 'I could not set a reminder.', "I didn't set the reminder.",
+                     'Should I set a reminder?', 'Nothing was scheduled.', 'Do you want a reminder?'):
+            self.assertFalse(friday.mixed_claim(text, failed), text)
+        self.assertTrue(friday.mixed_claim('Sent to Docs.', {'send_to_chat'}))
+        self.assertFalse(friday.mixed_claim('Sent to Docs.', {'reminder_add'}))
+        self.assertTrue(set(friday.CLAIM_WORDS) >= set(friday.ACTION_TOOLS))
+        self.assertTrue(set(friday.REFUSED_ACTION_REPLY) >= set(friday.ACTION_TOOLS))
 
     async def test_false_success_speaks_the_empty_call_attachment_error(self):
         args = {'chat': 'Docs', 'prompt': 'Review it.', 'attach_call': True}
@@ -5524,9 +5579,11 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         sent, blocked = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
         self.assertTrue(sent['ok'])
         self.assertEqual(blocked, {'error': 'Only one send is allowed per spoken turn.'})
-        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)],
-                         ['Sent to Docs. I could only send once.'])
-        self.assertFalse(any(isinstance(f, self.rt.TTSSpeakFrame) for f in frames))
+        # B635 (B481 advisor C): a success of the same tool never cancels the blocked call. "Sent" cannot tell
+        # the two sends apart, so Friday speaks what the tool results say.
+        self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         ['Sent to Docs.', 'One attempt did not go through.'])
 
     async def test_event_news_survives_blocked_or_failed_action(self):
         cases = (
@@ -5727,7 +5784,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(blocked), len(calls) - 1)
                 self.assertTrue(all('error' in frame.result for frame in blocked))
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [reply])
-                self.assertFalse(any(isinstance(f, self.rt.TTSSpeakFrame) for f in frames))
+                # B635: "added" can claim the refused backlog_add, but no ack says what the partial reminder
+                # batch saved, so the reply stays and the refused call is named after it.
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 ['I did not add that to the backlog.'] if blocked else [])
 
         _, frames = await self.tool_flow('What are my reminders?', [
             ('', 1, [('reminder_list', {}, {'reminders': []})])])
@@ -8884,7 +8944,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 args.update(SEND_BINDING)
                 response = SimpleNamespace(turn=2, call_count=1)
                 call = SimpleNamespace(name=tool, args=args, response=response, call_turn_count=0)
-                llm.tool_run = SimpleNamespace(source='speech', proposal=pending, pending={'send': call})
+                llm.tool_run = SimpleNamespace(source='speech', proposal=pending, pending={'send': call},
+                                               succeeded_tools=set(), acks=[])
                 llm.readback_budget.offer(pending)
                 self.assertEqual(llm.readback_budget.offer(pending), 1)
 

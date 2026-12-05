@@ -871,17 +871,95 @@ def false_success(text):
             and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I))
 
 
-def spoken_failure(reason):
+def failure_reason(reason):
+    """A tool error the user can hear, or None."""
     reason = ' '.join(reason.split()) if isinstance(reason, str) else None
     if reason:
         # Browser errors end with an instruction to the model ("Ask which one."). The user must not hear it.
         reason = ' '.join(sentence for sentence in re.split(r'(?<=[.!?])\s+', reason)
                           if not re.match(r'ask\b', sentence, re.I))
     if not reason or len(reason) > 300:
-        return 'That did not go through.'
-    if not reason.endswith(('.', '!', '?')):
-        reason += '.'
-    return 'That did not go through. ' + reason
+        return None
+    return reason if reason.endswith(('.', '!', '?')) else reason + '.'
+
+
+def spoken_failure(reason):
+    reason = failure_reason(reason)
+    return 'That did not go through. ' + reason if reason else 'That did not go through.'
+
+
+# Names for B481's branch, which uses the same table and helpers.
+REFUSED_ACTION_REPLY = {
+    'send_to_chat': 'I did not send that.', 'backlog_send': 'I did not send that backlog item.',
+    'send_prompt': 'I did not send that prompt.', 'drop_notes': 'I did not delete those notes.',
+    'answer_approval': 'I did not answer that approval.', 'new_chat': 'I did not start a new chat.',
+    'switch_chat': 'I did not switch chats.', 'show_chat': 'I did not show that chat.',
+    'show_session': 'I did not show that session.', 'backlog_add': 'I did not add that to the backlog.',
+    'open_panel': 'I did not open the panel.', 'reminder_add': 'I did not add that reminder.',
+    'hold_note': 'I did not save that note.', 'make_prompt': 'I did not make that prompt.',
+    'edit_prompt': 'I did not edit that prompt.', 'close_draft': 'I did not close that draft.',
+    CLOSE_TOOL: 'I did not close those chats.',
+}
+
+
+def failed_call_sentences(failed_calls, succeeded_tools):
+    """One sentence for each failed (tool, error) call in a turn where an action succeeded. A success of the same
+    tool may be another request, so it never cancels a failure; the call's own error names what failed."""
+    return list(dict.fromkeys(
+        failure_reason(reason) or ('One attempt did not go through.' if name in succeeded_tools
+                                   else REFUSED_ACTION_REPLY[name]) for name, reason in failed_calls))
+
+
+# The words a reply uses to report each action as done. A wide list is safe: a match only makes Friday speak
+# the tool results in place of the reply, and those are always true.
+_SENT = 'sent|delivered|queued|passed|forwarded'
+CLAIM_WORDS = {
+    'send_to_chat': _SENT, 'backlog_send': _SENT, 'send_prompt': _SENT,
+    'new_chat': 'started|created|opened|made|making|starting',
+    'answer_approval': 'approved|denied|rejected|allowed|accepted|declined|answered',
+    'switch_chat': 'switched|switching|moved|changed',
+    'show_chat': 'showing|shown|showed|opened|displayed|displaying|pulled up',
+    'show_session': 'showing|shown|showed|opened|displayed|displaying|pulled up',
+    'open_panel': 'opened|closed|showing|shown|open now|closed now',
+    'backlog_add': 'added|created|filed|logged|put',
+    'reminder_add': "set|scheduled|added|created|i['’]ll remind|will remind",
+    'hold_note': 'noted|saved|added|stored|kept|held',
+    'drop_notes': 'dropped|deleted|removed|cleared|erased',
+    'make_prompt': 'drafting|drafted|writing|wrote|made|making|created',
+    'edit_prompt': 'changing|changed|editing|edited|updated|updating',
+    'close_draft': 'closed|closing|shut', CLOSE_TOOL: 'closed|closing|shut',
+}
+# A report that every asked action is done claims the failed one too.
+DONE_WORDS = 'done|all set|went through|gone through|taken care of|handled|finished|completed'
+CLAIM_NEGATION = re.compile(r"\b(?:not|never|no|nothing|none|neither|nor|unable|cannot|failed)\b|n['’]t\b", re.I)
+
+
+def mixed_claim(text, failed_tools):
+    """True when a clause of the reply reports a failed tool's action as done. A clause with a negation or a
+    question mark reports or asks; a question with no clause break ("Should I set it and switch?") asks."""
+    words = '|'.join([DONE_WORDS, *(CLAIM_WORDS[name] for name in sorted(failed_tools))])
+    claim = re.compile(rf'\b(?:{words})\b', re.I)
+    for sentence in re.split(r'(?<=[.!?])\s+', text.strip()):
+        if QUESTION_MARK.search(sentence) and not re.search(r'[,;:]', sentence):
+            continue
+        for clause in re.split(r'[,;:]|\b(?:and|but|so|then)\b', sentence, flags=re.I):
+            if claim.search(clause) and not CLAIM_NEGATION.search(clause) and not QUESTION_MARK.search(clause):
+                return True
+    return False
+
+
+def mixed_failures(run):
+    """The failed calls of a spoken run that also succeeded at an action, not yet named to the user."""
+    if run is None or run.source != 'speech' or not run.succeeded_action:
+        return []
+    return run.failed_calls[run.failed_named:]
+
+
+def record_failure(run, name, reason):
+    """Every failed or refused action call of a run, in order; the last reason is the one spoken alone."""
+    run.failed_action = True
+    run.failed_reason = reason
+    run.failed_calls.append((name, reason))
 
 
 DECISION_WORD = r'(?:approved|denied|rejected|allowed|accepted|declined|sent|done|handled)\b'
@@ -2953,10 +3031,15 @@ def runtime_types():
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
                 run.succeeded_action = True
+                run.succeeded_tools.add(call.name)
+                if ack:
+                    run.acks.append(ack)
+                else:
+                    # A partial reminder batch: no ack says what was saved, so the reply must stay.
+                    run.unacked_success = True
             elif run.source == 'speech':
-                run.failed_action = True
                 reason = result.get('error') if isinstance(result, dict) else None
-                run.failed_reason = reason if isinstance(reason, str) else None
+                record_failure(run, call.name, reason if isinstance(reason, str) else None)
             if (call.name == 'answer_approval' and run.proposal is not None
                     and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
                 # Retire the consent even if the user cuts off the browser refusal.
@@ -3430,7 +3513,9 @@ def runtime_types():
                     readback_debt=getattr(self.session, 'readback_debt', False),
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
-                    pending={}, filler_spoken=False, failed_action=False, failed_reason=None,
+                    pending={}, filler_spoken=False, failed_action=False, failed_reason=None, failed_calls=[],
+                    failed_named=0, succeeded_tools=set(), acks=[], acks_named=0,
+                    unacked_success=False,
                     succeeded_action=False, readback_spoken=False, browser_timed_out=False)
             else:
                 self.run_source = 'tool'
@@ -3494,8 +3579,7 @@ def runtime_types():
                 except friday_notes.NotesError as exc:
                     if proposal is not None and proposal is self.session.pending_proposal:
                         self.session.pending_proposal = None
-                    run.failed_action = True
-                    run.failed_reason = str(exc)
+                    record_failure(run, name, str(exc))
                     await params.result_callback({'error': run.failed_reason})
                     return
                 # A second call may have used the grant while the store and destination were checked.
@@ -3509,8 +3593,7 @@ def runtime_types():
                     reason = READBACK_REQUIRED
             if reason:
                 if run and run.source == 'speech' and params.function_name in ACTION_TOOLS:
-                    run.failed_action = True
-                    run.failed_reason = None
+                    record_failure(run, params.function_name, None)
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
                 if reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
                     speak = (not run.readback_spoken and run is self.tool_run
@@ -3549,8 +3632,7 @@ def runtime_types():
                                     return
                                 proposal = close_proposal(chats, targets, run.user_turn)
                             except friday_notes.NotesError as exc:
-                                run.failed_action = True
-                                run.failed_reason = str(exc)
+                                record_failure(run, name, str(exc))
                                 await params.result_callback({'error': run.failed_reason})
                                 return
                             if run.readback_spoken:
@@ -3561,6 +3643,9 @@ def runtime_types():
                             target = approval_target(getattr(self.session, 'approvals', None), chat)
                             if isinstance(target, str):
                                 run.failed_reason = target
+                                if run.failed_calls and run.failed_calls[-1] == (name, None):
+                                    # The refusal above recorded this call; its error names what failed.
+                                    run.failed_calls[-1] = (name, target)
                                 await params.result_callback({'error': target})
                                 return
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
@@ -3578,8 +3663,7 @@ def runtime_types():
                                     raise friday_notes.NotesError(
                                         f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
                             except friday_notes.NotesError as exc:
-                                run.failed_action = True
-                                run.failed_reason = str(exc)
+                                record_failure(run, name, str(exc))
                                 await params.result_callback({'error': run.failed_reason})
                                 return
                             if run.readback_spoken:
@@ -3625,16 +3709,14 @@ def runtime_types():
                 params.arguments = dict(args)
                 if params.arguments.pop('attach_call'):
                     if self.call_log_generation != self.call_log.generation or not run.call_turns:
-                        run.failed_action = True
-                        run.failed_reason = 'There is no call to send yet.'
+                        record_failure(run, name, 'There is no call to send yet.')
                         await params.result_callback({'error': run.failed_reason})
                         return
                     prompt = str(args.get('prompt', '')) + '\n\n'
                     budget = min(CALL_TRANSCRIPT_LIMIT, CALL_PROMPT_LIMIT - len(json.dumps(prompt)))
                     transcript, call_turn_count = format_call_transcript(run.call_turns, budget)
                     if not transcript:
-                        run.failed_action = True
-                        run.failed_reason = 'The prompt is too long to add the call.'
+                        record_failure(run, name, 'The prompt is too long to add the call.')
                         await params.result_callback({'error': run.failed_reason})
                         return
                     params.arguments['prompt'] = prompt + transcript
@@ -3726,7 +3808,8 @@ def runtime_types():
             if response and response.turn is not None:
                 self.session.llm_calls += 1
             declined_approval = bool(run and run.declined and run.proposal.name == 'answer_approval')
-            if response and run and (run.failed_action or declined_approval) and not run.succeeded_action:
+            if response and run and (((run.failed_action or declined_approval) and not run.succeeded_action)
+                                     or mixed_failures(run)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
                 response.buffered_text = []
             token = self._active_run.set(run)
@@ -3780,6 +3863,20 @@ def runtime_types():
                         elif run.failed_action and not run.succeeded_action and false_success(spoken):
                             print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
+                        elif failed := mixed_failures(run):
+                            # One action succeeded and another failed or was refused (B635). The reply may not
+                            # claim the failed one; the user always hears what failed.
+                            sentences = failed_call_sentences(failed, run.succeeded_tools)
+                            acks = run.acks[run.acks_named:]
+                            run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
+                            if not run.unacked_success and mixed_claim(spoken, {name for name, _ in failed}):
+                                print('Friday corrected a mixed-turn claim', file=sys.stderr, flush=True)
+                                sentences = list(dict.fromkeys([*acks, *sentences]))
+                            else:
+                                for frame in response.buffered_text:
+                                    await super().push_frame(frame)
+                            for sentence in sentences:
+                                await self.push_frame(TTSSpeakFrame(sentence))
                         else:
                             for frame in response.buffered_text:
                                 await super().push_frame(frame)
