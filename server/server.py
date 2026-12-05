@@ -68,6 +68,7 @@ import prefs_sync
 import tether_zone
 import tab_brief
 import backlog
+import backlog_release
 import codex_provider
 import delegate
 import worktrees
@@ -4460,7 +4461,7 @@ class Handler(BaseHTTPRequestHandler):
                                                                     and body['thread'].strip())):
                     self.respond(400, {'error': 'Name the chat to close.'})
                     return
-                with SEND_LOCK:
+                with SEND_LOCK, backlog_release.budget():
                     active_panes = subprocess.run([paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}'],
                                                   check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
                     if pane not in active_panes:
@@ -4498,7 +4499,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(identifier, str) or not re.fullmatch(r'\$[0-9]+', identifier):
                 self.respond(400, {'error': 'Select an active tmux session.'})
                 return
-            with SEND_LOCK:
+            with SEND_LOCK, backlog_release.budget():
                 active = subprocess.run([paths.TMUX, 'list-sessions', '-F', '#{session_id}'],
                                         check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
                 if identifier not in active:

@@ -2,12 +2,48 @@
 import re
 import sys
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import backlog
 
 LOCK_WAIT = 2.0
 LOCK_POLL = 0.05
 SESSION_REF = re.compile(r'\btmux \$[0-9]+\b')
+_deadline = ContextVar('backlog_claim_deadline', default=None)
+
+
+@contextmanager
+def budget(seconds=LOCK_WAIT):
+    """Share one lock deadline across a close or an Undo/Redo step."""
+    deadline = time.monotonic() + seconds
+    outer = _deadline.get()
+    token = _deadline.set(deadline if outer is None else min(outer, deadline))
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _with_lock(action, change):
+    try:
+        deadline = _deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            with backlog._try_locked() as locked:
+                if locked:
+                    return change(backlog.read()['text'])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(LOCK_POLL, remaining))
+            if time.monotonic() >= deadline:
+                break
+        print(f'backlog: could not {action} claims: the backlog lock is busy.', file=sys.stderr)
+    except Exception as error:
+        print(f'backlog: could not {action} claims: {error!r}', file=sys.stderr)
+    return []
 
 
 def _open_items(lines):
@@ -21,8 +57,8 @@ def capture(pane, chat):
     """Record the exact last Doing line of each open item this pane and chat own."""
     if not pane or not chat:
         return []
-    try:
-        lines = backlog._lines(backlog.read()['text'])
+    def collect(current):
+        lines = backlog._lines(current)
         claims = []
         for ref, at, end in _open_items(lines):
             doing = backlog._last_status(lines[at + 1:end], '- Doing:')
@@ -30,9 +66,8 @@ def capture(pane, chat):
                     and backlog.CHAT_REF.findall(doing) == [chat]):
                 claims.append({'id': ref, 'doing': doing})
         return claims
-    except Exception as error:
-        print(f'backlog: could not capture claims: {error!r}', file=sys.stderr)
-        return []
+
+    return _with_lock('capture', collect)
 
 
 def _edit(current, claims, replacement):
@@ -61,25 +96,14 @@ def _edit(current, claims, replacement):
 
 
 def _change(claims, action, replacement=None):
-    try:
-        if not claims:
-            return []
+    if not claims:
+        return []
+
+    def change(current):
         by_id = {claim['id']: claim['doing'] for claim in claims}
-        deadline = time.monotonic() + LOCK_WAIT
-        while True:
-            with backlog._try_locked() as locked:
-                if locked:
-                    return _edit(backlog.read()['text'], by_id, replacement)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(LOCK_POLL, remaining))
-            if time.monotonic() >= deadline:
-                break
-        print(f'backlog: could not {action} claims: the backlog lock is busy.', file=sys.stderr)
-    except Exception as error:
-        print(f'backlog: could not {action} claims: {error!r}', file=sys.stderr)
-    return []
+        return _edit(current, by_id, replacement)
+
+    return _with_lock(action, change)
 
 
 def release(claims):
@@ -87,10 +111,11 @@ def release(claims):
     return _change(claims, 'release')
 
 
+def rebind_doing(line, old_pane, new_pane, session_id):
+    line = backlog.PANE_REF.sub(lambda match: f'pane {new_pane}' if match[1] == old_pane else match[0], line)
+    return SESSION_REF.sub(lambda _: f'tmux {session_id}', line)
+
+
 def restore(claims, old_pane, new_pane, session_id):
     """Restore claims still available to the reopened tab. Return the IDs changed."""
-    def rebind(line):
-        line = backlog.PANE_REF.sub(lambda match: f'pane {new_pane}' if match[1] == old_pane else match[0], line)
-        return SESSION_REF.sub(lambda _: f'tmux {session_id}', line)
-
-    return _change(claims, 'restore', rebind)
+    return _change(claims, 'restore', lambda line: rebind_doing(line, old_pane, new_pane, session_id))

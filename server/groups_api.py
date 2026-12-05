@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import audit
 import auto_resume
+import backlog_release
 import groups
 import helper_close
 import helper_tabs
@@ -85,6 +86,7 @@ def _threads(sessions):
     return found.get
 
 
+@backlog_release.budget()
 def _close(session_id, group_id, body, fresh, run, status):
     """The caller holds the send, helper record and stack locks through preflight and close."""
     requested = body.get('panes')

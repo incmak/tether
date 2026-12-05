@@ -265,6 +265,15 @@ def record_session_name(session_id, old, new):
 
 # Tabs and sessions
 
+def claim_chat(entry):
+    """Return the chat only when the pane itself proves which chat it holds."""
+    if not entry or entry.get('agent') not in ('claude', 'codex'):
+        return None
+    if entry['agent'] == 'codex' and entry.get('codex_binding') not in ('open', 'title'):
+        return None
+    return helper_tabs.verified_thread(entry)
+
+
 def capture(pane, run=subprocess.run, entry=None):
     """What a reopen needs, read before the pane closes: the auto-resume record when Tether has one (Claude and Codex
     with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'antigravity', 'shell',
@@ -313,7 +322,7 @@ def capture(pane, run=subprocess.run, entry=None):
                         tab['agent'] = 'shell'
                     else:
                         tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
-    if entry is not None and (chat := helper_tabs.verified_thread(entry)):
+    if chat := claim_chat(entry):
         if claims := backlog_release.capture(pane, chat):
             tab['claims'] = claims
     if reviews := review_links.capture_close(pane):
@@ -327,8 +336,24 @@ def capture(pane, run=subprocess.run, entry=None):
 
 
 def release_claims(*tabs):
-    """Release the claims of confirmed closes with one backlog lock attempt."""
-    backlog_release.release([claim for tab in tabs for claim in tab.get('claims', ())])
+    """Release the claims of confirmed closes under one backlog lock."""
+    claims = []
+    for tab in tabs:
+        saved = tab.get('claims')
+        if isinstance(saved, (list, tuple)):
+            claims.extend(claim for claim in saved if isinstance(claim, dict)
+                          and isinstance(claim.get('id'), str) and isinstance(claim.get('doing'), str))
+    backlog_release.release(claims)
+
+
+def _carry_restored_claims(tab, previous, entry):
+    """Save rebound lines for the next reopen when this capture cannot prove the chat."""
+    restored = (previous or {}).get('restored_claims') or {}
+    if restored.get('pane') != tab['pane'] or claim_chat(entry) or not restored.get('claims'):
+        return tab
+    # Discovery can have no entry for the chat we just reopened. Keep its resume target with its claims.
+    return dict(tab, claims=restored['claims'], agent=previous['agent'], thread=previous['thread'],
+                profile=previous.get('profile'), transcript=previous.get('transcript', ''))
 
 
 def note_released(tab, run=subprocess.run):
@@ -1172,7 +1197,7 @@ def _close_effects(pane, env, name=None, agent=None, *, tab=None):
     if entry is not None and entry.get('agent') in ('claude', 'codex') and entry.get('thread') and not entry.get('pending_conversation'):
         lines.append('Tether keeps the conversation. Redo opens it again.')
     restored = (tab or {}).get('restored_claims', {})
-    if restored.get('pane') == pane and helper_tabs.verified_thread(entry) == tab['thread']:
+    if restored.get('pane') == pane and (chat := claim_chat(entry)) and chat == tab['thread']:
         lines.append(f'Its backlog claim on {_claim_refs(restored["ids"])} is released.')
     return lines
 
@@ -1286,9 +1311,12 @@ def _reopen(tab, env, after=None):
         raise
     tab.pop('restored_claims', None)
     if claims := tab.get('claims'):
-        restored = backlog_release.restore(claims, tab.get('claims_pane', tab['pane']), pane, session_id)
+        old_pane = tab.get('claims_pane', tab['pane'])
+        restored = backlog_release.restore(claims, old_pane, pane, session_id)
         if restored:
-            tab['restored_claims'] = {'pane': pane, 'ids': restored}
+            rebound = [dict(claim, doing=backlog_release.rebind_doing(claim['doing'], old_pane, pane, session_id))
+                       for claim in claims if claim['id'] in restored]
+            tab['restored_claims'] = {'pane': pane, 'ids': restored, 'claims': rebound}
     env.forget()
     return pane
 
@@ -1483,13 +1511,15 @@ class TabClose:
             return _restore_reviews([tab], {tab['pane']: a['reopened']}, env)
         else:
             pane = a['reopened']
-            tab = capture(pane, env.run, env.entry(pane))
+            entry = env.entry(pane)
+            tab = capture(pane, env.run, entry)
             if tab is None:
                 raise Refused('Tether could not save the reopened tab for Undo.')
+            saved = _carry_restored_claims(tab, a['tab'], entry)
             interrupted = _redo_kill(pane, a['reopened_server'], env, lambda: _close(pane, env),
                                      lambda: _redo_pane_cleanup(pane, env),
-                                     checkpoint, None, dict(a, tab=tab, pending=True))
-            a['tab'] = tab
+                                     checkpoint, None, dict(a, tab=saved, pending=True))
+            a['tab'] = saved
             release_claims(tab)
             note_released(a['tab'], env.run)
             checkpoint(a)
@@ -1690,15 +1720,13 @@ class TaskTreeClose:
                 except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                     failed.append(change['pane'])
             for old, pane in reversed(list(panes.items())):
-                tab = by_pane[old]
-                # _reopen resumed this conversation. It may not have appeared in discovery yet.
-                claims = backlog_release.capture(pane, tab['thread']) if tab.get('restored_claims') else ()
+                restored = by_pane[old].get('restored_claims') or {}
                 try:
                     _close(pane, env)
                 except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                     failed.append(pane)
                 else:
-                    backlog_release.release(claims)
+                    backlog_release.release(restored.get('claims'))
             if failed:
                 raise Refused(f'Tether could not restore the task. Check tabs {", ".join(failed)} before retrying.') from None
             raise
@@ -1727,12 +1755,14 @@ class TaskTreeClose:
             if old in redone:
                 continue
             pane = panes[old]
-            tab = capture(pane, run, env.entry(pane))
+            entry = env.entry(pane)
+            tab = capture(pane, run, entry)
             if tab is None or tab['thread'] != member['tab']['thread'] or tab['agent'] != member['tab']['agent']:
                 raise Refused(f'Tether could not save tab {pane} for undo. Try again.')
-            if pane != old and tab.get('claims'):
-                tab['claims_pane'] = pane  # The task record still uses its original pane IDs.
-            captures.append((member, old, dict(tab, pane=old)))
+            saved = dict(_carry_restored_claims(tab, member['tab'], entry), pane=old)
+            if pane != old and saved.get('claims'):
+                saved['claims_pane'] = pane  # The task record still uses its original pane IDs.
+            captures.append((member, old, tab, saved))
 
         def projection(*, pending=None):
             # A partial Undo has to restore relationships to the panes that stayed open during Redo.
@@ -1758,16 +1788,16 @@ class TaskTreeClose:
                     detached.append(pane)
                     a['detached'] = detached
                     checkpoint(projection())
-            for member, old, tab in captures:
+            for member, old, tab, saved in captures:
                 pane = panes[old]
                 interrupted = _redo_kill(pane, a['reopened_server'], env, lambda: _close(pane, env),
                                          lambda: _redo_pane_cleanup(pane, env),
-                                         checkpoint, projection(), projection(pending=(member, old, tab)))
-                member['tab'] = tab
+                                         checkpoint, projection(), projection(pending=(member, old, saved)))
+                member['tab'] = saved
                 redone.append(old)
                 a['redone'] = redone
                 release_claims(tab)
-                note_released(tab, run)
+                note_released(saved, run)
                 checkpoint(projection())
                 if interrupted:
                     if len(redone) != len(a['closed']):
@@ -1822,10 +1852,13 @@ class TabStart:
     @staticmethod
     def apply(a, d, env):
         if d == 'undo':
-            a['tab'] = capture(a['pane'], env.run, env.entry(a['pane']))
-            _close(a['pane'], env)
-            if a['tab']:
-                release_claims(a['tab'])
+            pane = a['pane']
+            entry = env.entry(pane)
+            tab = capture(pane, env.run, entry)
+            a['tab'] = _carry_restored_claims(tab, a.get('tab'), entry) if tab else None
+            _close(pane, env)
+            if tab:
+                release_claims(tab)
                 note_released(a['tab'], env.run)
         else:
             a['pane'] = _reopen(a['tab'], env)
@@ -1923,13 +1956,18 @@ class SessionClose:
             a.pop('release_reviews', None)
         else:
             session = a['reopened']
-            saved = capture_session(session, env.run, env.live())
-            if saved is None:
+            entries = env.live()
+            captured = capture_session(session, env.run, entries)
+            if captured is None:
                 raise Refused('Tether could not save the reopened session for Undo.')
             panes = session_closing_panes(session, env.run)
+            previous = {tab['restored_claims']['pane']: tab for tab in a['saved']['tabs'] if tab.get('restored_claims')}
+            by_pane = {entry['id']: entry for entry in entries}
+            saved = dict(captured, tabs=[_carry_restored_claims(tab, previous.get(tab['pane']), by_pane.get(tab['pane']))
+                                        if tab['pane'] in panes else tab for tab in captured['tabs']])
 
             def release():
-                _release_session_claims(saved, panes)
+                _release_session_claims(captured, panes)
                 for pane in panes:
                     helper_close.release_reviews(pane)
                 env.forget()
@@ -2360,7 +2398,7 @@ def _run(direction, entry_id, env, confirmed):
 
         undo_store.edit(update)
 
-    with undo_store.quiet():
+    with undo_store.quiet(), backlog_release.budget():
         try:
             for action in _ordered(entry, direction):
                 apply = KINDS[action['kind']].apply

@@ -8,6 +8,7 @@ import time
 
 import audit
 import auto_resume
+import backlog_release
 import coordinator
 import groups
 import helper_close
@@ -166,6 +167,7 @@ def name(entry):
     return helper_tabs.visible_name(entry) or entry['id']
 
 
+@backlog_release.budget()
 def close_plan(pane, tree):
     return prepare_close(pane, tree)[0]
 
@@ -213,6 +215,7 @@ def prepare_close(pane, tree):
     return plan, captured, server
 
 
+@backlog_release.budget()
 def close(body, tree):
     pane = body.get('pane')
     try:

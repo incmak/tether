@@ -9,6 +9,7 @@ import agents
 import audit
 import auth
 import auto_resume
+import backlog_release
 import auto_stacks
 import caller_pane
 import delegate
@@ -96,6 +97,7 @@ def _agent_exited(target, run):
         return False
 
 
+@backlog_release.budget()
 def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
     """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
     if body.get('self') is True:

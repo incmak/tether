@@ -131,16 +131,23 @@ class BacklogReleaseTests(unittest.TestCase):
             try:
                 self.assertTrue(held.wait(5))
                 with patch.object(backlog_release, 'time', clock), redirect_stderr(io.StringIO()) as errors:
-                    self.assertEqual(backlog_release.release(claims), [])
+                    self.assertEqual(self.capture(), [])
                     self.assertEqual(elapsed, 2)
-                    self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
+                    self.assertEqual(backlog_release.release(claims), [])
                     self.assertEqual(elapsed, 4)
-                self.assertEqual(len(errors.getvalue().splitlines()), 2)
+                    with backlog_release.budget():
+                        self.assertEqual(backlog_release.restore(claims, '%12', '%20', '$5'), [])
+                        self.assertEqual(elapsed, 6)
+                        with patch.object(backlog, '_try_locked', wraps=backlog._try_locked) as try_lock:
+                            self.assertEqual(self.capture(), [])
+                            try_lock.assert_called_once()
+                        self.assertEqual(elapsed, 6)
+                self.assertEqual(len(errors.getvalue().splitlines()), 4)
                 self.assertIn('the backlog lock is busy', errors.getvalue())
-                self.assertEqual(self.capture(), claims)
             finally:
                 stop.set()
             holder.result(timeout=5)
+        self.assertEqual(self.capture(), claims)
 
     def test_missing_backlog_does_not_get_created(self):
         self.assertEqual(self.capture(), [])
