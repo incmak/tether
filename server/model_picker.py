@@ -67,9 +67,22 @@ CODEX_BASIC_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
 CODEX_ADVANCED_EFFORTS = ('max', 'ultra')
 
 
-def picker_tail(text):
-    tail = [line for line in text.splitlines() if line.strip()][-14:]
-    return ' '.join(' '.join(tail).lower().split())
+CLAUDE_FOOTERS = tuple(prefix + hint + 'esc to cancel' for prefix in ('', CLAUDE_NAVIGATE_HINT)
+                       for hint in (CLAUDE_HINT, CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT))
+
+
+def claude_footer(lines):
+    """Claude's picker footer: the last block of lines, after a blank line, that is exactly one known key hint (a narrow
+    pane wraps it). 2.1.337 adds "↑/↓ to navigate · " in front at 80 columns and more. None for anything else: text
+    after the footer, an unknown hint, or a cut one. Each key the picker sends depends on this check (B919)."""
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start and lines[start - 1].strip():
+        start -= 1
+    footer = ' '.join(' '.join(lines[start:end]).lower().split())
+    return (start, footer) if start and footer in CLAUDE_FOOTERS else None
 
 
 def picker_open(agent, text):
@@ -79,12 +92,12 @@ def picker_open(agent, text):
     if agent == 'antigravity':
         return antigravity_open(text)
     if agent == 'claude':
-        before, _, after = picker_tail(text).rpartition('esc to cancel')
-        if any(mark in after for mark in ('❯', '⎿', '●')):
+        found = claude_footer(text.splitlines())
+        if found is None:
             return False
-        if before.endswith(CLAUDE_HINT):
+        if found[1].endswith(CLAUDE_HINT + 'esc to cancel'):
             return True
-        if before.endswith((CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT)):
+        if found[1].endswith((CLAUDE_SAVE_HINT + 'esc to cancel', CLAUDE_EXPAND_HINT + 'esc to cancel')):
             # These hints need the model heading in the same panel.
             for line in reversed(text.splitlines()):
                 if line.strip() == 'Select model':
@@ -681,11 +694,8 @@ def claude_window(entry, lines):
         elif match := MORE_BELOW.fullmatch(line):
             layout.append(('below', int(match[1])))
         elif line.lstrip().startswith(('↑', '↓')):
-            if line.lstrip().startswith('↑/↓'):
-                tail = ' '.join(' '.join(lines[index:]).lower().split())
-                if any(tail == CLAUDE_NAVIGATE_HINT + hint + 'esc to cancel'
-                       for hint in (CLAUDE_HINT, CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT)):
-                    break
+            if (found := claude_footer(lines)) and found[0] == index and found[1].startswith(CLAUDE_NAVIGATE_HINT):
+                break  # the footer ends the list
             raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
