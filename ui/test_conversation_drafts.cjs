@@ -8,6 +8,8 @@ const ts = require('typescript')
 const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
+// ASK_SHOTS=DIR saves the answer-rule states of the bridge ask form at 320 and 1280 px.
+const askShots = process.env.ASK_SHOTS && path.resolve(process.env.ASK_SHOTS)
 const pane = { id: '%45', tmux_session: '$1', label: 'Draft fixture', pane_name: 'Draft fixture',
   agent: 'claude', dir: '/fixture', state: 'Idle', writable: true, thread: 'first-thread', approval: null, holdEpoch: 'boot:1' }
 const chatEpoch = 'boot:2'
@@ -263,6 +265,10 @@ async function main() {
       ['permission without detail', { ...base, kind: 'permission' }],
       ['question without choices', { ...base, choices: undefined, kind: 'ask', questions }],
       ['unknown kind', { ...base, kind: 'other' }],
+      ['question list without questions', { ...base, kind: 'ask', questions: [] }],
+      ['repeated question', { ...base, kind: 'ask', questions: [...questions, ...questions] }],
+      ['repeated option label', { ...base, kind: 'ask', questions: [{ question: 'Which details?', header: 'Details',
+        multiSelect: true, options: [{ label: 'Counts' }, { label: 'Counts' }] }] }],
       ['valid question', { ...base, kind: 'ask', questions }, 'Send answer'],
       ['valid plan', { ...base, kind: 'plan', plan: 'A fixture plan', choices: [{ ...choice, id: 'approve:auto', label: 'Approve · auto mode' }] }, 'Approve · auto mode'],
       ['valid permission', { ...base, kind: 'permission', detail: { title: 'Fixture tool', truncated: false } }, 'Allow once'],
@@ -300,11 +306,19 @@ async function main() {
         assert.equal(await hint.isVisible(), true)
         assert.equal(await hint.textContent(), 'Your answers are too long to send. Shorten your own answer.')
         assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
+        if (askShots) {
+          await hint.scrollIntoViewIfNeeded()
+          await dock.screenshot({ path: path.join(askShots, `bridge-ask-too-long-${width}.png`) })
+        }
 
         await second.fill(' (notes only) ')
         assert.equal(await send.isDisabled(), true)
         assert.equal(await hint.isVisible(), true)
         assert.equal(await hint.textContent(), 'Answer question 2 to send.')
+        if (askShots) {
+          await hint.scrollIntoViewIfNeeded()
+          await dock.screenshot({ path: path.join(askShots, `bridge-ask-unanswered-${width}.png`) })
+        }
 
         await second.fill('Dates')
         assert.equal(await send.isEnabled(), true)

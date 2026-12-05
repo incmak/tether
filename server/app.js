@@ -158,6 +158,14 @@ function updateApproval(value, newEpoch = false) {
   document.querySelector('#approval-submit').disabled = !value?.actionable || approvalChoice === null || sending;
 }
 
+// Match answerableQuestions in ui/src/api.ts: answer_input keys answers by question text and checks
+// multi-select labels as a set. The server never sends a card without questions or with repeated question text or labels.
+function answerableQuestions(questions) {
+  const unique = values => new Set(values).size === values.length;
+  return questions.length > 0 && unique(questions.map(question => question.question))
+    && questions.every(question => unique(question.options.map(option => option.label)));
+}
+
 // Match validateAskBridge in ui/src/api.ts. A missing bridge and a malformed bridge have different controls.
 function validateAskBridge(attention) {
   const isObject = item => !!item && typeof item === 'object' && !Array.isArray(item);
@@ -177,7 +185,8 @@ function validateAskBridge(attention) {
         && typeof question.question === 'string' && optionalStrings(question, ['header'])
         && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
         && Array.isArray(question.options) && question.options.every(option => isObject(option)
-          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))) return 'mismatch';
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))
+        || !answerableQuestions(ask.questions)) return 'mismatch';
       break;
     case 'plan':
       if (typeof ask.plan !== 'string') return 'mismatch';

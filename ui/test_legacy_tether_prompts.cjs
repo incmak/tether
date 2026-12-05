@@ -61,6 +61,10 @@ async function checkMixedBridges(page, errors) {
     ['missing choices', { ...plan, choices: undefined }],
     ['unknown kind', { ...base, kind: 'future' }],
     ['question without options', { ...ask, questions: [{ question: 'Which layout?' }] }],
+    ['no questions', { ...ask, questions: [] }],
+    ['repeated question', { ...ask, questions: [...ask.questions, ...ask.questions] }],
+    ['repeated label', { ...ask, questions: [{ question: 'Which details?', multiSelect: true,
+      options: [{ label: 'Counts' }, { label: 'Counts' }] }] }],
     ['flags not an array', { ...permission, detail: { ...permission.detail, flags: { text: 'Warning' } } }],
     ['null bridge', null],
     ['string bridge', 'x'],
@@ -113,7 +117,7 @@ async function checkMixedBridges(page, errors) {
     assert.deepEqual(errors, [])
   }
   state.approval = null
-  console.log('Legacy bridge payloads: 8 mismatches, all 3 valid kinds, and in-place recovery pass at 320 and 1280 px.')
+  console.log('Legacy bridge payloads: 11 mismatches, all 3 valid kinds, and in-place recovery pass at 320 and 1280 px.')
 }
 
 const optionPreview = 'A   | B\n' + '-'.repeat(100)
