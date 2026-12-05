@@ -2,8 +2,9 @@
 
 GET: the history, newest first, each entry with 'why' when it cannot run now.
 POST {action: 'undo'|'redo', id?: entry id (none: the next one), confirmed?: the token of the confirm answer}:
-  200 {status: 'done', ...} after it ran, 200 {status: 'confirm', effects: [...], token} when a critical step needs a
-  yes first (and again when its effects changed since the token),
+  200 {status: 'done', ...} after it ran, with a 'restart' offer when a moved tab needs to load another project,
+  200 {status: 'confirm', effects: [...], token} when a critical step needs a yes first (and again when its effects
+  changed since the token),
   409 {error} when the world changed and it cannot run (nothing changed).
 Also: the hooks server.py calls after each tab and session route (note_start), and the response headers that name the
 step a request recorded (headers), so the page can offer Undo in its toast.
@@ -37,7 +38,7 @@ def get(handler, env, lock=None):
         handler.respond(500, {'error': 'Tether could not read the undo history.'})
 
 
-def post(handler, env, lock):
+def post(handler, env, lock, bind_restart=None):
     try:
         size = int(handler.headers.get('Content-Length', '0') or 0)
         if not 0 < size <= BODY_LIMIT:
@@ -54,6 +55,8 @@ def post(handler, env, lock):
             raise ValueError('Invalid request.')
         with lock:
             result = undo.run(body['action'], entry_id, env, confirmed=confirmed)
+            if bind_restart is not None and 'restart' in result:
+                bind_restart(result['restart'])
         handler.respond(200, result)
     except undo.Refused as exc:
         handler.respond(409, {'error': str(exc)})

@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+from sys import float_info
 import threading
 import time
 from urllib.parse import urlsplit
@@ -365,6 +366,8 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.input_lock = threading.Lock()
+        self.input_scale = 1  # the last successful layout lookup's scale times zoom
         self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
@@ -979,20 +982,42 @@ class Browser:
 
     # input -----------------------------------------------------------------------------------------------------
     def input(self, target, events):
-        """Replay a batch of panel events. Coordinates are CSS pixels of the page viewport."""
+        """Replay panel events with positions in displayed, device-independent visual viewport pixels."""
         if not isinstance(events, list) or len(events) > 200:
             raise ValueError('Invalid input.')
         self.ensure()
         tab = self.tab(target)
-        tab.last_input = self.clock()
-        touch = PRESETS[tab.preset]['mobile']
-        for event in events:
-            method, params = input_command(event)
-            if touch:
-                method, params = as_touch(method, params)
-                if method is None:
+        conn = self.conn
+        with tab.input_lock:
+            tab.last_input = self.clock()
+            commands = [input_command(event) for event in events]
+            layout_error = None
+            if any('x' in params for _, params in commands):
+                try:
+                    metrics = conn.call('Page.getLayoutMetrics', session=tab.session, timeout=5)
+                except BrowserError as exc:
+                    layout_error = exc
+                else:
+                    viewport = metrics.get('cssVisualViewport') or {}
+                    tab.input_scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
+            touch = PRESETS[tab.preset]['mobile']
+            for method, params in commands:
+                if layout_error is not None and params.get('type') not in ('mouseReleased', 'keyUp'):
                     continue
-            self.conn.call(method, params, tab.session, timeout=5)
+                if 'x' in params:
+                    params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], tab.input_scale)
+                if touch:
+                    method, params = as_touch(method, params)
+                    if method is None:
+                        continue
+                try:
+                    conn.call(method, params, tab.session, timeout=5)
+                except BrowserError:
+                    if layout_error is None:
+                        raise
+                    # Try the rest of the releases and report the original lookup error.
+            if layout_error is not None:
+                raise layout_error
         return {'ok': True}
 
     # screencast ------------------------------------------------------------------------------------------------
@@ -1364,6 +1389,15 @@ def _windows_virtual_key_code(key, code):
     if len(key) == 1 and ('a' <= key <= 'z' or 'A' <= key <= 'Z' or '0' <= key <= '9'):
         return ord(key.upper())
     return PUNCTUATION_VK.get(key, 0)
+
+
+def _positive_scale(value):
+    return value if type(value) in (int, float) and 0 < value <= float_info.max else 1
+
+
+def displayed_to_cdp(x, y, scale):
+    """Undo Chromium's input scaling about the visual viewport origin."""
+    return x / scale, y / scale
 
 
 def as_touch(method, params):

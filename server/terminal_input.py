@@ -102,11 +102,13 @@ def fork_name(entry, entries):
     return f'{base} {number}'
 
 
-def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=False, on_create=None):
+def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=False, on_create=None, detached=False):
     """Open after the source window, preserving its directory and manual size. The new pane joins the source pane's
     group (@group, groups.py), unless group is given: "" puts it in Unstacked, a group id in that group.
     by_user marks the placement before launch and tries to remove the new pane if marking fails.
-    A caller with on_create receives the new pane before placement and owns cleanup on failure."""
+    A caller with on_create receives the new pane before placement and owns cleanup on failure.
+    detached keeps the current window of each attached client: a launch that no person started must not move a
+    person's keys into the new pane before its own keys go in."""
     source = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{window_id}\t#{pane_current_path}\t#{@group}'],
                  capture_output=True, text=True, timeout=5)
     fields = source.stdout.rstrip('\n').split('\t', 1)
@@ -125,7 +127,7 @@ def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=
     if (size.returncode or len(dimensions) != 3
             or any(not re.fullmatch(r'[1-9][0-9]*', value) for value in dimensions[1:])):
         raise RuntimeError(size.stderr.strip() or 'Could not split the pane.')
-    result = run([paths.TMUX, 'new-window', '-a', '-t', window, '-c', folder if cwd is None else cwd,
+    result = run([paths.TMUX, 'new-window', '-a', *(['-d'] if detached else []), '-t', window, '-c', folder if cwd is None else cwd,
                   '-P', '-F', '#{pane_id}'], capture_output=True, text=True, timeout=5)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or 'Could not split the pane.')

@@ -208,7 +208,12 @@ class RenderTests(Bundles):
         run = lambda args, **_: SimpleNamespace(returncode=0, stdout=lines, stderr='')
         mark = projects.marks(run, self.home)['$3']
         self.assertEqual(mark['stale'], ['%2', '%3', '%7', '%8'])
-        self.assertEqual(mark['moved'], ['%8'])
+        # %2 started outside the stack and %8 in another project: both lack a folder until a restart (B631).
+        # %7 left its stack: it keeps the stack folder it does not need, so /clear is enough.
+        self.assertEqual(mark['moved'], ['%2', '%8'])
+        lines = f'$3\t{PID}\t%9\t{PID}:1+{other}:4\tgaaaaaaaa\t{raw}'  # started in another stack
+        self.assertEqual(projects.marks(lambda args, **_: SimpleNamespace(returncode=0, stdout=lines, stderr=''),
+                                        self.home)['$3']['moved'], ['%9'])
 
 
 class LaunchTests(Bundles):
@@ -267,6 +272,49 @@ class LaunchTests(Bundles):
                 self.assertIn(f'Stack folder: {projects.bundle(self.GPID)}\n', text)
                 self.assertLessEqual(len(text) - projects.state(PID, self.home)['fixed_chars'], budget)
 
+
+    def test_clear_records_only_when_the_start_granted_the_stack_folder(self):
+        """B631: claude_args grants the stack folder at start only. A /clear in a stack the tab did not start with
+        must keep the stale mark and say why; a /clear that needs no new folder records the new revision."""
+        other = 'c1c2c3c4c5c6'
+        rev = projects.meta(PID)['revision']
+        cases = (  # (started mark, group now, records, note)
+            (f'{PID}:0', self.group, False, True),  # started outside a stack, then moved into one
+            (f'{PID}:0+{other}:2', self.group, False, True),  # started in another stack
+            ('', self.group, False, True),  # no start mark: nothing says the stack folder was granted
+            (f'{PID}:0+{self.GPID}:0', self.group, True, False),  # same stack, newer revision
+            (f'{PID}:0', None, True, False),  # no stack then or now
+            (f'{PID}:0+{self.GPID}:0', None, True, False),  # left the stack: no folder is missing
+            (None, self.group, False, False),  # tmux could not read the mark: no record, no claim
+            (None, None, False, False),
+        )
+        for started, group, records, noted in cases:
+            with self.subTest(started=started, group=group):
+                read = SimpleNamespace(returncode=1, stdout='', stderr='') if started is None else \
+                    SimpleNamespace(returncode=0, stdout=started + '\n', stderr='')
+                output = io.StringIO()
+                with mock.patch.object(project_launch, 'current_group', return_value=group), \
+                        mock.patch.object(project_launch, 'live_project', return_value=PID), \
+                        mock.patch.object(project_launch, '_tmux', return_value=read) as tmux, \
+                        mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', output):
+                    project_launch.hook(PID)
+                text = json.loads(output.getvalue())['hookSpecificOutput']['additionalContext']
+                tmux.assert_any_call('display-message', '-p', '-t', '%4', '#{@project_rev}')
+                writes = [c.args for c in tmux.call_args_list if c.args[0] == 'set-option']
+                mark = f'{PID}:{rev}' + (f'+{self.GPID}:{projects.meta(self.GPID)["revision"]}' if group else '')
+                self.assertEqual(writes, [('set-option', '-p', '-t', '%4', '@project_rev', mark)] if records else [])
+                self.assertEqual(project_launch.STACK_NOTE in text, noted)
+                self.assertNotIn(project_launch.MOVED_NOTE, text)
+        # A tab moved to another session gets the session note only, and the mark is not read or written.
+        with mock.patch.object(project_launch, 'current_group', return_value=self.group), \
+                mock.patch.object(project_launch, 'live_project', return_value=other), \
+                mock.patch.object(project_launch, '_tmux') as tmux, \
+                mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', io.StringIO()) as output:
+            project_launch.hook(PID)
+        text = json.loads(output.getvalue())['hookSpecificOutput']['additionalContext']
+        self.assertIn(project_launch.MOVED_NOTE, text)
+        self.assertNotIn(project_launch.STACK_NOTE, text)
+        tmux.assert_not_called()
 
 @unittest.skipUnless(shutil.which(paths.TMUX) or os.path.exists(paths.TMUX), 'tmux is not installed')
 class TmuxTests(Bundles):
