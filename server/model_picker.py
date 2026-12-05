@@ -96,12 +96,12 @@ def picker_open(agent, text):
         if found is None:
             return False
         if found[1].endswith(CLAUDE_HINT + 'esc to cancel'):
-            return True
+            return claude_window_valid(text)
         if found[1].endswith((CLAUDE_SAVE_HINT + 'esc to cancel', CLAUDE_EXPAND_HINT + 'esc to cancel')):
             # These hints need the model heading in the same panel.
             for line in reversed(text.splitlines()):
                 if line.strip() == 'Select model':
-                    return True
+                    return claude_window_valid(text)
                 if line.strip() and (RULE_LINE.match(line) or CLAUDE_DIALOG_RULE.match(line)):
                     break
                 if line.lstrip().startswith('❯') and not (NUMBERED.match(line) or more_row(line)):
@@ -685,7 +685,29 @@ def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_C
                        f'Tether checked version {checked}.')
 
 
+class WindowChanged(ValueError):
+    """The visible window of the Claude model list does not match the known layout."""
+
+
+def claude_window_valid(text):
+    """Every key the picker sends needs a window that claude_view() can read: a clipped scroll hint, a gap or a
+    misplaced row means no open picker. Other claude_view() refusals, such as cut model names, still let close()
+    cancel the picker (B919 review 2)."""
+    try:
+        claude_window_counts(region(text, 'Select model') or text.splitlines())
+    except WindowChanged:
+        return False
+    return True
+
+
 def claude_window(entry, lines):
+    try:
+        return claude_window_counts(lines)
+    except WindowChanged:
+        raise claude_picker_error(entry) from None
+
+
+def claude_window_counts(lines):
     """Read row counts from one window. The last row can be a model or More models."""
     layout = []
     for index, line in enumerate(lines):
@@ -696,7 +718,7 @@ def claude_window(entry, lines):
         elif line.lstrip().startswith(('↑', '↓')):
             if (found := claude_footer(lines)) and found[0] == index and found[1].startswith(CLAUDE_NAVIGATE_HINT):
                 break  # the footer ends the list
-            raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
+            raise WindowChanged  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
         elif more_row(line):
@@ -705,7 +727,7 @@ def claude_window(entry, lines):
         return None
 
     if any(kind in ('above', 'below') and count < 1 for kind, count in layout):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     up = layout.pop(0)[1] if layout[0][0] == 'above' else 0
     down = layout.pop()[1] if layout and layout[-1][0] == 'below' else 0
     total = up + len(layout) + down
@@ -714,7 +736,7 @@ def claude_window(entry, lines):
     # Check the first position, then reject gaps, duplicate rows and misplaced hints.
     if (not layout or numbered != [('row', pos) for pos in range(up + 1, up + len(numbered) + 1)]
             or (more_shown and (down or total < 2))):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     model_count = total - int(more_shown) if down == 0 else None
     return total, model_count
 
