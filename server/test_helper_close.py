@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 from threading import Lock
+import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -298,6 +299,67 @@ class CloserTests(unittest.TestCase):
             self.assertEqual(tmux.killed, ['%3'])
             self.assertEqual([entry['kind'] for entry in audit._entries(audit._folder() / f'{today.date()}.jsonl')],
                              ['review.link', 'review.hold'])
+
+    def test_review_hold_and_helper_sweep_continue_when_the_order_check_finds_a_bad_lock_file(self):
+        audit = helper_close.audit
+        links = helper_close.review_links
+        today = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        yesterday = today - timedelta(days=1)
+        # The FIFO case runs last: a regressed reader keeps the audit and review-link locks for good.
+        for kind in ('directory', 'fifo'):
+            with self.subTest(kind=kind):
+                tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                threads = {'%2': OTHER_THREAD}
+                with (tempfile.TemporaryDirectory() as temporary,
+                      patch.object(links, 'FILE', Path(temporary) / 'review-links.json'),
+                      patch.object(links, 'link_states', wraps=self.real_link_states),
+                      patch.object(links, '_read', wraps=self.read_review_store),
+                      patch.object(audit, '_folder', return_value=Path(temporary) / 'audit'),
+                      patch.object(audit, '_PRUNED', set()),
+                      patch.object(audit, '_SPOOL_WARNED', set()),
+                      patch.object(audit, '_LEGACY_TIMED_OUT', False),
+                      patch.object(audit, 'record_soon', self.record_soon),
+                      patch.object(audit.time, 'time', return_value=today.timestamp()) as clock,
+                      audit.acting('server')):
+                    links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                              reviewer_thread=OTHER_THREAD, seen_working=True)
+                    self.assertEqual(self.sweep(tmux, threads=threads), [])
+                    clock.return_value = yesterday.timestamp() + 60
+                    later = audit.record('tab.start', 'Later yesterday')
+                    clock.return_value = yesterday.timestamp()
+                    queued = self.record_soon('tab.close', 'Closed yesterday')  # older than the log's last line
+                    lock = audit._folder() / '.lock'
+                    lock.unlink()
+                    os.mkfifo(lock) if kind == 'fifo' else lock.mkdir()
+                    clock.return_value = today.timestamp()
+
+                    result = {}
+
+                    def hold_then_sweep():
+                        result['held'] = links.hold('%1', '%2')
+                        result['closed'] = self.sweep(tmux, after=helper_close.IDLE, threads=threads)
+
+                    # A daemon thread: a regressed reader blocks for good (this process holds the FIFO open for
+                    # writing through the legacy lock fd), so the test must fail, not hang.
+                    with patch('sys.stderr'):
+                        worker = threading.Thread(target=hold_then_sweep, daemon=True)
+                        worker.start()
+                        worker.join(10)
+                    self.assertFalse(worker.is_alive(), 'hold or sweep blocked on the lock file')
+                    held, closed = result['held'], result['closed']
+                    self.assertTrue(held)
+                    self.assertEqual(closed, [('%3', 'the advisor has been idle for 30 minutes')])
+                    self.assertEqual(tmux.killed, ['%3'])
+                    yesterday_log = audit._folder() / f'{yesterday.date()}.jsonl'
+                    if kind == 'fifo':  # the queued record lands; the day's order is unknown, so readers sort it
+                        self.assertCountEqual(audit._entries(yesterday_log), [later, queued])
+                        self.assertIn(queued, audit.query(limit=50)['entries'])
+                    else:  # no audit lock can be opened: every record stays queued on disk and searchable
+                        self.assertEqual(list(audit._entries(yesterday_log)), [later])
+                        spooled = list((audit._folder() / '.spool').glob('*.json'))
+                        self.assertEqual(len(spooled), 2)  # yesterday's record and the close of %3
+                        self.assertIn(queued, audit.query(limit=50)['entries'])
 
     def test_linked_reviewer_waits_for_a_working_worker(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record())})

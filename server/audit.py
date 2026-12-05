@@ -316,10 +316,21 @@ def clip(text, limit):
 
 
 def _unordered(path):
+    """True when the ordering marker names this day. A lock file that is not a regular file cannot be read without
+    risk of blocking, so the order is unknown: report True, and readers sort the day."""
     try:
-        return path.stem.encode() in path.with_name('.lock').read_bytes().splitlines()
+        fd = os.open(path.with_name('.lock'), os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
     except FileNotFoundError:
         return False
+    except OSError:
+        return True
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            return path.stem.encode() in stream.read().splitlines()
+    finally:
+        os.close(fd)
 
 
 def _mark_clock_reversal(lock, path, entry):
@@ -442,13 +453,18 @@ def _replay(folder, lock, today):
             ids.add(entry['id'])
     if _pending_stamp(folder):
         pending = folder / _PENDING
-        for entry in sorted(_entries(pending), key=lambda entry: entry['id']):
-            append_once(entry)
-        fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
         try:
-            os.ftruncate(fd, 0)
-        finally:
-            os.close(fd)
+            for entry in sorted(_entries(pending), key=lambda entry: entry['id']):
+                append_once(entry)
+        except Exception as exc:
+            # Keep the pending file whole (ids already appended are skipped next time) and land the spool anyway.
+            _warn(f'could not replay pending records ({type(exc).__name__}).')
+        else:
+            fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
+            try:
+                os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
 
     _replay_spool(folder, lock, cutoff, ids_by_day)
 

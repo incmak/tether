@@ -34,7 +34,7 @@ def fifo_watchdog(path):
         if finished.wait(3):
             return
         needed.set()
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)  # frees a blocked writer and a blocked reader
         try:
             finished.wait(10)
         finally:
@@ -468,6 +468,46 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(list(audit._entries(self.pending)), [queued])
 
         self.yesterday.rmdir()
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.yesterday)), [queued])
+        self.assertEqual(self.pending.read_bytes(), b'')
+
+    def test_order_marker_read_refuses_a_fifo_or_directory_at_the_lock_file(self):
+        self.folder.mkdir()
+        lock = self.folder / '.lock'
+        for make in (lambda: os.mkfifo(lock, 0o600), lambda: lock.mkdir()):
+            with self.subTest(make=make):
+                make()
+                try:
+                    with fifo_watchdog(lock) if stat.S_ISFIFO(lock.lstat().st_mode) else contextmanager(
+                            lambda: (yield threading.Event()))() as watchdog:
+                        self.assertTrue(audit._unordered(self.today))  # unknown order: readers sort the day
+                    self.assertFalse(watchdog.is_set(), 'the order check blocked on the lock file')
+                finally:
+                    lock.rmdir() if lock.is_dir() else lock.unlink()
+
+    @unittest.skipIf(audit.fcntl is None, 'requires legacy pending replay')
+    def test_failed_pending_replay_still_lands_waiting_spool_files(self):
+        self.clock.return_value = AT - DAY
+        queued = audit.record('tab.close', 'Closed yesterday')
+        self.yesterday.unlink()
+        self.yesterday.mkdir()
+        self.pending.write_text(json.dumps(queued) + '\n')
+        self.clock.return_value = AT
+        landed = []
+        with redirect_stderr(StringIO()):
+            for attempt in range(2):  # a pending replay that fails twice keeps failing alone
+                spooled = audit.record_soon('tab.close', f'Closed helper {attempt}')
+                self.clock.return_value += 1
+                new = audit.record('tab.start', f'Started {attempt}')
+                self.clock.return_value += 1
+                landed += [spooled, new]
+                self.assertEqual(list(audit._entries(self.today)), landed)
+                self.assertEqual(list(self.folder.joinpath('.spool').iterdir()), [])
+                self.assertEqual(list(audit._entries(self.pending)), [queued])
+
+        self.yesterday.rmdir()
+        audit.prune()
         audit.prune()
         self.assertEqual(list(audit._entries(self.yesterday)), [queued])
         self.assertEqual(self.pending.read_bytes(), b'')
