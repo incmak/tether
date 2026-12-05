@@ -169,8 +169,11 @@ class Connection:
         self.read_fd, self.write_fd = read_fd, write_fd
         self.on_event, self.on_close = on_event, on_close
         self.lock = threading.Lock()
+        # Keep session tracking and its matching reply callbacks in sync without blocking the reader on pipe I/O.
+        self.pending_lock = threading.Lock()
         self.next_id = 0
         self.waiting = {}
+        self.pending_sessions = {}
         self.sinks = {}
         self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True, name='browser-cdp-reader')
@@ -187,8 +190,7 @@ class Connection:
             message['sessionId'] = session
         ident = self.forward(message, reply)
         if not slot['event'].wait(timeout):
-            with self.lock:
-                self.waiting.pop(ident, None)
+            self._pop_waiting(ident)
             raise BrowserError('The browser did not answer (%s).' % method)
         if 'error' in slot:
             raise BrowserError(str(slot['error'].get('message') or 'The browser refused %s.' % method))
@@ -196,25 +198,35 @@ class Connection:
 
     def forward(self, message, reply):
         """Assign a pipe-global id and deliver the raw reply to a callback on the reader thread.
-        Callbacks and session sinks must not wait for CDP replies or take Browser.lock."""
+        The reader must not take self.lock, which stays held during pipe writes. Callbacks and session sinks
+        must not wait for CDP replies or take Browser.lock."""
         with self.lock:
             if self.closed:
                 raise BrowserError('The browser stopped.')
             self.next_id += 1
             ident = self.next_id
-            self.waiting[ident] = reply
             message = dict(message, id=ident)
             data = json.dumps(message).encode() + b'\0'
+            session = message.get('sessionId')
+            with self.pending_lock:
+                self.waiting[ident] = reply
+                if session is not None:
+                    self.pending_sessions[ident] = session
             try:
                 while data:
                     data = data[os.write(self.write_fd, data):]
             except OSError:
-                self.waiting.pop(ident, None)
+                self._pop_waiting(ident)
                 raise BrowserError('The browser stopped.')
         return ident
 
+    def _pop_waiting(self, ident):
+        with self.pending_lock:
+            self.pending_sessions.pop(ident, None)
+            return self.waiting.pop(ident, None)
+
     def register_sink(self, session, sink):
-        # Dict operations are atomic, as for waiting.pop below. The reader must never wait on a pipe writer.
+        # A sink update is a single dict operation. The reader must never wait on a pipe writer.
         self.sinks[session] = sink
 
     def unregister_sink(self, session):
@@ -252,7 +264,7 @@ class Connection:
         except ValueError:
             return
         if 'id' in message:
-            reply = self.waiting.pop(message['id'], None)
+            reply = self._pop_waiting(message['id'])
             if reply is not None:
                 try:
                     reply(message)
@@ -260,11 +272,31 @@ class Connection:
                     pass
         elif 'method' in message:
             try:
-                sink = self.sinks.get(message.get('sessionId'))
+                method, params = message['method'], message.get('params') or {}
+                session = message.get('sessionId')
+                if method == 'Target.detachedFromTarget' and (detached := params.get('sessionId')) is not None:
+                    self._fail_detached(detached)
+                sink = self.sinks.get(session)
                 if sink:
                     sink(message)
-                self.on_event(message['method'], message.get('params') or {}, message.get('sessionId'))
+                self.on_event(method, params, session)
             except Exception:  # an event handler bug must not kill the reader
+                pass
+
+    def _fail_detached(self, session):
+        """Chromium drops the commands that are in flight on a session when it detaches, and never answers them.
+        Fail them now, with the error Chromium gives a command sent after the detach, so no caller waits CALL_TIMEOUT."""
+        with self.pending_lock:
+            idents = [ident for ident, pending in self.pending_sessions.items() if pending == session]
+            replies = [(ident, self.waiting.pop(ident, None)) for ident in idents]
+            for ident in idents:
+                del self.pending_sessions[ident]
+        for ident, reply in replies:
+            if reply is None:
+                continue
+            try:
+                reply({'id': ident, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
+            except Exception:
                 pass
 
     def _shut(self):
@@ -272,7 +304,9 @@ class Connection:
             if self.closed:
                 return
             self.closed = True
-            pending, self.waiting = self.waiting, {}
+            with self.pending_lock:
+                pending, self.waiting = self.waiting, {}
+                self.pending_sessions.clear()
             self.sinks = {}
         for ident, reply in pending.items():
             try:

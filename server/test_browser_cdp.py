@@ -153,16 +153,20 @@ class FramingTests(unittest.TestCase):
     def test_reader_replies_and_sink_registration_do_not_wait_on_writer_lock(self):
         connection = object.__new__(browser.Connection)
         connection.lock = threading.Lock()
-        connection.waiting = {7: Mock()}
+        connection.pending_lock = threading.Lock()
+        callback, detached = Mock(), Mock()
+        connection.waiting = {7: callback, 8: detached}
+        connection.pending_sessions = {7: 'child', 8: 'child'}
         connection.sinks = {}
         connection.on_event = Mock()
-        callback = connection.waiting[7]
         with connection.lock:
             connection._dispatch(b'{"id":7,"result":{}}')
             connection.register_sink('child', Mock())
             connection._dispatch(b'{"method":"Runtime.ready","sessionId":"child"}')
+            connection._dispatch(b'{"method":"Target.detachedFromTarget","params":{"sessionId":"child"}}')
             connection.unregister_sink('child')
         callback.assert_called_once_with({'id': 7, 'result': {}})
+        detached.assert_called_once_with({'id': 8, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
 
 
 class TransportTests(unittest.TestCase):

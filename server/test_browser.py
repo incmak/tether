@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import browser
 import browser_api
@@ -231,6 +231,88 @@ class LaunchTests(unittest.TestCase):
                     self.assertEqual(os.waitpid(pid, 0), (pid, 0))
                     expected.append(f'{pid}\n')
             self.assertCountEqual([path.read_text() for path in logs.iterdir()], expected)
+
+
+class ConnectionTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeChrome()
+        self.fake.reply = Mock()  # these tests control when Chrome sends each reply
+        self.closed = threading.Event()
+        self.on_event = Mock()
+        _, read_fd, write_fd = self.fake.launcher(None, None)
+        self.conn = browser.Connection(read_fd, write_fd, self.on_event, self.closed.set)
+
+    def tearDown(self):
+        self.fake.close()
+        self.assertTrue(self.closed.wait(2))
+        self.conn.reader.join(2)
+        self.assertFalse(self.conn.reader.is_alive())
+
+    def test_call_fails_promptly_when_its_session_detaches(self):
+        received = threading.Event()
+        finished = threading.Event()
+        self.fake.reply.side_effect = lambda _message: received.set()
+        errors = []
+
+        def run_call():
+            try:
+                self.conn.call('Page.enable', session='S-X', timeout=30)
+            except browser.BrowserError as error:
+                errors.append(str(error))
+            finally:
+                finished.set()
+
+        caller = threading.Thread(target=run_call, daemon=True)
+        self.addCleanup(caller.join, 2)
+        caller.start()
+        self.assertTrue(received.wait(2))
+        self.fake.emit({'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'S-X', 'targetId': 'TX'}})
+        self.assertTrue(finished.wait(2), 'The pending call did not finish after its session detached')
+        self.assertEqual(errors, ['Session with given id not found.'])
+        self.assertEqual(self.conn.pending_sessions, {})
+
+    def test_nested_detach_fails_all_child_commands_before_event_handlers(self):
+        callbacks = Mock()
+        self.conn.register_sink('parent', callbacks.sink)
+        self.on_event.side_effect = callbacks.event
+        child = self.conn.forward({'method': 'Runtime.evaluate', 'sessionId': 'child'}, callbacks.first)
+        second = self.conn.forward({'method': 'Page.enable', 'sessionId': 'child'}, callbacks.second)
+        parent = self.conn.forward({'method': 'Runtime.evaluate', 'sessionId': 'parent'}, callbacks.parent)
+        root = self.conn.forward({'method': 'Browser.getVersion'}, callbacks.root)
+        finished = threading.Event()
+        barrier = self.conn.forward({'method': 'Browser.getVersion'}, lambda _reply: finished.set())
+
+        event = {'method': 'Target.detachedFromTarget', 'sessionId': 'parent', 'params': {'sessionId': 'child'}}
+        parent_reply = {'id': parent, 'result': {'value': 1}}
+        root_reply = {'id': root, 'result': {}}
+        for message in (event, {'id': child, 'result': {}}, {'id': second, 'result': {}},
+                        parent_reply, root_reply, {'id': barrier, 'result': {}}):
+            self.fake.emit(message)
+        self.assertTrue(finished.wait(2))
+
+        error = {'code': -32001, 'message': 'Session with given id not found.'}
+        self.assertCountEqual(callbacks.mock_calls[:2], [
+            call.first({'id': child, 'error': error}),
+            call.second({'id': second, 'error': error}),
+        ])
+        self.assertEqual(callbacks.mock_calls[2:], [
+            call.sink(event),
+            call.event(event['method'], event['params'], 'parent'),
+            call.parent(parent_reply),
+            call.root(root_reply),
+        ])
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
+    def test_timeout_and_write_error_clear_pending_sessions(self):
+        with self.assertRaisesRegex(browser.BrowserError, 'The browser did not answer'):
+            self.conn.call('Page.enable', session='timeout', timeout=0)
+        self.assertEqual(self.conn.pending_sessions, {})
+        with patch('browser.os.write', side_effect=OSError):
+            with self.assertRaisesRegex(browser.BrowserError, 'The browser stopped'):
+                self.conn.forward({'method': 'Page.enable', 'sessionId': 'write-error'}, Mock())
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
 
 
 class FakePipeTests(unittest.TestCase):
