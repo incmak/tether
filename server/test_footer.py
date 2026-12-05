@@ -518,12 +518,13 @@ class ModeTests(unittest.TestCase):
         return footer.set_mode(read, press, target, sleep=lambda _: None), state['presses']
 
     def test_reaches_target(self):
-        cycle = [{'mode': mode} for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on')]
+        cycle = [{'mode': mode, 'mode_row': mode}
+                 for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on')]
         self.assertEqual(self.run_cycle(cycle, 3, 'plan'), ({'mode': 'plan'}, 3))
         self.assertEqual(self.run_cycle(cycle, 0, 'default'), ({'mode': 'default'}, 0))
 
     def test_missing_mode_stops_after_one_round(self):
-        cycle = [{'mode': mode} for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on')]
+        cycle = [{'mode': mode, 'mode_row': mode} for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on')]
         with self.assertRaisesRegex(RuntimeError, 'not offered'):
             self.run_cycle(cycle, 0, 'auto')
 
@@ -533,9 +534,11 @@ class ModeTests(unittest.TestCase):
                 for ext in ('ansi', 'txt'):
                     file = MODE_SCREENS / f'idle_{name}_{width}col.{ext}'
                     with self.subTest(file=file.name):
-                        result = footer.parse(file.read_text())
+                        result = footer.mode_screen(file.read_text())
                         self.assertIs(result['observed'], True)
                         self.assertEqual(footer.mode_key(result['mode']), mode)
+                        self.assertTrue(result['mode_row'].startswith(result['mode']))
+                        self.assertNotIn('mode_problem', result)
 
     def test_manual_mode_label_is_exact_after_parsing(self):
         for suffix in (' · esc to interrupt', ' · ← for agents'):
@@ -548,7 +551,7 @@ class ModeTests(unittest.TestCase):
                 self.assertIsNone(footer.mode_key(footer.parse(screen('❯', below='  ' + label))['mode']))
 
     def test_claude_337_mode_cycle(self):
-        cycle = [footer.parse((MODE_SCREENS / f'idle_{name}_120col.ansi').read_text())
+        cycle = [footer.mode_screen((MODE_SCREENS / f'idle_{name}_120col.ansi').read_text())
                  for name in ('auto', 'manual', 'accept_edits', 'plan')]
         for start, target, presses in ((0, 'default', 1), (1, 'plan', 2), (3, 'default', 2)):
             with self.subTest(start=start, target=target):
@@ -571,9 +574,17 @@ class ModeTests(unittest.TestCase):
             with self.subTest(frame=frame, version=version):
                 press = Mock()
                 with self.assertRaises(RuntimeError) as raised:
-                    footer.set_mode(lambda: footer.parse(frame), press, 'auto', version=version)
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'auto', version=version)
                 self.assertEqual(str(raised.exception), message)
                 press.assert_not_called()
+
+    def test_set_mode_needs_the_row_that_mode_screen_verified(self):
+        # parse() alone does not check the whole row, so its result never leads to a key.
+        frame = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        press = Mock()
+        with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+            footer.set_mode(lambda: footer.parse(frame), press, 'auto')
+        press.assert_not_called()
 
     def test_set_mode_never_presses_on_a_near_miss_of_a_known_label(self):
         # Review of b9ebaf0c: the cycle hint inside the label, or a known word in an unknown label, must not pass.
@@ -593,7 +604,7 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(frame=frame.splitlines()[-1], target=target):
                     press = Mock()
                     with self.assertRaisesRegex(RuntimeError, '^Unknown permission mode'):
-                        footer.set_mode(lambda: footer.parse(frame), press, target, sleep=lambda _: None)
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None)
                     press.assert_not_called()
 
     def test_set_mode_never_presses_without_a_verified_mode_line(self):
@@ -613,28 +624,82 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(frame=frame.splitlines()[-1], target=target):
                     press = Mock()
                     with self.assertRaises(RuntimeError):
-                        footer.set_mode(lambda: footer.parse(frame), press, target, sleep=lambda _: None,
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
                                         version='2.1.337')
                     press.assert_not_called()
         frame = manual.replace('⏸ manual mode on', '⏸ manual mode on · confirming selection')
         with self.assertRaisesRegex(RuntimeError, "^Unknown text after the permission mode: 'confirming selection'"):
-            footer.set_mode(lambda: footer.parse(frame), Mock(), 'auto', version='2.1.337')
+            footer.set_mode(lambda: footer.mode_screen(frame), Mock(), 'auto', version='2.1.337')
+
+    def test_set_mode_checks_the_mode_row_as_shown(self):
+        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label
+        # (no screen capture), and a draft that quotes mode rows.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        refused = (
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on · esc (shift+tab to cycle) to interrupt'),
+             "^Unknown text after the permission mode: 'esc \\(shift\\+tab to cycle\\) to interrupt'"),
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on · e…'),
+             "^Unknown text after the permission mode: 'e…'"),
+            (manual.replace('⏸ manual mode on', '⏵⏵ bypass permissions on (shift+tab to cycle)'),
+             "^Unknown permission mode '⏵⏵ bypass permissions on'"),
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on (shift+tab to cycle) · esc to interrupt x'),
+             "^Unknown text after the permission mode: 'esc to interrupt x'"),
+        )
+        for frame, message in refused:
+            self.assertNotEqual(frame, manual)
+            for target in footer.MODES:
+                with self.subTest(frame=frame.splitlines()[-1], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
+                                        version='2.1.337')
+                    press.assert_not_called()
+        # Hook state still names bypass; only the switch refuses it.
+        self.assertEqual(footer.mode_key('⏵⏵ bypass permissions on'), 'bypass')
+        draft = manual.replace('\n❯\xa0\n', '\n❯\xa0⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt\n  ⏸ plan mode on\n')
+        self.assertNotEqual(draft, manual)
+        result = footer.mode_screen(draft)
+        self.assertEqual((result['mode'], result['mode_row'], result.get('mode_problem')),
+                         ('⏸ manual mode on', '⏸ manual mode on', None))
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(draft), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
 
     def test_set_mode_accepts_every_captured_suffix(self):
-        # The forms seen after a mode label in server/fixtures (counts with real numbers), and clipped last parts.
+        # The forms seen after a mode label in server/fixtures (counts with real numbers).
         manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
-        for suffix in ('esc to interrupt', '← for agents', '← for …', '1 shell', '2 shells, 1 monitor',
-                       '1 shell, 2 monitors', '↓ to manage', '↓ to resume subagent', '↓ to r…', 'enter to view tasks',
-                       'enter to view tas…', 'esc to interrupt …', '3 local agents', '1 shell · 1 monitor',
-                       '⧉ 3 lines selected', '1 shell, 1 mon…'):
+        for suffix in ('esc to interrupt', '← for agents', '1 shell', '2 shells, 1 monitor', '1 shell, 2 monitors',
+                       '↓ to manage', '↓ to resume subagent', 'enter to view tasks', '3 local agents',
+                       '1 shell · 1 monitor', 'esc to interrupt · ← for agents'):
             frame = manual.replace('⏸ manual mode on', '⏸ manual mode on · ' + suffix)
             with self.subTest(suffix=suffix):
                 press = Mock()
-                self.assertEqual(footer.set_mode(lambda: footer.parse(frame), press, 'default'), {'mode': 'default'})
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(frame), press, 'default'),
+                                 {'mode': 'default'})
                 press.assert_not_called()
-        for part, last in (('← for …', False), ('esc to…', False), ('…', True), ('1 shell extra…', True)):
-            with self.subTest(part=part, last=last):
-                self.assertFalse(footer.known_mode_suffix(part, last))
+
+    def test_cut_last_part_only_at_the_pane_edge(self):
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for cut in ('← for …', '↓ to r…', 'enter to view tas…', 'esc to interrupt …', '1 shell, 1 mon…',
+                    'esc to interrupt · ← for …'):
+            row = '  ⏸ manual mode on · ' + cut
+            width = footer.terminal_columns(row)
+            for pane, accepted in ((width, True), (width + 1, True), (width + 2, True), (width + 3, False),
+                                   (width + 20, False)):
+                frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+                with self.subTest(cut=cut, pane=pane):
+                    press = Mock()
+                    if accepted:
+                        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(frame), press, 'default'),
+                                         {'mode': 'default'})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '^Unknown text after the permission mode'):
+                            footer.set_mode(lambda: footer.mode_screen(frame), press, 'default')
+                    press.assert_not_called()
+        for part in ('…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
+            with self.subTest(part=part):
+                self.assertFalse(footer.known_mode_suffix(part, True))
+        self.assertFalse(footer.known_mode_suffix('← for …', False))
 
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'

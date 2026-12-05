@@ -563,11 +563,11 @@ class HookTests(unittest.TestCase):
 
     def test_set_mode_keeps_instant_screen_reads(self):
         self.feed('Stop', permission_mode='plan')
-        screen = dict(self.screen, mode='⏸ manual mode on')
+        screen = dict(self.screen, mode='⏸ manual mode on', mode_row='⏸ manual mode on')
         presses = []
         def press():
             presses.append('BTab')
-            screen['mode'] = '⏵⏵ accept edits on'
+            screen['mode'] = screen['mode_row'] = '⏵⏵ accept edits on'
         with patch.object(claude_hooks, 'overlay', side_effect=AssertionError('mode control must read the screen')):
             self.assertEqual(footer.set_mode(lambda: screen, press, 'accept', sleep=lambda _: None), {'mode': 'accept'})
         self.assertEqual(presses, ['BTab'])

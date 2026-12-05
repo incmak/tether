@@ -7,6 +7,7 @@ import re
 import time
 
 from model_picker import codex_effort_id
+from choice_state import terminal_columns
 from terminal_input import ANSI_SGR, dim_prompt_text
 
 RULE = re.compile(r'^─+')
@@ -220,39 +221,22 @@ def parse(styled, *, visible_keys=False):
     return result
 
 
-def _mode_like(stripped):
-    return stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped)
-
-
-def mode_screen(styled):
-    """parse() for the mode switch, which presses Shift+Tab. Under the bottom rule every capture has the status rows
-    (any number, a custom status line can use several), then exactly one mode row, then only agent rows. Any other
-    shape sets 'mode_problem', and set_mode refuses it."""
-    result = parse(styled)
-    if not result['observed']:
-        return result
-    plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
-    below = plain[input_anchor(plain) + 1:]
-    while below and not RULE.match(below[0].strip()):
-        below = below[1:]
-    rows = [line for line in below[1:] if line.strip() and not re.search(r'paste again to expand', line, re.I)]
-    agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
-    modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
-    if len(modes) > 1:
-        result['mode_problem'] = 'The footer shows more than one permission mode row.'
-    elif modes and not all(agent[modes[0] + 1:]):
-        extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
-        result['mode_problem'] = f'Unknown row under the permission mode: {extra!r}.'
-    return result
-
-
 MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
-# The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'.
-# Captures: server/fixtures/claude_2.1.337_modes and older claude_* folders. Bypass is the label claude_hooks.MODES uses.
+# The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'. mode_key also reads
+# hook state with them; bypass is the label claude_hooks.MODES uses, with no screen capture.
 MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accept', '⏸ plan mode on': 'plan',
                '⏵⏵ auto mode on': 'auto', '⏵⏵ bypass permissions on': 'bypass'}
+# The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
+SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
 # The newest Claude Code version whose mode labels were captured and switched live.
 CHECKED_MODES = '2.1.337'
+# The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
+MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
+                      r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
+# The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT.
+MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks')
+MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
+MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
 
 def mode_key(mode):
@@ -263,25 +247,68 @@ def mode_key(mode):
     return MODE_LABELS.get(mode)
 
 
-# What Claude prints after the mode label, each part after ' · ' (captures in server/fixtures). parse() has dropped
-# the cycle hint and put the IDE part (⧉ …) in 'ide'. The last part can be clipped with '…' at the pane edge.
-MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks')
-MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
-MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
-
-
-def known_mode_suffix(part, last):
+def known_mode_suffix(part, clipped):
+    """A part after the mode label. clipped: the part ends the row and the row reaches the pane edge, so Claude may
+    have cut it with '…'."""
     if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
         return True
     stem = part.removesuffix('…').rstrip()
-    if not last or stem == part or not stem:
+    if not clipped or stem == part or not stem:
         return False
-    # A clipped last part: the start of a known action, or whole counts then the start of one more.
+    # The start of a known action, or whole counts then the start of one more.
     if any(action.startswith(stem) for action in MODE_SUFFIX_ACTIONS):
         return True
     count = re.fullmatch(rf'(?:{MODE_SUFFIX_COUNT}, )*\d+(?: (.+))?', stem)
     return count is not None and (count[1] is None or any(
         word.startswith(count[1]) for word in ('shells', 'monitors', 'agents', 'local agents', 'background agents')))
+
+
+def _mode_like(stripped):
+    return stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped)
+
+
+def mode_screen(styled):
+    """parse() for the mode switch, which presses Shift+Tab. Under the bottom rule every capture has the status rows
+    (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
+    must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
+    end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
+    set_mode acts only on a verified row."""
+    result = parse(styled)
+    if not result['observed']:
+        return result
+    plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
+    below = plain[input_anchor(plain) + 1:]
+    while below and not RULE.match(below[0].strip()):
+        below = below[1:]
+    if not below:
+        return result
+    width = terminal_columns(below[0])
+    rows = [line for line in below[1:] if line.strip() and not re.search(r'paste again to expand', line, re.I)]
+    agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
+    modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
+    if len(modes) > 1:
+        result['mode_problem'] = 'The footer shows more than one permission mode row.'
+        return result
+    if modes and not all(agent[modes[0] + 1:]):
+        extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
+        result['mode_problem'] = f'Unknown row under the permission mode: {extra!r}.'
+        return result
+    if not modes:
+        return result
+    row = rows[modes[0]]
+    match = MODE_ROW.fullmatch(row.strip())
+    if not match:
+        if result['mode'] in SWITCH_LABELS:
+            result['mode_problem'] = f'Unknown text in the permission mode row: {row.strip()!r}.'
+        return result
+    parts = match['rest'][3:].split(' · ') if match['rest'] else []
+    at_edge = 0 <= width - terminal_columns(row) <= 2
+    for index, part in enumerate(parts):
+        if not known_mode_suffix(part, at_edge and index == len(parts) - 1):
+            result['mode_problem'] = f'Unknown text after the permission mode: {part!r}.'
+            return result
+    result['mode_row'] = row.strip()
+    return result
 
 
 def _changed(version, what):
@@ -296,12 +323,8 @@ def unknown_mode(mode, version=None):
     return f'Unknown permission mode {mode!r}. {_changed(version, "this label")} Use the terminal view.'
 
 
-def unknown_mode_suffix(part, version=None):
-    return f'Unknown text after the permission mode: {part!r}. {_changed(version, "this text")} Use the terminal view.'
-
-
 def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
-    """Press Shift+Tab until the footer shows the target mode. read() returns the footer; press() sends one Shift+Tab.
+    """Press Shift+Tab until the footer shows the target mode. read() returns mode_screen(); press() sends one Shift+Tab.
     Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for.
     version: the running Claude Code version, named when a label is unknown."""
     if target not in MODES:
@@ -315,13 +338,12 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
             raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
         if result.get('mode_problem'):
             raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
-        current = MODE_LABELS.get(mode)
+        current = SWITCH_LABELS.get(mode)
         if current is None:
             raise RuntimeError(unknown_mode(mode, version))
-        tasks = result.get('tasks') or []
-        for index, part in enumerate(tasks):
-            if not known_mode_suffix(part, index == len(tasks) - 1):
-                raise RuntimeError(unknown_mode_suffix(part, version))
+        if not result.get('mode_row'):
+            # Only mode_screen verifies the whole row as shown.
+            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
         return current
 
     current = current_mode()
