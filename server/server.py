@@ -1085,13 +1085,17 @@ def forget_sessions():
         SESSIONS_GENERATION[0] += 1
 
 
-def add_restart_target(moved):
+def bind_restart_offer(offer):
     """Bind the restart offer to the moved pane's current chat."""
-    if moved.get('restart'):
-        forget_sessions()
-        entry = next((item for item in current_sessions() if item['id'] == moved['pane']), None)
-        moved['restart'].update(pane=moved['pane'],
-                                thread=entry.get('thread') if entry and not entry.get('pending_conversation') else None)
+    forget_sessions()
+    entry = next((item for item in current_sessions() if item['id'] == offer['pane']), None)
+    offer['thread'] = entry.get('thread') if entry and not entry.get('pending_conversation') else None
+
+
+def add_restart_target(moved):
+    if offer := moved.get('restart'):
+        offer['pane'] = moved['pane']
+        bind_restart_offer(offer)
 
 
 def build_listing():
@@ -3493,7 +3497,7 @@ class Handler(BaseHTTPRequestHandler):
                             lock=SEND_LOCK, changed=forget_sessions)
             return
         if undo_api.handles(self.path):
-            undo_api.post(self, undo_env(), SEND_LOCK)
+            undo_api.post(self, undo_env(), SEND_LOCK, bind_restart=bind_restart_offer)
             return
         if app_identity.handles(self.path):
             app_identity.post(self)
