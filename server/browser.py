@@ -395,6 +395,9 @@ class Browser:
         self.profile = profile if profile is not None or signed else PROFILE
         self.signed = signed
         self.window_view = False
+        self.window_watched = 0.0  # Last time Mak's panel showed the whole window, where any tab can be in front.
+        # A toggle is under way or failed: a window may show the tab strip until show() brings a known one to the front.
+        self.window_unsure = False
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
@@ -494,7 +497,7 @@ class Browser:
             self._reset()
 
     def _reset(self):
-        self.window_view = False
+        self.window_view = self.window_unsure = False
         self.front = None
         self.hidden_targets = set()
         with self.popup_lock:
@@ -653,6 +656,9 @@ class Browser:
         self.ensure()
         with self.lock:
             tab = self.tab(target)
+            # Until the window is known to match window_view again, any tab can show: polls count as whole-window.
+            self.window_unsure = True
+            self.mark_window_watched()
             try:
                 if not enabled:
                     self.conn.call('Target.activateTarget', {'targetId': tab.target})
@@ -666,8 +672,12 @@ class Browser:
                         self._apply_preset(tab, tab.preset)
                 except BrowserError:
                     pass  # the window may have closed
+                # A command that timed out can still land after the restore: window_unsure stays until show().
+                self.mark_window_watched()
                 raise
             self.window_view = enabled
+            self.window_unsure = False
+            self.mark_window_watched()
             if not enabled:
                 self._set_front(tab.target)
             self._bump()
@@ -684,6 +694,7 @@ class Browser:
                     self._apply_preset(tab, tab.preset)
             self.conn.call('Target.activateTarget', {'targetId': tab.target})
             self.conn.call('Page.bringToFront', session=tab.session)
+            self.window_unsure = False  # this window is set and on top, so it covers any other
             self._set_front(tab.target)
             tab.last_input = tab.watched = self.clock()
         return {'ok': True}
@@ -691,6 +702,13 @@ class Browser:
     def mark_watched(self, tab):
         """Mak's panel shows this tab now (the live view polls it every 2 s while it is open)."""
         tab.watched = self.clock()
+
+    def mark_window_watched(self):
+        self.window_watched = self.clock()
+
+    def shows_whole_window(self):
+        """The live view may show Chromium's tab strip: the whole-window view is on, or a toggle has not settled."""
+        return self.window_view or self.window_unsure
 
     def tab(self, target):
         tab = self.tabs.get(target)

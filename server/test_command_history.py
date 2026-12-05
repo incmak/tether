@@ -169,7 +169,7 @@ class StoreTests(HistoryFixture):
         path.unlink()
         real_open = os.open
 
-        def competing_create(name, flags, mode):
+        def competing_create(name, flags, mode=0o777):
             if name == path:
                 with os.fdopen(real_open(name, flags, mode), 'w') as file:
                     file.write(token)

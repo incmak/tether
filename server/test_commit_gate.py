@@ -1,6 +1,6 @@
 """B204: the commit gate. Real git in temp folders; the mode files, the log and the session state are isolated."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-import fcntl
+import file_lock
 import io
 import json
 import os
@@ -1253,8 +1253,7 @@ class Check(Base):
         commit_gate.set_global('enforce')
         folder = paths.CACHE / 'commit-gate'
         folder.mkdir(parents=True)
-        with (folder / '.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(folder / '.writer.lock', legacy=False, blocking=False):
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 self.pre('git commit -m x')
@@ -1277,9 +1276,9 @@ class Check(Base):
         write = os.write
 
         def write_while_locked(descriptor, data):
-            with (commit_gate._state_folder() / '.lock').open('a') as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                with file_lock.exclusive(commit_gate._state_folder() / '.writer.lock', legacy=False, blocking=False):
+                    pass
             return write(descriptor, data)
 
         with (own_time(commit_gate, time=lambda: 1001.0 if rotated.exists() else 999.0),
@@ -1701,10 +1700,9 @@ class HookProcess(Base):
         config = self.root / 'home/.config/mobile-tmux'
         config.mkdir(parents=True)
         (config / 'commit-gate').write_text('enforce\n')
-        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.lock'
+        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.writer.lock'
         lock_path.parent.mkdir(parents=True)
-        with lock_path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(lock_path, legacy=False, blocking=False):
             ran = self.hook(self.data('git commit -m x'))
         self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, '', ''))
         self.assertEqual(self.log(), [])

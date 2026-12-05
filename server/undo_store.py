@@ -9,6 +9,7 @@ undo.py holds the inverses and the checks. This module only stores.
 """
 import contextlib
 import contextvars
+import file_lock
 import json
 import os
 import secrets
@@ -46,22 +47,14 @@ def _path():
 
 @contextlib.contextmanager
 def _locked():
-    with _THREAD:
-        handle = None
+    with _THREAD, contextlib.ExitStack() as stack:
         if fcntl is not None:  # without fcntl (Windows) the server is the only writer, and the thread lock is enough
             try:
                 _path().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = open(_path().parent / 'history.lock', 'a')
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                stack.enter_context(file_lock.exclusive(_path().parent / 'history.lock'))
             except OSError as error:
-                if handle:
-                    handle.close()
                 raise LockError('Tether could not lock the undo history. Try again.') from error
-        try:
-            yield
-        finally:
-            if handle:
-                handle.close()
+        yield
 
 
 def _valid(entry):

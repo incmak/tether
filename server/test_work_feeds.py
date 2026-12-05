@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import agent_feed_cli
+import file_lock
 import graph_client
 import paths
 import work_api
@@ -969,10 +970,11 @@ class GraphClient(Home):
         self.assertEqual(graph_client.load()[0]['client'], 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee')
         self.assertEqual(self.sent, [])
 
-    def test_the_lock_file_is_private(self):
+    def test_the_lock_file_is_write_only(self):
         graph_client.save(dict(GRAPH))
         lock = paths.private_file(graph_client.LOCK_NAME)
-        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(file_lock.writer_path(lock)).st_mode), 0o200)  # B605
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)  # earlier versions lock it too
 
     def test_403_names_the_permissions(self):
         graph_client.save(dict(GRAPH))

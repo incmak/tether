@@ -239,7 +239,9 @@ BLOCKED_REQUESTS = [
     ('GET', '/mobile/api/usage?%6cive=1', {}),
     ('POST', '/mobile/api/start', {}),
     ('POST', '/mobile/api/login/start', {}),
+    ('POST', '/mobile/api/accounts/add-token', {}),
     ('POST', '/mobile/api/reminders/add', {}),
+    ('POST', '/mobile/api/outbox/discard', {}),
     ('GET', '/mobile/api/friday-notes?topic=Spec', {}),
     ('POST', '/mobile/api/friday-notes/hold', {}),
     ('POST', '/mobile/api/friday-notes/drop', {}),
@@ -276,7 +278,7 @@ COMPUTED_ROUTES = {
         'projects/note', 'projects/note-delete', 'projects/pin', 'projects/unpin',
         'projects/instructions', 'projects/seen', 'projects/budget'),
     ('attention.ts', 'POST', 'api', '`attention/${action}`'): ('attention/handled', 'attention/snooze', 'attention/opened'),
-    ('reminders.ts', 'POST', 'api', '`${PATH}/${action}`'): (
+    ('outbox.ts', 'POST', 'request', 'entry.path'): (
         'reminders/add', 'reminders/edit', 'reminders/done', 'reminders/reopen', 'reminders/snooze',
         'reminders/delete', 'reminders/restore'),
     # These variables or functions supply the path and possibly its query.
@@ -362,6 +364,7 @@ COMPUTED_ROUTES = {
     ('Factory.tsx', 'GET', 'api', 'path'): (),
     ('QuickReply.tsx', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): (),
+    ('outbox.ts', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'fetch', 'input'): (),
     ('approval.ts', 'POST', 'api', 'path'): (),
     ('hooks.ts', 'GET', 'EventSource', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),

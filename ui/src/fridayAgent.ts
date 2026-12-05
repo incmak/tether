@@ -1,4 +1,5 @@
 import type { PipecatClient } from '@pipecat-ai/client-js'
+import { audioLevel } from './audioLevel'
 import { DeviceVoice, type VoiceKind } from './deviceVoice'
 
 const fridayPeerConnections = new Set<RTCPeerConnection>()
@@ -22,6 +23,7 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
+export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
 export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
@@ -121,7 +123,7 @@ export class FridayAgent {
   level() {
     if (this.isMuted && this.turn !== 'speaking') return 0
     const bot = this.voice.kind ? this.voice.level() : this.botLevel
-    return Math.min(1, (this.turn === 'speaking' ? bot : this.micLevel) * 3)
+    return audioLevel((this.turn === 'speaking' ? bot : this.micLevel) * 3)
   }
 
   /** Connect the call. Mic denial stays a DOMException. */
@@ -156,8 +158,8 @@ export class FridayAgent {
           this.audio.srcObject = new MediaStream([track])
           void this.audio.play().catch(() => {})
         },
-        onLocalAudioLevel: level => { this.micLevel = level },
-        onRemoteAudioLevel: level => { this.botLevel = level },
+        onLocalAudioLevel: level => { this.micLevel = audioLevel(level) },
+        onRemoteAudioLevel: level => { this.botLevel = audioLevel(level) },
         onUserStartedSpeaking: () => this.setTurn('listening'),
         onUserStoppedSpeaking: () => this.setTurn('thinking'),
         // Messages sent before the data channel opens are dropped, so tell the server the voice mode again here.
@@ -310,7 +312,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string) { this.send('say', { text }) }

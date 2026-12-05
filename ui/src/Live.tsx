@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
+import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, UNBOUND_APPROVAL, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
@@ -16,6 +17,7 @@ import { bloomFromBubble, foldToBubble, openFrom, popBubble, settle } from './li
 import { holdReadAloud, speakable } from './speech'
 import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
+import { closeChats } from './fridayClose'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { parseBacklog, type Item } from './backlogItems'
@@ -127,6 +129,18 @@ export function boundApproval(agents: Pane[], epochs: ApprovalEpochs, paneId: un
   }
   return { error: `The request in ${pane ? paneTitle(pane) : chat} changed after I asked. Nothing was decided.` }
 }
+
+// eslint-disable-next-line react-refresh/only-export-components -- Test the guard before Friday writes.
+export function boundSend(agents: Pane[], paneId: unknown, thread: unknown, chat: string):
+  { pane: Pane; thread: string } | { error: string } {
+  if (typeof paneId !== 'string' || !paneId || typeof thread !== 'string' || !thread) {
+    return { error: UNBOUND_SEND }
+  }
+  const pane = agents.find(pane => pane.id === paneId)
+  if (pane?.thread === thread) return { pane, thread }
+  return { error: `${pane ? paneTitle(pane) : chat} changed after I read it back. Nothing was sent.` }
+}
+
 const chatState = (pane: Pane) => approvalOf(pane) ? 'needs approval' : pane.needs ? `needs ${pane.needs.kind}` : pane.state.toLowerCase()
 const needsOf = (pane: Pane) => pane.needs?.text ?? (approvalOf(pane) ? shortText(approvalOf(pane)!.text, 140) : '')
 const waitingText = (ask: Waiting['ask']) => shortText(ask.next, 140)
@@ -451,9 +465,11 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       await flow.current.send(target, text)
     },
     /** Type the words into the pane, then watch it for the reply. */
-    async deliver(pane: Pane, text: string) {
+    async deliver(pane: Pane, text: string, thread?: string) {
       const before = await live.current.api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
-      const sent = await live.current.api<{ delivery?: string }>('message', { session: pane.id, thread: before?.thread ?? pane.thread ?? null, message: text })
+      const sent = await live.current.api<{ delivery?: string }>('message', {
+        session: pane.id, thread: thread ?? before?.thread ?? pane.thread ?? null, message: text,
+      })
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.
@@ -549,14 +565,12 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       const { agents, panes, target, attention } = live.current
       return { ...chatList(agents, panes, target, attention, typeof session === 'string' && session.trim() ? session : undefined) }
     },
-    send_to_chat: async ({ chat, prompt }) => {
-      const choice = sessionChoice(live.current.agents, String(chat ?? ''))
-      if (choice) return choice
-      const pane = findPane(live.current.agents, String(chat ?? '')) ?? (chat ? undefined : live.current.target)
-      if (!pane) return { error: `No chat called ${chat}.` }
+    send_to_chat: async ({ chat, prompt, pane: paneId, thread }) => {
+      const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
+      if ('error' in bound) return bound
       if (!String(prompt ?? '').trim()) return { error: 'The prompt is empty.' }
-      const delivery = await flow.current.deliver(pane, String(prompt))
-      return { ok: true, chat: paneTitle(pane), delivery }
+      const delivery = await flow.current.deliver(bound.pane, String(prompt), bound.thread)
+      return { ok: true, chat: paneTitle(bound.pane), delivery }
     },
     answer_approval: async ({ chat, decision, pane: paneId, ticket }) => {
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
@@ -622,11 +636,11 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       const made = await live.current.api<{ ref: string }>(`${BACKLOG_PATH}-add`, { text: String(text) })
       return { ok: true, id: made.ref }
     },
-    backlog_send: async ({ item: wanted, chat }) => {
-      const choice = sessionChoice(live.current.agents, String(chat ?? ''))
-      if (choice) return choice
-      const pane = findPane(live.current.agents, String(chat ?? ''))
-      if (!pane || (pane.agent !== 'claude' && pane.agent !== 'codex')) return { error: `No Claude or Codex chat called ${chat}.` }
+    backlog_send: async ({ item: wanted, chat, pane: paneId, thread }) => {
+      const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
+      if ('error' in bound) return bound
+      const { pane } = bound
+      if (pane.agent !== 'claude' && pane.agent !== 'codex') return { error: `No Claude or Codex chat called ${chat}.` }
       const data = await live.current.api<{ text: string; command?: string }>(BACKLOG_PATH)
       const open = parseBacklog(data.text).filter((row): row is Item => row.kind === 'item' && !row.done)
       const words = String(wanted ?? '').trim()
@@ -635,8 +649,8 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       if (!words || !found.length) return { error: `No open backlog item matches ${wanted}.` }
       if (found.length > 1) return { error: `Several items match: ${found.slice(0, 3).map(item => item.ref).join(', ')}. Ask which one.` }
       const item = found[0]
-      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command))
-      const who = [pane.agent, `pane ${pane.id}`, pane.thread && `chat ${pane.thread}`].filter(Boolean).join(' · ')
+      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread)
+      const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
       await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)
       return { ok: true, item: item.ref, chat: paneTitle(pane), delivery }
     },
@@ -649,6 +663,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     edit_prompt: args => startDraft(editPrompt, args),
     send_prompt: args => sendPrompt(live.current.api, args).finally(() => void held.current()),
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
+    close_chats: async ({ targets }) => closeChats(live.current.api, live.current.agents, targets, paneTitle),
   })
   function startDraft(tool: typeof makePrompt, args: Record<string, unknown>) {
     const watches = draftWatches.current
@@ -917,9 +932,10 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       context.restore()
     }
     const draw = (now: number) => {
+      frame = requestAnimationFrame(draw)
       const t = now / 1000
       const state = phaseNow.current
-      const level = agent.current?.level() ?? voice.current?.level() ?? 0
+      const level = audioLevel(agent.current?.level() ?? voice.current?.level() ?? 0)
       let wanted = 0.06
       if (state === 'listening') wanted = Math.max(0.12, level)
       else if (state === 'speaking') wanted = Math.max(0.15, level)
@@ -927,6 +943,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       else if (state === 'paused') wanted = 0.02
       if (state === 'listening' && watches.current.size) wanted = Math.max(wanted, 0.1 + 0.04 * Math.sin(t * 2))
       smooth += (wanted - smooth) * (reduced ? 1 : 0.18)
+      if (!Number.isFinite(smooth)) smooth = 0
       // Set the light's own transform: a CSS variable on an ancestor would restyle the whole Live screen each frame.
       aurora ??= element.closest('.live')?.querySelector<HTMLElement>('.live-aurora') ?? null
       // A slow breath keeps the light alive in silence. It stays still for reduced motion.
@@ -942,7 +959,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
       }
       if (stale) { stale = false; size() }
       // The bubble hides the canvas. With no size there is nothing to draw, and a negative radius would throw.
-      if (!width || !height) { frame = requestAnimationFrame(draw); return }
+      if (!width || !height) return
       const [first, next] = state === 'speaking' ? [color.agent, color.you] : live.current.approval ? [color.ask, color.you] : [color.you, color.agent]
       for (let i = 0; i < 3; i++) { current[i] += (first[i] - current[i]) * 0.06; second[i] += (next[i] - second[i]) * 0.06 }
       context.clearRect(0, 0, width, height)
@@ -966,7 +983,6 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         context.lineCap = 'round'
         context.beginPath(); context.arc(cx, cy, Math.min(r * 1.3, half - context.lineWidth), t * 4, t * 4 + 1.1); context.stroke()
       }
-      frame = requestAnimationFrame(draw)
     }
     frame = requestAnimationFrame(draw)
     return () => { cancelAnimationFrame(frame); observer.disconnect(); scheme.disconnect() }
@@ -1081,7 +1097,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
           <canvas ref={canvas} aria-hidden="true" onClick={talk} />
         </div>
         <div className="live-status" aria-live="polite" title={`${awake ? 'Screen on' : 'Screen may sleep'}${agentOn ? ` · ${voiceInfo}` : ''}`}>{status}{working ? <span> · {working} working</span> : null}</div>
-        <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
+        <HeldNotes api={api} topics={notes.topics} read={notes.read} sent={notes.sent} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
         <div ref={words} className="live-words" data-no-drag tabIndex={past.length ? 0 : undefined} role={past.length ? 'region' : undefined} aria-label={past.length ? 'Conversation' : undefined} onScroll={onWordsScroll} onWheel={stopJump} onTouchStart={stopJump} onKeyDown={stopJump}>
           {past.length > 0 && <ol className="live-past" aria-label="Earlier in this call">
             {past.map(line => <li key={line.id} data-you={line.you}><span className="live-who">{line.you ? 'You' : line.who}</span>{line.text}</li>)}

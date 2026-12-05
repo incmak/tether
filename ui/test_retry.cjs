@@ -65,8 +65,8 @@ const realConsoleError = console.error
 console.error = (...args) => { logged.push(args) }
 try {
   for (const [error, expected] of [
-    [new DOMException('signal timed out', 'TimeoutError'), 'Tether took too long to answer.'],
-    [new NetworkError(new TypeError('Failed to fetch')), 'Tether cannot reach the server. Check the connection.'],
+    [new DOMException('signal timed out', 'TimeoutError'), 'Tether cannot reach the server.'],
+    [new NetworkError(new TypeError('Failed to fetch')), 'Tether cannot reach the server.'],
     [new Error('A useful error'), 'A useful error'],
   ]) { assert.equal(errorText(error), expected); assert.doesNotMatch(errorText(error), /signal timed out/i) }
   assert.equal(logged.length, 0, 'timeouts, network failures and planned errors are not logged as bugs')
@@ -88,7 +88,7 @@ async function reachTests() {
   const timing = load('api.ts', apiImports, { fetch: async () => { throw new DOMException('signal timed out', 'TimeoutError') } })
   await assert.rejects(timing.reach('/x'), error => error.name === 'TimeoutError')
   const offline = load('api.ts', apiImports, { fetch: async () => { throw new TypeError('Failed to fetch') } })
-  await assert.rejects(offline.request('sessions'), error => offline.errorText(error) === 'Tether cannot reach the server. Check the connection.')
+  await assert.rejects(offline.request('sessions'), error => offline.errorText(error) === 'Tether cannot reach the server.')
 }
 
 async function main() {

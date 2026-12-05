@@ -53,6 +53,7 @@ class CloserTests(unittest.TestCase):
         self.rows = []
         self.states = {}
         self.viewed = set()
+        self.read_review_store = helper_close.review_links._read
         patches = [patch.object(helper_close.review_links, 'reviewed_by', side_effect=lambda: self.links),
                    patch.object(helper_close.review_links, '_read', side_effect=lambda: self.rows),
                    patch.object(helper_close.review_links, 'close'),
@@ -176,6 +177,26 @@ class CloserTests(unittest.TestCase):
         self.links = {}
         self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [])  # the grace starts when the link ends
         self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its review ended')])
+
+    def test_held_reviewer_survives_long_work_and_closes_after_stop(self):
+        links = helper_close.review_links
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(links, 'FILE', Path(folder) / 'review-links.json'),
+              patch.object(links, 'reviewed_by', wraps=links._reviewers),
+              patch.object(links, '_read', wraps=self.read_review_store)):
+            links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                      reviewer_thread=OTHER_THREAD, seen_working=True)
+            self.assertTrue(links.hold('%1', '%2'))
+            threads = {'%2': OTHER_THREAD}
+            self.assertEqual(self.sweep(tmux, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.GRACE, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.IDLE, threads=threads), [])
+            self.assertTrue(links.remove('%1', '%2'))
+            self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.GRACE, threads=threads),
+                             [('%2', 'its review ended')])
+        self.assertEqual(tmux.killed, ['%2'])
 
     def test_linked_reviewer_waits_for_a_working_worker(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record())})

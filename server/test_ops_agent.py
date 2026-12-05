@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import factory
 import lesson_candidates
@@ -91,10 +92,15 @@ class FactTests(Case):
                 self.assertIn(f'- {day} Date-only test (no Verified stamp; repo)', ops_agent.note_text(facts, 'test'))
 
     def test_day_bounds_cover_havana_midnight_fold_and_gap(self):
-        with mock.patch.dict(os.environ, TETHER_REMINDER_ZONE='America/Havana'):
-            for day, start, end in (('2026-11-01', '2026-11-01T04:00:00Z', '2026-11-02T05:00:00Z'),
-                                    ('2026-03-08', '2026-03-08T05:00:00Z', '2026-03-09T04:00:00Z')):
+        zone = 'America/Havana'
+        with mock.patch.dict(os.environ, TETHER_REMINDER_ZONE=zone):
+            # Use past clock changes so a new tzdb forecast cannot move these transitions.
+            for day, start, end in (('2025-11-02', '2025-11-02T04:00:00Z', '2025-11-03T05:00:00Z'),
+                                    ('2025-03-09', '2025-03-09T05:00:00Z', '2025-03-10T04:00:00Z')):
                 with self.subTest(day=day):
+                    midnight = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(zone))
+                    self.assertNotEqual((midnight + timedelta(days=1)).timestamp() - midnight.timestamp(), 86400,
+                                        f'{zone} {day} is no longer a clock change in this tzdata; pick another past transition')
                     expected = tuple(datetime.fromisoformat(value).timestamp() for value in (start, end))
                     self.assertEqual(ops_agent.day_bounds(day), expected)
 

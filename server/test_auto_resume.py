@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1210,6 +1211,125 @@ class AutoResumeTests(unittest.TestCase):
         self.tmux.before = forget
         self.restart()
         self.assertEqual(self.saved()['tabs'], {})
+
+    def _launch_into_new_window(self, act):
+        """Lose the server while %1 stays, so the tab resumes in a new window beside it. act(argv) runs before
+        each tmux call."""
+        self.tick()
+        self.tmux.before = act
+        self.entries = []
+        self.tmux.server = '30:300'
+        self.tick()
+
+    def test_close_of_the_new_window_before_the_keys_drops_the_tab_and_sends_nothing(self):
+        # B614: the new window's id must be on the tab before the keys, so a close of that window finds it.
+        closes = {
+            'tab close': lambda pane: auto_resume.forget_pane(pane, run=self.tmux, now=lambda: self.clock),
+            'session close': lambda pane: auto_resume.forget_session(
+                self.tmux.panes[pane]['session_id'], run=self.tmux, now=lambda: self.clock),
+        }
+        for case, close in closes.items():
+            for step in ('@chat_name', 'rename-window'):
+                with self.subTest(case, step=step):
+                    self.setUp()
+                    def act(argv, close=close, step=step):
+                        if step in argv and argv[argv.index('-t') + 1] != '%1':
+                            close(argv[argv.index('-t') + 1])
+                    self._launch_into_new_window(act)
+                    self.assertEqual(self.sends(), [])
+                    self.assertEqual(self.saved()['tabs'], {})
+                    self.assertEqual(set(self.tmux.panes), {'%1'})
+                    self.assertEqual(auto_resume.notice()['failed'], 0)
+
+    def test_session_close_before_the_session_id_is_saved_drops_the_tab_and_sends_nothing(self):
+        # The tab has the new pane but no session id yet, so only the tombstones show the close.
+        for kill in (False, True):
+            with self.subTest(kill_session=kill):
+                self.setUp()
+                def act(argv, kill=kill):
+                    if (argv[1] == 'display-message' and argv[-1] == '#{session_id}'
+                            and argv[argv.index('-t') + 1] != '%1'):
+                        self.tmux.before = lambda argv: None
+                        auto_resume.forget_session('$1', run=self.tmux, now=lambda: self.clock)
+                        if kill:
+                            self.tmux.panes.clear()  # the real close then kills the session
+                self._launch_into_new_window(act)
+                self.assertEqual(self.sends(), [])
+                self.assertEqual(self.saved()['tabs'], {})
+                self.assertEqual(auto_resume.notice()['failed'], 0)
+
+    def test_session_close_before_the_session_id_of_a_restored_shell_is_saved_drops_the_tab(self):
+        def act(argv):
+            if argv[1] == 'display-message' and argv[-1] == '#{session_id}' and argv[argv.index('-t') + 1] == '%7':
+                self.tmux.before = lambda argv: None
+                auto_resume.forget_session('$1', run=self.tmux, now=lambda: self.clock)
+        self.tmux.before = act
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.saved()['tabs'], {})
+        self.assertEqual(auto_resume.notice()['failed'], 0)
+        self.assertIn('%7', self.tmux.panes)  # the restored shell is not ours to remove
+
+    def test_window_closed_before_its_id_is_saved_drops_the_tab_and_sends_nothing(self):
+        created = []
+        original = auto_resume.new_window_after
+        def new_window(*args, **kwargs):
+            pane = original(*args, **kwargs)
+            created.append(pane)
+            auto_resume.forget_pane(pane, run=self.tmux, now=lambda: self.clock)  # the close beats the save
+            return pane
+        with patch.object(auto_resume, 'new_window_after', side_effect=new_window):
+            self._launch_into_new_window(lambda argv: None)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.saved()['tabs'], {})
+        self.assertNotIn(created[0], self.tmux.panes)
+
+    def _close_during_the_key_check(self, launch):
+        """B614: a close that starts after the last check must wait for the keys, then remove the tab.
+        The close runs in another thread; the gate lock reports when the close reaches it, so no timing is used."""
+        reached, held = threading.Event(), []
+        gate = auto_resume._keys
+        class Gate:
+            def __enter__(self):
+                if threading.current_thread() is not threading.main_thread():
+                    held.append(gate.locked())  # the launch must hold the gate while the close arrives
+                    reached.set()
+                return gate.__enter__()
+            def __exit__(self, *exc):
+                return gate.__exit__(*exc)
+        self.enterContext(patch.object(auto_resume, '_keys', Gate()))
+        order, closers = [], []
+        def close(pane):
+            auto_resume.forget_pane(pane, run=self.tmux, now=lambda: self.clock)
+            order.append('closed')
+        def act(argv):
+            if argv[1] == 'send-keys':
+                if not closers:
+                    closer = threading.Thread(target=close, args=(argv[3],))
+                    closers.append(closer)
+                    self.addCleanup(closer.join, 10)
+                    closer.start()
+                    self.assertTrue(reached.wait(10))  # a bound for a failure, not a wait to pass
+                order.append('keys')
+        launch(act)
+        self.assertEqual(len(closers), 1)
+        closers[0].join(10)
+        self.assertFalse(closers[0].is_alive())
+        self.assertEqual(held, [True])
+        self.assertEqual(order[-1], 'closed')
+        self.assertIn('keys', order)
+        self.assertNotIn('closed', order[:-1])
+        self.assertEqual(self.saved()['tabs'], {})
+
+    def test_close_during_the_key_check_of_a_new_window_waits_until_the_keys_are_in(self):
+        self._close_during_the_key_check(self._launch_into_new_window)
+
+    def test_close_during_the_key_check_of_a_restored_shell_waits_until_the_keys_are_in(self):
+        def launch(act):
+            self.tmux.before = act
+            self._resume_beside_restored_pane(pane_current_command='zsh')
+        self._close_during_the_key_check(launch)
 
     def test_send_failure_after_new_window_cleans_up_shell(self):
         self.tick()

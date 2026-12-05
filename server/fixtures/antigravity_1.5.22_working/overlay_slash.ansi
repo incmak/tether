@@ -1,0 +1,45 @@
+  To meet the weather with enduring grace;
+  In spring, fresh blossom with the greenness blends,
+  And summer thunder cools the heated place.
+  When autumn scatters scarlet, bronze, and gold,
+  The bare boughs brace against the winter gale,
+  Holding the memory of summer warmth untold
+  Beneath a heavy coat of frost and hail.
+
+  We owe these old cathedrals more than praise,
+  For every breath we draw begins in green;
+  They guard our rivers through the driest days
+  And keep the battered earth serene and clean.
+  So let us walk with reverence and care
+  Along the winding paths where cedars grow,
+  Protecting all the wildness lingering there
+  And leaving roots untouched to thrive below.
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> After that, reply with exactly one short line that says the poem is finished and nothing more than that.[0m
+[1m[34m  And a second queued line.[0m
+
+[37m▸ Thought for 5s, 303 tokens[39m
+
+  The poem is finished.
+
+[32m●[39m [1m[34m! printf "\342\243\276  Running command... 3s\n"[0m
+[1m[34m  ⎿  [0m[37m⣾  Running command... 3s[39m
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> first draft row[0m
+[1m[34m  /tasks[0m
+
+[90m  ⎿  Interrupted · What should Antigravity CLI do instead?[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m /
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m> /add-dir[39m                        [2mAdd a directory to the workspace[0m
+  /agents                         [2mList available custom agents[0m
+  /artifact                       [2mView and review artifacts[0m
+  /btw                            [2mAsk a side question without interrupting the current task[0m
+  /changelog                      [2mShow release notes and changes[0m
+[2m   ↓ 123 more[0m
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94menter[0m[90m Select · [1m[94mtab[0m[90m Complete[39m
+[90mesc to cancel[39m                                                                                   [2mGemini 4 Hydrogen · high

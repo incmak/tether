@@ -28,7 +28,7 @@ function fixture(endpoint, url) {
     catalog: { commands: [], plugins: [], mcp: [] }, usage: { claude: null, codex: null }, subagents: { main: {}, agents: [], tasks: [] }, 'codex-runs': { runs: [] },
     'browser/agents': { enabled: false, agents: [], asks: [] }, 'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
     'model-options': { agent: 'claude', models: [{ id: 'opus', label: 'Opus 5.5', current: true, effort: true }], efforts: ['high'], current_effort: 'high' },
-    'files/list': { path: url.searchParams.get('path') || '/', parent: '/srv/fixture', entries: [], truncated: false }, 'files/places': { places: [] },
+    'files/list': { path: url.searchParams.get('path') || '/', parent: '/srv/fixture', entries: [], truncated: false }, 'files/places': { home: '~', pinned: [], sessions: [], disk: null },
     'work/board': { revision: 1, projects: [], items: [], stages: [] }, update: { current: '0.0.0', latest: '0.0.0', available: false },
   }
   if (endpoint === 'tab-brief') {
@@ -127,11 +127,14 @@ async function main() {
       const field = drawer.getByRole('textbox', { name: 'Description' })
       check('edit puts the focus in the field', await field.evaluate(node => node === document.activeElement))
       await field.fill('My own words.')
+      // Wait on the request itself: the textarea also holds the typed text, so a text wait can end before the POST (B609).
+      const saved = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/tab-brief'))
       await drawer.getByRole('button', { name: 'Save', exact: true }).click()
-      await drawer.getByText('My own words.').waitFor()
-      check('save posts the text', JSON.stringify(briefPost()) === JSON.stringify({ endpoint: 'tab-brief', body: { pane: '%1', thread: 'thread-1', action: 'save', description: 'My own words.' } }))
-      // The author line follows the saved brief; it can render a moment after the text.
-      check('a saved text says who wrote it', await drawer.getByText('Written by you').waitFor({ timeout: 5000 }).then(() => true, () => false))
+      const savedBody = (await saved).postDataJSON()
+      check('save posts the text', JSON.stringify(savedBody) === JSON.stringify({ pane: '%1', thread: 'thread-1', action: 'save', description: 'My own words.' }), JSON.stringify(savedBody))
+      // The saved brief replaces the form: its text and its author line render together.
+      await drawer.locator('#sd-description').filter({ hasText: 'My own words.' }).waitFor()
+      check('a saved text says who wrote it', await drawer.getByText('Written by you').isVisible())
       await drawer.getByRole('button', { name: 'Clear' }).click()
       await drawer.getByText('No description yet.').waitFor()
       check('clear posts an empty text', briefPost()?.body.description === '')

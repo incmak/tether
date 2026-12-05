@@ -189,7 +189,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   return actions
 }
 
-const header = page => page.locator('.workspace > .workspace-tabs, .slots > .slot .chat-panel > .chat-header').first()
+const header = page => page.locator('.desktop-top-tabs > .workspace-tabs, .slots > .slot .chat-panel > .chat-header').first()
 const pill = (box, id) => box.locator(`.stack-pill[data-group-drop="${id}"]`)
 const tab = (box, id) => box.locator(`[role="tab"][data-pane="${id}"]`)
 const visible = locator => locator.waitFor({ state: 'visible' })
@@ -361,7 +361,7 @@ if (require.main === module) {
     await unstacked.press('Enter')
     assert.equal(await unstacked.getAttribute('aria-expanded'), 'false')
     await checkState(false)
-    await page.locator('.app-rail').getByRole('button', { name: /^Sessions panel/ }).click()
+    await page.locator('.desktop-panel-toggle').click()
     await page.locator('#desktop-sessions .pane-children button[data-select-pane="%7"]').click()
     await visible(tab(box, '%7'))
     assert.equal(await tab(box, '%7').getAttribute('aria-selected'), 'true')

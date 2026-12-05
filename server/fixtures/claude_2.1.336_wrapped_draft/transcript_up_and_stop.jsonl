@@ -1,0 +1,32 @@
+{"type": "attachment", "timestamp": "2026-12-04T14:58:50.523Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:50.526Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:50.528Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "user", "isSidechain": false, "timestamp": "2026-12-04T14:58:52.389Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "message": {"role": "user", "content": "Count slowly from 1 to 400, one number per line, with a short word after each number."}}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.382Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:52.640Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.362Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.461Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.463Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.464Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.475Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.479Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.484Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:58:53.490Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "api-request", "timestamp": "2026-12-04T14:58:53.726Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-04T14:58:57.995Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "content": "Queued G: a note that is long enough to wrap on this screen."}
+{"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-04T14:58:59.208Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "content": "Queued H: short."}
+{"type": "queue-operation", "operation": "popAll", "timestamp": "2026-12-04T14:59:03.347Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "content": "Queued G: a note that is long enough to wrap on this screen."}
+{"type": "queue-operation", "operation": "popAll", "timestamp": "2026-12-04T14:59:03.347Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "content": "Queued H: short."}
+{"type": "user", "isSidechain": false, "timestamp": "2026-12-04T14:59:10.711Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2", "message": {"role": "user", "content": "Probe stop: write a 400 word essay about deserts."}}
+{"type": "attachment", "timestamp": "2026-12-04T14:59:10.702Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:59:10.703Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:59:10.703Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:59:11.111Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "attachment", "timestamp": "2026-12-04T14:59:11.877Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}
+{"type": "api-request", "timestamp": "2026-12-04T14:59:12.706Z", "sessionId": "8d9ca11f-0257-40f2-befd-191452cecee2"}

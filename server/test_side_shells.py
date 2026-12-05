@@ -1,16 +1,24 @@
 """side_shells against a real tmux server in its own socket folder (TMUX_TMPDIR), never the user's tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from unittest.mock import Mock
 
 import paths
 import side_shells
 from test_tmux_isolation import private_tmux
+
+
+READY = 'tether-ready'
+# tmux returns the pane id before the pane's process has run setsid and chdir; until then pane_current_path is the
+# server's folder or empty. The pane signals READY once it runs, so the test reads the path after that.
+PANE_COMMAND = f'{shlex.quote(paths.TMUX)} wait-for -S "{READY}$TMUX_PANE" && exec cat'
+# An early exit wakes the waiter so it can report the missing pane.
+EXIT_HOOK = f'run-shell -C "wait-for -S {READY}#{{hook_pane}}"'
 
 
 class ShellListTests(unittest.TestCase):
@@ -111,15 +119,32 @@ class SideShellTests(unittest.TestCase):
         self.private = private_tmux(self, 'tss')
         self.run_tmux = self.private.run
         self.tmux = self.private.tmux
-        # A user session that must stay untouched.
-        self.tmux('new-session', '-d', '-s', 'work', '-c', self.other)
-        self.user_pane = self.tmux('display-message', '-p', '-t', '=work:', '#{pane_id}').stdout.strip()
+        result = self.tmux('set-hook', '-g', 'pane-exited', EXIT_HOOK)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.tmux('set-option', '-g', 'default-command', PANE_COMMAND)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A user session that must stay untouched. The -D server keeps exit-empty off, and the exit hook does not run when
+        # the last pane exits, so a waiter would hang. With exit-empty on, the server exits and the wait ends.
+        result = self.tmux('new-session', '-d', '-s', 'work', '-c', self.other, '-P', '-F', '#{pane_id}',
+                           ';', 'set-option', '-s', 'exit-empty', 'on')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.user_pane = result.stdout.strip()
+        self.assertRegex(self.user_pane, r'^%\d+$')
+        self.wait_ready(self.user_pane)
+
+    def wait_ready(self, pane):
+        result = self.run_tmux([paths.TMUX, 'wait-for', READY + pane], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        live = self.tmux('display-message', '-p', '-t', pane, '#{pane_id}').stdout.strip()
+        self.assertEqual(live, pane, f'pane {pane} exited before it was ready')
 
     def sessions(self):
         return sorted(self.tmux('list-sessions', '-F', '#{session_name}').stdout.split())
 
     def test_creates_reuses_and_adds_shells_in_their_own_session(self):
         first = side_shells.open_shell(self.folder, run=self.run_tmux)
+        self.wait_ready(first)
         self.assertRegex(first, r'^%\d+$')
         self.assertEqual(self.sessions(), ['tether-shells', 'work'])
         path = self.tmux('display-message', '-p', '-t', first, '#{pane_current_path}').stdout.strip()
@@ -127,8 +152,10 @@ class SideShellTests(unittest.TestCase):
         self.assertEqual(side_shells.open_shell(self.folder, run=self.run_tmux), first)
         self.assertEqual(side_shells.open_shell(self.folder, pane=first, new=True, run=self.run_tmux), first)
         second = side_shells.open_shell(self.folder, new=True, run=self.run_tmux)
+        self.wait_ready(second)
         self.assertNotEqual(second, first)
         third = side_shells.open_shell(self.other, run=self.run_tmux)
+        self.wait_ready(third)
         self.assertNotIn(third, (first, second))
         windows = self.tmux('list-windows', '-t', '=tether-shells', '-F', '#{window_id}').stdout.split()
         self.assertEqual(len(windows), 3)
@@ -180,13 +207,8 @@ class SideShellTests(unittest.TestCase):
         pane = side_shells.open_shell(odd, run=self.run_tmux)
         second = side_shells.open_shell(odd, new=True, run=self.run_tmux)
         for item in (pane, second):
-            # Right after the window opens, tmux can still report its own folder. Wait for the shell's folder.
-            deadline = time.monotonic() + 5
-            while True:
-                path = self.tmux('display-message', '-p', '-t', item, '#{pane_current_path}').stdout.strip()
-                if os.path.realpath(path) == os.path.realpath(odd) or time.monotonic() > deadline:
-                    break
-                time.sleep(0.05)
+            self.wait_ready(item)
+            path = self.tmux('display-message', '-p', '-t', item, '#{pane_current_path}').stdout.strip()
             self.assertEqual(os.path.realpath(path), os.path.realpath(odd))
         names = self.tmux('list-windows', '-t', '=tether-shells', '-F', '#{window_name}').stdout.split('\n')
         self.assertIn(os.path.basename(odd), names)
