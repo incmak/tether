@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tempfile
 import threading
@@ -56,28 +55,46 @@ class FakeTmux:
             raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
         return result
 
-    def guarded(self, argv):
-        """if-shell -F '#{==:#{pid}:#{start_time},ID}' 'COMMANDS': tmux checks the server and runs COMMANDS in one step.
-        before sees each inner command first, so a test can replace the server just before the command arrives."""
-        self.wrapped.append(argv)
-        lexer = shlex.shlex(argv[-1], posix=True, punctuation_chars=';')
-        lexer.whitespace_split, lexer.commenters = True, ''
-        commands, current = [], []
-        for token in lexer:
-            if token == ';':
-                commands.append(current)
-                current = []
+    @staticmethod
+    def parse(text):
+        """The commands in a tmux command string, for the forms auto_resume._quote writes: '...' quotes, \\n and \\'
+        outside them, a bare ; between commands. A raw newline would mean the tmux parser changes the text."""
+        assert '\n' not in text, 'a raw newline reaches the tmux parser: ' + repr(text)
+        commands, args, word, quoted, index = [], [], '', False, 0
+        while index < len(text):
+            char = text[index]
+            if char == "'":
+                end = text.index("'", index + 1)
+                word, quoted, index = word + text[index + 1:end], True, end + 1
+            elif char == '\\':
+                word, quoted, index = word + ('\n' if text[index + 1] == 'n' else text[index + 1]), True, index + 2
+            elif char == ' ':
+                if quoted or word:
+                    args.append(word)
+                word, quoted, index = '', False, index + 1
+            elif char == ';' and not word and not quoted:
+                commands.append(args)
+                args, index = [], index + 1
             else:
-                current.append(token)
-        commands.append(current)
-        commands = [[argv[0], *command] for command in commands if command]
+                word, index = word + char, index + 1
+        if quoted or word:
+            args.append(word)
+        return [command for command in [*commands, args] if command]
+
+    def guarded(self, argv):
+        """if-shell -F '#{==:#{pid}:#{start_time},ID}' 'COMMANDS' 'ELSE': tmux checks the server and runs COMMANDS in
+        one step. before sees each inner command first, so a test can replace the server just before it arrives."""
+        self.wrapped.append(argv)
+        condition = argv.index('-F') + 1
+        commands = [[argv[0], *command] for command in self.parse(argv[condition + 1])]
+        otherwise = [[argv[0], *command] for command in self.parse(argv[condition + 2])] if len(argv) > condition + 2 else []
         for command in commands:
             self.before(command)
         if not self.server:
             return subprocess.CompletedProcess(argv, 1, '', 'no server running on /srv/tmux/default')
-        match = re.fullmatch(r'#\{==:#\{pid\}:#\{start_time\},(\d+:\d+)\}', argv[argv.index('-F') + 1])
+        match = re.fullmatch(r'#\{==:#\{pid\}:#\{start_time\},(\d+:\d+)\}', argv[condition])
         if not match or match[1] != self.server:
-            return subprocess.CompletedProcess(argv, 0, '', '')
+            commands = otherwise
         output = ''
         for command in commands:
             self.calls.append(command)
@@ -543,7 +560,7 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(self.sends(), [[paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
                                         [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])
         # One tmux command list, so no other client command runs between the text and Enter.
-        self.assertEqual(len([call for call in self.tmux.wrapped if "'send-keys'" in call[-1]]), 1)
+        self.assertEqual(len([call for call in self.tmux.wrapped if "'send-keys'" in call[4]]), 1)
         self.assertEqual(self.tmux.panes['%7']['@chat_name'], 'Task')
         self.assertTrue(self.saved()['tabs'][THREAD]['reused'])
 
@@ -745,8 +762,10 @@ class AutoResumeTests(unittest.TestCase):
         def before(argv):
             also(argv)
             if matches(argv) and not seen:
-                target = argv[argv.index('-t') + 1]
+                target = argv[argv.index('-t') + 1] if '-t' in argv else '%77'
                 seen['pane'] = target
+                # A command sent without a bound run is in calls already, and it runs on the new server.
+                seen['calls'] = len(self.tmux.calls) - (1 if self.tmux.calls and self.tmux.calls[-1] is argv else 0)
                 self.tmux.lose(server)
                 pane = target if target.startswith('%') else '%77'
                 self.tmux.panes[pane] = dict(
@@ -764,6 +783,12 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(set(foreign), {'pane_id', 'session_id', 'session_name', 'window_id', 'pane_current_path',
                                         'window_index', 'pane_index', 'pane_current_command'})
         self.assertEqual(self.tmux.session_options, {}, 'a session option reached the new server')
+        ran = [call for call in self.tmux.calls[seen['calls']:seen.get('until')] if call[-1] not in ('#{pid}:#{start_time}', auto_resume._OTHER)]
+        self.assertEqual(ran, [], 'a command ran on the new server')
+
+    def swap_done(self, seen):
+        """Commands after this point may run on the new server: a later tick saw it."""
+        seen['until'] = len(self.tmux.calls)
 
     def lose_beside(self, **options):
         """Lose the server. The new one has another pane in the tab's session, so the resume opens a new window."""
@@ -785,6 +810,7 @@ class AutoResumeTests(unittest.TestCase):
                 self.assertEqual((tab['state'], tab['error']), ('pending', ''))
                 self.assertEqual(self.saved()['server'], '30:300')
                 self.tmux.before = lambda argv: None
+                self.swap_done(seen)
                 self.tick()  # the next tick sees the new server and resumes the tab there
                 tab = self.saved()['tabs'][THREAD]
                 self.assertEqual(tab['state'], 'resuming')
@@ -948,8 +974,165 @@ class AutoResumeTests(unittest.TestCase):
         self.assertFalse(any(call[1] == 'set-option' and '-p' not in call for call in self.tmux.calls))
         self.assertEqual(self.sends(), [])
 
+    def test_a_server_replaced_before_each_launch_read_stops_the_launch(self):
+        reads = {'session panes': lambda argv: argv[1] == 'list-panes' and argv[-1] == '#{pane_id}',
+                 'restored shells': lambda argv: argv[1] == 'list-panes' and argv[-1] == auto_resume._RESTORED,
+                 'continuum setting': lambda argv: argv[1] == 'show-options',
+                 'session id': lambda argv: argv[1] == 'display-message' and argv[-1] == '#{session_id}',
+                 'window of the source pane': lambda argv: argv[1] == 'display-message' and '#{window_id}' in argv[-1]}
+        for case, read in reads.items():
+            with self.subTest(case):
+                self.setUp()
+                self.lose_beside(**({'@continuum-restore': 'on'} if case == 'continuum setting' else {}))
+                seen = self.replace_before(read)
+                self.tick()
+                self.assert_foreign_untouched(seen)
+                self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_server_replaced_before_the_shell_check_of_a_restored_shell_stops_the_launch(self):
+        seen = self.replace_before(lambda argv: argv[1] == 'display-message' and '#{pane_pid}' in argv[-1])
+        tab = self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.assert_foreign_untouched(seen)
+        self.assertEqual(tab['state'], 'pending')
+
+    def test_a_server_replaced_before_a_retry_reads_the_saved_pane_stops_the_launch(self):
+        self.tick()
+        saved = self.saved()
+        saved['tabs'][THREAD].update(state='pending')  # a Retry: the tab still names its pane
+        self.store(saved)
+        self.entries = []
+        seen = self.replace_before(lambda argv: argv[1] == 'list-panes' and '-a' in argv)
+        auto_resume.launch(entries=lambda: self.entries, run=self.tmux, now=lambda: self.clock, sleep=self.sleeps.append)
+        self.assert_foreign_untouched(seen)
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_server_replaced_before_a_new_session_on_a_known_server_starts_none(self):
+        self.tick()
+        self.tmux.lose('30:300')
+        self.entries = []
+        self.tmux.add(dict(self.entry, id='%50', thread=None, label='other', tmux_session='$50'))  # not the tab's session
+        seen = self.replace_before('new-session')
+        self.tick()
+        self.assertEqual(self.tmux.panes, seen['panes'], 'a session started on the new server')
+        self.assert_foreign_untouched(seen)
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_server_replaced_before_the_pane_list_of_a_tick_saves_nothing_from_it(self):
+        self.tick()
+
+        def before(argv):  # the new server has an unrelated %1 with its own name and icon
+            if argv[1] == 'list-panes' and '-a' in argv and self.tmux.server == '10:100':
+                self.tmux.lose('40:400')
+                self.tmux.add(dict(self.entry, thread=None), **{'@chat_name': 'Foreign', '@chat_icon': 'skull'})
+        self.tmux.before = before
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['name'], tab['options'].get('@chat_icon')), ('Task', None))
+
+    def test_a_server_replaced_during_a_session_close_drops_no_tab_of_another_session(self):
+        other = self.add(2, label='other', tmux_session='$2')
+        self.tick()
+        saved = self.saved()
+        saved['tabs'][other['thread']].update(state='pending', pane='', session_id='')
+        self.store(saved)
+
+        def before(argv):  # the new server has an unrelated session $1 named "other"
+            if argv[1] == 'display-message' and '-t' in argv and not self.tmux.server.startswith('40'):
+                self.tmux.lose('40:400')
+                self.tmux.add(dict(self.entry, id='%1', thread=None, label='other', tmux_session='$1'))
+        self.tmux.before = before
+        auto_resume.forget_session('$1', run=self.tmux, now=lambda: self.clock)  # raises nothing
+        self.assertEqual(set(self.saved()['tabs']), {other['thread']})
+
+    def test_launch_waits_for_a_tick_when_the_server_is_not_the_saved_one(self):
+        cases = {'tmux up, none saved': None, 'another server saved': '10:100'}
+        for case, saved_server in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                second = self.add(2, label='work', position='1.0')
+                self.tick()
+                saved = self.saved()
+                saved['server'] = saved_server
+                for tab in saved['tabs'].values():
+                    tab.update(state='pending', pane='', session_id='')
+                self.store(saved)
+                self.tmux.lose('30:300')
+                self.tmux.add(dict(self.entry, id='%50', thread=None, label='other', tmux_session='$50'))
+                self.entries = []
+                self.tmux.calls.clear()
+                self.tmux.wrapped.clear()
+                self.assertFalse(auto_resume.launch(entries=lambda: self.entries, run=self.tmux,
+                                                    now=lambda: self.clock, sleep=self.sleeps.append))
+                self.assertFalse(any(call[1] in ('new-session', 'new-window', 'send-keys') for call in self.tmux.calls))
+                self.assertEqual({tab['state'] for tab in self.saved()['tabs'].values()}, {'pending'})
+                self.assertEqual(self.sleeps, [], 'the pass went on to the next tab')
+                self.assertEqual(self.saved()['server'], saved_server)
+                # The pass ends at the first tab: one server check, then no tmux command at all.
+                self.assertEqual(self.tmux.wrapped, [])
+                self.assertEqual([call[-1] for call in self.tmux.calls].count('#{pid}:#{start_time}'), 1)
+
+    def test_a_server_change_mid_launch_ends_the_pass(self):
+        second = self.add(2, label='work', position='1.0')
+        self.tick()
+        self.tmux.lose('30:300')
+        self.entries = []
+        self.tmux.add(dict(self.entry, id='%50', thread=None, position='5.0'))
+        seen = self.replace_before('send-keys')
+        self.tick()
+        self.assert_foreign_untouched(seen)
+        self.assertEqual(self.sleeps, [], 'the pass went on to the next tab')
+        self.assertEqual({tab['state'] for tab in self.saved()['tabs'].values()}, {'pending'})
+
+    def test_a_launch_whose_server_was_set_meanwhile_sends_no_keys(self):
+        self.tick()
+        self.tmux.lose()
+        self.entries = []
+
+        def before(argv):  # something saves another server while the new session starts
+            if argv[1] == 'new-session':
+                auto_resume._edit(lambda saved: saved.update(server='99:999'))
+        self.tmux.before = before
+        self.tick()
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_pane_closed_before_its_tab_was_saved_is_not_saved(self):
+        auto_resume.forget_pane('%1', run=self.tmux, now=lambda: self.clock)
+        self.assertEqual(set(auto_resume._tombstones), {('10:100', '%1')})
+        self.tick()
+        self.assertEqual(self.saved()['tabs'], {})
+
+    def test_a_command_without_its_marker_is_a_tmux_error_not_a_server_change(self):
+        silent = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, '', '')
+        result = auto_resume._bound(silent, '10:100')([paths.TMUX, 'kill-pane', '-t', '%1'])
+        self.assertEqual((result.returncode, result.stderr), (1, 'tmux did not confirm the command.'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            auto_resume._bound(silent, '10:100')([paths.TMUX, 'kill-pane', '-t', '%1'], check=True)
+        # A window that opened but did not confirm fails the tab, so the next ticks open no more windows.
+        self.lose_beside()
+
+        def run(argv, **kwargs):
+            result = self.tmux(argv, **kwargs)
+            if argv[1] == 'if-shell' and "'new-window'" in argv[4]:
+                return subprocess.CompletedProcess(argv, 0, '', '')
+            return result
+        for _ in range(3):
+            auto_resume.tick(entries=lambda: self.entries, folder_of=lambda e: e['cwd'],
+                             status_of=lambda e: {'state': 'Idle'}, display_dir=lambda e: e['cwd'],
+                             run=run, now=lambda: self.clock, sleep=self.sleeps.append, on_change=self.changed)
+            self.clock += auto_resume.TICK
+        self.assertEqual([call[1] for call in self.tmux.calls].count('new-window'), 1)
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'failed')
+
+    def test_quoted_arguments_hold_no_raw_newline(self):
+        # After a newline the tmux parser drops indentation, comments and a backslash newline, even inside quotes.
+        for value in ('line\n  indented', 'line\n# comment\nnext', 'a\\\nb', 'line\n  # c', '\n', "x'\n'y"):
+            with self.subTest(value=value):
+                self.assertNotIn('\n', auto_resume._quote(value))
+                self.assertEqual(FakeTmux.parse('x ' + auto_resume._quote(value)), [['x', value]])
+
     def test_bound_commands_quote_every_argument_for_the_tmux_parser(self):
-        values = ["it's; #{pid} \"q\" $HOME ~ {}", '', ';x', 'tab\there', 'line\nbreak', '\\', '-t']
+        values = ["it's; #{pid} \"q\" $HOME ~ {}", '', ';x', 'tab\there', 'line\nbreak', '\\', '-t', 'line\n  # c']
         bound = auto_resume._bound(self.tmux, '10:100')
         for value in values:
             with self.subTest(value=value):

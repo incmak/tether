@@ -56,6 +56,7 @@ _wake = threading.Event()
 _tombstones = {}  # thread, or (server, pane or session id): expiry. Server None: the close's server is not known.
 _cache = (None, {})
 _DONE = 'tether-auto-resume-same-server'
+_OTHER = 'tether-auto-resume-other-server'
 
 
 class ServerChanged(Exception):
@@ -188,16 +189,21 @@ def server_id(*, run=subprocess.run):
 
 
 def _quote(arg):
-    """One argument for the tmux command parser. A lone ; separates commands."""
-    return arg if arg == ';' else "'" + arg.replace("'", "'\\''") + "'"
+    """One argument for the tmux command parser, read back as the argv form reads it. A lone ; separates commands.
+    No newline goes inside the quotes: after one, the parser drops indentation, comments and a backslash newline,
+    and a comment would hide the closing quote. Outside the quotes, \\n is a newline."""
+    if arg == ';':
+        return arg
+    return "'" + arg.replace("'", "'\\''").replace('\n', "'\\n'") + "'"
 
 
 def _bound(run, server):
     """A run for tmux commands that act only on the tmux server with the id server ("pid:start_time").
 
     A check of the server before a command cannot stop it: the server can change between the two. So tmux checks
-    the id and runs the command in one if-shell. The command then prints _DONE, which proves that it ran. Without
-    _DONE, or when no server answers, it raises ServerChanged; other tmux errors return or raise as they would."""
+    the id and runs the command in one if-shell. The command then prints _DONE, which proves that it ran; another
+    server prints _OTHER instead. _OTHER, or no server, raises ServerChanged. Any other result, also one with
+    neither line, returns or raises as a tmux error does: the command may have run on this server."""
     if not (isinstance(server, str) and re.fullmatch(r'\d+:\d+', server)):
         raise ValueError('A tmux server id is needed.')
 
@@ -205,14 +211,16 @@ def _bound(run, server):
         if not argv or argv[0] != paths.TMUX:
             raise ValueError('Only tmux commands can be bound to a tmux server.')
         commands = ' '.join(map(_quote, argv[1:])) + ' ; display-message -p ' + _DONE
-        result = run([paths.TMUX, 'if-shell', '-F', '#{==:#{pid}:#{start_time},' + server + '}', commands],
-                     capture_output=True, text=True, timeout=timeout)
+        result = run([paths.TMUX, 'if-shell', '-F', '#{==:#{pid}:#{start_time},' + server + '}', commands,
+                      'display-message -p ' + _OTHER], capture_output=True, text=True, timeout=timeout)
         output, done = result.stdout, _DONE + '\n'
         if result.returncode == 0:
-            if output != done and not output.endswith('\n' + done):
+            if output == _OTHER + '\n':
                 raise ServerChanged('The tmux server changed.')
-            return subprocess.CompletedProcess(argv, 0, output[:-len(done)], result.stderr)
-        if _no_server(result, gone=True):
+            if output == done or output.endswith('\n' + done):
+                return subprocess.CompletedProcess(argv, 0, output[:-len(done)], result.stderr)
+            result = subprocess.CompletedProcess(argv, 1, output, 'tmux did not confirm the command.')
+        elif _no_server(result, gone=True):
             raise ServerChanged('The tmux server stopped.')
         if check:
             raise subprocess.CalledProcessError(result.returncode, argv, output, result.stderr)
@@ -737,7 +745,7 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                     _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
             except Exception:
                 pass  # A failed save must not start the command or stop other tabs.
-            if cleanup and pane and not changed:
+            if cleanup and pane:  # bound: on a changed server tmux refuses it
                 try:
                     _tmux(bound, 'kill-pane', '-t', pane)
                 except Exception:
@@ -765,7 +773,7 @@ def _forget(*, pane=None, session_id=None, session_name=None, panes=(), server=N
                     or tab['state'] == 'pending' and tab['session'] in sessions):
                 keys.add(thread)
                 if tab['pane']:
-                    keys.add((saved['server'], tab['pane']))
+                    keys.add((server, tab['pane']))  # here: the saved server, or None when the close's is unknown
                 del saved['tabs'][thread]
         _tombstones.update({key: now + 30 for key in keys})
     with _keys:  # A launch between its last check and its keys finishes first; one after this sees the change.
