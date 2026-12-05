@@ -167,8 +167,8 @@ function offsetMs(zone: string, at: number) {
 export const offsetMinutes = (zone: string, at = Date.now()) => offsetMs(zone, at) / 60000
 
 /** The instants for a wall time, earliest first. In a gap, return the time shifted forward. */
-export function zonedTimes(year: number, month: number, date: number, hour: number, minute: number, zone = current) {
-  const wall = utcTime(year, month, date, hour, minute)
+export function zonedTimes(year: number, month: number, date: number, hour: number, minute: number, zone = current, second = 0) {
+  const wall = utcTime(year, month, date, hour, minute, second)
   const day = 86400000
   // Include both sides of a nearby offset transition. Iteration alone can miss one side of a fold.
   const offsets = new Set([offsetMs(zone, wall - day), offsetMs(zone, wall + day)])
@@ -190,8 +190,8 @@ export function zonedTimes(year: number, month: number, date: number, hour: numb
   return matches.length ? matches.sort((a, b) => a - b) : [after]
 }
 
-export function zonedTime(year: number, month: number, date: number, hour: number, minute: number, zone = current) {
-  return zonedTimes(year, month, date, hour, minute, zone)[0]
+export function zonedTime(year: number, month: number, date: number, hour: number, minute: number, zone = current, second = 0) {
+  return zonedTimes(year, month, date, hour, minute, zone, second)[0]
 }
 
 export function zonedTimeLatest(year: number, month: number, date: number, hour: number, minute: number, zone = current) {

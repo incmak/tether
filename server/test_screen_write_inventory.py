@@ -6,7 +6,7 @@ import unittest
 
 
 WRITES = {
-    'auto_resume:launch': ('C', 'Starts a new agent from its shell.'),
+    'auto_resume:launch': ('C', 'Keys target the new shell of a bound tmux server, in a new session or owned window.'),
     'claude_dialog:act.press': ('A', '/dialog'),
     'claude_dialog:act.type_text': ('A', '/dialog'),
     'continuations:start': ('C', 'Starts a continuation in a new shell pane.'),

@@ -54,7 +54,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple
@@ -64,6 +64,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 try:
+    import file_lock
     import paths
     import stamp
 except Exception:
@@ -1002,6 +1003,13 @@ def _message_digest(key, normalized):
     return hmac.new(key, normalized.encode('utf-8'), 'sha256').hexdigest()[:32]
 
 
+@contextmanager
+def _plain_lock(path, *, blocking):
+    with open(path, 'a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield
+
+
 class _Lock:
     """An exclusive file lock with a deadline. The default protects sessions, claims and log rotation."""
 
@@ -1015,24 +1023,59 @@ class _Lock:
             folder = _state_folder()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             path = folder / '.lock'
-        self.stream = open(path, 'a')
+            take = file_lock.exclusive  # B605: a sandbox cannot hold it
+        else:
+            take = _plain_lock  # the hook installer's lock in .git/hooks: a 0200 file there breaks copies of .git
         deadline = time.monotonic() + self.seconds
-        try:
-            while True:
-                try:
-                    fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    return self
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError('commit gate lock') from None
-                    time.sleep(min(0.005, remaining))
-        except BaseException:
-            self.stream.close()
-            raise
+        while True:
+            lock = take(path, blocking=False)
+            try:
+                lock.__enter__()
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('commit gate lock') from None
+                time.sleep(min(0.005, remaining))
+            else:
+                self.lock = lock
+                return self
 
     def __exit__(self, kind, error, trace):
-        self.stream.close()
+        self.lock.__exit__(None, None, None)
+
+
+def log_marker(data):
+    """The rotation marker on the first line of a gate log's bytes: {'at', 'horizon'?}, or None (B553).
+    `at` is the rotation time. `horizon`, when known, is the time before which rows of the log pair after that
+    rotation may be missing: rows of a discarded file were all appended before it."""
+    try:
+        marker = json.loads(data.partition(b'\n')[0])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(marker, dict) or marker.get('event') != 'rotated':
+        return None
+
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    at, horizon = marker.get('at'), marker.get('horizon')
+    if not valid(at) or at <= 0:
+        return None
+    return {'at': at, **({'horizon': horizon} if valid(horizon) and horizon <= at else {})}
+
+
+def _rotation_horizon(path, rotated):
+    """The horizon for the log pair after `path` moves to `rotated`. Call with the lock held."""
+    try:
+        with open(path, 'rb') as stream:
+            marker = log_marker(stream.readline(4096))
+    except OSError:
+        return None
+    if marker is not None:
+        return marker['at']  # The file that this rotation discards was complete before that time.
+    if not os.path.lexists(rotated):
+        return 0  # A log with no marker and no older file: no row was ever discarded.
+    return None  # A log rotated before B553 left an older file of unknown age.
 
 
 def _log(record, *, locked=False):
@@ -1042,7 +1085,14 @@ def _log(record, *, locked=False):
     with nullcontext() if locked else _Lock():
         try:
             if path.stat().st_size > LOG_BYTES:
-                os.replace(path, path.with_name(path.name + '.1'))
+                rotated = path.with_name(path.name + '.1')
+                horizon = _rotation_horizon(path, rotated)
+                os.replace(path, rotated)
+                # B553: rows stamp `at` before they take this lock, so only this marker bounds the rotation time.
+                marker = {'at': time.time(), 'event': 'rotated'}
+                if horizon is not None:
+                    marker['horizon'] = horizon
+                line = (json.dumps(marker, separators=(',', ':')) + '\n').encode() + line
         except OSError:
             pass
         descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -1578,16 +1628,35 @@ def _hook_ready(contents):
     return False
 
 
+def _ready_hook(hooks):
+    """True when `hooks` holds the ready Tether commit-msg hook, which writes a commit-msg row for each commit."""
+    hook = hooks / 'commit-msg'
+    contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
+    return contents is not None and _hook_ready(contents)
+
+
+def hook_writes_rows(folder, *, deadline=None):
+    """B553: True when a commit in the repository of `folder` runs the ready Tether commit-msg hook, False when it
+    does not (also for a folder outside Git), None when Git could not tell in time."""
+    if not folder:
+        return False
+    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks', text=False, deadline=deadline)
+    if shown is None:
+        return None
+    if shown.returncode != 0:
+        return False
+    hooks = Path(os.fsdecode(shown.stdout).removesuffix('\n'))
+    return _ready_hook(hooks) if hooks.is_absolute() else None
+
+
 def _defer_to_hook(tree, command, *, cwd_fallback=False):
     if tree is None:
         return False
     hooks = _git_path(tree, '--git-path', 'hooks')
     if hooks is None:
         return False
-    hook = hooks / 'commit-msg'
     try:
-        contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
-        if contents is None or not _hook_ready(contents):
+        if not _ready_hook(hooks):
             return False
         tokens = list(_tokens(command, [], for_hook=True))
         if any(isinstance(token, str) and token not in ('&&', '\n') for token in tokens):
@@ -2397,7 +2466,7 @@ def _parse_rows(files):
                 row = json.loads(line.decode('utf-8', errors='replace'))
             except ValueError:
                 continue
-            if isinstance(row, dict) and isinstance(row.get('at'), (int, float)):
+            if isinstance(row, dict) and row.get('event') != 'rotated' and isinstance(row.get('at'), (int, float)):
                 yield row
 
 

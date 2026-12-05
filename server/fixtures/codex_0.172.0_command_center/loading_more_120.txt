@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 140   Needs you 0   Working 0   Ready 1   Inactive 139                                     tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1 of 5              │
+    ○ Reply fixture                                   Ready           1m ago  │
+                                                                              │
+  ›   Loading more…                                                           │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

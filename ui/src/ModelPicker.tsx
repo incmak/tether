@@ -24,7 +24,7 @@ type Frame = { className: string; label: string; busy?: boolean; onClose: () => 
  */
 export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
   api: Api; pane: Pane; thread: string | null; holdEpoch?: string; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
-  onClose: () => void; onApplied: (message: string, shown: boolean) => void; onContinue?: () => void
+  onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
   const [data, setData] = useState<ModelOptions | null>(() => cachedFor(pane.agent, currentLabel, currentEffort))
   const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
@@ -81,15 +81,16 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     setBusy(next); setNote(null)
     try {
       // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
+      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
       const message = result.message || 'Model changed.'
+      const feedback = result.note ? `${message} · ${result.note}` : message
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
-      onApplied(message, live.current)
+      onApplied(feedback, live.current, !!result.note)
       if (!live.current) return
       const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
       const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
       setData(updated); store(pane.agent, updated)
-      setNote({ text: message })
+      setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })
     } finally {

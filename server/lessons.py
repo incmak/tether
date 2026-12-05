@@ -1,6 +1,6 @@
 """Bounded feedback hints with atomic writes and cross-process project locks."""
 from contextlib import contextmanager, ExitStack
-import fcntl
+import file_lock
 import json
 import math
 import os
@@ -71,10 +71,7 @@ def _locked(*files):
     with _LOCK, ExitStack() as stack:
         for file in sorted(set(files), key=str):
             file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(str(file) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
-            stream = stack.enter_context(os.fdopen(fd, 'a'))
-            os.fchmod(stream.fileno(), 0o600)
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            stack.enter_context(file_lock.exclusive(file.with_name(file.name + '.lock')))
         yield
 
 

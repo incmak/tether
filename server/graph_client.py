@@ -10,7 +10,7 @@ Requests: https only, to login.microsoftonline.com and graph.microsoft.com, no r
 total deadline per poll (the jira_client watchdog). Only GETs go to Graph."""
 import base64
 import contextlib
-import fcntl
+import file_lock
 import hashlib
 import hmac
 import html
@@ -64,12 +64,8 @@ def locked():
     take it, so a disconnect cannot be undone by a refresh that read the file before it."""
     path = paths.private_file(LOCK_NAME)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(path):
         yield
-    finally:
-        os.close(fd)  # closing releases the lock
 
 
 def scopes_for(kinds):

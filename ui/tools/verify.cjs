@@ -238,9 +238,9 @@ async function build(temp, signal) {
   }
 }
 
-function startServer(dist) {
+function startServer(dist, { outbox = false } = {}) {
   const { child, done, diagnostic } = managedChild('python3',
-    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes'],
+    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes', ...(outbox ? ['--outbox'] : [])],
     { stdio: ['pipe', 'pipe', 'pipe'] })
   const ready = new Promise((resolve, reject) => {
     let stdout = ''
@@ -600,10 +600,15 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
     await page.waitForTimeout(400)
     await waitForApi(shot, signal)
     await checkPage()
-    const box = await landmark.boundingBox({ timeout: 1000 }).catch(() => null)
-    const visible = box && await landmark.evaluate(
-      el => el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false, undefined, { timeout: 1000 },
-    ).catch(() => false)
+    // A busy page can take seconds to answer. Only a missing or hidden landmark fails here, never a slow answer.
+    if (!await landmark.count()) throw new Error('landmark is gone at capture: ' + surface.landmark)
+    const { box, visible } = await landmark.evaluate(el => {
+      const rect = el.getBoundingClientRect()
+      return {
+        box: rect.width || rect.height ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+        visible: el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false,
+      }
+    }).catch(error => { throw new Error('landmark did not answer at capture: ' + surface.landmark + ': ' + error.message) })
     if (!box || !visible || box.x < -1 || box.y < -1
         || box.x + box.width > width + 1 || box.y + box.height > height + 1) {
       throw new Error('landmark is outside the viewport or hidden at capture: ' + surface.landmark)
@@ -613,7 +618,7 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
     const edges = await page.evaluate(cutByEdge)
     notes.push(...edges.notes)
     if (edges.cut.length) shot.problems.push('cut off by the screen edge: ' + edges.cut.join(', '))
-    const cover = await landmark.evaluate(landmarkCover, undefined, { timeout: 1000 })
+    const cover = await landmark.evaluate(landmarkCover)
     if (cover) throw new Error('landmark is covered by ' + cover)
     await page.screenshot({ path: file, timeout: 5000 })
     captured = true

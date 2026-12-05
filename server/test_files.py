@@ -380,6 +380,41 @@ class FilesTests(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), payload)
                 self.assertFalse(any(p.name.startswith('.tether-copy-') for p in destination.iterdir()))
 
+    def test_copy_refuses_when_a_reader_locks_the_new_lease_first(self):
+        """A reader of the folder (a sandboxed agent) can lock the lease between its create and our lock (B605)."""
+        import fcntl
+        target = self.root / 'dest'
+        target.mkdir()
+        project = self.root / 'proj'
+        real = os.open
+        held = []
+
+        def observer_wins(name, flags, mode=0o777, *, dir_fd=None):
+            fd = real(name, flags, mode, dir_fd=dir_fd)
+            if isinstance(name, str) and name.endswith(files.COPY_LEASE_SUFFIX) and flags & os.O_EXCL:
+                reader = real(name, os.O_RDONLY, dir_fd=dir_fd)
+                fcntl.flock(reader, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(reader)
+            return fd
+        try:
+            for action in ('copy', 'duplicate'):
+                with self.subTest(action):
+                    folder = target if action == 'copy' else project
+                    before = set(folder.iterdir())
+                    with mock.patch.object(files.os, 'open', side_effect=observer_wins):
+                        if action == 'copy':
+                            result = files.transfer(['~/proj/app.py'], '~/dest', False)
+                            self.assertEqual(result['done'], [])
+                            self.assertEqual(result['failed'], [{'path': '~/proj/app.py',
+                                                                 'error': 'Another program held the copy. Try again.'}])
+                        else:
+                            self.assertEqual(self.assertCode('busy', files.duplicate, '~/proj/app.py').status, 409)
+                    self.assertEqual(set(folder.iterdir()), before)
+            self.assertEqual(len(held), 2)
+        finally:
+            for fd in held:
+                os.close(fd)
+
     def test_copy_and_duplicate_discard_failed_file_or_tree(self):
         target = self.root / 'dest'
         target.mkdir()

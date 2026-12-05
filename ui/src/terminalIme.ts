@@ -1,3 +1,5 @@
+import { isAndroidBrowser } from './androidBrowser'
+
 type ImeTerm = {
   element?: HTMLElement
   input?: (data: string, wasUserInput: boolean) => void
@@ -14,8 +16,8 @@ export function imeDiff(sent: string, next: string): string {
 
 export function installTerminalIme(win: Window, term: ImeTerm): void {
   const marked = win as Window & { __tetherIme?: boolean }
-  // Android sends keyCode 229 for soft keyboard input, which takes xterm's broken textarea diff path.
-  if (marked.__tetherIme || !/Android/i.test(win.navigator.userAgent)) return
+  // Android soft keyboards send keyCode 229 even in desktop-site mode, which triggers xterm's broken textarea diff.
+  if (marked.__tetherIme || !isAndroidBrowser(win.navigator)) return
   const textarea = term.element?.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
   if (!textarea) return
   let send

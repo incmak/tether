@@ -2,6 +2,7 @@ import { Loading } from './Skeleton'
 import { VoiceField } from './VoiceField'
 import { PermissionsPanel } from './Permissions'
 import { DialogCard } from './DialogCard'
+import { CommandCenterCard } from './CommandCenterCard'
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
@@ -241,6 +242,20 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
     </section>
   }
+  // Codex's full-screen task list (/agents or ←): its filters, tasks and details, each a button to the terminal view. It does not ask for an answer.
+  const center = !approval && !plan && attention?.reason === 'command-center' ? attention.center : undefined
+  const blocked = attention?.unread?.kind === 'blocked'  // a 🔒 card: a lock or a provider error, cause not read
+  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onOpenTerminal)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${blocked ? 'Codex is blocked here' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {blocked ? 'Codex is blocked here' : 'Agent command center'}</div>
+    {/* The server could not read this layout (a new Codex version, a narrow pane, a remapped key). It offers no keys: none would be checked. */}
+    <p className="choice-text">{attention.unread?.message ?? 'Tether cannot read this command center.'} {blocked ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.'}</p>
+    <pre className="panel-pre info-body" tabIndex={0} aria-label="Command center text">{attention.text.replace(/\s+$/, '')}</pre>
+    {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
+  </section>
+  if (center && onOpenTerminal) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}</div>
+    <CommandCenterCard center={center} onTerminal={onOpenTerminal} />
+  </section>
   if (dialog) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${dialog.title}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>
     <DialogCard dialog={dialog} disabled={disabled} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />

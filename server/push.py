@@ -1,7 +1,7 @@
 """Web Push notifications for agent state changes (finished, needs approval, needs input)."""
 import base64
 from contextlib import contextmanager
-import fcntl
+import file_lock
 import json
 import os
 import re
@@ -117,12 +117,8 @@ def save(data, store=STORE):
 def _subscription_lock(store):
     """Serialize subscription writes in the server and Friday across each JSON replacement."""
     store.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(store.with_name(store.name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(store.with_name(store.name + '.lock')):
         yield
-    finally:
-        os.close(fd)
 
 
 def subscribe(subscription, store=STORE):

@@ -254,7 +254,12 @@ test('verify measures recipe answers and capture, and owns popups', { timeout: 1
       ready: page => page.locator('#landmark').evaluate(el => el.remove()),
     })
     assert.equal(hidden.ok, false)
-    assert.match(hidden.problems.join('\n'), /landmark is outside the viewport or hidden at capture/)
+    assert.match(hidden.problems.join('\n'), /landmark is gone at capture/)
+    const invisible = await capture('invisible', {
+      ready: page => page.locator('#landmark').evaluate(el => { el.style.visibility = 'hidden' }),
+    })
+    assert.equal(invisible.ok, false)
+    assert.match(invisible.problems.join('\n'), /landmark is outside the viewport or hidden at capture/)
 
     const covered = await capture('covered', {
       open: page => page.locator('.app-shell').evaluate(el => {

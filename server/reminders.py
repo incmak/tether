@@ -40,8 +40,9 @@ from math import inf
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
-    from . import paths, tether_zone
+    from . import op_log, paths, tether_zone
 except ImportError:
+    import op_log
     import paths
     import tether_zone
 
@@ -67,9 +68,10 @@ STATES = ('scheduled', 'due', 'done')
 
 
 class ReminderError(ValueError):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def folder():
@@ -162,14 +164,18 @@ def _valid_repeat(rule):
     return every != 'year' or _int_between(rule.get('month'), 1, 12)
 
 
-def _load(now, *, prune_deleted=True):
+def _read_store():
     try:
         data = json.loads(_path().read_text(encoding='utf-8'))
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as exc:
         raise ReminderError(f'Cannot read {_path()}: {exc}', 500) from exc
-    data = data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load(now, *, prune_deleted=True):
+    data = _read_store()
     items = [record for record in data.get('reminders') or [] if _valid(record)]
     deleted = [record for record in data.get('deleted') or []
                if _valid(record) and isinstance(record.get('deleted_at'), (int, float))]
@@ -192,7 +198,21 @@ def _load(now, *, prune_deleted=True):
         elif repeat.get('interval') == 1:
             repeat.pop('interval')
     nxt = data.get('next') if isinstance(data.get('next'), int) and data.get('next') > top else top + 1
-    return {'version': 2, 'next': nxt, 'reminders': items, 'deleted': deleted}
+    return {'version': 2, 'next': nxt, 'reminders': items, 'deleted': deleted,
+            'ops': op_log.receipts(data.get('ops'), now)}
+
+
+def op_receipt(key, now):
+    """Look up a cross-route conflict under the operation ID lock, without waiting for the reminders lock.
+
+    The reminder list can be broken while its receipts are still readable.
+    """
+    try:
+        data = json.loads(op_log.read_regular(_path()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(data, dict):
+        return op_log.receipts(data.get('ops'), now).get(key)
 
 
 def _save(data, restored_id=None):
@@ -206,11 +226,32 @@ def _save(data, restored_id=None):
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(data, stream, ensure_ascii=False, indent=1)
             stream.write('\n')
+            if data['ops']:
+                stream.flush()
+                os.fsync(stream.fileno())
         os.replace(temp, _path())
+        if data['ops']:
+            op_log.sync_directory(_path())
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(temp)
         raise
+
+
+def discard_op(key, route, created):
+    import backlog
+
+    with backlog.lock_pending_op(key), _locked():
+        now = time.time()
+        other = backlog.op_receipt(key, now), backlog._ops_path()
+        data = _read_store()
+        records = op_log.receipts(data.get('ops'), now)
+        file = _path()
+
+        def save_records(ops):
+            op_log.save(file, dict(data, ops=ops))
+
+        return op_log.discard_record(key, route, created, now, records, file, save_records, other)
 
 
 def _text(text):
@@ -222,11 +263,11 @@ def _text(text):
     return text
 
 
-def _due(value, now, *, sourced=False):
+def _due(value, now, *, sourced=False, created=None):
     if type(value) not in (int, float) or not -inf < value < inf:
         raise ReminderError('Pick a time.')
-    if value <= now:
-        raise ReminderError('Pick a time in the future.')
+    if value <= now and (created is None or value < created - 60):
+        raise ReminderError('Pick a time in the future.', code='time-passed')
     if not sourced and value > now + MAX_AHEAD:
         raise ReminderError('Pick a time within five years.')
     return float(value)
@@ -357,16 +398,18 @@ def next_due(rule, now):
         day += timedelta(days=step)
 
 
-def _new(text, due, by, link, now, repeat, source, *, zone=None):
+def _new(text, due, by, link, now, repeat, source, *, created=None, zone=None):
     text = _text(text)
     source = _clean_source(source)
-    due = _due(due, now, sourced=bool(source))
+    due = _due(due, now, sourced=bool(source), created=created)
     if source and repeat is not None:
         raise ReminderError('A linked reminder cannot repeat.')
     record = {'text': text, 'due': due, 'created': now, 'by': str(by or 'you')[:200],
               'state': 'scheduled', 'fired_at': None, 'late': False, 'snoozes': 0, 'done_at': None,
               'link': _clean_link(link), 'occ': 1, 'sent': [], 'tries': {}, 'retry_at': {}, 'sending': {}, 'failed': [],
               'repeat': _clean_repeat(repeat, due, zone=zone)}
+    if created is not None and due <= now:
+        record.update(state='due', fired_at=now, late=True)
     if source:
         record.update(source=source, source_at=due)
     return record
@@ -390,14 +433,19 @@ def _check_open_source(records, record):
             raise ReminderError('This task already has an open reminder.', 409)
 
 
-def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, zone=None):
-    now = time.time() if now is None else now
-    record = _new(text, due, by, link, now, repeat, source, zone=zone)
+@contextlib.contextmanager
+def _store(now):
     with _locked():
-        data = _load(now)
+        yield _load(now), _save
+
+
+def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, created=None, zone=None, store=_store):
+    now = time.time() if now is None else now
+    record = _new(text, due, by, link, now, repeat, source, created=op_log.client_created(created, now), zone=zone)
+    with store(now) as (data, save):
         _check_open_source(data['reminders'], record)
         _append(data, record)
-        _save(data)
+        save(data)
     return public(record)
 
 
@@ -457,7 +505,7 @@ def sync_source(label, account, links, present, now):
     return links
 
 
-def change(rid, action, body=None, now=None, *, by_id=False, zone=None):
+def change(rid, action, body=None, now=None, *, by_id=False, zone=None, store=_store):
     """Edit, mark done, reopen, snooze by time or duration, or delete (returns None after delete)."""
     now = time.time() if now is None else now
     body = body or {}
@@ -466,9 +514,8 @@ def change(rid, action, body=None, now=None, *, by_id=False, zone=None):
         occ = body.get('occ')
         if type(occ) is not int:
             raise ReminderError('Include the reminder occurrence (occ) as an integer.')
-    with _locked():
-        rid = _id(rid)
-        data = _load(now)
+    rid = _id(rid)
+    with store(now) as (data, save):
         record = _find(data['reminders'], rid)
         if record is None:
             raise ReminderError(f'No reminder {rid}. It may have been deleted.', 404)
@@ -538,20 +585,19 @@ def change(rid, action, body=None, now=None, *, by_id=False, zone=None):
             data['reminders'].remove(record)
             record['deleted_at'] = now
             data['deleted'] = _recently_deleted([record, *data['deleted']], now)
-            _save(data)
+            save(data)
             return None
         else:
             raise ReminderError('Unknown action.', 404)
-        _save(data)
+        save(data)
         return public(record)
 
 
-def restore(rid, now=None):
+def restore(rid, now=None, *, store=_store):
     """Restore the schedule and delivery state. Return 409 if this would open a second reminder for the task."""
     now = time.time() if now is None else now
     rid = _id(rid)
-    with _locked():
-        data = _load(now)
+    with store(now) as (data, save):
         existing = _find(data['reminders'], rid)
         if existing is not None:
             return public(existing)
@@ -563,7 +609,7 @@ def restore(rid, now=None):
         data['deleted'].remove(record)
         del record['deleted_at']
         data['reminders'].append(record)
-        _save(data, restored_id=rid)
+        save(data, restored_id=rid)
     return public(record)
 
 
@@ -756,15 +802,49 @@ def _local_time(at, tz):
     return {'zone': tz.key, 'offset': int(offset.total_seconds())}
 
 
+def _request_zone(body):
+    name = body['zone'] if 'zone' in body else tether_zone.name()
+    if not tether_zone.valid(name):
+        raise ReminderError('Pick a valid time zone.')
+    return ZoneInfo(name)
+
+
 def _wall_due(body, now):
     when = body.get('when')
     if not isinstance(when, str):
         raise ReminderError('Pick a time.')
-    name = body['zone'] if 'zone' in body else tether_zone.name()
-    if not tether_zone.valid(name):
-        raise ReminderError('Pick a valid time zone.')
-    tz = ZoneInfo(name)
+    tz = _request_zone(body)
     return parse_when(when, now, tz=tz), tz
+
+
+def _pick_due(body, headers, now, received):
+    error = 'Pick a time again.'
+    pick = body['pick']
+    if pick not in ('in 1 hour', 'today 18:00', 'tomorrow 10:00') or 'due' in body or 'when' in body:
+        raise ReminderError(error)
+    picked_at = body.get('picked_at')
+    if type(picked_at) not in (int, float) or not -inf < picked_at < inf:
+        raise ReminderError(error)
+    age = headers.get('X-Tether-Pick-Age')
+    if age is None:
+        click = op_log.client_created(picked_at, now)
+        if click is None:
+            raise ReminderError(error)
+    else:
+        if not re.fullmatch(r'[0-9]+', age):
+            raise ReminderError(error)
+        try:
+            age_ms = int(age.lstrip('0') or '0')
+        except ValueError:
+            raise ReminderError(error) from None
+        if age_ms > op_log.MAX_AGE * 1000:
+            raise ReminderError(error)
+        click = received - age_ms / 1000
+    tz = _request_zone(body)
+    if pick == 'today 18:00':
+        wall = datetime.fromtimestamp(click, tz).replace(tzinfo=None, hour=18, minute=0, second=0, microsecond=0)
+        return tether_zone.wall_times(wall, tz)[0], tz
+    return parse_when(pick, click, tz=tz), tz
 
 
 def get(handler):
@@ -780,37 +860,91 @@ def get(handler):
 
 
 def serve(handler, body):
-    """Resolve {when, zone?} for preview, add, edit, or a snooze to a wall time."""
+    """Accept explicit instants, resolve wall times, and add quick picks from their click time."""
+    received = time.time()
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
-    try:
-        now = time.time()
+    import backlog
+    from projects import ProjectError
+
+    def apply(now, op, store):
         if action == 'resolve':
             due, tz = _wall_due(body, now)
-            handler.respond(200, {'due': due, 'due_local': _local_time(due, tz)})
-            return
+            return 200, {'due': due, 'due_local': _local_time(due, tz)}
+        request = body
         tz = None
-        if action in ('add', 'edit') and 'due' not in body and 'when' in body:
-            due, tz = _wall_due(body, now)
-            body = dict(body, due=due)
+        is_pick = action == 'add' and 'pick' in body
+        if is_pick:
+            due, tz = _pick_due(body, getattr(handler, 'headers', {}), now, received)
+            request = dict(body, due=due)
+        elif action in ('add', 'edit') and 'due' not in body and 'when' in body:
+            # A queued bare clock time is relative to submission. Keep the original body for the receipt hash.
+            due, tz = _wall_due(body, op.created if op else now)
+            request = dict(body, due=due)
+        elif action in ('add', 'edit') and 'due' in body and 'zone' in body and 'when' not in body and 'pick' not in body:
+            tz = _request_zone(body)
         zone = tz.key if tz else None
         if action == 'add':
-            result = add(body.get('text'), body.get('due'), 'you', body.get('link'), now=now,
-                         repeat=body.get('repeat'), zone=zone)
+            # A queued add whose time passed while offline is saved as sent late, for typed times and quick picks.
+            result = add(request.get('text'), request.get('due'), 'you', request.get('link'), now=now,
+                         repeat=request.get('repeat'), created=request.get('created') if op else None,
+                         zone=zone, store=store)
         elif action == 'restore':
-            result = restore(body.get('id'), now)
+            result = restore(body.get('id'), now, store=store)
         elif action in ACTIONS:
-            result = change(body.get('id'), action, body, now, zone=zone)
+            result = change(request.get('id'), action, request, now, zone=zone, store=store)
         else:
             raise ReminderError('Not found', 404)
         if result is not None and tz is not None:
             result['due_local'] = _local_time(result['due'], tz)
-    except ReminderError as exc:
-        handler.respond(exc.status, {'error': str(exc)})
-        return
-    except OSError as exc:
-        handler.respond(500, {'error': f'Cannot save reminders: {exc.strerror or exc}'})
-        return
-    handler.respond(200, {'reminder': result})
+        return 200, {'reminder': result}
+
+    def work(op):
+        try:
+            if op is None:
+                return apply(time.time(), op, _store)
+            with backlog.lock_pending_op(op.key), _locked():
+                now = time.time()
+                other = backlog.op_receipt(op.key, now)
+                data = _load(now)
+                refusal = op_log.known_reply(op, data['ops'], now, other) or op.age_refusal(now)
+                if refusal:
+                    return refusal
+                if len(data['ops']) >= op_log.LIMIT:
+                    return op_log.RECEIPTS_FULL
+                saved_restore = None
+
+                def stage_save(_data, restored_id=None):
+                    nonlocal saved_restore
+                    saved_restore = restored_id
+
+                def store(_now):
+                    # The action uses this snapshot. Save it after the success body is known.
+                    return contextlib.nullcontext((data, stage_save))
+
+                status, response = apply(now, op, store)
+                data['ops'][op.key] = op.entry(response, status, now)
+                with op_log.committing():
+                    _save(data, restored_id=saved_restore)
+                return status, response
+        except ReminderError as exc:
+            error = {'error': str(exc)}
+            if exc.code:
+                error['code'] = exc.code
+            return exc.status, error
+        except (OSError, ProjectError) as exc:
+            return 500, {'error': f'Cannot save reminders: {getattr(exc, "strerror", None) or exc}'}
+
+    if action in ACTIONS:
+        result = op_log.apply(handler, body, work)
+        if result[0] == 200 and getattr(handler, 'headers', {}).get('X-Tether-Op') is not None:
+            # The HTTP handler also treats ValueError as a bad request. A reply failure is a server failure.
+            with op_log.committing():
+                handler.respond(*result)
+        else:
+            handler.respond(*result)
+    else:
+        handler.respond(*work(None))
+
 
 
 class Ticker:

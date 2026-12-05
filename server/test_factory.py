@@ -8,7 +8,7 @@ from unittest import mock
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -42,17 +42,21 @@ class DeployedTests(unittest.TestCase):
         time.tzset()
 
     def test_timed_deploy_window_includes_the_first_instant_at_a_havana_midnight_transition(self):
+        zone = 'America/Havana'
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(prefs_sync, 'FILE', root / 'prefs.json'))
-        prefs_sync.save({'timeZone': 'America/Havana'})
+        prefs_sync.save({'timeZone': zone})
         log = root / 'DEPLOYED.md'
         for day, now, stamps in (
-            ('2026-11-01', '2026-11-03T17:00:00Z',
-             ('2026-10-31 23:59 -0400', '2026-11-01 00:00 -0400', '2026-11-01 00:00 -0500')),
-            ('2026-03-08', '2026-03-10T16:00:00Z',
-             ('2026-03-07 23:59 -0500', '2026-03-08 01:00 -0400', '2026-03-08 01:01 -0400')),
+            ('2025-11-02', '2025-11-04T17:00:00Z',
+             ('2025-11-01 23:59 -0400', '2025-11-02 00:00 -0400', '2025-11-02 00:00 -0500')),
+            ('2025-03-09', '2025-03-11T16:00:00Z',
+             ('2025-03-08 23:59 -0500', '2025-03-09 01:00 -0400', '2025-03-09 01:01 -0400')),
         ):
             with self.subTest(day=day):
+                midnight = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(zone))
+                self.assertNotEqual((midnight + timedelta(days=1)).timestamp() - midnight.timestamp(), 86400,
+                                    f'{zone} {day} is no longer a clock change in this tzdata; pick another past transition')
                 log.write_text('\n'.join(f'- {stamp} · {index}' for index, stamp in enumerate(stamps)))
                 rows = factory.deployed(datetime.fromisoformat(now).timestamp(), log)
                 self.assertEqual([row['text'] for row in rows], ['2', '1'])

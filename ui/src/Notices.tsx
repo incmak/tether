@@ -43,7 +43,7 @@ function NoticeCard({ item }: { item: NoticeItem }) {
     return () => observer.disconnect()
   }, [item.title, item.detail, item.wrap])
   const variant = item.variant ?? 'default'
-  return <div className={`notice-card ${variant} ${open ? 'open' : ''} ${item.wrap ? 'wrap' : ''}`} role={variant === 'error' || variant === 'warning' ? 'alert' : item.live ? 'status' : undefined}>
+  return <div className={`notice-card ${variant}${open ? ' open' : ''}${item.wrap ? ' wrap' : ''}`} role={variant === 'error' || variant === 'warning' ? 'alert' : item.live ? 'status' : undefined}>
     <span className="notice-icon" aria-hidden="true">{item.icon}</span>
     <span ref={text} className="notice-text">{item.detail ? <><span className="notice-title">{item.title}</span><span className="notice-detail">{item.detail}</span></> : item.title}</span>
     {item.action && <button type="button" className="notice-action" disabled={item.action.disabled} title={item.action.hint} onClick={item.action.onClick}>{item.action.label}</button>}

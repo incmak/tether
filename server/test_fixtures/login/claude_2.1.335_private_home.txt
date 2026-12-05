@@ -1,0 +1,4 @@
+Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?code=true&client_id=FIXTURE&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Aprofile&code_challenge=FIXTURE&code_challenge_method=S256&state=FIXTURE
+Paste code here if prompted >

@@ -54,6 +54,8 @@ class Tmux:
 
     def __call__(self, args, **kwargs):
         self.calls.append((args, kwargs))
+        if args == [paths.TMUX, 'display-message', '-p', '#{pid}:#{start_time}']:  # auto_resume.server_id on a close
+            return subprocess.CompletedProcess(args, 0, stdout='10:20\n')
         if args[:4] == [paths.TMUX, 'display-message', '-p', '-t'] and args[5] == '#{pane_pid}\t#{pane_current_command}':
             assert kwargs == dict(capture_output=True, text=True, timeout=5)
             command = self.commands.get(args[4])

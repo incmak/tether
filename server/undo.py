@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
 
@@ -46,6 +47,9 @@ AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity
 
 class Refused(ValueError):
     """The undo or redo cannot run now. The message says why."""
+
+
+Applied = namedtuple('Applied', ['warning', 'restart'])
 
 
 def _tmux(run, *args):
@@ -262,8 +266,9 @@ def record_session_name(session_id, old, new):
 
 def capture(pane, run=subprocess.run, entry=None):
     """What a reopen needs, read before the pane closes: the auto-resume record when Tether has one (Claude and Codex
-    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'shell', or another
-    agent that cannot resume."""
+    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'antigravity', 'shell',
+    or '' when unknown. Without a record or an entry, the pane's process tree decides, as in agents.discover: a pane
+    with no agent process is a shell, whatever its foreground program (B593: a shell still in its profile is a shell)."""
     fields = _show(run, pane, '\t'.join(['#{session_name}', '#{session_id}', '#{pane_current_path}', '#{window_index}',
                                          '#{pane_index}', *('#{' + o + '}' for o in auto_resume.OPTIONS),
                                          *('#{' + o + '}' for o in auto_resume.SESSION_OPTIONS)]))
@@ -288,8 +293,25 @@ def capture(pane, run=subprocess.run, entry=None):
             tab.update(thread=thread, profile=entry.get('codex_profile'), transcript=entry.get('transcript') or '',
                        folder=entry.get('thread_cwd') or folder)
     if not tab['agent']:
-        command = _show(run, pane, '#{pane_current_command}')
-        tab['agent'] = 'shell' if command and command[0] in ('bash', 'zsh', 'sh', 'fish', 'dash', 'ksh') else ''
+        import agents
+        import procinfo
+
+        pid = _show(run, pane, '#{pane_pid}')
+        if pid and pid[0].isdigit():
+            try:
+                pane_pid = int(pid[0])
+                processes = procinfo.table(fresh=True)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+            else:
+                if pane_pid in processes:
+                    tree = agents.descendants(pane_pid, processes)
+                    registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)
+                    owner, agent = agents._pane_agent(pane_pid, processes, tree, registered)
+                    if owner is None:
+                        tab['agent'] = 'shell'
+                    else:
+                        tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
     if reviews := review_links.capture_close(pane):
         tab['reviews'] = reviews
     label = options.get('@group')
@@ -1929,7 +1951,7 @@ class MergePane:
                 moved = tmux_merge.break_out(pane, run)
             a['frm_root_stacks'] = root_stacks
             a['to'] = moved['session']
-            return moved.get('warning')
+            return Applied(moved.get('warning'), moved.get('restart'))
         if _session_alive(a['frm'], run) is None:  # closed between the check and now
             raise Refused(f'Session {_q(a["frm_name"])} closed after this move, so the tab cannot go back.')
         source, stack = a['frm'], a.get('frm_stack')
@@ -1937,7 +1959,8 @@ class MergePane:
         was_root = stack and stack.get('root') == pane
         # Older entries recorded only the pane's own stack.
         root_stacks = set(a.get('frm_root_stacks', [stack['id']] if was_root else []))
-        tmux_merge.move_pane(pane, source, run)
+        moved = tmux_merge.move_pane(pane, source, run)
+        applied = Applied(None, moved.get('restart'))
         if restack:
             saved = dict(stack)
             if was_root or saved['id'] in root_stacks:
@@ -1964,8 +1987,9 @@ class MergePane:
             try:
                 coordinator._check_outside_task(pane, run)
             except ValueError:
-                return  # A placement made after the move takes precedence.
+                return applied  # A placement made after the move takes precedence.
             coordinator._set(run, pane, 'all' if role == 'coordinator' else role.removeprefix('coordinator-'))
+        return applied
 
     @staticmethod
     def effects(a, d, env):
@@ -2253,6 +2277,7 @@ def _run(direction, entry_id, env, confirmed):
                 'effects': effects, 'token': token(entry, direction, effects)}
     done, at = 0, time.time()  # the time of this change, under the locks: undo_store orders and ends redo by it
     warnings, applied = [], []
+    restart = None
 
     def checkpoint(action, *, pending=None):
         actions = applied + ([action] if action is not None else [])
@@ -2280,6 +2305,10 @@ def _run(direction, entry_id, env, confirmed):
                     warning = apply(action, direction, env, checkpoint=checkpoint)
                 else:
                     warning = apply(action, direction, env)
+                if isinstance(warning, Applied):
+                    warning, offer = warning
+                    if offer:
+                        restart = {**offer, 'pane': action['pane']}
                 if warning:
                     warnings.append(warning)
                 applied.append(action)
@@ -2321,4 +2350,6 @@ def _run(direction, entry_id, env, confirmed):
               'state': 'undone' if direction == 'undo' else 'done'}
     if warnings:
         result['warnings'] = warnings
+    if restart:
+        result['restart'] = restart
     return result

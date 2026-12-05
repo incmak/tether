@@ -3,6 +3,11 @@ const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
+const audioLevel = {}
+runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText, { exports: audioLevel })
+
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
@@ -45,6 +50,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   }).outputText, {
     exports, window, Headers, TypeError, Audio: class {},
     require: name => {
+      if (name === './audioLevel') return audioLevel
       if (name === './deviceVoice') return { DeviceVoice }
       if (name === '@pipecat-ai/client-js') return importWork ?? { PipecatClient }
       if (name === '@pipecat-ai/small-webrtc-transport') return transportImportWork ?? { SmallWebRTCTransport: class {} }

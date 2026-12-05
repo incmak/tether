@@ -824,23 +824,29 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'settings', return_value={'thread': THREAD}), \
                 patch.object(server.groups, 'list_layouts', return_value=({}, {})), \
                 patch.object(server.review_links, 'reviewed_by', return_value={'%13': ['%12', '%20'], '%12': []}) as reviewed_by, \
-                patch.object(server.review_links, 'paused', return_value={'%13': ['%20']}) as paused:
+                patch.object(server.review_links, 'paused', return_value={'%13': ['%20']}) as paused, \
+                patch.object(server.review_links, 'held', create=True, return_value={'%13': ['%12']}) as held:
             listing = get()
             reviewed_by.assert_called_once_with()
             paused.assert_called_once_with()
+            held.assert_called_once_with()
             self.assertEqual(listing, {'sessions': [
-                {'id': '%13', 'reviewers': ['%12', '%20'], 'reviewers_paused': ['%20']},
-                {'id': '%12', 'reviewers_paused': []}, {'id': '%20', 'reviewers_paused': []}], 'default_thread': THREAD})
+                {'id': '%13', 'reviewers': ['%12', '%20'], 'reviewers_paused': ['%20'], 'reviewers_held': ['%12']},
+                {'id': '%12', 'reviewers_paused': [], 'reviewers_held': []},
+                {'id': '%20', 'reviewers_paused': [], 'reviewers_held': []}], 'default_thread': THREAD})
+            empty = {'sessions': [dict(row, reviewers_paused=[], reviewers_held=[]) for row in rows],
+                     'default_thread': THREAD}
             reviewed_by.reset_mock()
             reviewed_by.side_effect = OSError('disk')
             listing = get()
             reviewed_by.assert_called_once_with()
-            self.assertEqual(listing, {'sessions': [dict(row, reviewers_paused=[]) for row in rows],
-                                       'default_thread': THREAD})
+            self.assertEqual(listing, empty)
             reviewed_by.side_effect = None
             paused.side_effect = OSError('disk')
-            self.assertEqual(get(), {'sessions': [dict(row, reviewers_paused=[]) for row in rows],
-                                     'default_thread': THREAD})
+            self.assertEqual(get(), empty)
+            paused.side_effect = None
+            held.side_effect = OSError('disk')
+            self.assertEqual(get(), empty)
 
     def test_route_bypasses_default_choose_and_holds_send_lock(self):
         source = entry()

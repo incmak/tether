@@ -111,6 +111,33 @@ def find(owner_pid, task, output, started, pids=None):
     return process if same(process) else None
 
 
+def holds(owner_pid, output, pids=None):
+    """True while a child of owner_pid has output open, False when none has, None when a child cannot be read.
+
+    Claude Code appends "[killed]" when it asks for the kill, before the shell exits, and a command
+    can print footer-shaped text itself. So a footer counts only once no child holds the file."""
+    try:
+        candidates = children(owner_pid) if pids is None else pids
+    except (OSError, ValueError):
+        return None
+    for pid in candidates:
+        if not _child_of(pid, owner_pid):
+            continue
+        try:
+            targets = procinfo.fd_targets(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, ValueError, KeyError):
+            return None
+        for _, target in targets:
+            try:
+                if os.path.realpath(target) == output:
+                    return True
+            except (OSError, ValueError):
+                return None
+    return False
+
+
 def running(owner_pid, task, started, pids=None):
     """True when at least one live process runs this monitor's command near its start time.
 

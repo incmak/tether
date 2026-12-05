@@ -7,7 +7,7 @@ Two files in the project folder, one entry per ask, the last KEEP entries each:
 Asks from before the JSONL file exist only as Markdown lines. The sheet shows them as cut entries.
 Each append holds an flock on .advisor-log.lock, so asks from two tabs at once both stay in both files."""
 import contextlib
-import fcntl
+import file_lock
 import json
 import os
 import re
@@ -123,12 +123,8 @@ def _entries(folder):
 def _locked(folder):
     """One writer at a time, across processes: each ask runs in its own agent_advisor_cli.py."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.advisor-log.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with file_lock.exclusive(folder / '.advisor-log.lock'):
         yield
-    finally:
-        os.close(handle)  # also releases the lock
 
 
 def append(folder, entry):

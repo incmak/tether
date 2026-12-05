@@ -16,12 +16,16 @@ import agent_browser_cli
 
 class NoteTests(unittest.TestCase):
     def test_note_explains_ended_signed_access(self):
-        text = agent_browser_cli.note()
+        text = ' '.join(agent_browser_cli.note().split())
         self.assertIn('signed CDP URL returns 410', text)
         self.assertIn('socket closes with "Access ended"', text)
         self.assertIn('when the time ran out, ask again if the task still needs it.', text)
         self.assertIn('When Mak ended it, tell Mak and do not ask again unless Mak says so.', text)
+        self.assertIn("After Mak ends a grant, this chat's next ask waits for Mak's Allow on the phone.", text)
         self.assertIn('When Mak allows agents in Settings, it answers at once', text)
+        self.assertIn('If this chat already has a live grant, you get that grant again with '
+                      '"reused":true: same tab and end time; --url and --minutes do not apply, '
+                      'so navigate the tab yourself.', text)
         self.assertIn('Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes', text)
 
     def test_note_contains_absolute_ask_command(self):
