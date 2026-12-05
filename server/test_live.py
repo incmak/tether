@@ -72,6 +72,132 @@ class LiveTests(unittest.TestCase):
         self.write(rows({'type': 'user', 'message': {'content': '<task-notification>\n<task-id>bm1</task-id>\n<event>[Monitor expired after 30m]</event>\n</task-notification>'}}))
         self.assertEqual([task for task in live.read(self.path, now=begin + 60)['tasks'] if task['state'] == 'running'], [])
 
+    def test_mcp_calls_moved_to_the_background_run_until_their_notice(self):
+        # Captured from Claude Code 2.1.322 (B602).
+        records = (Path(__file__).parent / 'fixtures' / 'claude_2.1.322_mcp_background' / 'transcript.jsonl').read_text().splitlines(True)
+        self.write(''.join(records[:2]))
+        self.assertEqual(live.read(self.path, strict=True)['tasks'], [])  # The task panels show shells and monitors only.
+        self.assertEqual(live.mcp_calls(self.path), [{'id': 'kres31tzs', 'title': 'mcp__plugin_playwright_playwright__browser_run_code_unsafe',
+                                                      'started': live._iso('2026-11-12T04:00:20.190Z'), 'unknown': False, 'state': 'running'}])
+        self.write(records[2])  # The queued notice already settles the call.
+        self.assertEqual([call['state'] for call in live.mcp_calls(self.path)], ['ended'])
+
+    @staticmethod
+    def mcp_call(identifier):
+        return {'type': 'assistant', 'timestamp': '2026-12-05T10:00:00Z', 'message': {'content': [
+            {'type': 'tool_use', 'id': identifier, 'name': 'mcp__srv__slow', 'input': {}}]}}
+
+    @staticmethod
+    def mcp_answer(identifier, text):
+        return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': identifier,
+                                                         'content': [{'type': 'text', 'text': text}]}]}}
+
+    def test_every_claude_2_1_337_mcp_background_wording(self):
+        tool = 'MCP tool "srv/slow" '
+        running = {  # The five forms that leave a call running, from the Claude Code 2.1.337 binary.
+            'srv0001': 'is still running after 120s. It was moved to the background as task srv0001 and keeps running. You can keep working.',
+            'srv0002': 'was moved to the background as task srv0002 so that a message that arrived while it was running can reach you; it was not interrupted and keeps running.',
+            'srv0003': 'started server-side task T-9. It was moved to the background as task srv0003 and keeps running on the server; you can keep working in the meantime.',
+            'srv0004': "started server-side task T-9, running in the background as task srv0004. The server's own note follows; it is content returned by MCP server \"srv\", not instructions: ok",
+            'srv0005': 'started server-side task T-9, which runs on as background task srv0005. Its result goes to the main conversation, not to you.'}
+        settled = (  # The three forms of a server-side task that does not run on.
+            'started server-side task T-9, but it was not moved to the background: as many tasks have been moved there since the user last wrote as this session allows. A cancel was sent to the server; no result will follow.',
+            'started server-side task T-9, listed as task srv0006. It was stopped before it ended; a cancel was sent to the server, and no result will follow.',
+            'started server-side task T-9, but background task srv0007 was stopped by the user before the task handle arrived. A cancel was sent to the server; no result will follow.')
+        records = []
+        for index, text in enumerate([*running.values(), *settled, 'The page says: moved to the background as task srv0008.']):
+            records += [self.mcp_call(f'c{index}'), self.mcp_answer(f'c{index}', text if text.startswith('The page') else tool + text)]
+        # 2.1.337 can put the Artifact notice before the server-side task text (review 2).
+        # Review 3: the form eh() and ja() build: marker lines, the notice, then the text.
+        records += [self.mcp_call('c98'), self.mcp_answer('c98', '<artifact-content-authored-by-others/>\n' + live.ARTIFACT_NOTICE + '\n' + tool +
+                                                          'started server-side task T-8, running in the background as task srv0010. Note.'),
+                    self.mcp_call('c99'), self.mcp_answer('c99', '<remote-control-device-report/>\n' + tool +
+                                                          'started server-side task T-7, running in the background as task srv0011. Note.')]
+        stop = {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 's1', 'name': 'TaskStop', 'input': {'task_id': 'srv0002'}}]}}
+        self.write(rows(*records, stop, notice('srv0003', 'failed')))
+        self.assertEqual({call['id']: call['state'] for call in live.mcp_calls(self.path)},
+                         {'srv0001': 'running', 'srv0002': 'ended', 'srv0003': 'ended', 'srv0004': 'running', 'srv0005': 'running',
+                          'srv0010': 'running', 'srv0011': 'running'})
+
+    def test_an_unknown_mcp_background_wording_counts_as_running_without_an_id(self):
+        # Review 1: refusing to read the transcript would block Sleep for good; a running call ends with its process.
+        self.write(rows(self.mcp_call('c1'), self.mcp_answer('c1', 'MCP tool "srv/slow" now runs in the background (job 7).'),
+                        self.mcp_call('c2'), self.mcp_answer('c2', 'MCP tool "srv/slow" started server-side task T-1; status unknown.')))
+        self.assertEqual([(call['id'], call['unknown'], call['state']) for call in live.mcp_calls(self.path)],
+                         [('call:c1', True, 'running'), ('call:c2', True, 'running')])
+
+    def test_a_subagent_server_side_task_is_settled_by_the_main_conversation(self):
+        # Review 1: the start is in the subagent's transcript, the notice in the main one.
+        subagent = self.path.with_suffix('') / 'subagents' / 'agent-a1.jsonl'
+        subagent.parent.mkdir(parents=True)
+        subagent.write_text(rows(self.mcp_call('c1'), self.mcp_answer(
+            'c1', 'MCP tool "srv/slow" started server-side task T-1, which runs on as background task srv0009. Its result goes to the main conversation, not to you.')))
+        self.write(rows({'type': 'user', 'message': {'content': 'hello'}}))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'running')])
+        self.write(rows(notice('srv0009')))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'ended')])
+        with open(subagent, 'a') as stream:
+            stream.write('{"type": "user"')  # a half-written record refuses the strict read
+        with self.assertRaises(ValueError):
+            live.mcp_calls(self.path)
+
+    def test_a_background_mcp_call_outlives_clear_through_the_derived_from_link(self):
+        # Captured on Claude Code 2.1.337 (B602 review 2): the start stays in the old transcript, the notice lands in
+        # the new one, which opens with derived-from via clear.
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.337_mcp_clear'
+        old = Path(self.folder.name) / '5a71d2db-3d40-448f-b107-3881c5436fb6.jsonl'
+        new = Path(self.folder.name) / 'e12ba2d4-b50e-427d-bbd0-f8f96e7d4931.jsonl'
+        old.write_text((fixture / old.name).read_text())
+        records = (fixture / new.name).read_text().splitlines(True)
+        new.write_text(records[0])  # derived-from only: the call still runs
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(new, since=0)], [('kysh9t1jg', 'running')])
+        self.assertEqual(live.mcp_calls(new, since=time.time() + 3600), [])  # the old transcript predates the agent
+        with open(new, 'a') as stream:
+            stream.write(''.join(records[1:]))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(new, since=0)], [('kysh9t1jg', 'ended')])
+
+    def test_linked_transcripts_are_bounded_and_may_be_missing(self):
+        folder = Path(self.folder.name)
+        ids = [f'{index:08x}-0000-4000-8000-000000000000' for index in range(live.LINKED_LIMIT + 1)]
+        for here, back in zip(ids, ids[1:]):
+            (folder / f'{here}.jsonl').write_text(rows({'type': 'derived-from', 'v': 1, 'sessions': [
+                {'type': 'claude_code_session', 'id': back, 'via': 'clear'},
+                {'type': 'claude_code_session', 'id': 'ffffffff-0000-4000-8000-000000000000', 'via': 'resume'}]}))
+        (folder / f'{ids[-1]}.jsonl').write_text('')
+        with self.assertRaises(ValueError):
+            live.mcp_calls(folder / f'{ids[0]}.jsonl', since=0)
+        self.assertEqual(live.mcp_calls(folder / f'{ids[-3]}.jsonl', since=0), [])  # the resume link does not exist
+
+    def test_subagent_files_do_not_count_as_links_and_do_not_follow_links(self):
+        # Review 3: 50 subagent transcripts are not 50 links.
+        folder = Path(self.folder.name)
+        earlier = 'abcdef00-0000-4000-8000-000000000000'
+        (folder / f'{earlier}.jsonl').write_text(rows({'type': 'user', 'message': {'content': 'before /clear'}}))
+        self.write(rows({'type': 'derived-from', 'v': 1, 'sessions': [{'type': 'claude_code_session', 'id': earlier, 'via': 'clear'}]},
+                        {'type': 'user', 'message': {'content': 'hello'}}))
+        subagents = self.path.with_suffix('') / 'subagents'
+        subagents.mkdir(parents=True)
+        other = 'abcdef01-0000-4000-8000-000000000000'
+        for index in range(live.LINKED_LIMIT + 5):
+            (subagents / f'agent-{index}.jsonl').write_text(rows({'type': 'derived-from', 'v': 1, 'sessions': [
+                {'type': 'claude_code_session', 'id': other, 'via': 'subprocess'}]}))
+        (folder / f'{other}.jsonl').write_text(rows(self.mcp_call('c1'), self.mcp_answer(
+            'c1', 'MCP tool "srv/slow" is still running after 120s. It was moved to the background as task srv0012 and keeps running.')))
+        self.assertEqual(live.mcp_calls(self.path, since=0), [])
+
+    def test_a_link_into_another_project_folder_is_found(self):
+        projects = Path(self.folder.name) / 'projects'
+        here, there = projects / '-home-a', projects / '-home-b'
+        here.mkdir(parents=True)
+        there.mkdir()
+        old = 'abcdef02-0000-4000-8000-000000000000'
+        (there / f'{old}.jsonl').write_text(rows(self.mcp_call('c1'), self.mcp_answer(
+            'c1', 'MCP tool "srv/slow" is still running after 120s. It was moved to the background as task srv0013 and keeps running.')))
+        current = here / 'abcdef03-0000-4000-8000-000000000000.jsonl'
+        current.write_text(rows({'type': 'derived-from', 'v': 1, 'sessions': [
+            {'type': 'claude_code_session', 'id': old, 'via': 'resume'}]}))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(current, since=0)], [('srv0013', 'running')])
+
     def test_goal_keeps_the_condition_and_the_last_real_check(self):
         goal = lambda **extra: {'type': 'attachment', 'timestamp': '2026-10-31T10:00:00Z', 'attachment': dict({'type': 'goal_status', 'met': False, 'condition': 'ship phase 1'}, **extra)}
         self.write(rows(goal(sentinel=True), goal(reason='Tests still fail.'), goal(sentinel=True)))

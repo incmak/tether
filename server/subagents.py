@@ -230,6 +230,13 @@ def _stamp(value):
         return None
 
 
+def owner_since(config, *, strict=False):
+    since = _owner_since(config)
+    if strict and since is None:
+        raise ValueError('The agent process start could not be verified.')
+    return since
+
+
 def _owner_since(config):
     if not config.get('owner_pid') or not config.get('process_start') or config.get('pending_conversation'):
         return None
