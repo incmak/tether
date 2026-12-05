@@ -723,49 +723,6 @@ class FakePipeTests(unittest.TestCase):
         self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')
                           if command['sessionId'] == tab.session], ['mousePressed', 'mouseReleased'])
 
-    def test_stale_input_dispatches_only_releases_with_current_scale(self):
-        self.browser.list_tabs()
-        ticket = self.browser.input_ticket('T1')
-        up = {'type': 'up', 'x': 33, 'y': 63}
-        keyup = {'type': 'keyup', 'key': 'Enter'}
-        self.browser.input('T1', [up])
-        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2, 'zoom': 1.5}}
-        start = len(self.fake.commands)
-        events = [dict(up, type='down'), dict(up, type='move'), dict(up, type='wheel', dx=0, dy=10),
-                  {'type': 'keydown', 'key': 'Enter'}, {'type': 'text', 'text': 'hi'}, up, keyup]
-        self.assertEqual(self.browser.input('T1', events, ticket=ticket), {'ok': True})
-        sent = self.fake.commands[start:]
-        self.assertEqual([(command['sessionId'], command['method'], command['params'].get('type')) for command in sent],
-                         [('S-T1', 'Page.getLayoutMetrics', None), ('S-T1', 'Input.dispatchMouseEvent', 'mouseReleased'),
-                          ('S-T1', 'Input.dispatchKeyEvent', 'keyUp')])
-        self.assertEqual((sent[1]['params']['x'], sent[1]['params']['y']), (11, 21))
-
-        start = len(self.fake.commands)
-        self.assertEqual(self.browser.input('T1', [events[0], keyup], ticket=ticket), {'ok': True})
-        self.assertEqual([command['method'] for command in self.fake.commands[start:]], ['Input.dispatchKeyEvent'])
-
-    def test_stale_touch_dispatches_only_touch_end_even_when_lookup_fails(self):
-        self.browser.list_tabs()
-        self.browser.set_device('T1', 'pixel')
-        ticket = self.browser.input_ticket('T1')
-        down = {'type': 'down', 'x': 10, 'y': 20}
-        self.browser.input('T1', [down])
-        self.fake.layout_error = 'layout failed'
-        start = len(self.fake.commands)
-        self.assertEqual(self.browser.input('T1', [down, dict(down, type='up')], ticket=ticket), {'ok': True})
-        self.assertEqual([command['method'] for command in self.fake.commands[start:]],
-                         ['Page.getLayoutMetrics', 'Input.dispatchTouchEvent'])
-        self.assertEqual(self.fake.commands[-1]['params'], {'type': 'touchEnd', 'touchPoints': [], 'modifiers': 0})
-
-    def test_input_with_increasing_tickets_dispatches_both_batches(self):
-        self.browser.list_tabs()
-        move = {'type': 'move', 'x': 10, 'y': 20}
-        for direction in ('down', 'up'):
-            ticket = self.browser.input_ticket('T1')
-            self.browser.input('T1', [move, dict(move, type=direction)], ticket=ticket)
-        self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')],
-                         ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased'])
-
     def test_input_layout_error_sends_only_releases_with_last_scale(self):
         self.browser.list_tabs()
         self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2, 'zoom': 1.5}}

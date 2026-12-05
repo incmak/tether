@@ -135,13 +135,11 @@ def serve(handler, the_browser, target, width, height, browser_id='test', css_si
                     typed.wait(.5)
                 if stopped.is_set():
                     return
-                # The reader queues in receive order. A newer batch can overtake any part of this run.
-                ticket = pending_input[0][0]
-                events = merged(event for _, batch in pending_input for event in batch)
+                events = merged(pending_input)
                 pending_input.clear()
             try:
                 for start in range(0, len(events), 200):
-                    the_browser.input(tab.target, events[start:start + 200], ticket=ticket)
+                    the_browser.input(tab.target, events[start:start + 200])
             except (browser.BrowserError, ValueError, TypeError) as exc:
                 message('error', {'error': str(exc)})
 
@@ -161,15 +159,8 @@ def serve(handler, the_browser, target, width, height, browser_id='test', css_si
                     if not isinstance(events, list) or len(events) > 200:
                         message('error', {'error': 'Invalid input.'})
                         continue
-                    if not events:
-                        continue
-                    try:
-                        ticket = the_browser.input_ticket(tab.target)
-                    except browser.BrowserError as exc:
-                        message('error', {'error': str(exc)})
-                        continue
                     with typed:
-                        pending_input.append((ticket, events))
+                        pending_input.extend(events)
                         typed.notify()
         except browser_cdp.WebSocketError as exc:
             send(8, struct.pack('!H', exc.code))

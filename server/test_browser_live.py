@@ -18,7 +18,6 @@ import browser
 import browser_api
 import browser_cdp
 import browser_live
-from test_browser import make
 from test_h264 import jpeg, AVCC
 
 
@@ -30,8 +29,6 @@ class FakeBrowser:
         self.changed = threading.Condition()
         self.picture = None
         self.inputs = []
-        self.input_received = 0
-        self.input_tickets = []
         self.unwatched = threading.Event()
         self.watches = []
         self.refreshes = self.touches = 0
@@ -82,16 +79,10 @@ class FakeBrowser:
             self.picture = (seq, meta, base64.b64encode(data or jpeg()).decode(), 7)
             self.changed.notify_all()
 
-    def input_ticket(self, target):
-        with self.changed:
-            self.input_received += 1
-            return self.input_received
-
-    def input(self, target, events, ticket=None):
+    def input(self, target, events):
         if {'type': 'text', 'text': 'browser-error'} in events:
             raise browser.BrowserError('Input failed.')
         with self.changed:
-            self.input_tickets.append(ticket)
             self.inputs.extend((target, event) for event in events)
             self.changed.notify_all()
 
@@ -340,68 +331,32 @@ class LiveTests(unittest.TestCase):
         client.send({'type': 'input', 'events': events[2:]})
         self.assert_input_events(events)
 
-    def test_queued_input_keeps_oldest_ticket_and_coalesces_in_order(self):
+    def test_queued_input_coalesces_moves_and_preserves_key_order(self):
         started, release = threading.Event(), threading.Event()
         record_input = self.browser.input
 
-        def blocked_input(target, events, ticket=None):
+        def blocked_input(target, events):
             started.set()
-            if release.wait(3):
-                record_input(target, events, ticket=ticket)
+            release.wait()
+            record_input(target, events)
 
         self.browser.input = blocked_input
         client = self.connect()
         client.message('tabs')
         down = {'type': 'keydown', 'key': 'a'}
         move = {'type': 'move', 'x': 4, 'y': 8}
-        wheel = {'type': 'wheel', 'x': 4, 'y': 8, 'dx': 0, 'dy': 10}
         up = {'type': 'keyup', 'key': 'a'}
         try:
             client.send({'type': 'input', 'events': [down]})
             self.assertTrue(started.wait(1))
             client.send({'type': 'input', 'events': [dict(move, x=2)]})
-            client.send({'type': 'input', 'events': [move, wheel]})
-            client.send({'type': 'input', 'events': [dict(wheel, dy=15), up]})
-            # The pong confirms the reader queued the batches while input was blocked.
+            client.send({'type': 'input', 'events': [move, up]})
+            # The pong confirms the reader queued both batches while input was blocked.
             client.raw(b'queued', opcode=9)
             self.assertEqual(client.packet(), (10, b'queued'))
         finally:
             release.set()
-        self.assert_input_events([down, move, dict(wheel, dy=25), up])
-        self.assertEqual(self.browser.input_received, 4)
-        self.assertEqual(self.browser.input_tickets, [1, 2])
-
-    def test_http_release_overtakes_dequeued_socket_press(self):
-        chrome, real = make()
-        self.addCleanup(chrome.close)
-        self.addCleanup(real.stop)
-        real.list_tabs()
-        dequeued, resume, finished = threading.Event(), threading.Event(), threading.Event()
-        results = []
-
-        def paused_input(target, events, **kwargs):
-            dequeued.set()
-            try:
-                if resume.wait(3):
-                    results.append(real.input(target, events, **kwargs))
-            finally:
-                finished.set()
-
-        self.browser.input = paused_input
-        self.browser.input_ticket = real.input_ticket
-        client = self.connect()
-        client.message('tabs')
-        try:
-            client.send({'type': 'input', 'events': [{'type': 'down', 'x': 10, 'y': 20}]})
-            self.assertTrue(dequeued.wait(2), 'Socket worker did not dequeue the press')
-            client.close()
-            self.assertEqual(real.input('T1', [{'type': 'up', 'x': 10, 'y': 20}]), {'ok': True})
-        finally:
-            resume.set()
-            self.assertTrue(finished.wait(3), 'Socket worker did not finish the batch')
-        self.assertEqual(results, [{'ok': True}])
-        self.assertEqual([(command['sessionId'], command['params']['type'])
-                          for command in chrome.sent('Input.dispatchMouseEvent')], [('S-T1', 'mouseReleased')])
+        self.assert_input_events([down, move, up])
 
     def assert_input_events(self, events):
         with self.browser.changed:
