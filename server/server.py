@@ -619,11 +619,15 @@ def review_commit(entry):
     return review_scope.head(review_folder(entry))
 
 
-def review_level(entry):
+def review_level(entry, *, strict=False):
     try:
         shown = codex_level._tmux('display-message', '-p', '-t', entry['id'], '#{@project}')
         value = shown.stdout.strip()
         pid = value if shown.returncode == 0 and autonomy.PROJECT_ID.fullmatch(value) else None
+        if strict:
+            if shown.returncode != 0 or value and pid is None:
+                return 0
+            return autonomy.resolve(pid, strict=True)['level']
         return autonomy.resolve(pid)['level']
     except Exception:
         return 0
@@ -831,7 +835,7 @@ def monitor_notices():
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
-                             folder=review_folder, request_send=send_review)
+                             folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -2260,6 +2264,61 @@ def review_reply(entry, request_id):
     except Exception:
         pass
     return None
+
+
+def auto_grant_worker_reply(entry):
+    return review_worker_reply(entry) if review_level(entry, strict=True) == 5 else None
+
+
+def review_worker_reply(entry):
+    """Read a stable, finished native reply. An older turn cannot authorize a grant."""
+    agent = entry.get('agent')
+    if agent not in ('claude', 'codex') or entry.get('ambiguous'):
+        return None
+    try:
+        path = entry['transcript']
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            start = max(0, before.st_size - REVIEW_SOURCE_TAIL_BYTES)
+            stream.seek(start)
+            tail = stream.read(REVIEW_SOURCE_TAIL_BYTES)
+        if not tail.endswith(b'\n'):
+            return None
+        rows = [json.loads(line) for line in (tail.partition(b'\n')[2] if start else tail).splitlines()]
+        reply = _finished_worker_review(rows, agent)
+        after = os.stat(path)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            return reply
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _finished_worker_review(rows, agent):
+    state = {'replies': {}, 'draft': ''}
+    for index, row in enumerate(rows):
+        if agent == 'claude':
+            if any(row.get(flag) for flag in ('isSidechain', 'isMeta', 'isCompactSummary', 'isAutoCompactSummary')):
+                continue
+            kind = row.get('type')
+            started = notification_priority._claude_turn_start(row, kind)
+            activity = kind == 'assistant' or kind == 'user'
+        else:
+            payload = row.get('payload') or {}
+            kind = payload.get('type')
+            started = (row.get('type') == 'event_msg' and kind in ('task_started', 'turn_aborted')
+                       and payload.get('root_turn_id', payload.get('turn_id')) == payload.get('turn_id'))
+            activity = (row.get('type') == 'response_item' and
+                        (payload.get('role') in ('assistant', 'user') or kind in ('function_call', 'function_call_output')))
+        if started:
+            state = {'replies': {}, 'draft': '', 'current': 'worker'}
+        elif activity and 'current' not in state:
+            state['replies'].clear()
+        _review_record(state, index, row, agent, request_key=lambda _: 'worker')
+    return state['replies'].get('worker') if 'current' not in state else None
 
 
 def draft_reply_reader(entry, prompt):

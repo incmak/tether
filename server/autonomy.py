@@ -140,13 +140,19 @@ def read_global():
     return int(text) if re.fullmatch(r'[0-5]', text) else 2
 
 
-def read_project(pid):
+def read_project(pid, *, strict=False):
     """{'override': bool, 'level': int}, or None when the project has no usable file."""
     try:
         data = json.loads(project_path(pid).read_text(encoding='utf-8', errors='replace'))
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, LevelError):
+        if strict:
+            raise
         return None
     if not isinstance(data, dict) or not _valid(data.get('level')) or not isinstance(data.get('override'), bool):
+        if strict:
+            raise ValueError('Could not verify the project autonomy override.')
         return None
     return {'override': data['override'], 'level': data['level']}
 
@@ -174,10 +180,10 @@ def set_project(pid, override, level):
     _write(project_path(pid), json.dumps({'override': override, 'level': level}) + '\n')
 
 
-def resolve(pid=None):
+def resolve(pid=None, *, strict=False):
     """An enabled project override beats the global level, including a lower level."""
     base = read_global()
-    project = read_project(pid) if pid else None
+    project = read_project(pid, strict=strict) if pid else None
     if project and project['override']:
         return {'level': project['level'], 'source': 'project', 'global': base, 'project': project}
     return {'level': base, 'source': 'global', 'global': base, 'project': project}
