@@ -446,18 +446,21 @@ function updateAttention(value) {
   if (note) note.textContent = !center ? '' : [value.unread?.message ?? value.center?.message,
     value.unread?.kind === 'blocked' || value.center?.state === 'locked' ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.',
   ].filter(Boolean).join(' ');
-  document.querySelector('#attention-type').style.display = info ? 'none' : '';
+  const claude = agent === 'claude';
+  const loginCode = claude && value.login?.code && value.login.url;
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
-  // Anything else shows the raw keys: a card answer must name the question it answers, so the server can refuse a stale one.
+  // Screen keys for Claude come from the same status as the card.
   const card = document.querySelector('#attention-card'), answers = (value.options || []).filter(option => !option.free);
   const choices = !info && !value.ask_current?.multi && typeof value.menu_verified === 'string' && answers.length > 1;
   panel.classList.toggle('as-card', choices);
   card.hidden = !choices;
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
-  const terminalOnly = !info && ((value.reason === 'menu' && !choices) || center);
+  const terminalOnly = !info && (center || !choices &&
+    (value.reason === 'menu' || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
   document.querySelector('#attention-terminal').hidden = !terminalOnly;
   if (terminalOnly) {
     document.querySelector('#attention-keys').style.display = 'none';
@@ -469,7 +472,8 @@ function updateAttention(value) {
   for (const button of document.querySelectorAll('#attention-keys button')) {
     const key = button.dataset.key;
     button.hidden = choices ? key !== 'Escape'
-      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') ? !yesNo : false;
+      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') && !yesNo;
+    button.disabled = claude && !screenKeyBinding(value, key);
   }
   if (!choices) return;
   card.querySelector('.q').textContent = value.question || 'Choose an option';
@@ -490,6 +494,9 @@ function updateAttention(value) {
     }));
   }
 }
+function screenKeyBinding(card, key) {
+  return card?.screenPrompt && card.screenKeys?.includes(key) ? {screenPrompt: card.screenPrompt} : null;
+}
 async function sendTerminalInput(path, payload) {
   const error = document.querySelector('#attention-error');
   error.textContent = '';
@@ -503,14 +510,18 @@ async function sendTerminalInput(path, payload) {
 }
 document.querySelector('#attention-terminal').addEventListener('click', () => openModelPicker(selected, thread));
 for (const button of document.querySelectorAll('#attention-keys button'))
-  button.addEventListener('click', () => sendTerminalInput('/mobile/api/key', {
-    key: button.dataset.key
-  }));
+  button.addEventListener('click', () => {
+    if (!pendingAttention || button.hidden || button.disabled) return;
+    const key = button.dataset.key;
+    const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : {};
+    if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding});
+  });
 document.querySelector('#attention-type').addEventListener('submit', event => {
   event.preventDefault();
   const field = document.querySelector('#attention-input');
   if (!field.value) return;
   const login_url = agent === 'claude' ? pendingAttention?.login?.url : undefined;
+  if (agent === 'claude' && (!pendingAttention?.login?.code || !login_url)) return;
   sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url}); field.value = '';
 });
 const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
@@ -1151,19 +1162,30 @@ const modelDialog = document.querySelector('#model-dialog');
 const modelFrame = document.querySelector('#model-frame');
 if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
 window.TetherTerminalIme?.attachTerminalIme(modelFrame);
-let modelSession = null, modelThread = null, modelEpoch;
+let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
 const modelKeys = document.querySelector('#model-keys');
+const sendingModelKeys = new Set();
+function modelKeyBinding(key) {
+  if (!modelSession || modelKeys.hidden) return null;
+  if (modelAgent !== 'claude' || key === 'C-c') return {};
+  if (modelSession !== selected || modelThread !== thread) return null;
+  return screenKeyBinding(pendingApproval ?? pendingAttention, key);
+}
 function updateModelKeys() {
   const current = modelSession === selected && modelThread === thread;
-  if (current) modelEpoch = holdEpoch;
+  if (current) { modelEpoch = holdEpoch; modelAgent = agent; }
   const held = current && !!hookCard;
   modelKeys.hidden = held;
+  for (const button of modelKeys.querySelectorAll('button')) {
+    button.hidden = button.dataset.key === 'C-c' && modelAgent !== 'claude';
+    button.disabled = sendingModelKeys.has(button) || !modelKeyBinding(button.dataset.key);
+  }
   document.querySelector('#model-hold').hidden = !held;
 }
 // The live view and the key buttons act on the same pane: "z%N" shows that pane (zoomed), never the session's active tab.
 function openModelPicker(session, conversation) {
   if (!/^%[0-9]+$/.test(session || '')) { showNotice('Could not find the terminal for this tab. Refresh and try again.'); return; }
-  modelSession = session; modelThread = conversation; modelEpoch = holdEpoch;
+  modelSession = session; modelThread = conversation; modelAgent = agent; modelEpoch = holdEpoch;
   updateModelKeys();
   document.querySelector('#model-error').textContent = '';
   modelFrame.src = '/terminal/live/?arg=' + encodeURIComponent('z' + session);
@@ -1171,22 +1193,25 @@ function openModelPicker(session, conversation) {
 }
 document.querySelector('#close-model').addEventListener('click', () => modelDialog.close());
 modelDialog.addEventListener('close', () => {
-  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null; modelEpoch = undefined;
+  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null; modelAgent = null; modelEpoch = undefined;
   refresh();
   if (!input.disabled) input.focus({preventScroll: true});
 });
 for (const button of modelKeys.querySelectorAll('button')) button.addEventListener('click', async () => {
-  if (!modelSession || modelKeys.hidden || button.disabled) return;
+  const key = button.dataset.key;
+  const binding = modelKeyBinding(key);
+  if (!binding || button.disabled || button.hidden) return;
+  sendingModelKeys.add(button);
   button.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: modelSession, thread: modelThread, key: button.dataset.key, holdEpoch: modelEpoch})});
+      body: JSON.stringify({session: modelSession, thread: modelThread, key, holdEpoch: modelEpoch, ...binding})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not send key.');
     document.querySelector('#model-error').textContent = '';
     await refresh();
   } catch (error) { document.querySelector('#model-error').textContent = error.message; void refresh(); }
-  finally { button.disabled = false; }
+  finally { sendingModelKeys.delete(button); updateModelKeys(); }
 });
 
 // Model sheet: the server reads the agent's own /model picker (each agent draws it differently) and drives it, so the page

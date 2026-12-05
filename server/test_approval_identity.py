@@ -206,7 +206,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                 terminal.respond_approval(self.entry, after_gap, action='approve', run=self.run_tmux)
                 self.assertEqual(self.keys, ['Enter'])
                 # The same screen may still be the next capture after Enter.
-                with self.assertRaisesRegex(RuntimeError, 'approval changed'):
+                with self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.respond_approval(self.entry, after_gap, action='approve', run=self.run_tmux)
                 self.assertEqual(self.keys, ['Enter'])
                 self.assertNotIn(self.identifier(), (original, after_gap))
@@ -264,7 +264,7 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.feed()
         stale = self.identifier()
         self.feed()
-        with self.assertRaisesRegex(RuntimeError, 'approval changed'):
+        with self.assertRaises(terminal.ScreenPromptChanged):
             terminal.respond_approval(self.entry, stale, action='approve', run=self.run_tmux)
         self.assertEqual(self.keys, [])
         terminal.respond_approval(self.entry, self.identifier(), action='approve', run=self.run_tmux)
@@ -283,7 +283,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                     self.feed()
             return self.run_tmux(command, **kwargs)
 
-        with self.assertRaisesRegex(RuntimeError, 'selected approval choice'):
+        with self.assertRaises(terminal.ScreenPromptChanged):
             terminal.respond_approval(self.entry, identifier, action='approve', run=run)
         self.assertEqual(captures, 2)
         self.assertEqual(self.keys, [])
@@ -303,7 +303,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                 self.keys.clear()
                 with self.assertRaises(type(error)):
                     terminal.respond_approval(self.entry, identifier, action='approve', run=run)
-                with self.assertRaisesRegex(RuntimeError, 'approval changed'):
+                with self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
                 self.assertEqual(self.keys, ['Enter'])
                 self.assertNotEqual(self.identifier(), identifier)

@@ -64,6 +64,7 @@ import live as live_state
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
+from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
 import model_picker
 import prompt_actions
 import notification_priority
@@ -3445,6 +3446,7 @@ class Handler(BaseHTTPRequestHandler):
                 pane = config.get('id') if config['agent'] == 'claude' else None
                 epoch = ask_bridge.pending.sample_epoch(config) if pane is not None else None
                 screen_read_at = time.time()  # before capture: hooks during the read still win
+                stamp = screen_stamp(config) if pane is not None else None
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
@@ -3478,6 +3480,10 @@ class Handler(BaseHTTPRequestHandler):
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
                 if epoch is not None:
                     result['holdEpoch'] = epoch
+                if card := result.get('heads_up'):
+                    kind, binding = screen_key_prompt(config, screen, heads_up=True)
+                    if kind == 'heads-up' and screen_stamp(config) == stamp:
+                        card.update(binding)
                 self.respond(200, result)
             elif path == '/mobile/api/shell-output':
                 query = parse_qs(urlsplit(self.path).query)
@@ -4736,30 +4742,42 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
-                    if body.get('card') is True and config['agent'] == 'claude' and key in '0123456789':
-                        card_key(config, key)
+                    if config['agent'] == 'claude':
+                        screen_prompt = body.get('screenPrompt')
+                        if body.get('card') is True:
+                            if not isinstance(screen_prompt, str) or not screen_prompt or key not in '0123456789':
+                                raise ScreenPromptChanged(config)
+                            card_key(config, key, screen_prompt=screen_prompt)
+                        elif 'permissionsTab' in body:
+                            if key != 'Right':
+                                raise ScreenPromptChanged(config)
+                            choose_permissions_tab(config, screen_prompt, body['permissionsTab'])
+                        elif key == 'Escape' and body.get('stop') is True and screen_prompt is None:
+                            from terminal_input import stop_turn
+                            self.respond(200, {'accepted': True, **stop_turn(config, require_working=True)})
+                            return
+                        else:
+                            verify(config)
+                            kind = verify_screen_key(config, screen_prompt, key) if key != 'C-c' else None
+                            try:
+                                subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], key],
+                                               check=True, capture_output=True, timeout=5)
+                            finally:
+                                if kind == 'approval' and key in ('Enter', 'Escape'):
+                                    import approval_identity
+                                    approval_identity.answered(config)
+                            if key == 'Escape':
+                                escape_sent(config)
                     else:
                         verify(config)
                         if key == 'r':
-                            import permissions_dialog
-                            styled = capture(config, styled=True) if config['agent'] == 'claude' else ''
-                            dialog = permissions_dialog.parse(styled, styled)
-                            if not dialog or dialog['tab'] != 'Recently blocked':
-                                self.respond(400, {'error': 'Open Recently blocked first.'})
-                                return
-                        if key == 'f' and not (config['agent'] == 'claude' and side_question.open_on(config)):
+                            self.respond(400, {'error': 'Open Recently blocked first.'})
+                            return
+                        if key == 'f':
                             self.respond(400, {'error': 'Open a finished side question first.'})
                             return
-                        if key == 'Escape' and body.get('stop') is True and config['agent'] == 'claude':
-                            from terminal_input import stop_turn
-                            self.respond(200, {'accepted': True, **stop_turn(config)})
-                            return
-                        from terminal_input import drop_double_escape
-                        if key == 'Escape' and drop_double_escape(config):
-                            print(f'/mobile/api/key dropped double Escape for Claude pane {config["id"]}', file=sys.stderr, flush=True)
-                        else:
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], key],
-                                           check=True, capture_output=True, timeout=5)
+                        subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], key],
+                                       check=True, capture_output=True, timeout=5)
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/dialog':
@@ -4770,8 +4788,10 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
+                        if not body.get('screenPrompt'):
+                            raise ScreenPromptChanged(config)
                         verify(config)
-                        claude_dialog.act(config, body)
+                        claude_dialog.act(config, body, require_binding=True)
                 except claude_dialog.Changed as exc:
                     self.respond(409, {'error': str(exc)})
                     return
@@ -4806,9 +4826,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
+                        revision, binding = body.get('revision'), body.get('screenPrompt')
+                        if config['agent'] == 'claude' and revision is None and not binding:
+                            raise ScreenPromptChanged(config)
                         picker_choose(config, body.get('row'), body.get('labels'), then=body.get('then', 'Enter'),
-                                      heading=body.get('heading'), revision=body.get('revision'),
-                                      ticked=body.get('ticked'))
+                                      heading=body.get('heading'), revision=revision,
+                                      ticked=body.get('ticked'), screen_prompt=binding if config['agent'] == 'claude' else None)
                 except MenuChanged as exc:
                     self.respond(409, {'error': str(exc)})
                     return
@@ -4819,6 +4842,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/type':
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
+                    if config['agent'] == 'claude' and not isinstance(body.get('login_url'), str):
+                        # Raw text on a Claude screen is a key press: "1" chooses row 1 of an approval. Only the
+                        # sign-in code is typed, and type_text binds it to the sign-in prompt the card showed.
+                        raise ScreenPromptChanged(config)
                     type_text(config, body.get('text'), enter=body.get('enter') is True, login_url=body.get('login_url'))
                     if body.get('enter') is True and not body.get('login_url'):
                         task_user_delivery(config)
@@ -4850,6 +4877,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/approval':
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
+                    if config['agent'] == 'claude' and not body.get('approval'):
+                        raise ScreenPromptChanged(config)
                     tab = delegate.source_title(config, fallback=config['id'])
 
                     def answer_record(action):
@@ -4884,6 +4913,8 @@ class Handler(BaseHTTPRequestHandler):
             task_tree_api.interrupted_response(self, exc)
         except ask_bridge.HoldConflict as exc:
             self.respond(409, exc.response())
+        except ScreenPromptChanged as exc:
+            self.respond(409, {'error': str(exc)})
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:

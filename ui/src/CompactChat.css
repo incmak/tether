@@ -129,6 +129,8 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   }
 
   @container tablet-composer (min-width: 640px) {
+    /* Composer.tsx reads this and puts + first in the form while the box is one row. */
+    :where(.tablet-shell) .compact-chat .composer { --attach-leads: 1; }
     :where(.tablet-shell) .compact-chat .composer.compact {
       display: flex;
       align-items: center;
@@ -434,6 +436,8 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .with-rail .compact-chat .composer.compact .composer-status:empty { display: none; }
 .with-rail .compact-chat .composer.compact .attach-container { display: flex; }
 @container desktop-composer (min-width: 640px) {
+  /* Composer.tsx reads this and puts + first in the form while the box is one row. */
+  .with-rail .compact-chat .composer { --attach-leads: 1; }
   .with-rail .compact-chat .composer.compact {
     display: flex;
     flex-direction: row;

@@ -986,6 +986,21 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   await attachMenu.getByRole('menuitem', { name: 'Files', exact: true }).press('Escape')
   await hidden(attachMenu)
   await composerSize(60, 50)
+  // The one row shows + left of the text field, so + also comes first in Tab order (WCAG 2.4.3).
+  // Opening the menu moves + into the open box and back; keyboard focus stays on it.
+  const isFocused = locator => locator.evaluate(element => element === document.activeElement)
+  assert.ok(await form.evaluate(element => !!(element.querySelector('.attach').compareDocumentPosition(element.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING)))
+  await form.locator('.attach').focus()
+  await page.keyboard.press('Enter')
+  await visible(attachMenu)
+  await page.keyboard.press('Escape')
+  await hidden(attachMenu)
+  await composerSize(60, 50)
+  assert.ok(await isFocused(form.locator('.attach')))
+  await page.keyboard.press('Tab')
+  assert.ok(await isFocused(field))
+  await field.blur()
+  await composerSize(60, 50)
   await form.locator('input[type=file]').first().setInputFiles({
     name: 'plan.txt', mimeType: 'text/plain', buffer: Buffer.from('Fixture plan'),
   })

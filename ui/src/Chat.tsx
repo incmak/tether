@@ -18,7 +18,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
 import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, normalizeBridge, postAskAnswer, prefixedErrorText } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, normalizeBridge, postAskAnswer, screenKeysFor, prefixedErrorText } from './api'
 import type { AdvisorCall, AntigravityDelivery, Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
 import { cacheChat, chatCache } from './chatCache'
@@ -788,6 +788,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const showTerm = useEffectEvent(() => setTermState(true))
   useEffect(() => onShowTerminal(pane.id, showTerm), [pane.id])
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
+  const pin = useRef<{ top: number; height: number; client: number } | null>(null)
+  const moved = useRef(false)
+  // The terminal view replaces the scroller; a new one starts at the top, so the old pin does not apply to it.
+  useLayoutEffect(() => () => { pin.current = null }, [term])
+  const scrollLimit = useRef(limit)
+  useLayoutEffect(() => { scrollLimit.current = limit }, [limit])
   const anchor = useRef<{ height: number; top: number } | null>(null)
   const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({
     width: 0, anchor: null, restoredTop: null,
@@ -795,16 +801,44 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const readingFrame = useRef<number | null>(null)
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
   const frozen = useRef(false)
+  const recordPin = useCallback((view: HTMLDivElement) => {
+    // The bottom itself, not the current top: a re-stick 80px short must not move the 90px threshold.
+    pin.current = { top: view.scrollHeight - view.clientHeight, height: view.scrollHeight, client: view.clientHeight }
+    moved.current = false
+  }, [])
+  const toBottom = useCallback((view: HTMLDivElement, scrollTo = false) => {
+    if (scrollTo) view.scrollTo({ top: view.scrollHeight })
+    else view.scrollTop = view.scrollHeight
+    recordPin(view)
+  }, [recordPin])
+  // B699/B706: a scroll event can lag content growth, a clamp, or a chat poll. Decide from the geometry the chat
+  // last pinned at the bottom: the reader left only when the view moved 90px up from there on the same layout.
+  // When the layout changed too (a clamp and regrow, or a scroll while content grows), only user input decides.
+  const leftBottom = useCallback((view: HTMLDivElement): boolean => {
+    const { scrollTop, scrollHeight, clientHeight } = view, saved = pin.current
+    const gap = scrollHeight - scrollTop - clientHeight
+    if (!saved) return gap >= 90
+    if (gap < 90 || saved.top - scrollTop < 90) return false
+    if (scrollHeight === saved.height && clientHeight === saved.client) return true
+    return moved.current
+  }, [])
   const followBottom = useCallback(() => {
     if (!sticky.current || anchor.current) return false
+    const view = viewport.current
+    if (view && leftBottom(view)) {
+      sticky.current = false
+      setJump(true)
+      scrollByPane.set(pane.id, { top: view.scrollTop, limit: scrollLimit.current, bottom: false })
+      return false
+    }
     const selection = window.getSelection()
-    frozen.current = !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode)
+    frozen.current = !!selection && !selection.isCollapsed && !!view?.contains(selection.anchorNode)
     if (!frozen.current) {
       reading.current.anchor = null
       reading.current.restoredTop = null
     }
     return !frozen.current
-  }, [])
+  }, [leftBottom, pane.id])
   const rememberReadingPosition = useCallback(() => {
     if (readingFrame.current !== null) return
     readingFrame.current = requestAnimationFrame(() => {
@@ -814,6 +848,26 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       position.anchor = takeReadingAnchor(view)
     })
   }, [followBottom])
+  useEffect(() => {
+    const view = viewport.current
+    if (!view) return
+    const move = () => { moved.current = true }
+    const key = (event: KeyboardEvent) => {
+      if (event.currentTarget === document && document.activeElement !== document.body && !view.contains(document.activeElement)) return
+      if (!['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '].includes(event.key)) return
+      const target = event.target
+      if (target instanceof Element && (target.closest('input, textarea, select') || target.closest<HTMLElement>('[contenteditable]')?.isContentEditable)) return
+      move()
+    }
+    for (const event of ['wheel', 'touchmove', 'pointerdown']) view.addEventListener(event, move, { passive: true })
+    view.addEventListener('keydown', key, { passive: true })
+    document.addEventListener('keydown', key, { passive: true })
+    return () => {
+      for (const event of ['wheel', 'touchmove', 'pointerdown']) view.removeEventListener(event, move)
+      view.removeEventListener('keydown', key)
+      document.removeEventListener('keydown', key)
+    }
+  }, [term])
   const keysRef = useRef<HTMLDivElement>(null)
   // Menus opened from ⋯ hang below it, right-aligned (a popover is 288px wide).
   const menuAnchor = (): Anchor | undefined => { const box = keysRef.current?.getBoundingClientRect(); return box && { x: box.right - 288, y: box.bottom + 4 } }
@@ -825,6 +879,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const activePane = { ...pane, agent: data?.agent ?? pane.agent, holdEpoch: data ? data.holdEpoch : pane.holdEpoch }
   const dockAttention = data?.attention
   const bridge = bridgeOf(dockAttention)
+  const screenCard = bridge ? null : (data?.approval as Approval | null) ?? dockAttention
+  const screenKeys = screenKeysFor(activePane.agent, screenCard)
+  const allowsKey = (key: string) => key === 'C-c' || screenKeys === undefined || screenKeys.includes(key)
   // Files dragged in from the desktop attach to this chat's composer (chatDrop.ts).
   const { dropping, fileDrop } = useFileDrop(activePane.id, dropRefusal({ agent: activePane.agent, writable: activePane.writable && writable }, draft, !!data), setToast)
   // The name the tab shows: the pane's own name, else the session's (a bare number is not a name).
@@ -1032,13 +1089,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (restore.current && data) {
       // Messages render a moment after the data arrives; keep the saved place while the content grows.
       if (!restore.current.bottom) { const top = restore.current.top; hold.current = { top, until: Date.now() + 2000 }; view.scrollTop = top; setJump(true) }
-      else view.scrollTop = view.scrollHeight
+      else toBottom(view)
       restore.current = null
     } else if (anchor.current && data?.limit === limit) {
       view.scrollTop = anchor.current.top + view.scrollHeight - anchor.current.height
       anchor.current = null
-    } else if (followBottom()) view.scrollTop = view.scrollHeight
-  }, [data, followBottom, limit, term])
+    } else if ((sticky.current && !pin.current) || followBottom()) toBottom(view)  // The first layout may already hold a long transcript.
+  }, [data, followBottom, limit, term, toBottom])
   // After a search pick: once the message is in the page, center it and flash it.
   useEffect(() => {
     const id = target.current, view = viewport.current
@@ -1059,10 +1116,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [data])
   // After a selection clears, the chat catches up with what arrived while it stood still.
   useEffect(() => {
-    const caughtUp = () => { if (frozen.current && viewport.current && followBottom()) viewport.current.scrollTop = viewport.current.scrollHeight }
+    const caughtUp = () => { const view = viewport.current; if (frozen.current && view && followBottom()) toBottom(view) }
     document.addEventListener('selectionchange', caughtUp)
     return () => document.removeEventListener('selectionchange', caughtUp)
-  }, [followBottom])
+  }, [followBottom, toBottom])
   useEffect(() => {
     const view = viewport.current, list = content.current
     if (!view || !list) return
@@ -1078,7 +1135,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           rememberReadingPosition()
         }
       } else if (followBottom()) {
-        view.scrollTop = view.scrollHeight
+        toBottom(view)
       } else if (widthChanged && position.anchor) {
         if (restoreReadingAnchor(view, position.anchor)) {
           // A resize scroll can clamp at either end. Keep the anchor until the reader moves again.
@@ -1100,7 +1157,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       position.anchor = null
       position.restoredTop = null
     }
-  }, [followBottom, rememberReadingPosition, term])
+  }, [followBottom, rememberReadingPosition, term, toBottom])
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
   async function write(path: string, body: object) {
@@ -1242,7 +1299,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       })
     }
     if (deliveryUnknown !== undefined) void refresh()
-    if (accepted || keep) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => viewport.current?.scrollTo({ top: viewport.current.scrollHeight }))) }  // after the bubble renders
+    if (accepted || keep) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => { if (viewport.current) toBottom(viewport.current, true) })) }  // after the bubble renders
     return accepted || (keep && activePane.agent !== 'shell')
   }
   // Retry a "Not sent" bubble. First reload the chat: if the message did arrive after all, the bubble just becomes a normal one.
@@ -1372,9 +1429,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       footerReread.current = null
     }
   }, [api, pane.id, activePane.agent, state, footerId])
-  async function headsUpKey(key: string, holdEpoch?: string) {
+  async function headsUpKey(key: string, screenPrompt?: string, holdEpoch?: string) {
     const read = readFooter.current
-    const ok = await sendKey(key, true, holdEpoch)
+    const ok = await sendKey(key, { screenPrompt, card: true, holdEpoch })
     if (read === readFooter.current) {
       read()
       if (footerReread.current !== null) clearTimeout(footerReread.current)
@@ -1406,14 +1463,22 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   useEffect(() => { if (cardError.current) { cardError.current = false; setSendError(''); setDraftBlocked(false) } }, [card, pane.id])
   // A list action names a row or submits the numbered question identified by its revision.
   async function pickRow(row: number | undefined, labels: string[] | undefined, then: PickKey, revision?: string, ticked?: boolean) {
-    if (acting) return false
+    if (acting || (!revision && !allowsKey(then))) return false
     setActing(true)
-    try { return await write('pick', { session: pane.id, thread: data?.thread ?? null, row, labels, then, heading: data?.attention ? pickHeading(data.attention) : '', revision, ticked, holdEpoch: data?.holdEpoch }) } finally { setActing(false) }
+    const attention = data?.attention
+    try {
+      return await write('pick', { session: pane.id, thread: data?.thread ?? null, row, labels, then, heading: attention ? pickHeading(attention) : '',
+        revision, ticked, holdEpoch: data?.holdEpoch, screenPrompt: revision ? undefined : attention?.screenPrompt })
+    } finally { setActing(false) }
   }
-  async function sendKey(key: string, card = false, holdEpoch?: string) {
-    if (acting) return false
+  async function sendKey(key: string, options?: { screenPrompt?: string; card?: boolean; holdEpoch?: string; permissionsTab?: string }) {
+    if (acting || (!options?.card && !allowsKey(key))) return false
     setActing(true); setKeysOpen(false)
-    try { return await write('key', { session: pane.id, thread: data?.thread ?? null, key, holdEpoch: card ? holdEpoch : data?.holdEpoch, ...(card ? { card: true } : {}) }) } finally { setActing(false) }
+    try {
+      return await write('key', { session: pane.id, thread: data?.thread ?? null, key, holdEpoch: options?.card ? options.holdEpoch : data?.holdEpoch,
+        screenPrompt: key === 'C-c' ? undefined : options ? options.screenPrompt : screenCard?.screenPrompt,
+        permissionsTab: options?.permissionsTab, ...(options?.card ? { card: true } : {}) })
+    } finally { setActing(false) }
   }
   // Open Claude's /permissions dialog. No queued bubble: the dialog opens over the chat, even while Claude works.
   function openPermissions(tab: string | null) {
@@ -1426,7 +1491,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   async function dialogAction(attention: Attention, action: DialogAction) {
     if (acting) return null
     setActing(true)
-    try { await api('dialog', { session: pane.id, thread: data?.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, holdEpoch: data?.holdEpoch, ...action }); return null }
+    try { await api('dialog', { session: pane.id, thread: data?.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, holdEpoch: data?.holdEpoch, screenPrompt: attention.screenPrompt, ...action }); return null }
     catch (failure) { return errorText(failure) }
     finally { await refresh(); setActing(false) }
   }
@@ -1614,7 +1679,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           <button onClick={() => { setKeysOpen(false); onSplit('down') }}><Rows2 size={16} />{words.newBelow}{words.tmux && <kbd>"</kbd>}</button>
           {canFork(activePane) && <button onClick={() => { setKeysOpen(false); onFork() }}><GitFork size={16} />New chat from this</button>}
           <span>Send a key</span>
-          {['Escape', 'C-c', 'Enter', 'Up', 'Down', 'Tab', 'y', 'n'].map(key => <button key={key} disabled={!writable || acting} onClick={() => void sendKey(key)}>
+          {['Escape', 'C-c', 'Enter', 'Up', 'Down', 'Tab', 'y', 'n'].map(key => <button key={key} disabled={!writable || acting || !allowsKey(key)} onClick={() => void sendKey(key)}>
             {key === 'Escape' ? 'Esc' : key === 'C-c' ? 'Ctrl+C' : key}<kbd>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Enter' ? '↵' : key === 'Tab' ? '⇥' : key === 'C-c' ? '^C' : key === 'Escape' ? 'esc' : key}</kbd>
           </button>)}
         </div>}
@@ -1642,10 +1707,24 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
       const position = reading.current
       if (!hold.current && position.anchor && view.clientWidth !== position.width) return
-      if (hold.current || sticky.current || view.scrollTop !== position.restoredTop) {
+      if (sticky.current && !hold.current) {
+        if (leftBottom(view)) {
+          sticky.current = false
+          setJump(true)
+          rememberReadingPosition()
+        } else {
+          // A layout scroll follows the bottom. A small scroll on the same layout stays put: it may add up to 90px.
+          const saved = pin.current, layout = !saved || view.scrollHeight !== saved.height || view.clientHeight !== saved.client
+          setJump(false)
+          if (layout && followBottom()) toBottom(view)
+          scrollByPane.set(pane.id, { top: pin.current?.top ?? view.scrollTop, limit, bottom: true })
+          return
+        }
+      } else if (hold.current || view.scrollTop !== position.restoredTop) {
         hold.current = null
         position.restoredTop = null
         sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90
+        if (sticky.current) recordPin(view)
         setJump(!sticky.current)
         rememberReadingPosition()
       }
@@ -1671,7 +1750,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {state === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}
       {askBar}
-    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onClick={() => { sticky.current = true; setJump(false); viewport.current?.scrollTo({ top: viewport.current.scrollHeight }) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} earlier={data.limit === limit ? data.earlier : 0} onReveal={revealMine} onEarlier={loadEarlier} />}</ThreadPrimitive.Root>
+    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onClick={() => { sticky.current = true; setJump(false); if (viewport.current) toBottom(viewport.current, true) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} earlier={data.limit === limit ? data.earlier : 0} onReveal={revealMine} onEarlier={loadEarlier} />}</ThreadPrimitive.Root>
     {searching && <SearchSheet api={api} pane={activePane} shell={activePane.agent === 'shell'} onClose={() => setSearching(false)} onPick={(match, maxLimit) => {
       setSearching(false); setTerm(false); target.current = match.id; sticky.current = false; anchor.current = null
       const need = Math.min(maxLimit, Math.max(limit, match.from_end + 10))
@@ -1684,8 +1763,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {state === 'Stopped' && <div className="working-line" role="status"><span className="state-dot" aria-hidden="true" /><span><strong>Stopped by a restart</strong><small>Send a message to continue.</small></span></div>}
     {state === 'Working' && <div className="working-line" role="status"><WorkGlyph /><span><span className="working-head"><strong className="work-verb">{footer.spinner?.verb ?? 'Working…'}<span className="work-glint" aria-hidden="true"><span>{footer.spinner?.verb ?? 'Working…'}</span></span></strong>{footer.spinner?.detail ? <small>{footer.spinner.detail}</small> : workingSince && <Elapsed since={workingSince.at} />}</span>{footer.running && <span className="running-tool"><Terminal size={13} /><span><span className="running-title">{footer.running.title}{footer.running.elapsed && <small> · {footer.running.elapsed}</small>}</span>{footer.running.command && footer.running.command !== footer.running.title && <code>{footer.running.command}</code>}</span></span>}{footer.denied && <button type="button" className="running-tool denied-tool" disabled={!writable || acting} title="Open /permissions, tab Recently blocked" onClick={() => void openPermissions('Recently blocked')}><ShieldAlert size={13} /><span>{footer.denied.text}{footer.denied.reason && <small>{footer.denied.reason}</small>}</span><span className="denied-review">Review</span></button>}</span></div>}
     <StatusStack priorityKey={bridge ? `bridge:${bridge.id}` : data?.approval ? `approval:${approvalKey}` : data?.attention ? `attention:${data.attention.id}` : data?.plan ? `plan:${data.plan.id}` : headsUp ? 'heads' : browserAsk ? `browser-ask:${browserAsk.id}` : ''} chips={(footer.goal || !!footer.tasks?.length || !!footer.crons?.length || (footer.suggestion && !draft.trim() && state !== 'Working')) ? <>{(footer.goal || !!footer.tasks?.length || !!footer.crons?.length) ? <div className="live-chips">{footer.goal && <button type="button" className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('goal')}><Target size={14} />{footer.goal_status ? `Goal · ${goalStatusLabel(footer.goal_status)}` : `Goal active${footer.goal !== 'active' ? ` · ${footer.goal}` : ''}`}<ChevronRight size={13} /></button>}{footer.tasks?.map(task => <button type="button" key={task} className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('tasks')}><Layers size={14} /><span className="live-chip-text">{taskLabel(task, footer.task_details)}</span><ChevronRight size={13} /></button>)}{!!footer.crons?.length && <button type="button" className="live-chip" aria-haspopup="dialog" title={cronSummary(footer.crons)} onClick={() => setLiveSheet('crons')}><CalendarClock size={14} /><span className="live-chip-text">{cronsLabel(footer.crons)}</span><ChevronRight size={13} /></button>}</div> : null}{(footer.suggestion && !draft.trim() && state !== 'Working' ? <button type="button" className="prompt-suggestion" title="Use this suggested prompt" onClick={() => setDraft(footer.suggestion ?? '')}><CornerDownRight size={15} /><span>{footer.suggestion}</span></button> : null)}</> : null} items={[
-      { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? `${agentNames[activePane.agent]} panel open` : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? `bridge:${pane.id}` : approvalKey ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onKey={sendKey} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
-      { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
+      { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? `${agentNames[activePane.agent]} panel open` : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? `bridge:${pane.id}` : approvalKey ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onKey={sendKey} screenKeys={screenKeys} onPermissionsTab={tab => sendKey('Right', { screenPrompt: dockAttention?.screenPrompt, permissionsTab: tab })} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
+      { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, headsUp.screenPrompt, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
       { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>{queued.map(item => {
         if (item.failed || item.deliveryUnknown !== undefined) return <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
@@ -1771,7 +1850,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
-      onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
+      onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>

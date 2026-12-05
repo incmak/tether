@@ -1215,9 +1215,10 @@ class FridayRulesTests(unittest.TestCase):
             'yes?', 'sure, in the auth chat', 'okay delete the other topic',
             # A complete ending still needs a yes word.
             'all right', "that's right",
-            # Main refuses these too, so accepting them would be a new accept. They stay refused (B698).
+            # These stay refused (Mak 2A, B506) and get a fresh read-back (B698).
             'Yes, delete the right one', 'Yes, the right notes', 'Ｙｅｓ', 'はい。', 'Yes;',
         )
+        unclear = 'The user did not clearly ask to delete notes. Ask which notes to drop.'
         texts = ('Rotate the key', 'Keep the old key for a day')
         topics = [dict(id='T8', title='Auth', state='open')]
         proposals = (
@@ -1247,8 +1248,59 @@ class FridayRulesTests(unittest.TestCase):
                 with self.subTest(target=target, words=words):
                     self.assertFalse(friday.drop_yes(words))
                     self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
-                    self.assertIsNotNone(friday.check_tool('drop_notes', forged, 'speech', words, set(), readback,
-                                                           proposal, 2, topics=topics))
+                    # A negated answer gets a question about which notes, not the same read-back again.
+                    expected = unclear if words == 'yes, but not that one' else friday.READBACK_REQUIRED
+                    self.assertEqual(friday.check_tool('drop_notes', forged, 'speech', words, set(), readback,
+                                                       proposal, 2, topics=topics), expected)
+
+    def test_a_refused_delete_answer_gets_a_fresh_readback(self):
+        # B698: a refused answer to a delete read-back gets a fresh read-back without granting consent.
+        texts = ('Rotate the key', 'Keep the old key for a day')
+        topics = [dict(id='T8', title='Auth', state='open')]
+        proposals = (
+            (texts[0], ('T8', 2, texts[0]), {'topic': 'auth', 'note': 2}, {'id': 'T8', 'text': texts[0]}),
+            ('2 notes', ('T8', None, 2, texts), {'topic': 'auth'}, {'id': 'T8', 'count': 2, 'texts': list(texts)}),
+        )
+        no_request = 'The user did not ask to delete notes.'
+        unclear = 'The user did not clearly ask to delete notes. Ask which notes to drop.'
+        for payload, target, args, grant in proposals:
+            proposal = friday.SendProposal('drop_notes', 'Auth', payload, 1, heard=True, target=target)
+            readback = friday.send_readback(proposal)
+            forged = dict(args, **grant)
+            fresh = friday.READBACK_REQUIRED
+            # Columns: the answer; right after the read-back; after another question; with no delete question.
+            for words, after_readback, followup, no_context in (
+                    ('Yes, all of them', fresh, fresh, no_request), ('Yes, both', fresh, fresh, no_request),
+                    ('yes, all of it', fresh, fresh, no_request), ('Yeah, all three', fresh, fresh, no_request),
+                    ('Sure, the whole topic', fresh, fresh, no_request),
+                    ('Okay, both of them', fresh, fresh, no_request),
+                    ("That's right", fresh, no_request, no_request), ('hmm', fresh, no_request, no_request),
+                    # A negated answer gets a question about which notes, never the same read-back again.
+                    ('Delete nothing', unclear, unclear, unclear), ('Yes, not yet', unclear, unclear, no_request),
+                    ('Wont delete those', unclear, unclear, unclear),
+                    # A back-out gets no read-back of the same delete (review of 001af4cc).
+                    ('Never mind', no_request, no_request, no_request), ('nevermind', no_request, no_request, no_request),
+                    ('Never mind, keep them', no_request, no_request, no_request),
+                    ('Cancel that', no_request, no_request, no_request), ('Keep them', no_request, no_request, no_request),
+                    ('nah', no_request, no_request, no_request), ('I changed my mind', no_request, no_request, no_request),
+                    ('Yes, never mind', no_request, no_request, no_request), ('Okay, cancel', no_request, no_request, no_request),
+                    ('okay keep them', no_request, no_request, no_request), ('yes, leave it', no_request, no_request, no_request),
+                    ('skip it', no_request, no_request, no_request), ('Okay, wait', no_request, no_request, no_request),
+                    ('hang on to that', no_request, no_request, no_request),
+                    # A delete word overrides a back-out word, as on main.
+                    ('Never mind, delete them', fresh, fresh, fresh)):
+                with self.subTest(target=target, words=words):
+                    self.assertFalse(friday.drop_yes(words))
+                    self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
+                    with self.subTest(context='read-back'):
+                        self.assertEqual(friday.check_tool('drop_notes', forged, 'speech', words, set(), readback,
+                                                           proposal, 2, topics=topics), after_readback)
+                    with self.subTest(context='follow-up'):
+                        self.assertEqual(friday.check_tool('drop_notes', forged, 'speech', words, set(), 'Okay.',
+                                                           proposal, 2, topics=topics, drop_followup=True), followup)
+                    with self.subTest(context='no context'):
+                        self.assertEqual(friday.check_tool('drop_notes', forged, 'speech', words, set(), '',
+                                                           None, 2, topics=topics), no_context)
 
     def test_drop_yes_binds_only_a_call_for_the_topic_read_back(self):
         # B506: the delete goes by the topic id. A yes binds only a call that names the topic read back: its title
@@ -5036,6 +5088,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     confirmed, frames = await self.answer_drop_readback(session, readback, answer, call)
                     self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
                     self.assertEqual(confirmed.last_dispatch['id'], auth['id'])
+
+    async def test_drop_answer_outside_the_yes_set_reads_back_again_then_a_plain_yes_deletes(self):
+        # B698: "Yes, all of them" deletes nothing, but the user hears the delete again; the next plain yes deletes
+        # exactly what was read back. A negated answer gets no read-back: the model asks which notes.
+        notes = friday.friday_notes
+        with TemporaryDirectory() as root, patch.object(notes.paths, 'friday_notes', return_value=Path(root)), \
+                patch('sys.stderr'):
+            auth = notes.hold('Auth', ['Keep the route.', 'Rotate the key!'])
+            note = ('drop_notes', {'topic': 'auth', 'note': 2}, {'dropped': 'note', 'topic': 'Auth', 'left': 1})
+            topic = ('drop_notes', {'topic': 'auth'}, {'dropped': 'topic', 'topic': 'Auth'})
+            for call, ask in ((note, 'Drop note 2 from auth'), (topic, 'Drop the auth notes')):
+                for answer in ('Yes, all of them', 'Yes, both', "That's right", 'Yeah, all three'):
+                    with self.subTest(ask=ask, answer=answer):
+                        session, frames = await self.tool_flow(ask, [('', 1, [call])])
+                        readback, = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+                        answered, frames = await self.answer_drop_readback(session, frames, answer, call)
+                        self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [readback])
+                        self.assertEqual(answered.pending_proposal.target, session.pending_proposal.target)
+                        confirmed, frames = await self.answer_drop_readback(answered, frames, 'Yes.', call)
+                        self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
+                        self.assertEqual(confirmed.last_dispatch['id'], auth['id'])
+                for answer in ('Delete nothing', 'Never mind', 'Cancel that', 'Keep them', 'Okay, never mind', 'nah'):
+                    with self.subTest(ask=ask, answer=answer):
+                        session, frames = await self.tool_flow(ask, [('', 1, [call])])
+                        answered, frames = await self.answer_drop_readback(session, frames, answer, call)
+                        self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [])
 
     async def test_drop_consent_fails_closed_when_topics_cannot_be_listed(self):
         notes = friday.friday_notes

@@ -6,7 +6,7 @@ import { CommandCenterCard } from './CommandCenterCard'
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
-import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
@@ -61,6 +61,8 @@ interface ChoiceDockProps {
   permissionsTab?: string | null; onOpenTerminal?: () => void; onFocusReply?: () => void; onAsk?: AnswerBridge
   onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>
   onKey: (key: string) => unknown
+  screenKeys?: string[]
+  onPermissionsTab?: (tab: string) => Promise<boolean>
   onAction?: (action: PromptAction) => Promise<string | null>
   onDialog?: (action: DialogAction) => Promise<string | null>
   onType?: (text: string, loginUrl?: string) => Promise<boolean>
@@ -159,7 +161,7 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
   </>
 }
 
-export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAsk,
+export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAsk, screenKeys, onPermissionsTab,
   onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: ChoiceDockProps) {
   const [feedback, setFeedback] = useState('')
   const [feedbackVoiceBusy, setFeedbackVoiceBusy] = useState(false)
@@ -168,6 +170,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const [sending, setSending] = useState(false)
   const [codeSent, setCodeSent] = useState(false)
   const [picked, setPicked] = useState<number | null>(null)
+  const allows = (key: string) => screenKeys === undefined || screenKeys.includes(key)
   const kind = approval ? 'approval' : 'menu'
   // What the server proved about the list on screen: ticked boxes, tabs, filter, hidden rows, footer hints.
   const choice = !approval ? attention?.choice : undefined
@@ -258,7 +261,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   </section>
   if (dialog) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${dialog.title}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>
-    <DialogCard dialog={dialog} disabled={disabled} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />
+    <DialogCard dialog={dialog} screenKeys={screenKeys} disabled={disabled || (screenKeys !== undefined && !attention?.screenPrompt)} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />
   </section>
   if (side) return <section ref={root} className="choice-dock side-dock open" aria-label={`${agent} side question`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · Side question</div>
@@ -268,19 +271,19 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       : <PanelPre text={side.text} />}
     {side.markdown && <p className="info-note side-note">Claude keeps this out of the main conversation. Tether keeps a copy in this chat.</p>}
     <div className="choice-keys">
-      <button type="button" disabled={disabled} onClick={() => onKey('Escape')}>Close</button>
-      {side.fork && !side.pending && <button type="button" disabled={disabled} onClick={() => onKey('f')} title="Claude starts a subagent that continues from this answer">Continue in a subagent</button>}
+      <button type="button" disabled={disabled || !allows('Escape')} onClick={() => onKey('Escape')}>Close</button>
+      {side.fork && !side.pending && <button type="button" disabled={disabled || !allows('f')} onClick={() => onKey('f')} title="Claude starts a subagent that continues from this answer">Continue in a subagent</button>}
       {!side.pending && side.text && <CopyButton text={side.text} label="Copy answer" className="copy-chip" />}
     </div>
   </section>
   return <section ref={root} className={`choice-dock ${plan ? 'plan-review' : ''} open`} aria-label={title}>
     <div className="choice-head"><span className="choice-mark" />{title}</div>
     <>
-      {plan ? <div className="plan-text assistant-message" tabIndex={0} aria-label="Plan"><TextMessagePartProvider text={plan.text}><Markdown /></TextMessagePartProvider></div> : info ? <InfoPanel info={info} disabled={disabled} onAction={onAction} /> : perms ? <PermissionsPanel dialog={perms} disabled={disabled} want={permissionsTab} onKey={async key => { await onKey(key) }} /> : panel ? <PanelPre text={text} /> : picker ? <div className="picker-card">
+      {plan ? <div className="plan-text assistant-message" tabIndex={0} aria-label="Plan"><TextMessagePartProvider text={plan.text}><Markdown /></TextMessagePartProvider></div> : info ? <InfoPanel info={info} disabled={disabled} onAction={onAction} /> : perms ? <PermissionsPanel dialog={perms} disabled={disabled} want={permissionsTab} onKey={onKey} onTab={onPermissionsTab} allows={allows} /> : panel ? <PanelPre text={text} /> : picker ? <div className="picker-card">
         {picker.subtitle && <p className="picker-subtitle">{picker.subtitle}</p>}
         {choice && <ChoiceMeta choice={choice} />}
-        {choice ? <ChoiceList choice={choice} label={picker.title || 'Items'} labels={picker.items!.map(pickRowKey)} disabled={disabled} onPick={onPick} />
-          : <PickList rows={picker.items!} label={picker.title || 'Items'} more_above={picker.more_above ?? 0} more_below={picker.more_below ?? 0} disabled={disabled} onPick={onPick} />}
+        {choice ? <ChoiceList choice={choice} label={picker.title || 'Items'} labels={picker.items!.map(pickRowKey)} disabled={disabled} allows={allows} onPick={onPick} />
+          : <PickList rows={picker.items!} label={picker.title || 'Items'} more_above={picker.more_above ?? 0} more_below={picker.more_below ?? 0} disabled={disabled} allows={allows} onPick={onPick} />}
         <p className="ask-hint">{onPick ? multiPick ? 'Click a row to tick or clear it, then choose Done. The arrow keys move between rows.' : 'Click a row to choose it. The arrow keys move between rows; Enter chooses.' : `Use ↑ and ↓ to move the mark.${spaceKey ? ' Space ticks or clears the marked item.' : ''} Enter chooses the marked item. Esc closes the list.`}</p></div> : login ? <div className="login-card">
         <p>{login.code ? 'Open the sign-in page and sign in. Then paste the code it shows here.' : 'Open the sign-in page and enter the device code there.'}</p>
         <LoginLink url={login.url} />
@@ -310,14 +313,15 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
         {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
         ? <div className="choice-more">{([['Up', choice.more_above, 0], ['Down', choice.more_below, options.length - 1]] as const).filter(([, count]) => count !== 0).map(([key, count, row]) =>
-          <button key={key} type="button" disabled={disabled || picked !== null} onClick={() => void onPick(row, options.map(pickRowKey), key)}>
+          <button key={key} type="button" disabled={disabled || picked !== null || (!pickRevision && !allows(key))} onClick={() => void onPick(row, options.map(pickRowKey), key, pickRevision)}>
             {key === 'Up' ? '↑' : '↓'} {count === -1 ? 'Show more' : `Show ${count} more`} {key === 'Up' ? 'above' : 'below'}</button>)}</div>
         : <p className="choice-hints">{[choice.more_above !== 0 && (choice.more_above === -1 ? 'More options above.' : `${choice.more_above} more above.`), choice.more_below !== 0 && (choice.more_below === -1 ? 'More options below.' : `${choice.more_below} more below.`)].filter(Boolean).join(' ')} Use ↑ and ↓ to reach them.</p>)}
       {perms ? null : info ? <div className="choice-keys">{(info.body ?? text) && <CopyButton text={info.body ?? text} label="Copy panel text" className="copy-chip" />}</div> : <div className="choice-keys">
-        {!options.length && !panel && !login && (picker && onPick ? multiPick ? ['Enter'] : [] : [...(picker ? [] : keys), ...(ask ? [] : ['Up', 'Down']), ...(spaceKey ? ['Space'] : []), ...(ask ? [] : ['Enter'])]).map(key => <button key={key} type="button" disabled={disabled} onClick={() => void (key === 'Enter' && picker && onPick ? done() : onKey(key))} aria-label={ask?.length === 1 && /^\d$/.test(key) ? `Choose ${key}: ${ask[0].options[Number(key) - 1]?.label ?? (Number(key) === ask[0].options.length + 1 ? 'Type something' : 'Chat about this')}` : undefined}>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Left' ? '← Question' : key === 'Tab' ? 'Question →' : key === 'Enter' && picker && onPick ? 'Done (Enter)' : key}</button>)}
-        {!!options.length && current && current.total > 1 && ['Left', 'Tab'].map(key => <button key={key} type="button" disabled={disabled} onClick={() => onKey(key)}>{key === 'Left' ? '← Previous question' : 'Next question →'}</button>)}
+        {!options.length && !panel && !login && (picker && onPick ? multiPick ? ['Enter'] : [] : [...(picker ? [] : keys), ...(ask ? [] : ['Up', 'Down']), ...(spaceKey ? ['Space'] : []), ...(ask ? [] : ['Enter'])]).map(key => <button key={key} type="button" disabled={disabled || !allows(key)} onClick={() => void (key === 'Enter' && picker && onPick ? done() : onKey(key))} aria-label={ask?.length === 1 && /^\d$/.test(key) ? `Choose ${key}: ${ask[0].options[Number(key) - 1]?.label ?? (Number(key) === ask[0].options.length + 1 ? 'Type something' : 'Chat about this')}` : undefined}>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Left' ? '← Question' : key === 'Tab' ? 'Question →' : key === 'Enter' && picker && onPick ? 'Done (Enter)' : key}</button>)}
+        {!!options.length && current && current.total > 1 && ['Left', 'Tab'].map(key => <button key={key} type="button" disabled={disabled || !allows(key)} onClick={() => onKey(key)}>{key === 'Left' ? '← Previous question' : 'Next question →'}</button>)}
         {!!options.length && tickPick && <button type="button" disabled={disabled} onClick={() => void done()}>Done (Enter)</button>}
-        <button type="button" disabled={disabled} onClick={() => onKey('Escape')}>{options.length || picker ? 'Cancel (Esc)' : 'Close (Esc)'}</button>
+        <button type="button" disabled={disabled || !allows('Escape')} onClick={() => onKey('Escape')}>{options.length || picker ? 'Cancel (Esc)' : 'Close (Esc)'}</button>
+        {!allows('Escape') && !login && onOpenTerminal && <button type="button" onClick={onOpenTerminal}>Open terminal</button>}
         {!options.length && !login && !picker && text && <CopyButton text={text} label="Copy panel text" className="copy-chip" />}
       </div>}
     </>
@@ -330,9 +334,9 @@ const plainMarkdown = (line: string) => line.replace(/\*\*(.+?)\*\*/g, '$1').rep
 export function HeadsUp({ card, disabled, onKey, onChat }: { card: NonNullable<Footer['heads_up']>; disabled: boolean; onKey: (key: string) => Promise<void>; onChat: (note: string) => void }) {
   const [sent, setSent] = useState('')
   // The card always shows in full. The status panel scrolls, and its grip sets the height.
-  const [previousCard, setPreviousCard] = useState({ text: card.text, state: card.state })
-  if (card.text !== previousCard.text || card.state !== previousCard.state) {
-    setPreviousCard({ text: card.text, state: card.state }); setSent('')
+  const [previousCard, setPreviousCard] = useState({ text: card.text, state: card.state, prompt: card.screenPrompt })
+  if (card.text !== previousCard.text || card.state !== previousCard.state || card.screenPrompt !== previousCard.prompt) {
+    setPreviousCard({ text: card.text, state: card.state, prompt: card.screenPrompt }); setSent('')
   }
   useEffect(() => { if (!sent) return; const timer = setTimeout(() => setSent(''), 4000); return () => clearTimeout(timer) }, [sent])  // the card did not change: let the person try again
   const linked = (text: string) => card.url && text.includes(card.url)
@@ -340,17 +344,22 @@ export function HeadsUp({ card, disabled, onKey, onChat }: { card: NonNullable<F
     : text
   const text = card.text.replace(/^Heads up · /, '')
   const lines = card.full ? card.full.split('\n').map(line => line.trim()) : card.detail ?? []
+  const chat = (label: string) => label === 'Chat in main session' ? card.note : undefined
+  // "Understood" closes the card without filling the terminal's input.
+  const keyFor = (key: string, label: string) => chat(label) ? '1' : key
+  const screenKeys = screenKeysFor('claude', card)
   const press = (key: string, label: string) => {
     setSent(label)
-    if (card.note && label === 'Chat in main session') { onChat(card.note); key = '1' }  // "Understood" closes the card without filling the terminal's input
-    void onKey(key).catch(() => setSent(''))
+    const note = chat(label)
+    if (note) onChat(note)
+    void onKey(keyFor(key, label)).catch(() => setSent(''))
   }
   return <div className={`heads-up ${card.state ?? 'offer'}`} role="status">
     <p className="heads-up-text">{card.state === 'making' && <RefreshCw size={14} className="spin" />}{linked(text)}</p>
     {!!lines.length && <div className="heads-up-detail">{lines.map((line, index) => line ? <p key={index} className={/^[-*] /.test(line) ? 'bullet' : /^\*\*.+\*\*$/.test(line) ? 'title' : ''}>{linked(plainMarkdown(line.replace(/^[-*] /, '')))}</p> : null)}{!card.full && !!card.more && <p className="heads-up-more">{card.more} more lines in the terminal</p>}</div>}
     {card.state === 'ready' && card.url && !text.includes(card.url) && <p><a href={card.url} target="_blank" rel="noreferrer">Open the page</a></p>}
     {card.state === 'making' && <p className="heads-up-note">Claude keeps working. The page link shows here when it is ready.</p>}
-    {!!card.options.length && <div className="heads-up-keys">{card.options.map(option => <button key={option.key} type="button" className={option.key === '0' ? 'secondary' : ''} disabled={disabled || !!sent} aria-busy={sent === option.label} onClick={() => press(option.key, option.label)}>{sent === option.label ? 'Sent…' : option.label}</button>)}</div>}
+    {!!card.options.length && <div className="heads-up-keys">{card.options.map(option => <button key={option.key} type="button" className={option.key === '0' ? 'secondary' : ''} disabled={disabled || !!sent || !screenKeys?.includes(keyFor(option.key, option.label))} aria-busy={sent === option.label} onClick={() => press(option.key, option.label)}>{sent === option.label ? 'Sent…' : option.label}</button>)}</div>}
   </div>
 }
 

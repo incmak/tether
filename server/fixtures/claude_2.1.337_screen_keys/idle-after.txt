@@ -1,0 +1,40 @@
+     │                                                                                                  │
+     │ Context: The user wants a comment line at the top of sample.txt.                                 │
+     │                                                                                                  │
+     │ Steps:                                                                                           │
+     │ 1. Insert the line # sample as line 1 of /workspace/probe-00/work/sample.txt, above hello world. │
+     │                                                                                                  │
+     │ Verification: Read the file and confirm line 1 is # sample and the other lines are unchanged.    │
+     ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /resume
+  ⎿  Resume cancelled
+
+❯ Tool use is allowed. Use the Bash tool to run exactly: sleep 8   Do nothing else.
+
+  Ran 1 shell command
+
+● Done. sleep 8 ran and exited with no output.
+
+  Needs you: no
+
+✻ Worked for 11s · done 7:12 PM
+
+❯ Tool use is allowed. Use the Bash tool to run exactly: touch probe-2 && sleep 8   Do nothing else.
+
+  Ran 1 shell command
+
+● Done. touch probe-2 && sleep 8 ran and exited with no output.
+
+  Needs you: no
+
+✻ Cogitated for 12s · done 7:14 PM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Haiku 5.5 | ctx 18% (70k/1000k) | 7d 5% | work | master
+  ⏸ manual mode on

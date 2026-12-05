@@ -20,6 +20,7 @@ function harness() {
       const id = cursor++, old = slots[id]
       if (!old || deps.some((dep, at) => dep !== old.deps[at])) pending.push(() => { old?.cleanup?.(); slots[id] = { deps, cleanup: fn() } })
     },
+    useEffectEvent: fn => fn,
     useCallback(fn, deps) {
       const id = cursor++, old = slots[id]
       if (!old || deps.some((dep, at) => dep !== old.deps[at])) slots[id] = { fn, deps }
@@ -91,8 +92,9 @@ async function main() {
   console.log('PASS terminal viewport, wrapped links, frozen selection, mouse/phone copy controls and return')
 
   const ch = harness(), typed = []
+  const api = load('src/api.ts', {})
   const rovingRows = load('src/rovingRows.ts', { react: ch.hooks })
-  const dock = load('src/Dock.tsx', { react: ch.hooks, './rovingRows': rovingRows }).ChoiceDock
+  const dock = load('src/Dock.tsx', { react: ch.hooks, './api': api, './rovingRows': rovingRows }).ChoiceDock
   const url = 'https://claude.com/cai/oauth/authorize?state=' + 'a'.repeat(600)
   const dockProps = { approval: null, attention: { id: 'login', reason: 'prompt', login: { url, code: true } }, agent: 'Claude', disabled: false,
     onType: async (...args) => { typed.push(args); return true }, onChoose() {}, onKey() {} }
@@ -139,7 +141,8 @@ async function main() {
   assert.equal(accountCalls[1][0], 'login/code')
   assert.equal(accountCalls[1][1].code, 'code-value')
   pollState = { ...pollState, phase: 'done', message: 'Signed in.' }
-  ownedHooks.render(owned, ownedProps); tree = ownedHooks.render(owned, ownedProps)
+  // The hook harness renders each React state update explicitly: poll data, new phase, then the completion effect.
+  ownedHooks.render(owned, ownedProps); ownedHooks.render(owned, ownedProps); tree = ownedHooks.render(owned, ownedProps)
   assert.ok(text(tree).includes('Signed in.')); assert.equal(done, 1)
   pollState = { ...pollState, phase: 'failed', message: 'Sign-in failed. Try again.' }
   ownedHooks.render(owned, ownedProps); tree = ownedHooks.render(owned, ownedProps)
@@ -149,8 +152,8 @@ async function main() {
   const quickHooks = harness(), quickCalls = [], Dock = () => null
   quickHooks.hooks.useLayoutEffect = quickHooks.hooks.useEffect
   const quick = load('src/QuickReply.tsx', { react: quickHooks.hooks,
-    './api': { ApiError: class ApiError extends Error {}, errorText: error => error.message, chatMessages: data => Array.isArray(data?.messages) ? data.messages : [] },
-    './hooks': { usePolling: () => ({ data: { attention: dockProps.attention, messages: [], thread: 'conversation', writable: true }, refresh: async () => {} }) },
+    './api': api,
+    './hooks': { usePolling: () => ({ data: { attention: dockProps.attention, messages: [], thread: 'conversation', holdEpoch: 'login:5', writable: true }, refresh: async () => {} }) },
     './Dock': { ChoiceDock: Dock }, './Sidebar': { paneTitle: () => 'Fixture', agoSeconds: () => 'now', agentNames: { claude: 'Claude' } },
   }).QuickReply
   const quickProps = { pane: { id: '%fixture', agent: 'claude' }, api: async (...args) => quickCalls.push(args), focus: false, onSuccess() {} }
@@ -160,6 +163,7 @@ async function main() {
   assert.equal(quickCalls[0][1].login_url, url)
   assert.equal(quickCalls[0][1].session, '%fixture')
   assert.equal(quickCalls[0][1].thread, 'conversation')
+  assert.equal(quickCalls[0][1].holdEpoch, 'login:5')
   assert.equal(quickCalls[0][1].enter, true)
   console.log('PASS pinned quick reply keeps the same pane, conversation and login identity')
 
