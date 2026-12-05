@@ -52,7 +52,16 @@ const cutToken = { ...entry('https://example.com/tra…'), partial: true, kind: 
 assert.deepEqual(matchQueued([cutToken], [local('https://example.com/transcript')]), {
   foreign: [], matches: [cutToken],
 })
-const emptyPrefix = { ...entry('…'), partial: true, kind: 'rejected' }
+// B638 review 1: words after a clipped URL. The server's prefix ends at the clip, so the text after it does not block a match.
+const midUrl = { ...entry('fix https://example.com/keeps/going/an… and then fix it'), partial: true, kind: 'rejected', prefix: 'fix https://example.com/keeps/going/an' }
+assert.deepEqual(matchQueued([midUrl], [local('fix https://example.com/keeps/going/and/going/further and then fix it')]), {
+  foreign: [], matches: [midUrl],
+})
+// Another send with the same start after the clip point does not match a different start.
+assert.deepEqual(matchQueued([midUrl], [local('fix https://example.com/other and then fix it')]), {
+  foreign: [midUrl], matches: [undefined],
+})
+const emptyPrefix ={ ...entry('…'), partial: true, kind: 'rejected' }
 assert.deepEqual(matchQueued([emptyPrefix], [mine]), { foreign: [emptyPrefix], matches: [undefined] })
 
 console.log('ok test_queue_match')

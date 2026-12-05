@@ -860,10 +860,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const { foreign: otherQueued, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
   const queueMatches = new Map(localWaiting.map((item, index) => [item.id, localMatches[index]]))
   const waitingAll = waiting + otherQueued.length
+  // Codex steers are not queued: they send at the next tool call or when the turn ends (B638).
+  const hasSteers = (data?.queued ?? []).some(entry => entry.kind === 'steer' || entry.kind === 'rejected')
   // Claude's "edit queued" pulls back its whole queue. With more than one entry, the cancel button says so, without a
   // count: the server shows at most 50 entries.
   const cancelLabel = activePane.agent !== 'claude' ? 'Hide this queued message' : waitingAll > 1 ? 'Cancel all queued messages' : 'Cancel this queued message'
-  const queueLabel = [waitingAll ? `${waitingAll} queued` : '', notSent ? `${notSent} not sent` : '',
+  const queueLabel = [waitingAll ? `${waitingAll} ${hasSteers ? 'waiting' : 'queued'}` : '', notSent ? `${notSent} not sent` : '',
     uncertain ? `${uncertain} ${uncertain === 1 ? 'delivery' : 'deliveries'} unknown` : ''].filter(Boolean).join(' · ')
   const setPending = useCallback((update: (list: Pending[]) => Pending[]) => setPendingState(list => { const next = update(list); pendingByPane.set(pane.id, next); savePending(); return next }), [pane.id])
   const dataReceivedAt = useRef(0)

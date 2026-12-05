@@ -35,8 +35,14 @@ def frame(name, version='0.170.0'):
 
 
 def entries(*items, start=0, kind='queued'):
-    return [dict(id=index, text=text, time=None, partial=partial, kind=kind)
-            for index, (text, partial) in enumerate(items, start=start)]
+    """Items are (text, partial) or (text, partial, prefix). A partial entry's prefix defaults to its text without the last "…"."""
+    result = []
+    for index, (text, partial, *prefix) in enumerate(items, start=start):
+        item = dict(id=index, text=text, time=None, partial=partial, kind=kind)
+        if partial:
+            item['prefix'] = prefix[0] if prefix else text.removesuffix('…')
+        result.append(item)
+    return result
 
 
 def four(long_text=' '.join(LONG_ROWS) + '…'):
@@ -91,6 +97,16 @@ class QueueScreenTests(unittest.TestCase):
         for name, width, expected in cases:
             with self.subTest(frame=name):
                 self.assertEqual(codex_queue.parse(frame(name, '0.172.0'), width), expected)
+
+    def test_words_after_a_clipped_url_keep_the_prefix_at_the_clip(self):
+        # Codex clips each wrapped row on its own (wrap_preview_lines), so words after a URL go on in the next rows.
+        url = 'https://example.com/a/very/long/path/that/keeps/going/an'
+        screen = frame('rejected_cut_url_60col', '0.172.0').replace(
+            '    ' + url + '\n', '    ' + url + '\n    and then fix it\n')
+        self.assertEqual(codex_queue.parse(screen, 60)[1:], entries(
+            # Only the URL lost characters, so the "…" marks that spot and the text does not end in one.
+            ('rejected R five ' + url + '… and then fix it', True, 'rejected R five ' + url),
+            start=1, kind='rejected'))
 
     def test_unknown_rows_and_missing_hint_refuse_the_entire_queue(self):
         screen = frame('queued_four')

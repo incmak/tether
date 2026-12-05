@@ -42,17 +42,30 @@ def _restored_draft(lines):
 def _entry(index, rows, cut, width, kind):
     available = width - len(INDENT) if width is not None else None
     # Codex wraps at spaces, so a full row is normal. It clips only a token too long for one row (a URL).
-    partial = cut or (available is not None and any(
-        ' ' not in row and _terminal_columns(row) >= available for row in rows if row))
-    parts = [rows[0]]
-    for prev, row in pairwise(rows):
-        words = row.split(maxsplit=1)
-        wrapped = (available is not None and prev and words
-                   and _terminal_columns(prev) + 1 + _terminal_columns(words[0]) > available)
-        parts.extend((' ' if wrapped else '\n', row))
+    # Each row is clipped on its own, so words after a clipped token go on in the next rows.
+    clipped = [available is not None and bool(row) and ' ' not in row and _terminal_columns(row) >= available
+               for row in rows]
+    parts, prefix = [rows[0]], None
+    for at, row in enumerate(rows):
+        if at:
+            prev = rows[at - 1]
+            words = row.split(maxsplit=1)
+            wrapped = (available is not None and prev and words
+                       and _terminal_columns(prev) + 1 + _terminal_columns(words[0]) > available)
+            parts.extend((' ' if wrapped else '\n', row))
+        if clipped[at]:
+            # The text a local send must start with ends at the first clipped token.
+            prefix = ''.join(parts) if prefix is None else prefix
+            parts.append('…')
+    partial = cut or prefix is not None
+    if cut:
+        prefix = ''.join(parts) if prefix is None else prefix
+        if not parts[-1] == '…':
+            parts.append('…')
+    entry = {'id': index, 'text': ''.join(parts), 'time': None, 'partial': partial, 'kind': kind}
     if partial:
-        parts.append('…')
-    return {'id': index, 'text': ''.join(parts), 'time': None, 'partial': partial, 'kind': kind}
+        entry['prefix'] = prefix
+    return entry
 
 
 def _entry_row(row):

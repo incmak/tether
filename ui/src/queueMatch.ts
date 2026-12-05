@@ -4,6 +4,8 @@ export interface QueueEntry {
   time: string | null
   kind?: 'steer' | 'rejected' | 'queued'
   partial?: boolean
+  // Codex, partial entries only: the start that a local send must have. It ends at the first clipped token.
+  prefix?: string
 }
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
@@ -13,7 +15,8 @@ const normal = (text: string) => squash(text).replace(/^(?:!\s*)+/, '!')
 /** B331: which queue entries this message box did not send itself. Each local bubble takes at most one entry.
  *  An exact match (whitespace aside) comes first: two prompts can share a long start, and hiding another sender's prompt
  *  is worse than showing one twice. Claude's display text equals the sent text (2124 queued prompts, 21 Nov 2026).
- *  B638: Codex cuts long entries (a "…" row, a clipped URL) and marks them partial. Only those match by prefix.
+ *  B638: Codex cuts long entries (a "…" row, a clipped URL) and marks them partial. Only those match by prefix: the
+ *  server's prefix, which ends at the first clipped token, as words can follow a clipped URL.
  *  The entries left came from other senders: Friday, another device or the terminal. */
 export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): { foreign: T[]; matches: (T | undefined)[] } {
   const texts = entries.map(entry => normal(entry.text))
@@ -25,7 +28,7 @@ export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: s
     used.add(index)
     return entries[index]
   })
-  const prefixes = entries.map(entry => entry.partial ? normal(entry.text.trimEnd().replace(/…$/, '')) : '')
+  const prefixes = entries.map(entry => entry.partial ? normal(entry.prefix ?? entry.text.trimEnd().replace(/…$/, '')) : '')
   localTexts.forEach((text, localIndex) => {
     if (matches[localIndex]) return
     const index = prefixes.findIndex((prefix, at) => prefix && !used.has(at) && text.startsWith(prefix))
