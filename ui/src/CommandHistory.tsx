@@ -331,14 +331,18 @@ export function CommandHistory({ api }: { api: Api }) {
       hiddenAt.current = null
     }
   })
-  // Deletes from an earlier mount (Settings closed meanwhile) can still be pending. Each one, when it settles, takes
-  // its rows off (success) or marks the list unsure (any failure but 409), and reloads: a held delete never delays
-  // the update of another.
+  // Deletes from an earlier mount (Settings closed meanwhile) can still be pending. Each one, when it settles, follows
+  // the rule at the page state, as in this mount: a success takes its rows off; a failure but 409 marks a row delete's
+  // rows unsure and takes all rows off for a bulk delete. Then it reloads: a held delete never delays another.
   useEffect(() => {
     let alive = true
     for (const { request, records } of pending) void request.then(
       () => { if (!alive) return; if (records) drop(records); else forget(); reloadList() },
-      failure => { if (!alive) return; if (!changed(failure)) unsure.current = true; reloadList() })
+      failure => {
+        if (!alive) return
+        if (!changed(failure)) { if (records) unsure.current = true; else forget() }
+        reloadList()
+      })
     return () => { alive = false }
   }, [])  // once per mount: the deletes pending when it mounts
 
@@ -348,6 +352,12 @@ export function CommandHistory({ api }: { api: Api }) {
   useEffect(() => { loaded.current = page ? { list: page.query, count: page.held ?? page.entries.length } : null }, [page])
   useEffect(() => {
     const controller = new AbortController()
+    // A list answer (or failure) whose request started before a delete settled never changes the page: it can list
+    // records that delete removed. Every delete that settles reloads at once (reloadList bumps generation in the same
+    // step), so such an answer is from an older load; the newer load decides. The abort alone is too late: React
+    // aborts this request only when it renders the new load, and an answer can land before that.
+    const started = generation.current
+    const superseded = () => controller.signal.aborted || generation.current !== started
     const want = loaded.current?.list === list ? loaded.current.count : 0
     void (async () => {
       const answer = await api<HistoryPage>(path(), undefined, controller.signal)
@@ -358,13 +368,13 @@ export function CommandHistory({ api }: { api: Api }) {
         entries = [...entries, ...rows(more).filter(entry => !seen.has(recordKey(entry)))]
         next = more.next ?? null
       }
-      if (controller.signal.aborted) return
+      if (superseded()) return
       setPage({ query: list, key, entries, next })
       unsure.current = false
       setFailure(null)
       if (answer.facets && Array.isArray(answer.facets.projects)) setFacets(answer.facets)
     })().catch(reason => {
-      if (controller.signal.aborted) return
+      if (superseded()) return
       setFailure({ key, text: failed(reason) })
       if (unsure.current) forget()
     })

@@ -310,6 +310,52 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, voiceSound: false, timeZone }))
     }, cachedZone)
 
+    // An in-page gate on fetch (B515 round 14). A Playwright route release lands each answer in its own browser task,
+    // so React can render between them. The gate keeps a delete answer and a list answer, then resolves both inside one
+    // task (microtask hops only), so the list answer lands after the delete's continuation and before React renders
+    // and aborts that list request. Off unless a test arms it.
+    await page.addInitScript(() => {
+      const realFetch = window.fetch.bind(window)
+      const armed = new Set(), kept = new Map()
+      const kindOf = (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.url, location.href)
+        const method = (init?.method || 'GET').toUpperCase()
+        if (method === 'POST' && url.pathname === '/mobile/api/command-history/delete') return 'delete'
+        if (method === 'GET' && url.pathname === '/mobile/api/command-history' && !url.searchParams.has('before')) return 'list'
+        return ''
+      }
+      // api.ts reads only ok, status, headers.get and json().
+      const fake = ({ status, json }) => ({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: () => Promise.resolve(json) })
+      window.fetch = async (input, init) => {
+        const kind = kindOf(input, init)
+        if (!kind || !armed.has(kind)) return realFetch(input, init)
+        armed.delete(kind)
+        const response = await realFetch(input, init)
+        const json = await response.json().catch(() => ({}))
+        const { promise, resolve } = Promise.withResolvers()
+        kept.set(kind, { status: response.status, json, resolve })
+        return promise
+      }
+      window.__historyGate = {
+        arm: kind => { armed.add(kind) },
+        has: kind => kept.has(kind),
+        async releaseInOrder(first, second, override) {
+          const a = kept.get(first), b = kept.get(second)
+          kept.delete(first); kept.delete(second)
+          a.resolve(fake(a))
+          for (let hop = 0; hop < 200; hop++) await Promise.resolve()
+          b.resolve(fake(override ?? b))
+        },
+        reset() { armed.clear(); for (const item of kept.values()) item.resolve(fake(item)); kept.clear() },
+      }
+    })
+    const gate = {
+      arm: kind => page.evaluate(name => window.__historyGate.arm(name), kind),
+      has: kind => page.waitForFunction(name => window.__historyGate.has(name), kind),
+      releaseInOrder: (first, second, override = null) => page.evaluate(([a, b, o]) => window.__historyGate.releaseInOrder(a, b, o), [first, second, override]),
+    }
+    const twoFrames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
     const settings = page.locator('dialog.preferences[open]')
     const section = settings.locator('section.command-history')
     const rows = section.locator('.history-row')
@@ -387,6 +433,8 @@ async function main() {
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height })
       async function check(name, options, run, beforeOpen) {
+        // ONLY: a regular expression; run only the checks whose name matches (for a quick red/green loop).
+        if (process.env.ONLY && !new RegExp(process.env.ONLY).test(name)) return
         try {
           if (beforeOpen) beforeOpen()
           await open(width, options)
@@ -398,6 +446,7 @@ async function main() {
           console.error(`FAIL ${width} ${name}\n${error.stack || error}`)
           await shot(`failure-${width}-${failed}`).catch(() => {})
         } finally {
+          await page.evaluate(() => window.__historyGate?.reset()).catch(() => {})
           for (const hold of held) hold.release()
         }
       }
@@ -1590,6 +1639,160 @@ async function main() {
         await releaseHistoryRead(reload)
         await alert.waitFor({ state: 'hidden' })
         await section.getByText(/\b2 entries since\b/).waitFor()
+      })
+
+      // B515 round 14: a list answer whose request started before a delete settled never replaces the page.
+      await check('a list answer that started before a row delete succeeded never shows the deleted row', {
+        ...twoRows, deleteOutcomes: ['conflict-without-change', 'success'],
+      }, async () => {
+        const deleteA = await startRowDelete(exchange)
+        await gate.arm('delete')
+        const deleteB = await startRowDelete(rowB)
+        await gate.arm('list')
+        await releaseDelete(deleteA, 409)
+        // A's reload read the store while B was still held, so its answer lists B.
+        await gate.has('list')
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteB, 200)
+        await gate.has('delete')
+        await gate.releaseInOrder('delete', 'list')
+        await reload.requested
+        await twoFrames()
+        const copiesWhileHeld = await sectionCopies(entries[2].text)
+        await releaseHistoryRead(reload)
+        await rowB.waitFor({ state: 'hidden' })
+        await exchange.waitFor()
+        assert.equal(copiesWhileHeld, 0, 'An older list answer brought back the deleted row while the reload was held')
+      })
+
+      await check('reopened Settings never shows a row deleted while its first list answer was in flight', {
+        ...settingsHistory, failGetAfterDelete: true,
+      }, async () => {
+        await rowB.waitFor()
+        await gate.arm('delete')
+        const deletion = await startRowDelete(rowB)
+        await gate.arm('list')
+        await reopenHistorySettings()
+        await gate.has('list')
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 200)
+        await gate.has('delete')
+        await gate.releaseInOrder('delete', 'list')
+        await reload.requested
+        await twoFrames()
+        const copiesWhileHeld = await sectionCopies(entries[2].text)
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        assert.deepEqual({ copiesWhileHeld, copiesAfterFailure: await sectionCopies(entries[2].text) },
+          { copiesWhileHeld: 0, copiesAfterFailure: 0 }, 'The first list answer of reopened Settings brought back the deleted row')
+      })
+
+      await check('a list failure that started before a partial row delete keeps the rows while the reload is held', {
+        ...twoRows, deleteOutcomes: ['conflict-without-change', 'partial'],
+      }, async () => {
+        const deleteA = await startRowDelete(rowB)
+        await gate.arm('delete')
+        const deleteB = await startRowDelete(exchange)
+        await gate.arm('list')
+        await releaseDelete(deleteA, 409)
+        await gate.has('list')
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteB, 503)
+        await gate.has('delete')
+        await gate.releaseInOrder('delete', 'list', { status: 503, json: { error: 'Fixture load failure.' } })
+        await reload.requested
+        await twoFrames()
+        const whileHeld = {
+          exchangeWords: await exchange.locator('.history-words').allTextContents(),
+          rowB: await rowB.isVisible(),
+          partialAlert: await exchange.getByRole('alert').getByText(`Could not delete. ${partialDeleteError}`, { exact: true }).isVisible(),
+          loadError: /Could not (load|refresh)/.test(await section.innerText()),
+        }
+        await releaseHistoryRead(reload)
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        assert.deepEqual(whileHeld, { exchangeWords: ['Set a reminder.', 'Your reminder is set.'], rowB: true, partialAlert: true, loadError: false },
+          'An older list failure took rows off while the reload after the partial delete was held')
+      })
+
+      // B515 round 14: a bulk delete that fails (not 409) after Settings opened again takes the rows off at once, as the
+      // dialog does; a 409 keeps them.
+      for (const [mode, outcome, code] of [['Everything', 'partial', 503], ['A word', 'fail-500', 500], ['Everything', 'conflict-without-change', 409]]) {
+        await check(`reopened Settings ${code === 409 ? 'keeps' : 'takes off'} the rows when a pending ${mode} delete answers ${code}`, {
+          deleteOutcomes: [outcome],
+        }, async () => {
+          await exchange.waitFor()
+          let deletion
+          if (mode === 'Everything') {
+            await openBulk()
+            await dialog.getByRole('radio', { name: 'Everything' }).check()
+            deletion = holdResponse('command-history/delete')
+            await dialog.getByRole('button', { name: 'Delete all 4 entries', exact: true }).click()
+          } else {
+            await openWordDelete('notes', '1 entry will be deleted.')
+            deletion = holdResponse('command-history/delete')
+            await submit.click()
+          }
+          await deletion.requested
+          await reopenHistorySettings(true)
+          await rowC.waitFor()
+          const reload = holdResponse('command-history', 'GET')
+          await releaseDelete(deletion, code)
+          await reload.requested
+          await twoFrames()
+          const whileHeld = await oldWordsInSection()
+          await releaseHistoryRead(reload)
+          await section.getByText(new RegExp(`\\b${history.records.length} entries since\\b`)).waitFor()
+          const text = await section.innerText()
+          assert.deepEqual({
+            whileHeld,
+            failureLine: [deleteError, partialDeleteError, 'did not finish'].some(line => text.includes(line)),
+          }, { whileHeld: code === 409 ? fixtureWords : [], failureLine: false },
+          `Rows while the reload was held after a reopened ${mode} delete answered ${code}`)
+        })
+      }
+
+      await check('reopened Settings keeps a partly deleted row while its reload is held', {
+        ...twoRows, deleteOutcomes: ['partial'],
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        await reopenHistorySettings()
+        await exchange.waitFor()
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 503)
+        await reload.requested
+        await twoFrames()
+        const whileHeld = await exchange.locator('.history-words').allTextContents()
+        await releaseHistoryRead(reload)
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        assert.deepEqual(whileHeld, ['Set a reminder.', 'Your reminder is set.'], 'The row left before its reload answered')
+      })
+
+      await check('reopened Settings drops its first list answer after a pending Everything fails part way', {
+        deleteOutcomes: ['partial'], failGetAfterDelete: true,
+      }, async () => {
+        await exchange.waitFor()
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'Everything' }).check()
+        const deletion = holdResponse('command-history/delete')
+        await dialog.getByRole('button', { name: 'Delete all 4 entries', exact: true }).click()
+        await deletion.requested
+        const first = holdResponse('command-history', 'GET')
+        await reopenHistorySettings(true)
+        await first.requested
+        const reload = holdResponse('command-history', 'GET')
+        await releaseDelete(deletion, 503)
+        await reload.requested
+        // The first list read the store before the delete; React has already dropped that request.
+        first.release()
+        await first.finished
+        await releaseHistoryRead(reload, 503)
+        await failedReloadRetry.waitFor()
+        const afterFailure = await oldWordsInSection()
+        const retry = holdResponse('command-history', 'GET')
+        await failedReloadRetry.click()
+        await releaseHistoryRead(retry)
+        await section.getByText(/\b3 entries since\b/).waitFor()
+        assert.deepEqual(afterFailure, [], 'Text from before the delete showed after the reload failed')
       })
 
       await check('Everything keeps deleted text off screen after a reload failure and Retry shows empty history', {
