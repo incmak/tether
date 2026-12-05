@@ -2543,19 +2543,24 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if on_hold:
             return link  # Keep the completed turn and any follow-up or deferral for resume.
         probe_folder, target = None, None
-        turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn'))
-        if (turn_trigger or can_probe or resumed_work) and 'scope_retry_at' in link:
+        turn_trigger = resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn'))
+        if (turn_trigger or can_probe) and 'scope_retry_at' in link:
             now = time.time()
             # A clock rollback can put the saved retry farther away than any backoff we set.
             if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                 return link
         if turn_trigger and link.get('approved_turn'):
+            if resumed_work:
+                link['seen_working'] = True  # Hold can preserve the turn after a later notice clears this flag.
+            untimed = link.get('follow_up_untimed_at')
             target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
             if isinstance(target, ScopeUnconfirmed):
                 return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt,
                                        reason=target.reason)
             turn_trigger = target is not None
-        turn_trigger = turn_trigger or resumed_work
+            if resumed_work and not turn_trigger and (
+                    not link.get('approved_turn') or link.get('follow_up_untimed_at') != untimed):
+                link.pop('held_work', None)  # A completed acknowledgement leaves no held work to review.
         if turn_trigger:
             # A limit or login error starts no review of its own. Work from a hold still needs a request.
             if not resumed_work and _turn_ended_on_limit(worker):

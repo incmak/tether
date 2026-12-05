@@ -68,7 +68,8 @@ class AutoGrantTests(unittest.TestCase):
     def commit(self, entry):
         return review_scope.head(entry.get('review_folder') or self.folder)
 
-    def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None, fresh=None, timed=True):
+    def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None, fresh=None, timed=True,
+                finish_only=False):
         self.now += 10
 
         def review_reply(entry, request):
@@ -77,13 +78,14 @@ class AutoGrantTests(unittest.TestCase):
                 self.verdicts[row] = verdicts[entry['id']]
             return self.verdicts.get(row)
 
+        started_at = self.user_started if source == 'user' else self.now - 3
         return review_links.observe(
             self.entries, lambda entry: {'state': state if entry is self.worker else 'Idle'},
             self.send, lambda entry: self.finished or '', alert=self.alert,
             review_reply=review_reply,
             work_mark=self.commit, commit=self.commit,
             scope=self.scope if scope is None else scope,
-            turn_source=lambda entry: (source, self.user_started if source == 'user' else self.now - 3,
+            turn_source=lambda entry: (source, None if finish_only else started_at,
                                        self.now - 2 if timed else None),
             level=lambda entry: self.level, worker_reply=lambda entry: self.finished, fresh=fresh)
 
@@ -300,6 +302,44 @@ class AutoGrantTests(unittest.TestCase):
         self.assertEqual(self.paused()['rounds'], 11)
         self.alert.assert_called_once()
         self.assertEqual(len(audit.query(kinds=['review.verdict'])['entries']), 11)
+
+    def assert_resuming_keeps_a_final_approval_complete(self, *, hold_before_approval, finish_only=False):
+        for index in range(1, 5):
+            self.block(index)
+        self.request(5)
+        if hold_before_approval:
+            self.assertTrue(review_links.hold('%13', '%12'))
+        self.observe({'%12': f'APPROVED {self.head}'})
+        if not hold_before_approval:
+            self.assertTrue(review_links.hold('%13', '%12'))
+        self.finished = 'The approved commit is unchanged.\n\nNeeds you: no'
+        self.observe(state='Working')
+        self.observe(finish_only=finish_only)
+        self.send.reset_mock()
+
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe(finish_only=finish_only)
+        self.observe(finish_only=finish_only)
+
+        self.assertEqual(review_links.approved_commits()['%13']['%12']['commit'], self.head)
+        self.assertEqual(review_links.grantable({'%13': WORKER_THREAD}), {})
+        self.assertEqual(review_links.escalated(self.entries), set())
+        self.assertFalse(review_links.unreviewed_work(self.worker, self.reviewer, self.scope))
+        self.send.assert_not_called()
+        self.alert.assert_not_called()
+
+        self.request(6)
+        self.assertEqual(self.paused()['rounds'], 5)
+        self.assertEqual(self.auto_limits(), [5])
+
+    def test_resuming_a_review_held_before_its_final_approval_keeps_it_complete(self):
+        self.assert_resuming_keeps_a_final_approval_complete(hold_before_approval=True)
+
+    def test_resuming_a_review_held_after_its_final_approval_keeps_it_complete(self):
+        self.assert_resuming_keeps_a_final_approval_complete(hold_before_approval=False)
+
+    def test_resuming_with_only_the_approval_acknowledgement_finish_time_keeps_it_complete(self):
+        self.assert_resuming_keeps_a_final_approval_complete(hold_before_approval=False, finish_only=True)
 
     def test_stale_approvals_spend_a_round_of_an_automatic_grant(self):
         self.start_task()
