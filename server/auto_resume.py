@@ -336,6 +336,22 @@ def _record(thread, pane, *, now):
     return _edit(change)
 
 
+def _drop_closed(thread, pane, *, now):
+    """True when the tab is gone. A close that named its pane, session or thread during the launch drops it here,
+    so the person sees no failure for a tab they closed."""
+    def change(saved):
+        _prune(now)
+        tab = saved['tabs'].get(thread)
+        if tab is None:
+            return True
+        if not any(key in _tombstones for key in (pane, thread, tab['pane'], tab['session_id']) if key):
+            return False
+        del saved['tabs'][thread]
+        _tombstones.update({key: now + 30 for key in (thread, pane) if key})
+        return True
+    return _edit(change)
+
+
 def _order(position):
     try:
         window, pane = position.split('.')
@@ -573,6 +589,7 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                               check=True)
                     elif not _owns(thread, pane, reused=False, now=now()):
                         _tmux(run, 'kill-pane', '-t', pane)  # Closed since the window opened.
+                        _drop_closed(thread, pane, now=now())
                         continue
                     else:
                         _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
@@ -587,7 +604,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             launched = True
         except Exception as exc:
             try:
-                _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
+                if not _drop_closed(thread, pane, now=now()):  # A close during the launch is not a failure.
+                    _update(thread, state='failed', error=(str(exc).strip() or type(exc).__name__)[:160])
             except Exception:
                 pass  # A failed save must not start the command or stop other tabs.
             if cleanup and pane:

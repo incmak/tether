@@ -1241,6 +1241,23 @@ class AutoResumeTests(unittest.TestCase):
                     self.assertEqual(set(self.tmux.panes), {'%1'})
                     self.assertEqual(auto_resume.notice()['failed'], 0)
 
+    def test_session_close_before_the_session_id_is_saved_drops_the_tab_and_sends_nothing(self):
+        # The tab has the new pane but no session id yet, so only the tombstones show the close.
+        for kill in (False, True):
+            with self.subTest(kill_session=kill):
+                self.setUp()
+                def act(argv, kill=kill):
+                    if (argv[1] == 'display-message' and argv[-1] == '#{session_id}'
+                            and argv[argv.index('-t') + 1] != '%1'):
+                        self.tmux.before = lambda argv: None
+                        auto_resume.forget_session('$1', run=self.tmux, now=lambda: self.clock)
+                        if kill:
+                            self.tmux.panes.clear()  # the real close then kills the session
+                self._launch_into_new_window(act)
+                self.assertEqual(self.sends(), [])
+                self.assertEqual(self.saved()['tabs'], {})
+                self.assertEqual(auto_resume.notice()['failed'], 0)
+
     def test_window_closed_before_its_id_is_saved_drops_the_tab_and_sends_nothing(self):
         created = []
         original = auto_resume.new_window_after
@@ -1259,11 +1276,12 @@ class AutoResumeTests(unittest.TestCase):
     def _close_during_the_key_check(self, launch):
         """B614: a close that starts after the last check must wait for the keys, then remove the tab.
         The close runs in another thread; the gate lock reports when the close reaches it, so no timing is used."""
-        reached = threading.Event()
+        reached, held = threading.Event(), []
         gate = auto_resume._keys
         class Gate:
             def __enter__(self):
                 if threading.current_thread() is not threading.main_thread():
+                    held.append(gate.locked())  # the launch must hold the gate while the close arrives
                     reached.set()
                 return gate.__enter__()
             def __exit__(self, *exc):
@@ -1286,6 +1304,7 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(len(closers), 1)
         closers[0].join(10)
         self.assertFalse(closers[0].is_alive())
+        self.assertEqual(held, [True])
         self.assertEqual(order[-1], 'closed')
         self.assertIn('keys', order)
         self.assertNotIn('closed', order[:-1])
