@@ -67,7 +67,12 @@ def fingerprints():
                 pane = dict(entry, id=f'%818{AGENTS.index(agent)}', agent=agent)
                 first = terminal_input.live_status(pane, capture)
                 now += terminal_input.ATTENTION_DELAY + 1
-                observed['status'][agent] = [first, terminal_input.live_status(pane, capture)]
+                statuses = [first, terminal_input.live_status(pane, capture)]
+                for status in statuses:
+                    # The baseline covers the parser output, before the live request identity.
+                    if text_id := status.pop('_approval_text_id', None):
+                        status['approval']['id'] = text_id
+                observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()
 

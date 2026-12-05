@@ -366,7 +366,7 @@ class Notifier:
             return
         kind, token = None, None
         if state == 'Approval':
-            kind, token = 'approval', (status.get('approval') or {}).get('id')
+            kind, token = 'approval', status.get('_approval_text_id', (status.get('approval') or {}).get('id'))
         elif state == 'Input needed':
             kind, token = 'input', (status.get('attention') or {}).get('id')
         elif state == 'Idle' and record['worked'] is not None and record['since'] - record['worked'] >= self.minimum_work:
@@ -417,6 +417,6 @@ class Notifier:
                 payload['body'] += ': ' + summary
         quick = quick_approval(pending)
         if quick:
-            # The service worker answers with this exact id; the server refuses it once the prompt on screen changes.
+            # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
         self.send(payload, priority == 'urgent')

@@ -483,7 +483,10 @@ class InputGuardTests(unittest.TestCase):
                         patch.object(terminal, 'capture_notices'), patch.object(terminal, 'capture_quota_notices'):
                     result = terminal.live_status(self.entry(agent), run)
                 self.assertEqual(result['state'], 'Approval')
-                self.assertEqual(result['approval']['id'], expected['id'])
+                self.assertRegex(result['approval']['id'], r'^[0-9a-f]{64}$')
+                self.assertNotEqual(result['approval']['id'], expected['id'])
+                self.assertEqual(dict(result['approval'], id=result['_approval_text_id']),
+                                 {key: value for key, value in expected.items() if not key.startswith('_')})
                 run.assert_called_once()
                 self.assertIn('capture-pane', run.call_args.args[0])
 

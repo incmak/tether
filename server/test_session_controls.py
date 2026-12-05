@@ -310,8 +310,10 @@ class SessionControlTests(unittest.TestCase):
         self.assertTrue(request['actionable'])
         self.assertEqual([item['text'] for item in request['options']], ['Yes, I trust this folder', 'No, exit'])
         self.assertEqual(keys, [])
+        entry = {'id': 'test', 'agent': 'antigravity', 'owner_pid': 1, 'writable': True}
+        identifier = terminal.live_status(entry, run)['approval']['id']
         with patch.object(terminal, 'verify'):
-            terminal.respond_approval({'id': 'test'}, request['id'], choice=2, run=run)
+            terminal.respond_approval(entry, identifier, choice=2, run=run)
         self.assertEqual(keys, ['Down', 'Enter'])
 
     def test_antigravity_bootstrap_does_not_require_a_transcript_or_lock(self):

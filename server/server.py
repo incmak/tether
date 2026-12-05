@@ -1215,6 +1215,7 @@ def session_context_percent(entry):
 def session_row(entry):
     """One pane in the session list. `needs` is a one-line summary when the pane waits on the user (the desktop "Needs you" list)."""
     status, codex_fresh = cached_status(entry)
+    status = {key: value for key, value in status.items() if key != '_approval_text_id'}
     context = None if codex_fresh else session_context_percent(entry)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
@@ -2382,6 +2383,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     else:
         status = live_status(config, on_screen=screens.append) if read_codex_queue else live_status(config)
         state = auto_resume.overlay(config, status)
+        state.pop('_approval_text_id', None)
     data = shell_snapshot(config) if shell else marked_snapshot(config)
     if not shell and isinstance(data.get('messages'), list):
         data = dict(data, messages=shell_log.merge(config['id'], data['messages']))
