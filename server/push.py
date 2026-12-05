@@ -420,4 +420,6 @@ class Notifier:
         if quick:
             # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if 'holdEpoch' in status:
+                payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

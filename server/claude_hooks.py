@@ -1,10 +1,13 @@
 """Quiet, fail-open agent hook capture and read-only live state."""
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
+import shutil
 import sys
 import time
 
@@ -24,6 +27,76 @@ LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
 LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
 PROC = Path('/proc')
+RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
+TURN_EVENTS = ('Stop', 'StopFailure', 'UserPromptSubmit', 'SessionEnd', 'SessionStart')
+REQUIRED_COMPLETION_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'Stop', 'UserPromptSubmit', 'SessionEnd')
+_completion_cache = (None, None)
+
+
+def completion_hooks_configured(settings, script):
+    """Cache the parsed settings. Check the script and interpreter on every call."""
+    global _completion_cache
+    try:
+        with settings.open(encoding='utf-8') as stream:
+            stamp = os.fstat(stream.fileno())
+            key = (settings, script, stamp.st_mtime_ns, stamp.st_size)
+            cached_key, data = _completion_cache
+            if cached_key == key:
+                return _has_completion_hooks(data, script)
+            try:
+                data = json.load(stream)
+            except (ValueError, RecursionError):
+                data = None
+            after = os.fstat(stream.fileno())
+            if (after.st_mtime_ns, after.st_size) != (stamp.st_mtime_ns, stamp.st_size):
+                return False
+    except OSError:
+        return False
+    _completion_cache = (key, data)
+    return _has_completion_hooks(data, script)
+
+
+def _has_completion_hooks(data, script):
+    hooks = data.get('hooks') if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or data.get('disableAllHooks', False) is not False:
+        return False
+
+    def matches(handler):
+        if (not isinstance(handler, dict) or handler.get('type') != 'command'
+                or not isinstance(handler.get('command'), str) or 'if' in handler or handler.get('once')):
+            return False
+        try:
+            words = shlex.split(handler['command'])
+            if len(words) == 3 and words[0] == '/usr/bin/env' and executable(words[0]):
+                words = words[1:]
+            if (len(words) != 2 or not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(words[0]).name)
+                    or not executable(words[0])):
+                return False
+            command_script = Path(words[1])
+            # Managed installs use a current symlink, while Python may report the release path.
+            return (command_script.is_absolute() and command_script.resolve() == script.resolve()
+                    and command_script.is_file() and os.access(command_script, os.R_OK))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    for event in REQUIRED_COMPLETION_EVENTS:
+        groups = hooks.get(event)
+        if not isinstance(groups, list) or not any(
+            isinstance(group, dict) and group.get('matcher', '') in ('', '*')
+            and isinstance(group.get('hooks'), list) and any(matches(handler) for handler in group['hooks'])
+            for group in groups
+        ):
+            return False
+    return True
+
+
+def executable(command):
+    if os.path.isabs(command):
+        return os.path.isfile(command) and os.access(command, os.X_OK)
+    if '/' in command:
+        return False
+    resolved = shutil.which(command)
+    return bool(resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK))
 
 
 def valid_session(session):
@@ -106,6 +179,54 @@ def short(value):
     return ' '.join(value.split())[:160] if isinstance(value, str) else ''
 
 
+def canonical_input(tool_input):
+    return json.dumps(tool_input, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def is_timestamp(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def update_prompt_resolution(state, data, event, agent, now):
+    if event in TURN_EVENTS and agent is None:
+        state['turn_at'] = max(now, state.get('turn_at', 0))
+    tool, tool_input = data.get('tool_name'), data.get('tool_input')
+    if (event in RESOLVING_EVENTS and isinstance(tool, str) and isinstance(tool_input, dict)
+            and (agent is None or isinstance(agent, str))):
+        digest = hashlib.sha256(canonical_input(tool_input)).hexdigest()
+        resolved = state.get('resolved', []) + [dict(tool=tool, digest=digest, agent=agent, at=now)]
+        state['resolved'] = sorted(resolved, key=lambda item: item['at'])[-32:]
+
+
+def prompt_resolution(entry):
+    """Read evidence of Claude hook activity and completed requests."""
+    session = entry.get('thread')
+    missing = (), float('-inf'), None
+    if entry.get('agent') != 'claude' or entry.get('ambiguous') or not valid_session(session):
+        return missing
+    import paths
+
+    try:
+        state = json.loads((paths.CACHE / 'hooks' / (session + '.json')).read_text())
+        if state.get('session_id') != session or state.get('agent', 'claude') != 'claude':
+            return missing
+        resolved = [item for item in state.get('resolved', []) if isinstance(item, dict)
+                    and isinstance(item.get('tool'), str) and isinstance(item.get('digest'), str)
+                    and re.fullmatch('[a-f0-9]{64}', item['digest'])
+                    and 'agent' in item and (item['agent'] is None or isinstance(item['agent'], str))
+                    and is_timestamp(item.get('at'))]
+        turn = state.get('turn_at')
+        seen_at = state.get('seen_at')
+        if state.get('ended', False) is not False or not is_timestamp(seen_at):
+            seen_at = None
+        return resolved, turn if is_timestamp(turn) else float('-inf'), seen_at
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return missing
+
+
 def update_tasks(state, data, now):
     """Parent-scoped snapshots replace provisional Bash starts, including []."""
     if now < max(state.get('tasks_at', 0), state.get('reported_at', 0)):
@@ -163,6 +284,10 @@ def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
     if event == 'PermissionRequest':
         state['permission_nonce'] = secrets.token_hex(16)
+    if state.get('agent', 'claude') == 'claude':
+        seen = state.get('seen_at')
+        state['seen_at'] = max(now, seen) if is_timestamp(seen) else now
+        update_prompt_resolution(state, data, event, agent, now)
     update_tasks(state, data, now)
     # Subagent tool context must not replace the main session's mode or effort.
     if not agent:

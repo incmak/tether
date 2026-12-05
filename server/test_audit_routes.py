@@ -11,8 +11,10 @@ from unittest.mock import Mock, patch
 
 import audit
 import backlog
+import caller_pane
 import paths
 import server
+import share_api
 import terminal_input
 
 
@@ -99,6 +101,66 @@ class AuditRouteTests(unittest.TestCase):
             status, body = replies[1]
             self.assertEqual(status, 200)
             self.assertIn(observed, body['entries'])
+
+    def test_write_routes_check_signed_in_claims_before_dispatch(self):
+        cookie = f'{server.auth.COOKIE}=credential'
+        verified = {'source': 'agent-cli', 'pane': '%12'}
+        unknown = {'source': 'unknown', 'device': 'Chrome on Mac'}
+        mismatch = (403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed='%12')})
+        unavailable = (503, {'error': caller_pane.UNKNOWN_MESSAGE})
+        unsigned = (401, {'error': 'Sign in required.'})
+
+        def share_reply(handler, status, body):
+            handler.respond(status, body)
+
+        with (patch.object(server.auth, 'MODE', 'token'), patch.object(server.auth, 'TAILSCALE', True),
+              patch.object(server.auth, 'session_value', return_value='credential'),
+              patch.object(server.auth, 'tailscale_users', return_value={'user@example.test'}),
+              patch.object(audit, '_tab_name', return_value=(None, None)), patch.object(share_api, 'get_store'),
+              patch.object(share_api, 'answer', side_effect=share_reply)):
+            for method, path, route, accepted in (
+                    ('POST', '/mobile/api/session', '_post_without_share', 413),
+                    ('DELETE', '/mobile/api/session', '_delete_plain', 413),
+                    ('POST', share_api.PREFIX + 'invalid', 'dispatch', 404)):
+                for name, sign_in, check, actor, refusal in (
+                        ('cookie', {'Cookie': cookie}, None, verified, None),
+                        ('Tailscale', {'Tailscale-User-Login': 'user@example.test'}, None, verified, None),
+                        ('mismatch', {'Cookie': cookie}, caller_pane.Mismatch, None, mismatch),
+                        ('unknown', {'Cookie': cookie}, caller_pane.Unknown, None, unavailable),
+                        ('unsigned', {}, None, unknown, unsigned),
+                        ('no claim', {'Cookie': cookie}, None, {'source': 'ui', 'device': 'Chrome on Mac'}, None),
+                        ('remote', {'Cookie': cookie}, caller_pane.verify, None, mismatch)):
+                    with self.subTest(method=method, path=path, name=name):
+                        handler = self.handler(method, path)
+                        handler.headers.update(sign_in)
+                        if name != 'no claim':
+                            handler.headers.update({'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%12'})
+                        if name == 'remote':
+                            handler.client_address = ('192.0.2.10', 1234)
+                            handler.connection = Mock()
+                        target = share_api if route == 'dispatch' else handler
+                        original = getattr(target, route)
+                        actors = []
+
+                        def dispatch(*args):
+                            actors.append(audit.capture_actor())
+                            return original(*args)
+
+                        with (patch.object(caller_pane, 'verify', side_effect=check) as verify,
+                              patch.object(target, route, side_effect=dispatch)):
+                            getattr(handler, 'do_' + method)()
+                        if name in ('unsigned', 'no claim'):
+                            verify.assert_not_called()
+                        else:
+                            verify.assert_called_once_with(handler, '%12')
+                        if name == 'remote':
+                            handler.connection.getsockname.assert_not_called()
+                        self.assertEqual(actors, [actor] if actor else [])
+                        handler.respond.assert_called_once()
+                        if refusal:
+                            self.assertEqual(handler.respond.call_args.args, refusal)
+                        else:
+                            self.assertEqual(handler.respond.call_args.args[0], accepted)
 
     def test_permission_decisions_use_verified_option_and_store_no_prompt_data(self):
         config = {'id': '%12', 'thread': 'chat', 'agent': 'codex', 'pane_name': 'Audit Log',

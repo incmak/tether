@@ -58,6 +58,7 @@ function approvalDock() {
         const state = harness()
         const { ChoiceDock } = load('src/Dock.tsx', {
           react: state.hooks, './VoiceField': { VoiceField }, './rovingRows': load('src/rovingRows.ts', { react: state.hooks }),
+          './api': load('src/api.ts', {}),
         })
         mounted = props => state.render(ChoiceDock, props)
       }
@@ -140,7 +141,7 @@ test('approval cards preserve local state by text and submit the latest instance
     assert.equal(dock.feedback(card).props.value, feedback, 'a new instance of the same plan keeps its feedback')
     button(card, 'No, keep planning').props.onClick()
     await flush()
-    assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 3, feedback } }])
+    assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 3, feedback, holdEpoch: undefined } }])
 
     // Make sure the second draft exists before the text changes.
     dock.feedback(render()).props.onChange({ target: { value: 'Add a rollback step.' } })
@@ -179,7 +180,7 @@ test('approval cards preserve local state by text and submit the latest instance
     assert.equal(refreshed.props.tabIndex, 0, 'a new instance of the same command keeps the tab stop')
     refreshed.props.onClick()
     await flush()
-    assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 2, feedback: undefined } }])
+    assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 2, feedback: undefined, holdEpoch: undefined } }])
 
     assert.equal(button(card(), 'No').props.tabIndex, 0)
     data = { ...data, approval: { ...data.approval, id: 'instance-3', text_id: 'text-2', text: 'Bash command\n  git diff --stat\nDo you want to proceed?' } }

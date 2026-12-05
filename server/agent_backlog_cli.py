@@ -11,7 +11,7 @@ import paths
 from projects import ProjectError
 
 CHAT_ENV = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID'}
-CHAT = re.compile(r'[A-Za-z0-9_-]{1,80}')
+CHAT = re.compile(backlog.CHAT_ID)
 TMUX_ENV = re.compile(r'.*,[0-9]+,([0-9]+)')
 TITLE = 100  # an item's line is its title: the Backlog sheet shows it in full. The why and how go in --detail lines.
 
@@ -28,18 +28,23 @@ def tmux_session(pane):
     return f'${found[1]}' if found else ''
 
 
+def tab_identity(agent):
+    pane = os.environ.get('TMUX_PANE', '')
+    chat = os.environ.get(CHAT_ENV[agent], '')
+    return (pane if re.fullmatch(r'%[0-9]+', pane) else '', chat if CHAT.fullmatch(chat) else '')
+
+
 def source(agent):
     """Who added the item: "codex · tmux $3 · pane %12 · chat 019a". A value that is missing or looks wrong stays out.
     The agent names itself: a Codex started from a Claude tab also has Claude's chat variable."""
     parts = [agent]
-    pane = os.environ.get('TMUX_PANE', '')
-    if re.fullmatch(r'%[0-9]+', pane):
+    pane, chat = tab_identity(agent)
+    if pane:
         session = tmux_session(pane)
         if session:
             parts.append(f'tmux {session}')
         parts.append(f'pane {pane}')
-    chat = os.environ.get(CHAT_ENV[agent], '')
-    if CHAT.fullmatch(chat):
+    if chat:
         parts.append(f'chat {chat}')
     return ' · '.join(parts)
 
@@ -76,6 +81,12 @@ def main(argv=None):
     begin = commands.add_parser('start', help='mark an open item as in progress by this tab')
     begin.add_argument('item', help='the item ID, like B12, or part of the item text')
     begin.add_argument('--agent', choices=sorted(CHAT_ENV))
+    hand = commands.add_parser('hand', help='reserve an open item for a new tab you start; refuses an item another tab holds')
+    hand.add_argument('--note', metavar='PATH', help='absolute path to the handoff note')
+    release = commands.add_parser('release', help="drop this tab's claim on an open item")
+    for command in (hand, release):
+        command.add_argument('item', help='the item ID, like B12')
+        command.add_argument('--agent', choices=sorted(CHAT_ENV))
     archive = commands.add_parser('archive', help='move every finished item to backlog/DONE.md now')
     archive.add_argument('--dry-run', action='store_true', help='only count what would move')
     done = commands.add_parser('done', help='tick an open item, with what was done')
@@ -109,6 +120,20 @@ def main(argv=None):
             print(f'Started: {backlog.brief(backlog.start(args.item, source(args.agent or guess_agent()), project, notes))}')
             if notes:
                 print('\n'.join(notes))
+        elif args.command in ('hand', 'release'):
+            agent = args.agent or guess_agent()
+            pane, chat = tab_identity(agent)
+            if args.command == 'hand':
+                if args.note is not None and not (os.path.isabs(args.note) and os.path.isfile(args.note)):
+                    raise backlog.invalid('--note must be an absolute path to an existing regular file.')
+                line = backlog.hand(args.item, source(agent), pane, chat, project, note=args.note or '')
+                title = backlog.brief(line)
+                ref = title.split(maxsplit=1)[0]
+                print(f'Handed: {title}')
+                print(f'Now start the new tab. Its task must run start {ref} first; that takes the claim. '
+                      f'If the start fails, keep this reservation and ask the user; run release {ref} if the handoff is dropped.')
+            else:
+                print(f'Released: {backlog.brief(backlog.release(args.item, pane, chat, project))}')
         elif args.command == 'archive':
             count, before, after = backlog.archive_done(args.dry_run)
             verb = 'Would move' if args.dry_run else 'Moved'

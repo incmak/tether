@@ -80,6 +80,10 @@ class QuestionTests(unittest.TestCase):
 
 
 class CopyTests(unittest.TestCase):
+    def setUp(self):
+        self.current_entries = self.enterContext(patch.object(
+            side_question, 'current_entries', return_value=[ENTRY]))
+
     def tmux(self, buffers_after, texts):
         calls = []
         state = {'sent': False}
@@ -118,6 +122,14 @@ class CopyTests(unittest.TestCase):
         self.assertIsNone(self.copy(run, shown='another question'))
         self.assertIsNone(self.copy(run, name='claude_btw_answering.txt'))
         self.assertFalse([call for call in calls if call[0] == 'send-keys'])
+
+    def test_no_copy_key_when_current_pane_identity_changed(self):
+        for current in (dict(ENTRY, thread='other-chat'), dict(ENTRY, process_start='new-process')):
+            with self.subTest(current=current):
+                self.current_entries.return_value = [current]
+                run, calls = self.tmux([], {})
+                self.assertIsNone(self.copy(run))
+                self.assertEqual(calls, [])
 
 
 class ObserveTests(unittest.TestCase):

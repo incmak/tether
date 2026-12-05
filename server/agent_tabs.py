@@ -9,6 +9,7 @@ import agents
 import audit
 import auth
 import auto_resume
+import backlog_release
 import auto_stacks
 import caller_pane
 import delegate
@@ -96,6 +97,7 @@ def _agent_exited(target, run):
         return False
 
 
+@backlog_release.budget()
 def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
     """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
     if body.get('self') is True:
@@ -224,13 +226,7 @@ def serve(handler, body, *, task_tree=None, **kwargs):
         handler.respond(403, {'error': 'Local hook authentication required.'})
         return
     claimed = body.get('session')
-    try:
-        caller_pane.verify(handler, claimed)
-    except caller_pane.Mismatch:
-        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
-        return
-    except caller_pane.Unknown:
-        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+    if not caller_pane.gate(handler, claimed, verify=caller_pane.verify):
         return
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():

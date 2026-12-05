@@ -171,7 +171,11 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
     // A busy agent keeps its own name: say so, and keep the sheet open.
     void (async () => {
       setPending(true); setError('')
-      try { const saved = await api<{ note?: string }>('rename', { pane, name: clean }); if (saved.note) setError(`Saved. ${saved.note}`); else onDone(undefined) }
+      try {
+        const target = session.panes.find(item => item.id === pane)
+        const saved = await api<{ note?: string }>('rename', { pane, name: clean, thread: target?.thread, holdEpoch: target?.holdEpoch })
+        if (saved.note) setError(`Saved. ${saved.note}`); else onDone(undefined)
+      }
       catch (failure) { setError(errorText(failure)); onMarks?.() } finally { setPending(false) }
     })()
   }
@@ -262,7 +266,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   // A busy agent keeps its own name: say so, and keep the sheet open.
   async function rename() {
     setPending(true); setError('')
-    try { const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name }); if (saved.note) setError(`Saved in Tether. ${saved.note}`); else onDone(undefined) }
+    try { const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name, thread: pane.thread, holdEpoch: pane.holdEpoch }); if (saved.note) setError(`Saved in Tether. ${saved.note}`); else onDone(undefined) }
     catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
   }
   const split = (direction: 'right' | 'down') => run(async () => (await api<{ pane: string }>('split', { session: pane.id, direction })).pane, direction)

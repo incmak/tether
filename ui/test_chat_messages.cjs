@@ -1,7 +1,7 @@
 // Chat data from the server is not trusted. Check the shared transcript reader (api.ts) and Live's lastReply,
 // which uses it, against transcripts that are missing, the wrong type, or hold bad entries.
 const { strict: assert } = require('node:assert')
-const { readFileSync } = require('node:fs')
+const { readFileSync, readdirSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
@@ -116,3 +116,36 @@ for (const invalid of [null, [], { id: 'call', status: 'unsupported' }]) {
 const [badAdvisorFields] = chatMessages({ messages: [{ ...advisor, advisor: { ...advisor.advisor, model: {}, ended: null } }] })
 same(badAdvisorFields.advisor, advisor.advisor)
 console.log('Advisor metadata keeps its identity when valid and drops malformed fields')
+
+for (const [ask, answer] of [
+  [{ id: 'permission', nonce: 'a', kind: 'permission', agent: null }, { choice: 'deny' }],
+  [{ id: 'plan', nonce: 'b', kind: 'plan', agent: null }, { choice: 'revise' }],
+]) {
+  const notice = { id: ask.id, nonce: ask.nonce, thread: 'chat', text: api.bridgeReplyNotice(ask, answer) }
+  assert.ok(notice.text)
+  const answered = { thread: 'chat', state: 'Working', approval: null, attention: null, plan: null }
+  assert.equal(api.bridgeNoticeMatches(notice, answered), true)
+  assert.equal(api.bridgeNoticeMatches(notice, { ...answered, approval: { id: 'native' } }), false)
+}
+console.log('Deny and Keep planning notices match the answered hook status')
+
+// Raw bridge access belongs to the API boundary. Views can only use its accessor.
+const rawBridgeReads = []
+for (const name of readdirSync('src', { recursive: true }).filter(name => /\.tsx?$/.test(name))) {
+  const source = ts.createSourceFile(name, readFileSync(`src/${name}`, 'utf8'), ts.ScriptTarget.Latest, true)
+  function visit(node) {
+    const raw = (ts.isPropertyAccessExpression(node) && node.name.text === 'askBridge')
+      || (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'askBridge')
+      || (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && (node.propertyName ?? node.name).getText(source) === 'askBridge')
+    if (raw) {
+      let scope = node.parent
+      while (scope && !ts.isFunctionDeclaration(scope)) scope = scope.parent
+      if (name !== 'api.ts' || !['validateAskBridge', 'normalizeBridge', 'bridgeOf'].includes(scope?.name?.text)) {
+        rawBridgeReads.push(`${name}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+}
+assert.deepEqual(rawBridgeReads, [], 'Read askBridge through the API boundary')

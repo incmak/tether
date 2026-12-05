@@ -167,7 +167,7 @@ async function notify(payload) {
   const title = payload.title || 'Tether', body = payload.body || ''
   for (const item of await self.registration.getNotifications({ tag: SUMMARY })) item.close()
   await self.registration.showNotification(title, { ...ICONS, body, tag: payload.tag, silent: payload.silent === true,
-    data: { session: payload.session, thread: payload.thread, approval: payload.approval, body: payload.body,
+    data: { session: payload.session, thread: payload.thread, approval: payload.approval, holdEpoch: payload.holdEpoch, body: payload.body,
       review: payload.review, go: payload.go, reminder: payload.reminder, occ: payload.occ },
     // A plain yes/no prompt gets Approve and Deny (the server picked it as safe to answer from here); others get Urgent only.
     actions: payload.approval ? [{ action: 'approve', title: 'Approve' }, { action: 'deny', title: 'Deny' }]
@@ -179,12 +179,12 @@ async function notify(payload) {
 // Answer the prompt by its id. The server checks the prompt on screen is still that one, so an old notification cannot
 // approve a newer request. The result replaces the notification quietly; a refusal says why and opens the pane on tap.
 async function answer(notification, approve) {
-  const { session, thread, approval, body } = notification.data || {}
+  const { session, thread, approval, holdEpoch, body } = notification.data || {}
   let error = ''
   try {
     const response = await fetch('/mobile/api/approval', { method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-Codex-Mobile': '1' },
-      body: JSON.stringify({ session, thread, approval, action: approve ? 'approve' : 'reject' }) })
+      body: JSON.stringify({ session, thread, approval, holdEpoch, action: approve ? 'approve' : 'reject' }) })
     if (!response.ok) error = (await response.json().catch(() => ({}))).error || `Error ${response.status}`
   } catch { error = 'Could not reach the server.' }
   const title = error ? `${notification.title}: not ${approve ? 'approved' : 'denied'}` : `${notification.title}: ${approve ? 'Approved' : 'Denied'}`

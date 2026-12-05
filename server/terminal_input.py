@@ -1656,12 +1656,16 @@ CODEX_QUEUE_HINT = re.compile(r'^  tab to queue message(?=\s{2,}⚠|$)')
 CODEX_PLAN_MODE = re.compile(r'^  Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)| · Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$)')
 
 
+def _codex_composer_end(lines, start):
+    return next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+
+
 def codex_composer_row(lines):
     """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it."""
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
     if start is None:  # a menu ("› 1. Yes") has its own footer, so codex_input_box refuses it
         return None
-    end = next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
+    end = _codex_composer_end(lines, start)
     last = next((i for i in range(len(lines) - 1, end, -1) if lines[i].strip()), None)
     if last is not None:
         # Map the queue hint and the Plan mode label to the usual hint, then check the footer as usual.
@@ -2101,7 +2105,7 @@ class UnverifiedBox(RuntimeError):
     """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
 
 
-def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, _size_retry=True):
+def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
     styled = capture(entry, run, styled=True)
     screen = ANSI_SGR.sub('', styled)
@@ -2123,7 +2127,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
             # Tether owns agent window sizes (window_size.py); a small client may have shrunk this one.
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
-            return prompt_draft(entry, run, verified_box=verified_box, _size_retry=False)
+            return prompt_draft(entry, run, verified_box=verified_box, raw_codex=raw_codex, _size_retry=False)
         name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
@@ -2135,7 +2139,6 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
             raise RuntimeError('Cannot verify the Antigravity input box on screen. '
                                'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
         start, end = box
-    marker = lines[start][0]
     claude_box = agent == 'claude' and claude_input_box(lines, start)
     if (agent != 'antigravity' and not claude_box
             and (re.match(r'\s*\d+[.)]\s', lines[start][1:]) and menu_question(lines[start:])
@@ -2149,23 +2152,48 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         # A draft row that starts with a box character would otherwise end the draft early (B572).
         raise UnverifiedBox('Cannot verify the Claude input box on screen. '
                             'Open the pane in Terminals to see what it shows.')
-    if agent != 'antigravity':
+    if (verified_box or raw_codex) and agent == 'codex':
+        if codex_composer_row(lines) != start:
+            raise _unverified_restart_prompt(entry)
+        if raw_codex:
+            return codex_draft_rows(entry, styled, lines, start, raw=True)
+        end = _codex_composer_end(lines, start)
+    elif agent != 'antigravity':
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
+    if read_only and agent == 'codex' and not codex_input_box(lines, start, end):
+        raise _unverified_restart_prompt(entry)
+    return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+
+
+def codex_draft_rows(entry, styled, lines, start, *, raw=False):
+    """Read a verified composer. Raw rows retain indentation, or are None if the view is clipped or malformed."""
+    end = _codex_composer_end(lines, start)
+    draft = _prompt_draft_rows(entry, styled, lines, start, end)
+    if not raw or not any(draft):
+        return draft
+    rows = lines[start:end]
+    if (rows[0][1:2] != ' ' or rows[0].endswith('↑')
+            or any(not row.startswith('  ') for row in rows[1:])
+            or any(row.endswith('↓') for row in rows)):
+        return None
+    return [row[2:].rstrip() for row in rows]
+
+
+def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
+    agent = entry['agent']
     draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
     colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
-    if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, start, end):
-        raise _unverified_restart_prompt(entry)
-    if has_text and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None:
+    if has_text and placeholder_text(styled, lines[start][0], start=start, end=end, colour=colour) is not None:
         return []
-    if read_only and entry['agent'] != 'claude':
+    if read_only and agent != 'claude':
         if not has_text:
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
-    if not ANSI_SGR.search(styled) and ((entry['agent'] == 'codex' and draft == ['Ask Codex to do anything'])
-                                      or (entry['agent'] == 'claude' and draft == ['Press up to edit queued messages'])):
+    if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
+                                      or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
         return []
     return draft
 
@@ -2573,20 +2601,22 @@ class DraftChanged(DraftError):
     """The input box no longer holds the rows that were checked, so clearing it could erase someone's edit."""
 
 
-def clear_draft(entry, run=subprocess.run, *, expect=None):
-    """Clear the agent input. With `expect`, clear only if the box still shows exactly those rows (else DraftChanged)."""
+def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None):
+    """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
     try:
-        draft = prompt_draft(entry, run, verified_box=expect is not None)
+        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex)
     except RuntimeError as exc:
         if expect is None:
             raise
         raise DraftChanged from exc
     if expect is not None and draft != expect:
         raise DraftChanged
-    if not any(draft):
+    if not draft or not any(draft):
         return
     keys = lambda *k: run([paths.TMUX, 'send-keys', '-t', entry['id'], *k], check=True, capture_output=True, timeout=5)
+    if before_clear is not None:
+        before_clear()
     keys('C-e')
     # Ctrl+U clears to the start of the line; Backspace joins the previous line of a multi-line draft.
     for _ in range(40):

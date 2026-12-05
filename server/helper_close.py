@@ -17,6 +17,7 @@ import time
 
 import audit
 import auto_resume
+import backlog_release
 import groups
 import helper_tabs
 import paths
@@ -225,7 +226,7 @@ class Closer:
         if lock is not None and not lock.acquire(timeout=2):
             return False
         try:
-            with groups.LOCK(), helper_tabs.record_lock():
+            with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
                 def quiet():
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement
