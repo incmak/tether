@@ -7,6 +7,7 @@ from itertools import product
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from threading import Lock
 import threading
@@ -300,13 +301,26 @@ class CloserTests(unittest.TestCase):
             self.assertEqual([entry['kind'] for entry in audit._entries(audit._folder() / f'{today.date()}.jsonl')],
                              ['review.link', 'review.hold'])
 
-    def test_review_hold_and_helper_sweep_continue_when_the_order_check_finds_a_bad_lock_file(self):
+    def test_review_hold_and_helper_sweep_continue_with_a_directory_at_the_audit_lock_file(self):
+        self.check_bad_lock_file('directory')
+
+    def test_review_hold_and_helper_sweep_continue_with_a_fifo_at_the_audit_lock_file(self):
+        # A child process: a regressed reader blocks for good and keeps the audit and review-link locks, which would
+        # hang every later test in this process.
+        child = subprocess.run([sys.executable, '-m', 'unittest', '-q', f'{__name__}.CloserTests.fifo_lock_file_case'],
+                               cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=120)
+        self.assertEqual(child.returncode, 0, child.stderr[-3000:])
+
+    def fifo_lock_file_case(self):
+        """Run only in a child process by the test above (no test_ prefix, so discovery skips it)."""
+        self.check_bad_lock_file('fifo')
+
+    def check_bad_lock_file(self, kind):
         audit = helper_close.audit
         links = helper_close.review_links
         today = datetime(2026, 11, 18, tzinfo=timezone.utc)
         yesterday = today - timedelta(days=1)
-        # The FIFO case runs last: a regressed reader keeps the audit and review-link locks for good.
-        for kind in ('directory', 'fifo'):
+        for kind in (kind,):
             with self.subTest(kind=kind):
                 tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
                 self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
@@ -351,15 +365,13 @@ class CloserTests(unittest.TestCase):
                     self.assertTrue(held)
                     self.assertEqual(closed, [('%3', 'the advisor has been idle for 30 minutes')])
                     self.assertEqual(tmux.killed, ['%3'])
+                    # The older record cannot get its order marker (FIFO) or no audit lock opens (directory): it
+                    # stays queued on disk and searchable, with the close of %3.
                     yesterday_log = audit._folder() / f'{yesterday.date()}.jsonl'
-                    if kind == 'fifo':  # the queued record lands; the day's order is unknown, so readers sort it
-                        self.assertCountEqual(audit._entries(yesterday_log), [later, queued])
-                        self.assertIn(queued, audit.query(limit=50)['entries'])
-                    else:  # no audit lock can be opened: every record stays queued on disk and searchable
-                        self.assertEqual(list(audit._entries(yesterday_log)), [later])
-                        spooled = list((audit._folder() / '.spool').glob('*.json'))
-                        self.assertEqual(len(spooled), 2)  # yesterday's record and the close of %3
-                        self.assertIn(queued, audit.query(limit=50)['entries'])
+                    self.assertEqual(list(audit._entries(yesterday_log)), [later])
+                    spooled = list((audit._folder() / '.spool').glob('*.json'))
+                    self.assertEqual(len(spooled), 2)
+                    self.assertIn(queued, audit.query(limit=50)['entries'])
 
     def test_linked_reviewer_waits_for_a_working_worker(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record())})

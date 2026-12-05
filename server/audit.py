@@ -333,11 +333,16 @@ def _unordered(path):
         os.close(fd)
 
 
-def _mark_clock_reversal(lock, path, entry):
-    # Use the lock file to flag days whose writes are out of timestamp order.
+def _predates_tail(path, entry):
+    """The entry is older than the day log's last line (reads that line only)."""
     with contextlib.closing(_entries(path, newest_first=True)) as entries:
         previous = next(entries, None)
-    if previous and previous['id'][:16] > entry['id'][:16]:
+    return bool(previous) and previous['id'][:16] > entry['id'][:16]
+
+
+def _mark_clock_reversal(lock, path, entry):
+    # Use the lock file to flag days whose writes are out of timestamp order.
+    if _predates_tail(path, entry):
         _mark_unordered(lock, path)
 
 
@@ -460,11 +465,14 @@ def _replay(folder, lock, today):
             # Keep the pending file whole (ids already appended are skipped next time) and land the spool anyway.
             _warn(f'could not replay pending records ({type(exc).__name__}).')
         else:
-            fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
             try:
-                os.ftruncate(fd, 0)
-            finally:
-                os.close(fd)
+                fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
+                try:
+                    os.ftruncate(fd, 0)
+                finally:
+                    os.close(fd)
+            except OSError as exc:  # its ids are in the log now, so the next replay skips them
+                _warn(f'could not clear pending records ({type(exc).__name__}).')
 
     _replay_spool(folder, lock, cutoff, ids_by_day)
 
@@ -488,14 +496,20 @@ def _replay_spool(folder, lock, cutoff, ids_by_day):
                 if entry['id'] in ids_by_day[day]:
                     path.unlink()
                     continue
-            else:
-                if path.stem in leftover_ids:
-                    continue  # Preserve a leftover file with the same id for recovery.
+            elif path.stem in leftover_ids:
+                continue  # Preserve a leftover file with the same id for recovery.
+            older = _predates_tail(day_log, entry)  # reads the last line only: a spooled entry may predate it
+            if older and not stat.S_ISREG(os.fstat(lock).st_mode):
+                # Without a saved order marker, readers that page newest-first could hide newer records.
+                _warn_spool_once(path, f'spool file {path.name} waits: the audit order marker cannot be saved.')
+                continue
+            if path.suffix == '.json':
                 landing = path.with_suffix('.landing')
                 os.replace(path, landing)
                 path = landing
 
-            _mark_clock_reversal(lock, day_log, entry)  # reads the last line only: a spooled entry may predate it
+            if older:
+                _mark_unordered(lock, day_log)
             _append(day_log, (json.dumps(entry) + '\n').encode('utf-8'))
             path.unlink()
         except Exception as exc:

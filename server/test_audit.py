@@ -512,6 +512,58 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(list(audit._entries(self.yesterday)), [queued])
         self.assertEqual(self.pending.read_bytes(), b'')
 
+    def test_an_older_spool_record_waits_until_its_order_marker_can_be_saved(self):
+        lock = self.folder / '.lock'
+        for kind, make in (('fifo', lambda: os.mkfifo(lock, 0o600)), ('directory', lambda: lock.mkdir())):
+            with self.subTest(kind=kind):
+                self.enterContext(mock.patch.object(audit, '_SPOOL_WARNED', set()))
+                self.clock.return_value = AT + 60
+                later = audit.record('tab.start', f'Later {kind}')
+                self.clock.return_value = AT + 1
+                older = audit.record_soon('tab.close', f'Older {kind}')
+                lock.unlink()
+                make()
+                with redirect_stderr(StringIO()):
+                    audit.prune()  # FIFO: replay runs but cannot save the marker; directory: no lock opens
+                self.assertNotIn(older, list(audit._entries(self.today)))
+                self.assertIn(older, audit.query(limit=50)['entries'])  # still queued and searchable
+                lock.rmdir() if kind == 'directory' else lock.unlink()
+                lock.touch(mode=0o600)
+                audit.prune()
+                self.assertEqual(list(self.spool.iterdir()), [])
+                pages, before = [], None
+                while True:  # one record per page: the older record must not hide the newer one
+                    page = audit.query(limit=1, before=before)
+                    pages += page['entries']
+                    if not page['next']:
+                        break
+                    before = page['next']
+                ids = [entry['id'] for entry in pages]
+                self.assertEqual(ids, sorted(ids, reverse=True))
+                self.assertIn(later, pages)
+                self.assertIn(older, pages)
+
+    @unittest.skipIf(audit.fcntl is None, 'requires legacy pending replay')
+    def test_a_pending_file_that_cannot_be_cleared_does_not_stop_the_spool(self):
+        queued = audit.record('tab.close', 'Already in the log')
+        self.pending.write_text(json.dumps(queued) + '\n')
+        self.pending.chmod(0o400)  # readable, so its entries replay; read-only, so it cannot be cleared
+        self.addCleanup(self.pending.chmod, 0o600)
+        landed = []
+        with redirect_stderr(StringIO()):
+            for attempt in range(2):
+                self.clock.return_value += 1
+                spooled = audit.record_soon('tab.close', f'Closed helper {attempt}')
+                self.clock.return_value += 1
+                new = audit.record('tab.start', f'Started {attempt}')
+                landed += [spooled, new]
+                self.assertEqual(list(audit._entries(self.today)), [queued, *landed])
+                self.assertEqual(list(self.spool.iterdir()), [])
+        self.pending.chmod(0o600)
+        audit.prune()
+        self.assertEqual(self.pending.read_bytes(), b'')
+        self.assertEqual(list(audit._entries(self.today)), [queued, *landed])
+
     def test_readers_include_spool_and_landing_files_without_double_counting(self):
         appended = audit.record('tab.close', 'Already appended')
         self.clock.return_value += 1
