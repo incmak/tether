@@ -568,7 +568,10 @@ class ModeTests(unittest.TestCase):
             (screen('❯', below='  ⏸ foo mode on'), '2.1.337',
              "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.337. "
              'Use the terminal view.'),
-            ('No input box', '2.1.340', 'Cannot read the permission mode. Widen the pane or use the terminal view.'),
+            ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
+             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+            ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
+             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
         )
         for frame, version, message in cases:
             with self.subTest(frame=frame, version=version):
@@ -600,7 +603,7 @@ class ModeTests(unittest.TestCase):
         )
         for frame in frames:
             self.assertNotIn(frame, (manual, auto))
-            for target in footer.MODES:
+            for target in ('default', 'accept', 'plan', 'auto'):
                 with self.subTest(frame=frame.splitlines()[-1], target=target):
                     press = Mock()
                     with self.assertRaisesRegex(RuntimeError, '^Unknown permission mode'):
@@ -620,7 +623,7 @@ class ModeTests(unittest.TestCase):
         )
         for frame in frames:
             self.assertNotEqual(frame, manual)
-            for target in footer.MODES:
+            for target in ('default', 'accept', 'plan', 'auto'):
                 with self.subTest(frame=frame.splitlines()[-1], target=target):
                     press = Mock()
                     with self.assertRaises(RuntimeError):
@@ -647,7 +650,7 @@ class ModeTests(unittest.TestCase):
         )
         for frame, message in refused:
             self.assertNotEqual(frame, manual)
-            for target in footer.MODES:
+            for target in ('default', 'accept', 'plan', 'auto'):
                 with self.subTest(frame=frame.splitlines()[-1], target=target):
                     press = Mock()
                     with self.assertRaisesRegex(RuntimeError, message):
@@ -664,6 +667,40 @@ class ModeTests(unittest.TestCase):
         press = Mock()
         self.assertEqual(footer.set_mode(lambda: footer.mode_screen(draft), press, 'default'), {'mode': 'default'})
         press.assert_not_called()
+
+    def test_set_mode_checks_the_borders_and_targets(self):
+        # Review of e1dede8f: a draft row that starts with '─', an unknown row with a skipped notice's words, a bypass
+        # target from a verified screen, and a changed mode row must not press keys; the refusal names the version.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        rule = '─' * 120
+        refused = (
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n─── not a border\n'),
+             '^The input box does not end in a border Tether knows. Claude Code 2.1.340 may have changed it'),
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n' + rule + '\n'),
+             '^The input box does not end in a border Tether knows.'),
+            (manual.replace(rule + '\n  Haiku', '─' * 100 + '\n  Haiku'),
+             '^The input box does not end in a border Tether knows.'),
+            (manual.replace('  ⏸ manual mode on', '  ⏸ manual mode on\n  Pasted text · paste again to expand'),
+             "^Unknown row under the permission mode: 'Pasted text · paste again to expand'"),
+            (manual.replace('⏸ manual mode on', 'Manual permissions active'),
+             '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
+             '2.1.337.'),
+        )
+        for frame, message in refused:
+            self.assertNotEqual(frame, manual)
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(frame=frame.splitlines()[-3:], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
+                                        version='2.1.340')
+                    press.assert_not_called()
+        for target in ('bypass', 'dontAsk', ''):
+            with self.subTest(target=target):
+                press = Mock()
+                with self.assertRaisesRegex(ValueError, '^Unknown mode.'):
+                    footer.set_mode(lambda: footer.mode_screen(manual), press, target)
+                press.assert_not_called()
 
     def test_set_mode_accepts_every_captured_suffix(self):
         # The forms seen after a mode label in server/fixtures (counts with real numbers).

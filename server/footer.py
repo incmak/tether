@@ -268,7 +268,8 @@ def _mode_like(stripped):
 
 
 def mode_screen(styled):
-    """parse() for the mode switch, which presses Shift+Tab. Under the bottom rule every capture has the status rows
+    """parse() for the mode switch, which presses Shift+Tab. The input box ends in a plain border as wide as its top
+    border, with only draft rows (empty or indented) before it. Under that border every capture has the status rows
     (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
     must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
     end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
@@ -277,17 +278,28 @@ def mode_screen(styled):
     if not result['observed']:
         return result
     plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
-    below = plain[input_anchor(plain) + 1:]
-    while below and not RULE.match(below[0].strip()):
-        below = below[1:]
-    if not below:
+    at = input_anchor(plain)
+    width = terminal_columns(plain[at - 1])
+    # The bottom border: the first row of only '─' as wide as the top border. Each row before it is a draft row
+    # (empty or indented two spaces), as in every capture. parse() must have used the same border.
+    bottom = next((index for index in range(at + 1, len(plain)) if not (plain[index] == '' or plain[index].startswith('  '))),
+                  None)
+    if bottom is None or not re.fullmatch('─+', plain[bottom]) or terminal_columns(plain[bottom]) != width:
+        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
         return result
-    width = terminal_columns(below[0])
-    rows = [line for line in below[1:] if line.strip() and not re.search(r'paste again to expand', line, re.I)]
+    loose = next(index for index in range(at + 1, len(plain)) if RULE.match(plain[index].strip()))
+    if loose != bottom:
+        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
+        return result
+    rows = [line for line in plain[bottom + 1:] if line.strip()]
     agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
     modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
     if len(modes) > 1:
         result['mode_problem'] = 'The footer shows more than one permission mode row.'
+        return result
+    if any(RULE.match(line.strip()) for line in rows[:modes[0] if modes else len(rows)]):
+        # A border among the status rows: a taller input box or another dialog, not a footer in any capture.
+        result['mode_problem'] = 'The input box does not end in a border Tether knows.'
         return result
     if modes and not all(agent[modes[0] + 1:]):
         extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
@@ -327,7 +339,7 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
     """Press Shift+Tab until the footer shows the target mode. read() returns mode_screen(); press() sends one Shift+Tab.
     Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for.
     version: the running Claude Code version, named when a label is unknown."""
-    if target not in MODES:
+    if target not in SWITCH_LABELS.values():
         raise ValueError('Unknown mode.')
     def current_mode():
         result = read()
@@ -335,7 +347,8 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
         # Keys go only to a screen with an exact mode line. No line can be a dialog, an agent bar or a clipped
         # footer: no capture shows a current Claude Code without one.
         if result.get('observed') is False or not mode:
-            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
+            raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
+                               'Widen the pane or use the terminal view.')
         if result.get('mode_problem'):
             raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
         current = SWITCH_LABELS.get(mode)
@@ -343,7 +356,8 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
             raise RuntimeError(unknown_mode(mode, version))
         if not result.get('mode_row'):
             # Only mode_screen verifies the whole row as shown.
-            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
+            raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
+                               'Widen the pane or use the terminal view.')
         return current
 
     current = current_mode()
