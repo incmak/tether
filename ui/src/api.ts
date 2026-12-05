@@ -471,7 +471,7 @@ export interface UndoStep { id: string; label: string; restart?: RestartOffer; s
 /** A tab that New task (or Send to a new tab) started in the background: the toast offers Open. */
 export interface StartedTab { pane: string; name: string }
 export const UNDO_EVENT = 'tether-undo-step'
-function restartOffer(data: unknown): RestartOffer | undefined {
+export function restartOffer(data: unknown): RestartOffer | undefined {
   const offer = (data as { restart?: Partial<RestartOffer> } | null)?.restart
   if (!offer || typeof offer.pane !== 'string' || typeof offer.name !== 'string' || typeof offer.session !== 'string') return undefined
   return { pane: offer.pane, thread: typeof offer.thread === 'string' && offer.thread ? offer.thread : null,
@@ -486,7 +486,7 @@ function startedTab(path: string, response: Response, data: unknown): StartedTab
 function announceUndo(response: Response, data: unknown, path: string) {
   if (typeof window === 'undefined') return
   const id = response.headers.get('X-Tether-Undo') ?? ''
-  const restart = response.ok ? restartOffer(data) : undefined
+  const restart = response.ok && path !== 'undo' ? restartOffer(data) : undefined
   if (!id && !restart) return
   const started = id ? startedTab(path, response, data) : undefined
   let label = ''
