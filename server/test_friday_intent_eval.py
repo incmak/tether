@@ -98,8 +98,14 @@ class IntentEvalTests(unittest.TestCase):
             with self.subTest(id=example['id']):
                 hold = assistant(tool_calls=[call('hold_note', topic='Keys', notes=['Rotate keys.'])])
                 reminder = assistant(tool_calls=[call('reminder_add', reminders=[{'text': 'Rotate keys', 'when': 'tomorrow 10:00'}])])
-                result, _ = self.run_script(example, hold, data=data)
-                self.assertEqual(result['fails'], {'wrong_tool': 1, 'wrong_args': 1})
+                if friday.NOTE_INTENT.search(example['user']):  # "remember to remind me": the gate lets it run.
+                    result, _ = self.run_script(example, hold, data=data)
+                    self.assertEqual(result['fails'], {'wrong_tool': 1, 'wrong_args': 1})
+                else:  # B636: with no ask to keep, check_tool refuses the note.
+                    result, _ = self.run_script(example, hold, assistant('Okay.'), data=data)
+                    self.assertEqual(result['fails'], {'blocked': 1, 'wrong_tool': 1, 'wrong_args': 1})
+                    self.assertEqual(result['samples'][0]['blocked'][0]['blocked'],
+                                     'The user did not ask to keep a note.')
                 result, _ = self.run_script(example, reminder, data=data)
                 self.assertEqual(result['passed'], 1, result['fails'])
 

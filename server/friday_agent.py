@@ -124,9 +124,9 @@ SYSTEM_PROMPT = (
     'Read back the dates in the confirmation. '
     'For new_chat, pass project when the user names one; if the tool asks which project, ask the user and do not guess. '
     'When new_chat has a prompt, call the tool first to read it back. On yes, call it again with the same name, agent, project, and prompt. '
-    'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold it, remember this for a topic or chat, don\'t send yet, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
+    'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold on to it, remember this for a topic or chat, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
     'Remember with a date or time is reminder_add, not hold_note. '
-    '"Don\'t send yet" or "not yet, I want to think" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
+    '"Don\'t send yet", "not yet, I want to think" or "send it after lunch" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
     'When the user asks to close chats or tabs, call close_chats first with each chat name; for the done or '
@@ -200,6 +200,12 @@ SUGGESTED_REPLY = re.compile(
     r'\b(?:reply|answer|say|send)\s+(?:"([^"]{1,80})"|“([^”]{1,80})”'
     r"|'((?:[^']|(?<=\w)'(?=\w)){1,80})'(?!\w)|‘((?:[^’]|(?<=\w)’(?=\w)){1,80})’(?!\w))", re.I)
 REMINDER_INTENT = re.compile(r'\b(?:remind(?:er|ers)?|remember)\b', re.I)
+# An ask to keep something. A deferred send ("not yet, send it after lunch", "hold off", "hold on") keeps
+# nothing, so "hold" counts only with an object. A word here only lets hold_note run; it never calls it.
+NOTE_INTENT = re.compile(
+    r"\b(?:keep|keeping|kept|note|notes|noted|jot|remember|save|store|park|together|aside)\b"
+    r"|\b(?:hold|holding|hang|hanging)\s+(?:on\s*to|onto)\b|\bhold(?:ing)?\s+(?:that|this|these|those|them|it\s+for)\b"
+    r"|\bwrite\s+(?:it|that|this|these|those|them)\s+down\b|\bdo(?:n['’]?t|\s+not)\s+forget\b", re.I)
 STT_FIXUPS = {'t third': 'Tether', 'tthird': 'Tether', 'teether': 'Tether',
               'tetter': 'Tether', "tether's": "Tether's",
               'email sessions': 'tmux sessions', 'email session': 'tmux session'}
@@ -1695,6 +1701,11 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         if name in used:
             return 'Only one ' + name + ' is allowed per spoken turn.'
         if name == 'hold_note':
+            # A yes may answer Friday's own offer to keep it ("Shall I keep that as a note?").
+            if not (NOTE_INTENT.search(last_user_text) or (
+                    plain_yes(last_user_text) and QUESTION_MARK.search(previous_assistant)
+                    and NOTE_INTENT.search(previous_assistant))):
+                return 'The user did not ask to keep a note.'
             topic = args.get('topic') if isinstance(args, dict) else None
             notes = args.get('notes') if isinstance(args, dict) else None
             if not isinstance(topic, str) or not topic.strip():
@@ -1891,7 +1902,7 @@ def tool_schemas():
          'or a task at a date. Not the backlog.', {'reminders': reminder_items}, ['reminders']),
         ('reminder_list', "Read the user's upcoming reminders.", {}, []),
         ('hold_note', "Save notes under a topic so Friday keeps them for later: keep this, note that, "
-         "remember this for a topic or chat, hold it, don't send yet, we will send them together. "
+         "remember this for a topic or chat, hold on to it, we will send them together. "
          "Only when the user asks to keep something; never for speech that only reports news. "
          "Not for a date or time (that is reminder_add).",
          {'topic': {'type': 'string', 'description': 'A short name, such as the chat name or subject.'},
@@ -3927,6 +3938,17 @@ def runtime_types():
                         elif run.failed_action and not run.succeeded_action and false_success(spoken):
                             print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
+                        elif (run.failed_action and not run.succeeded_action
+                              and any(name == 'hold_note' for name, _ in run.failed_calls)
+                              and mixed_claim(spoken, {name for name, _ in run.failed_calls})):
+                            # B636: the note intent check refuses hold_note on a deferred send, where Gemini
+                            # then claims "I saved that note" or a refused reminder ("set"), words false_success
+                            # lacks. Only runs with a refused hold_note; B481 owns the general refused-only guard.
+                            print('Friday corrected a refused note claim', file=sys.stderr, flush=True)
+                            failed = run.failed_calls[run.failed_named:]
+                            run.failed_named = len(run.failed_calls)
+                            for sentence in failed_call_sentences(failed, set()):
+                                await self.push_frame(TTSSpeakFrame(sentence))
                         elif failed := mixed_failures(run):
                             # One action succeeded and another failed or was refused (B635). The reply may not
                             # claim the failed one; the user always hears what failed.

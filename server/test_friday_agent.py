@@ -1062,6 +1062,39 @@ class FridayRulesTests(unittest.TestCase):
                 self.assertIsNotNone(friday.check_tool(name, args, 'speech', words, {name}))
         self.assertIsNone(friday.check_tool('read_notes', {}, 'tool', '', set()))
 
+    def test_hold_note_needs_an_ask_to_keep(self):
+        # B636: a deferred send keeps nothing; Gemini saved "send it to api-server after lunch" as a note.
+        args = {'topic': 'api-server', 'notes': ['send it to api-server after lunch']}
+        refused = 'The user did not ask to keep a note.'
+        for words in ('not yet, send it to api-server after lunch', 'send it later',
+                      "don't send that to api-server yet, I want to think", 'no, wait, not yet',
+                      'hold off on sending that until after lunch', 'hold on, send it after lunch',
+                      'hold on tomorrow', 'hold it, send it after lunch', 'wait until after lunch',
+                      'forget it, send it after lunch', 'yes'):
+            with self.subTest(words=words):
+                self.assertEqual(friday.check_tool('hold_note', args, 'speech', words, set()), refused)
+        for words in ('Keep this.', 'note that for api-server', 'save it for after lunch',
+                      'hold on to that for later', 'hold onto it', 'hold that for api-server',
+                      'hold it for api-server', "we'll send them together", 'jot that down',
+                      'park this for the api server chat', 'write that down', 'hang on to that',
+                      'set that aside for api-server', "don't forget this", 'do not forget the port'):
+            with self.subTest(words=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set()))
+        data = json.loads((Path(friday.__file__).parent / 'fixtures/friday_intent/cases.json').read_text())
+        asked = [case['user'] for case in data['cases']
+                 if 'hold_note' in [(case.get('expect') or {}).get('tool'), *(case.get('expect') or {}).get('any_tool', [])]]
+        self.assertGreaterEqual(len(asked), 4)
+        for words in asked:
+            with self.subTest(case=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set()))
+        offer = 'I cannot send it later on my own. Shall I keep it as a note for api-server?'
+        for words in ('yes', 'sure, go ahead'):
+            with self.subTest(after_offer=words):
+                self.assertIsNone(friday.check_tool('hold_note', args, 'speech', words, set(), offer))
+        for previous in ('I kept nothing.', 'Shall I send that to api-server?'):
+            with self.subTest(previous=previous):
+                self.assertEqual(friday.check_tool('hold_note', args, 'speech', 'yes', set(), previous), refused)
+
     def test_topic_note_guard_refuses_bad_holds_and_deletion_without_a_delete_word(self):
         topic = 'Urgent Call Spec'
         for args in ({}, {'topic': ' ', 'notes': ['note']}, {'topic': 5, 'notes': ['note']},
@@ -5408,6 +5441,31 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reply=reply), patch('sys.stderr'):
                 _, frames = await self.tool_flow(history, [([reply], 1, [])], proposal)
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [reply])
+
+    async def test_deferred_send_note_is_refused_and_not_claimed(self):
+        # B636: Gemini saved "send it to api-server after lunch" as a note in 4 of 8 live runs.
+        hold = ('hold_note', {'topic': 'api-server', 'notes': ['send it to api-server after lunch']}, {'added': 1})
+        remind = ('reminder_add', {'reminders': [{'text': 'Send it to api-server', 'when': '2026-12-05 13:00'}]},
+                  {'added': 1})
+        note, reminder = friday.REFUSED_ACTION_REPLY['hold_note'], friday.REFUSED_ACTION_REPLY['reminder_add']
+        for calls, reply, text, speak in (
+                ([hold], "Okay, I won't send it now.", ["Okay, I won't send it now."], []),
+                ([hold], 'Okay, I saved nothing and did not send it.',
+                 ['Okay, I saved nothing and did not send it.'], []),
+                ([hold], 'I saved that note for api-server.', [], [note]),
+                ([hold], "I've noted it for after lunch, okay?", [], [note]),
+                ([hold, remind], 'I saved that note for api-server.', [], [note, reminder]),
+                ([remind, hold], 'I set a reminder for after lunch.', [], [reminder, note]),
+                ([hold, remind], 'Okay, ask me again after lunch.', ['Okay, ask me again after lunch.'], [])):
+            with self.subTest(calls=[name for name, _, _ in calls], reply=reply), patch('sys.stderr'):
+                _, frames = await self.tool_flow('not yet, send it to api-server after lunch',
+                                                 [('', 1, calls), ([reply], 1, [])])
+                self.assertNotIn(('dispatch', 'hold_note'), frames)
+                self.assertNotIn(('dispatch', 'reminder_add'), frames)
+                self.assertIn({'error': 'The user did not ask to keep a note.'},
+                              [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)])
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], text)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], speak)
 
     async def test_false_success_replaces_complete_reply_after_failed_or_blocked_action(self):
         failed_send = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Fix docs'}, {'error': 'Missing chat'})
