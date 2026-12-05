@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -30,6 +31,8 @@ class FakeTmux:
         self.before = lambda argv: None
         self.screen = 'resume error'
         self.globals = {}  # global options and server formats, such as @continuum-restore and start_time
+        self.wrapped = []  # the if-shell commands that bind other commands to one server
+        self.session_options = {}  # session id: options that set-option -t wrote
 
     def add(self, entry, **options):
         self.panes[entry['id']] = dict(pane_id=entry['id'], session_id=entry['tmux_session'],
@@ -40,17 +43,58 @@ class FakeTmux:
     def lose(self, identifier=None):
         self.server = identifier
         self.panes.clear()
+        self.session_options.clear()
 
     def __call__(self, argv, **kwargs):
-        self.calls.append(argv)
-        self.before(argv)
+        if argv[1] == 'if-shell':
+            result = self.guarded(argv)
+        else:
+            self.calls.append(argv)
+            self.before(argv)
+            result = self.execute(argv)
+        if result.returncode and kwargs.get('check'):
+            raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
+        return result
+
+    def guarded(self, argv):
+        """if-shell -F '#{==:#{pid}:#{start_time},ID}' 'COMMANDS': tmux checks the server and runs COMMANDS in one step.
+        before sees each inner command first, so a test can replace the server just before the command arrives."""
+        self.wrapped.append(argv)
+        lexer = shlex.shlex(argv[-1], posix=True, punctuation_chars=';')
+        lexer.whitespace_split, lexer.commenters = True, ''
+        commands, current = [], []
+        for token in lexer:
+            if token == ';':
+                commands.append(current)
+                current = []
+            else:
+                current.append(token)
+        commands.append(current)
+        commands = [[argv[0], *command] for command in commands if command]
+        for command in commands:
+            self.before(command)
+        if not self.server:
+            return subprocess.CompletedProcess(argv, 1, '', 'no server running on /srv/tmux/default')
+        match = re.fullmatch(r'#\{==:#\{pid\}:#\{start_time\},(\d+:\d+)\}', argv[argv.index('-F') + 1])
+        if not match or match[1] != self.server:
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        output = ''
+        for command in commands:
+            self.calls.append(command)
+            result = self.execute(command)
+            if result.returncode:
+                return subprocess.CompletedProcess(argv, result.returncode, output, result.stderr)
+            output += result.stdout + '\n' if result.stdout else ''
+        return subprocess.CompletedProcess(argv, 0, output, '')
+
+    def execute(self, argv):
         command = argv[1]
         output = ''
         code = 0
         error = ''
         if command == 'display-message':
             if not self.server:
-                code, error = 1, 'no server running'
+                code, error = 1, 'no server running on /srv/tmux/default'
             elif argv[-1] == '#{pid}:#{start_time}':
                 output = self.server
             elif argv[-1] == '#{window-size}\t#{window_width}\t#{window_height}':
@@ -88,11 +132,21 @@ class FakeTmux:
                 session_id, name = row['session_id'], row['session_name']
                 position = str(int(row['window_index']) + 1) + '.0'
             self.add(dict(id=pane, tmux_session=session_id, label=name, cwd=folder, position=position))
-            output = pane
+            pid, start = self.server.split(':')
+            values = dict(self.panes[pane], pid=pid, start_time=start)
+            output = re.sub(r'#\{([^}]+)\}', lambda match: values.get(match[1], ''), argv[argv.index('-F') + 1])
         elif command == 'set-option' and '-p' in argv:
             self.panes[argv[argv.index('-t') + 1]][argv[-2]] = argv[-1]
+        elif command == 'set-option' and '-t' in argv and '-w' not in argv:
+            self.session_options.setdefault(argv[argv.index('-t') + 1], {})[argv[-2]] = argv[-1]
         elif command == 'show-options' and '-g' in argv[2]:
             output = self.globals.get(argv[-1], '')
+        elif command == 'send-keys':
+            target = argv[argv.index('-t') + 1]
+            if target not in self.panes:
+                code, error = 1, "can't find pane: " + target
+            else:
+                self.panes[target].setdefault('keys', []).append(argv[-1])
         elif command == 'capture-pane':
             output = self.screen
         elif command == 'kill-pane':
@@ -101,8 +155,6 @@ class FakeTmux:
             output = '\n'.join(sorted({row['session_id'] for row in self.panes.values()}))
         elif command == 'kill-session':
             self.panes = {pane: row for pane, row in self.panes.items() if row['session_id'] != argv[-1]}
-        if code and kwargs.get('check'):
-            raise subprocess.CalledProcessError(code, argv, output, error)
         return subprocess.CompletedProcess(argv, code, output, error)
 
 
@@ -206,7 +258,7 @@ class AutoResumeTests(unittest.TestCase):
         self.tick()
         self.assertEqual(set(self.saved()['tabs']), {kept['thread']})
         self.assertNotIn(other['thread'], self.saved()['tabs'])
-        self.assertIn('%2', auto_resume._tombstones)
+        self.assertIn(('10:100', '%2'), auto_resume._tombstones)
 
     def test_failed_kill_can_reappear_after_tombstone_ttl(self):
         self.tick()
@@ -230,7 +282,8 @@ class AutoResumeTests(unittest.TestCase):
                 self.tmux.add(live)
                 self.entries = [live]
                 def before(argv):
-                    self.assertIn('$99', auto_resume._tombstones)
+                    if '-t' in argv:  # the session lookups run after the first tombstone; the server lookup before it
+                        self.assertIn(('30:300', '$99'), auto_resume._tombstones)
                 self.tmux.before = before
                 auto_resume.forget_session('$99', run=self.tmux, now=lambda: self.clock)
                 self.tmux.before = lambda argv: None
@@ -487,8 +540,10 @@ class AutoResumeTests(unittest.TestCase):
         tab = self._resume_beside_restored_pane(pane_current_command='zsh')
         self.assertEqual((tab['pane'], tab['state']), ('%7', 'resuming'))
         self.assertFalse(any(call[1] in ('new-window', 'new-session', 'kill-pane') for call in self.tmux.calls))
-        self.assertEqual(self.sends(), [[paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD,
-                                         ';', 'send-keys', '-t', '%7', 'Enter']])
+        self.assertEqual(self.sends(), [[paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
+                                        [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])
+        # One tmux command list, so no other client command runs between the text and Enter.
+        self.assertEqual(len([call for call in self.tmux.wrapped if "'send-keys'" in call[-1]]), 1)
         self.assertEqual(self.tmux.panes['%7']['@chat_name'], 'Task')
         self.assertTrue(self.saved()['tabs'][THREAD]['reused'])
 
@@ -677,6 +732,242 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(failed['state'], 'failed')
         self.assertEqual(failed['error'], ('launcher failed: ' + 'x' * 200)[:160])
         self.assertNotIn(tab['pane'], self.tmux.panes)
+
+    # B615: pane and session ids restart at %0 and $0 on a new tmux server. A write meant for the old server must not
+    # reach a pane of the new one that happens to have the same id.
+    def replace_before(self, command, server='40:400', also=lambda argv: None):
+        """Replace the tmux server right before the first matching command reaches tmux. command is a command name
+        or a test of the argv. The new server has an unrelated pane, window or session with the id that command
+        targets. Returns a dict that gets that id under 'pane'. also(argv) runs for every command first."""
+        seen = {}
+        matches = command if callable(command) else lambda argv: argv[1] == command
+
+        def before(argv):
+            also(argv)
+            if matches(argv) and not seen:
+                target = argv[argv.index('-t') + 1]
+                seen['pane'] = target
+                self.tmux.lose(server)
+                pane = target if target.startswith('%') else '%77'
+                self.tmux.panes[pane] = dict(
+                    pane_id=pane, session_id=target if target.startswith('$') else '$77', session_name='mine',
+                    window_id=target if target.startswith('@') else '@77', pane_current_path=self.entry['cwd'],
+                    window_index='0', pane_index='0', pane_current_command='zsh')
+                seen['panes'] = dict(self.tmux.panes)
+        self.tmux.before = before
+        return seen
+
+    def assert_foreign_untouched(self, seen):
+        self.assertIn('pane', seen, 'the server was not replaced')
+        foreign = self.tmux.panes.get(seen['pane']) or self.tmux.panes.get('%77')
+        self.assertIsNotNone(foreign, 'the foreign pane was killed')
+        self.assertEqual(set(foreign), {'pane_id', 'session_id', 'session_name', 'window_id', 'pane_current_path',
+                                        'window_index', 'pane_index', 'pane_current_command'})
+        self.assertEqual(self.tmux.session_options, {}, 'a session option reached the new server')
+
+    def lose_beside(self, **options):
+        """Lose the server. The new one has another pane in the tab's session, so the resume opens a new window."""
+        self.tick()
+        self.tmux.lose('30:300')
+        self.entries = []
+        self.tmux.add(dict(self.entry, id='%50', thread=None, position='5.0'), **options)
+
+    def test_a_server_replaced_mid_launch_gets_no_write_on_a_reused_pane_id(self):
+        for command in ('set-option', 'rename-window', 'send-keys'):
+            with self.subTest(command):
+                self.setUp()
+                self.lose_beside()
+                seen = self.replace_before(command)
+                self.tick()  # sees the loss, then resumes the tab into a new window
+                self.assert_foreign_untouched(seen)
+                tab = self.saved()['tabs'][THREAD]
+                # Not a failure: the server went away under the launch. The saved server stays the old one.
+                self.assertEqual((tab['state'], tab['error']), ('pending', ''))
+                self.assertEqual(self.saved()['server'], '30:300')
+                self.tmux.before = lambda argv: None
+                self.tick()  # the next tick sees the new server and resumes the tab there
+                tab = self.saved()['tabs'][THREAD]
+                self.assertEqual(tab['state'], 'resuming')
+                self.assertNotEqual(tab['pane'], seen['pane'])
+                self.assertEqual(self.saved()['server'], '40:400')
+                self.assert_foreign_untouched(seen)
+
+    def test_a_server_replaced_before_a_session_option_gets_none_on_the_same_session_id(self):
+        for option in ('@project', '@groups'):
+            with self.subTest(option):
+                self.setUp()
+                self.lose_beside()
+                saved = self.saved()
+                saved['tabs'][THREAD]['session_options'] = {'@project': 'project-1', '@groups': GROUPS}
+                self.store(saved)
+                seen = self.replace_before(lambda argv: argv[1] == 'set-option' and '-p' not in argv
+                                           and argv[-2] == option)
+                self.tick()
+                self.assertTrue(seen['pane'].startswith('$'))
+                self.assert_foreign_untouched(seen)
+                self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_server_replaced_before_the_new_window_opens_none_beside_its_window_id(self):
+        self.lose_beside()
+        seen = self.replace_before('new-window')
+        self.tick()
+        self.assertTrue(seen['pane'].startswith('@'))
+        self.assertEqual(self.tmux.panes, seen['panes'], 'a window opened on the new server')
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+
+    def test_a_server_replaced_before_a_launch_cleanup_kill_keeps_the_same_pane_id(self):
+        def close_new_pane(argv):  # a close of the new pane right after its window opens
+            if argv[1] == 'set-option' and '-p' in argv and not closes:
+                closes.append(argv[argv.index('-t') + 1])
+                auto_resume.forget_pane(closes[0], run=self.tmux, now=lambda: self.clock)
+
+        def fail_rename(argv):
+            if argv[1] == 'rename-window':
+                raise OSError('rename failed')
+        cases = {'closed before the window was saved': lambda: auto_resume._tombstones.__setitem__(
+                     ('30:300', '%51'), self.clock + 30),
+                 'closed before the keys': lambda: setattr(self, 'also', close_new_pane),
+                 'failed after the window opened': lambda: setattr(self, 'also', fail_rename)}
+        for case, arrange in cases.items():
+            with self.subTest(case):
+                self.setUp()
+                closes, self.also = [], lambda argv: None
+                self.lose_beside()
+                self.tmux.next_id = 50
+                arrange()
+                seen = self.replace_before('kill-pane', also=lambda argv: self.also(argv))
+                self.tick()
+                self.assertEqual(seen['pane'], '%51')
+                self.assert_foreign_untouched(seen)
+
+    def test_a_server_replaced_before_the_verify_kill_keeps_the_pane_with_the_same_id(self):
+        self.tick()
+        self.restart()
+        tab = self.saved()['tabs'][THREAD]
+        self.entries = [dict(self.entry, id=tab['pane'], agent='shell', writable=False, thread=None)]
+        self.clock += auto_resume.VERIFY_SECS
+        seen = self.replace_before('kill-pane')
+        self.tick()
+        self.assertEqual(seen['pane'], tab['pane'])
+        self.assert_foreign_untouched(seen)
+
+    def test_a_close_on_an_unknown_server_blocks_the_pane_id_on_every_server(self):
+        self.lose_beside()
+        auto_resume._tombstones[(None, '%51')] = self.clock + 30
+        self.tmux.next_id = 50
+        self.tick()
+        self.assertEqual(self.saved()['tabs'], {})  # the person closed it: no resume, no failure
+        self.assertNotIn('%51', self.tmux.panes)
+
+    def test_a_session_name_like_a_tmux_client_error_is_not_a_server_change(self):
+        # tmux quotes the session name in "can't find session: lost server"; only whole client lines count.
+        for name in ('lost server', 'server exited', 'no server running'):
+            with self.subTest(name):
+                missing = lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 1, '', "can't find session: " + name + '\n')
+                result = auto_resume._bound(missing, '10:100')([paths.TMUX, 'list-panes', '-s', '-t', '=' + name + ':'])
+                self.assertEqual(result.returncode, 1)
+
+    def test_a_server_replaced_before_the_keys_into_a_restored_shell_gets_none(self):
+        seen = self.replace_before('send-keys')
+        tab = self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.assertEqual(seen['pane'], '%7')
+        self.assert_foreign_untouched(seen)
+        self.assertEqual((tab['state'], tab['error']), ('pending', ''))
+
+    def test_a_server_replaced_after_the_launch_started_one_gets_no_keys(self):
+        self.tick()
+        self.tmux.lose()
+        self.entries = []
+        seen = self.replace_before('send-keys')
+        self.tick()  # tmux is down: the launch starts a server with a new session, then that server is replaced
+        self.assert_foreign_untouched(seen)
+        self.assertEqual(self.saved()['tabs'][THREAD]['state'], 'pending')
+        self.assertEqual(self.saved()['server'], '20:200')  # the server the launch started, so the next tick sees the loss
+
+    def test_a_server_replaced_during_verify_keeps_the_pane_with_the_same_id(self):
+        for reused in (False, True):  # a reused restored shell is not killed, so only the screen read shows
+            with self.subTest(reused=reused):
+                self.setUp()
+                self.tick()
+                self.restart()
+                saved = self.saved()
+                saved['tabs'][THREAD]['reused'] = reused
+                self.store(saved)
+                tab = saved['tabs'][THREAD]
+                self.entries = [dict(self.entry, id=tab['pane'], agent='shell', writable=False, thread=None)]
+                self.clock += auto_resume.VERIFY_SECS
+                seen = self.replace_before('capture-pane')
+                self.tmux.screen = 'text of another pane'
+                self.tick()
+                self.assertEqual(seen['pane'], tab['pane'])
+                self.assert_foreign_untouched(seen)
+                self.assertEqual((self.saved()['tabs'][THREAD]['state'], self.saved()['tabs'][THREAD]['error']),
+                                 ('resuming', ''))
+
+    def test_a_close_on_the_old_server_does_not_block_the_same_pane_id_on_the_new_one(self):
+        self.lose_beside()
+        # A close on the old server named %51, the id the next new window gets on the new server.
+        auto_resume._tombstones[('10:100', '%51')] = self.clock + 30
+        self.tmux.next_id = 50
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['pane'], tab['state']), ('%51', 'resuming'))
+        self.assertEqual(self.tmux.panes['%51'].get('keys'), ['claude --resume ' + THREAD, 'Enter'])
+
+    def test_a_close_on_a_new_server_keeps_the_saved_tab_of_the_old_one(self):
+        self.tick()
+        self.tmux.lose('30:300')  # the next tick has not seen the new server yet
+        self.tmux.add(dict(self.entry, thread=None))  # an unrelated %1 on the new server
+        auto_resume.forget_pane('%1', run=self.tmux, now=lambda: self.clock)
+        self.assertIn(THREAD, self.saved()['tabs'])
+        self.assertIn(('30:300', '%1'), auto_resume._tombstones)
+        self.assertNotIn(THREAD, auto_resume._tombstones)
+
+    def test_a_close_when_tmux_cannot_tell_its_server_still_drops_the_tab(self):
+        self.tick()
+        real = self.tmux.__call__
+
+        def unknown(argv, **kwargs):
+            if argv[-1] == '#{pid}:#{start_time}':
+                return subprocess.CompletedProcess(argv, 1, '', 'server busy')
+            return real(argv, **kwargs)
+        auto_resume.forget_pane('%1', run=unknown, now=lambda: self.clock)
+        self.assertEqual(self.saved()['tabs'], {})
+        self.assertIn((None, '%1'), auto_resume._tombstones)
+
+    def test_an_unreadable_session_id_writes_no_session_options(self):
+        # An empty -t names the current session, so @project and @groups would land in another session.
+        self.tick()
+        self.tmux.lose('30:300')
+        self.entries = []
+        self.tmux.add(dict(self.entry, id='%50', thread=None, position='5.0', tmux_session=''))
+        self.tick()
+        tab = self.saved()['tabs'][THREAD]
+        self.assertEqual((tab['state'], tab['error']), ('failed', 'Could not read the tmux session of the resumed tab.'))
+        self.assertFalse(any(call[1] == 'set-option' and '-p' not in call for call in self.tmux.calls))
+        self.assertEqual(self.sends(), [])
+
+    def test_bound_commands_quote_every_argument_for_the_tmux_parser(self):
+        values = ["it's; #{pid} \"q\" $HOME ~ {}", '', ';x', 'tab\there', 'line\nbreak', '\\', '-t']
+        bound = auto_resume._bound(self.tmux, '10:100')
+        for value in values:
+            with self.subTest(value=value):
+                bound([paths.TMUX, 'set-option', '-p', '-t', '%1', '@chat_name', value], check=True)
+                self.assertEqual(self.tmux.panes['%1']['@chat_name'], value)
+        self.assertEqual(bound([paths.TMUX, 'display-message', '-p', '-t', '%1', '#{session_id}']).stdout, '$1\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            bound([paths.TMUX, 'send-keys', '-t', '%404', 'Enter'], check=True)
+        self.tmux.lose('30:300')
+        with self.assertRaises(auto_resume.ServerChanged):
+            bound([paths.TMUX, 'kill-pane', '-t', '%1'])
+        self.tmux.lose()
+        with self.assertRaises(auto_resume.ServerChanged):
+            bound([paths.TMUX, 'kill-pane', '-t', '%1'])
+        # tmux 3.4 says this when the server exits while the client connects.
+        exited = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, '', 'server exited unexpectedly\n')
+        with self.assertRaises(auto_resume.ServerChanged):
+            auto_resume._bound(exited, '10:100')([paths.TMUX, 'kill-pane', '-t', '%1'])
 
     def test_pending_agent_gets_five_verify_periods_without_kill(self):
         self.tick()
