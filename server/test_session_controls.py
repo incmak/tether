@@ -1126,11 +1126,16 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         with patch.object(terminal, 'verify'):
-            terminal.type_text(self.CLAUDE, 'my answer', enter=True, run=run)
+            for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
+                with self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)
+            codex = dict(self.CLAUDE, agent='codex')
+            terminal.type_text(codex, 'my answer', run=run)
+            terminal.type_text(codex, 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
 
 
 class PanelAndProgramTests(unittest.TestCase):

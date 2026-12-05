@@ -56,7 +56,7 @@ ORIGINALS = [
     ('model_picker', ('claude', 'MODEL_MORE_BELOW'), 'MORE_BELOW', (r'^\s*↓\s+(\d+)\s+more\s*$'), 0),
     ('model_picker', ('claude', 'MODEL_EFFORT'), 'MODEL_EFFORT', (r'(?P<level>extra\s+high|[A-Za-z]+)\s+effort(?:\s+\(default\))?\s+←/→'), re.I),
     ('model_picker', ('antigravity', 'MODEL_CURRENT'), 'MODEL_CURRENT', (r'\(curr'), 0),
-    ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(Recently blocked|Allow)\b'), 0),
+    ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(\S)'), 0),
     ('permissions_dialog', ('claude', 'PERMISSIONS_HINT'), 'HINT', (r'\bEsc\b.*(?:cancel|close|appl(?:y|ies))|←/→.*(?:switch|tabs?)'), re.I),
     ('terminal_replies', ('codex', 'REPLIES_SPINNER'), 'SPINNER', (r'\besc to interrupt\b'), re.I),
     ('terminal_replies', ('codex', 'REPLIES_PICKER'), 'PICKER', (r'enter (?:to )?(?:select|confirm|continue)|esc (?:back|to cancel|to go back)|↑/?↓|to navigate|press enter'), re.I),
@@ -475,18 +475,23 @@ class InputGuardTests(unittest.TestCase):
             available.assert_not_called()
 
     def test_good_rules_keep_live_capture_and_status_for_all_agents(self):
-        screen = 'Do you want to proceed?\n❯ 1. Yes\n  2. No'
+        screen = 'Command: echo hello\nDo you want to proceed?\n❯ 1. Yes\n  2. No'
         expected = terminal.approval(screen)
         for agent in ('claude', 'codex', 'antigravity'):
             with self.subTest(agent=agent), patch.object(detection_rules, 'available', return_value=True):
                 run = Mock(return_value=Mock(stdout=screen))
                 with patch('ask_bridge.overlay', side_effect=lambda entry, status: status), \
                         patch.object(terminal, 'capture_notices'), patch.object(terminal, 'capture_quota_notices'):
-                    result = terminal.live_status(self.entry(agent), run)
+                    entry = self.entry(agent)
+                    result = terminal.live_status(entry, run)
                 self.assertEqual(result['state'], 'Approval')
                 self.assertRegex(result['approval']['id'], r'^[0-9a-f]{64}$')
                 self.assertNotEqual(result['approval']['id'], expected['id'])
                 card = dict(result['approval'])
+                if agent == 'claude':
+                    self.assertEqual(card['id'], terminal.bound_approval(entry, screen)['id'])
+                    self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
+                    self.assertEqual(card.pop('screenKeys'), ['Up', 'Down', 'Enter'])
                 card['id'] = card.pop('text_id')
                 self.assertEqual(card,
                                  {key: value for key, value in expected.items() if not key.startswith('_')})

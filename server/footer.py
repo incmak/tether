@@ -140,7 +140,7 @@ def notice_styles(lines):
     return styles
 
 
-def parse(styled):
+def parse(styled, *, visible_keys=False):
     lines = [line.rstrip() for line in styled.splitlines()]
     plain = [ANSI_SGR.sub('', line) for line in lines]
     # Claude's input box: a ❯ line right under a rule. A sent message in the chat history also starts with ❯, but has no rule above it.
@@ -210,7 +210,7 @@ def parse(styled):
     if goal:
         result['goal'] = goal[1] or 'active'
         result['notices'] = [item for item in result['notices'] if not GOAL.search(item)]
-    transcript(plain[:notice_start], result)
+    transcript(plain[:notice_start], result, visible_keys=visible_keys)
     for item in result['notices'] + [result['status'], result['mode']]:
         if UPDATE.search(item):
             result['update'] = item
@@ -291,7 +291,7 @@ def action_prefix(choices, state):
     return True
 
 
-def heads_up(lines):
+def heads_up(lines, *, visible_keys=False):
     """One ✦ card from Claude Code's suggestion feature, in any state:
     offer (Learn more / Knew this already / Dismiss), making ("Making your page…", no keys), ready (a page link),
     explained (sections under the headline), asked, failed ("Couldn't …" with 0: OK).
@@ -337,8 +337,15 @@ def heads_up(lines):
             state = 'explained'
         if not action_prefix(choices, state):
             return None
-        options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
-    if not options and more and state in CARD_KEYS:
+        if visible_keys:
+            # A clipped label or missing row can describe the card, but cannot authorize a key.
+            options = [{'key': key, 'label': label} for (key, label), (_, shown) in zip(CARD_KEYS[state], choices)
+                       if re.sub(r'\s+', '', label) == re.sub(r'\s+', '', shown)]
+        else:
+            options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
+    elif visible_keys:
+        options = options if state == 'failed' and options == [{'key': '0', 'label': 'OK'}] else []
+    if not visible_keys and not options and more and state in CARD_KEYS:
         options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
     link = URL.search(' '.join([head] + detail))
     while detail and not detail[-1]:
@@ -348,7 +355,7 @@ def heads_up(lines):
     return {'text': head, 'state': state, 'detail': detail, 'url': link[0].rstrip('.,)') if link else None, 'more': more, 'options': options}
 
 
-def transcript(plain, result):
+def transcript(plain, result, *, visible_keys=False):
     """The live part of the screen above the input: the spinner, a running tool call and a Heads up card."""
     lines = plain[-40:]
     skip_to = 0
@@ -367,10 +374,10 @@ def transcript(plain, result):
     # Card headlines can remain visible above a long explanation. Tools still use only the last 40 rows.
     for index, line in enumerate(plain):
         if HEADS_UP.match(line):
-            card = heads_up(plain[index:])
+            card = heads_up(plain[index:], visible_keys=visible_keys)
             if card:
                 result['heads_up'] = card
-    if not result['heads_up']:
+    if not result['heads_up'] and not visible_keys:
         result['heads_up'] = clipped_card(plain)
     # A finished run leaves no spinner with an ellipsis, so a stale "Running" line is dropped with it.
     if not result['spinner']:

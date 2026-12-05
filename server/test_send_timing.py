@@ -91,13 +91,13 @@ class HeaderTests(MessageHandler, unittest.TestCase):
     def test_start_and_key_report_only_the_phases_they_use(self):
         self.run.side_effect = lambda *a, **k: self.clock.advance(0.500)
         with patch.object(server, 'start_agent', side_effect=lambda *a, **k: self.clock.advance(0.250)) as start, \
-                patch.object(server, 'verify'):
+                patch.object(server, 'verify'), patch.object(server, 'verify_screen_key'):  # B695 binding: test_screen_key_proof
             status, headers, body = self.post('start', agent='claude')
             self.assertEqual((status, body), (200, {'accepted': True}))
             start.assert_called_once_with(self.entry, 'claude', profile=None, credential=None)
             self.assertEqual(headers['Server-Timing'],
                              'choose;dur=125.000, lock;dur=0.000, other;dur=250.000, total;dur=375.000')
-            status, headers, body = self.post('key', key='Enter')
+            status, headers, body = self.post('key', key='Enter', screenPrompt='b' * 64)
             self.assertEqual((status, body), (200, {'accepted': True}))
             self.run.assert_called_once_with([server.paths.TMUX, 'send-keys', '-t', '%12', 'Enter'],
                                              check=True, capture_output=True, timeout=5)

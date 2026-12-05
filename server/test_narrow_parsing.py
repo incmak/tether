@@ -350,11 +350,8 @@ class NarrowControlTests(unittest.TestCase):
                 run = Screen(screen, 22)
                 entry = {'id': '%test', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
                 identifier = terminal.live_status(entry, run)['approval']['id']
-                with patch.object(terminal, 'verify'), self.assertRaises(RuntimeError) as caught:
+                with patch.object(terminal, 'verify'), self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.respond_approval(entry, identifier, action='approve', run=run)
-                self.assertNotIsInstance(caught.exception, terminal.PaneTooSmall)
-                self.assertIn('approval changed' if not pending['actionable'] else 'choice is unavailable',
-                              str(caught.exception))
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
 
     def test_approval_last_option_continuation_is_bound_to_request(self):

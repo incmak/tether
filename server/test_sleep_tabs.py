@@ -1443,7 +1443,10 @@ cwd = "worker"
             attention = (status.get('attention') or {}).get('reason')
             working = status['state'] == 'Working' or file.stem.startswith('working') or file.stem in (
                 'claude_stream_spinner', 'claude_stream_no_spinner')
-            if working or status.get('approval') or attention not in (None, 'no-input-box'):
+            # B695's live 2.1.337 idle captures end with '⏸ manual mode on', which Sleep does not know yet (B1010):
+            # it must refuse them, never read them as Idle.
+            manual_mode = source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle')
+            if working or manual_mode or status.get('approval') or attention not in (None, 'no-input-box'):
                 blocked.append(file)
                 for case, variant in enumerate(variants(frame)):
                     with self.subTest(file=file.relative_to(FIXTURES), case=case), \
@@ -3456,10 +3459,11 @@ class SleepReadTests(unittest.TestCase):
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'verify'), \
                 patch.object(server.subprocess, 'run') as run, patch.object(server, 'type_text') as type_text, \
-                patch.object(server, 'menu_choose') as menu_choose, patch.object(server.attention.STORE, 'clear'):
+                patch.object(server, 'menu_choose') as menu_choose, patch.object(server.attention.STORE, 'clear'), \
+                patch.object(server, 'verify_screen_key'):
             for route, fields, write in (
-                ('key', {'key': 'Up'}, run),
-                ('type', {'text': 'draft'}, type_text),
+                ('key', {'key': 'Up', 'screenPrompt': 'a' * 64}, run),  # B695: a Claude key names the card it answers
+                ('type', {'text': 'draft', 'login_url': 'https://claude.example/code'}, type_text),  # B695: Claude types only a sign-in code
                 ('menu', {'choice': 1, 'revision': 'a' * 64}, menu_choose),
             ):
                 with self.subTest(route=route):

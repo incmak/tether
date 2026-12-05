@@ -15,7 +15,10 @@ const DIALOGS = JSON.parse(execFileSync('python3', ['-c', `
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import claude_dialog
-print(json.dumps({name: claude_dialog.parse(open(sys.argv[1] + '/fixtures/claude_dialog_' + name + '.ansi').read()) for name in sys.argv[2:]}))
+dialogs = {name: claude_dialog.parse(open(sys.argv[1] + '/fixtures/claude_dialog_' + name + '.ansi').read()) for name in sys.argv[2:]}
+for dialog in dialogs.values():
+    dialog['fixtureKeys'] = sorted(claude_dialog.allowed(dialog))
+print(json.dumps(dialogs))
 `, SERVER, ...NAMES], { encoding: 'utf8', maxBuffer: 1 << 24 }))
 // The marked row of each list holds its Tab stop on the first render, wherever the mark is: also first and last.
 const marked = (name, pick) => {
@@ -30,7 +33,8 @@ if (DIALOGS.mcp) { DIALOGS.mark_first = marked('mcp', () => 0); DIALOGS.mark_las
 
 function fixtures(name) {
   const dialog = DIALOGS[name]
-  const attention = { id: 'dialog-' + dialog.title, reason: 'dialog', requiresResponse: false, text: dialog.text, dialog }
+  const attention = { id: 'dialog-' + dialog.title, reason: 'dialog', requiresResponse: false, text: dialog.text, dialog,
+    screenPrompt: `dialog-screen-${name}`, screenKeys: dialog.fixtureKeys }
   const pane = { id: '%1', tmux_session: '$1', label: 'Dialog test', agent: 'claude', dir: '/srv/project', state: 'Idle',
     writable: true, thread: 'dialog-thread', approval: null }
   const messages = [{ id: 'm1', role: 'user', text: 'Start the work.', time: '2026-11-15T08:00:00Z' },
@@ -43,7 +47,7 @@ function fixtures(name) {
     undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
-      state: 'Idle', approval: null, attention },
+      state: 'Idle', approval: null, attention, holdEpoch: 'dialog:31' },
     footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
     'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
     update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
@@ -132,6 +136,8 @@ async function main() {
           const request = response.request()
           return request.method() === 'POST' && new URL(response.url()).pathname === '/mobile/api/dialog'
             && actionName(request.postDataJSON()) === expected
+            && request.postDataJSON().screenPrompt === fixture.chat.attention.screenPrompt
+            && request.postDataJSON().holdEpoch === fixture.chat.holdEpoch
         }), button.click()])
         const pres = await card.locator('pre').count()
         if (!(await card.locator('.choice-head').innerText()).includes(dialog.title)) errors.push('wrong card title')
@@ -221,7 +227,8 @@ async function main() {
           if (await card.getByRole('tab').count() !== 5) errors.push('want 5 tabs')
           if (!await card.getByRole('button', { name: /^Toggle/ }).count()) errors.push('no toggle button')
         } else if (state === 'stats' || state === 'stats_body' || state === 'stats_narrow') {
-          if (!await card.getByRole('button', { name: /^Close/ }).count()) errors.push('a dialog with no Esc hint has no Close button')
+          const close = card.getByRole('button', { name: /^Close/ })
+          if (await close.isEnabled() !== dialog.fixtureKeys.includes('Escape')) errors.push('Close does not follow the offered Escape key')
           if (pres) errors.push('the activity chart shows as terminal text')
           const cells = await card.locator('.dlg-heat-grid i').count()
           if (cells < 7 * 38) errors.push(`the activity chart has ${cells} squares`)

@@ -40,6 +40,8 @@ def fingerprints():
                                                    'claude_2.1.337_elicitation',
                                                    # B691's live captures: test_claude_dialog checks them.
                                                    'claude_2.1.337_dialogs',
+                                                   # B695's captures: test_claude_screen_parsers checks the new keys.
+                                                   'claude_2.1.337_screen_keys', 'claude_2.1.332_approvals',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs'))
@@ -93,6 +95,11 @@ def fingerprints():
                     # The baseline masks it and compares the rest of the parser output with origin/main.
                     if (card := status.get('approval')) and card.pop('text_id', None):
                         card['id'] = 'masked'
+                    if agent == 'claude':
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
                 observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()

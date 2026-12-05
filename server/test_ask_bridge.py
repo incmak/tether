@@ -1063,7 +1063,7 @@ class RouteTests(unittest.TestCase):
         dialog = claude_dialog.parse(frame)
         rows = claude_dialog._items(dialog)
         target = next(i for i, row in enumerate(rows) if not row['selected'])
-        approval = 'Run this command?\n❯ 1. Yes\n  2. No\n'
+        approval = (fixture_root / 'claude_2.1.337_screen_keys/approval-bash-120.ansi').read_text()
         act = claude_dialog.act
         pane_b = dict(ENTRY, id='%10', thread='pane-b')
         pane_a = dict(ENTRY, id='%11', thread='pane-a')
@@ -1086,6 +1086,8 @@ class RouteTests(unittest.TestCase):
                         patch.object(claude_dialog, 'capture', return_value=screen), \
                         patch.object(claude_dialog, 'act', side_effect=lambda entry, body, **kw: act(entry, body, run=tmux, **kw)), \
                         patch.object(server.subprocess, 'run', side_effect=tmux), ThreadPoolExecutor(max_workers=1) as pool:
+                    _, binding = terminal_input.screen_key_prompt(pane_a, screen)
+                    fields = dict(fields, screenPrompt=binding['screenPrompt'])
                     write = pool.submit(self.post, path, dict(fields, holdEpoch=epoch), entry=pane_a)
                     write.add_done_callback(lambda _: entered.set())
                     try:
@@ -1153,13 +1155,12 @@ class RouteTests(unittest.TestCase):
         return [
             ('key', {'key': 'Enter'}, 'run'),
             ('key', {'key': 'Escape', 'stop': True}, 'stop_turn'),
-            ('key', {'key': '1', 'card': True}, 'card_key'),
+            ('key', {'key': '1', 'card': True, 'screenPrompt': 'card'}, 'card_key'),
             ('approval', {'approval': 'visible', 'choice': 1}, 'respond_approval'),
             ('menu', {'choice': 2, 'revision': 'a' * 64, 'answer': 'Custom'}, 'menu_choose'),
-            ('pick', {'row': 1, 'then': 'Space'}, 'picker_choose'),
-            ('dialog', {'action': 'key', 'key': 'Enter'}, 'act'),
+            ('pick', {'row': 1, 'then': 'Space', 'screenPrompt': 'picker'}, 'picker_choose'),
+            ('dialog', {'action': 'key', 'key': 'Enter', 'screenPrompt': 'dialog'}, 'act'),
             ('type', {'text': 'a code', 'enter': True, 'login_url': 'https://claude.example/code'}, 'type_text'),
-            ('type', {'text': 'raw'}, 'type_text'),
         ]
 
     def test_screen_writes_refuse_stale_or_missing_epoch_after_answer_and_retire(self):
@@ -1179,6 +1180,7 @@ class RouteTests(unittest.TestCase):
         with patch.object(server, 'live_status', return_value=approval), \
                 patch.object(bridge, 'pending', self.store), patch.object(server, 'verify'), \
                 patch.object(bridge, 'enabled', return_value=True), \
+                patch.object(server, 'verify_screen_key'), \
                 patch.object(server, 'task_user_delivery'), patch.object(server.delegate, 'source_title'):
             before = server.read_screen_status(ENTRY)['holdEpoch']
             signature = server.change_signature(ENTRY)
@@ -1217,7 +1219,8 @@ class RouteTests(unittest.TestCase):
         child = self.register(fixture('subagent-bash'))
         self.assertEqual(epoch(), start)
         with patch.object(server, 'picker_choose') as picker:
-            self.assertEqual(self.post('/mobile/api/pick', {'row': 0, 'then': 'Space', 'holdEpoch': start})[0], 200)
+            row = {'row': 0, 'then': 'Space', 'holdEpoch': start, 'revision': 'a' * 64, 'ticked': False}
+            self.assertEqual(self.post('/mobile/api/pick', row)[0], 200)
             picker.assert_called_once()
         self.store.retire(ENTRY, child)
         self.assertEqual(epoch(), start)

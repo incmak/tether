@@ -124,7 +124,7 @@ def _buffers(run):
     return set(result.stdout.splitlines()) if result.returncode == 0 else set()
 
 
-def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None, verify=None):
+def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None, verify=None, *, expected=None):
     """Press the overlay's copy key and return the raw Markdown it put in a tmux buffer, or None."""
     import terminal_input as terminal
     capture = capture or terminal.capture
@@ -139,11 +139,13 @@ def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None
             return None
         with screen_reply(entry):
             verify(entry, run)
+            before = _buffers(run)
             frame = capture(entry, run, styled=True)
             found = detect(terminal.prompt_actions.plain(frame), frame)
             if not found or not found['done'] or found['shown'] != shown:
                 return None
-            before = _buffers(run)
+            if expected is not None and terminal.screen_revision(entry, 'side-copy', found) != expected:
+                return None
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'c'], check=True, capture_output=True, timeout=5)
             made, waited = set(), 0.0
             while waited < WAIT:
@@ -186,7 +188,7 @@ def _fetch(entry, state, copy, save):
             pass
 
 
-def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, start=None, *, parse_screen=None):
+def observe(entry, screen, styled=None, now=None, copy=None, save=None, start=None, *, parse_screen=None):
     """The attention card for an open /btw overlay, or None. Starts one background fetch per answer."""
     if entry.get('agent') != 'claude':
         return None
@@ -222,6 +224,15 @@ def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, s
         coming = found['done'] and not answer and bool(entry.get('writable')) and (state['fetching'] or state['tries'] < ATTEMPTS)
         question = state['question']
     if fetch:
+        if copy is None:
+            import terminal_input as terminal
+            revision = terminal.screen_revision(entry, 'side-copy', found)
+
+            def copy(entry, shown):
+                if revision:
+                    return copy_answer(entry, shown, expected=revision)
+                return None
+
         if save is None:
             import terminal_replies
             save = terminal_replies.add_side

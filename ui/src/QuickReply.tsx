@@ -2,7 +2,7 @@ import { Loading } from './Skeleton'
 import { showTerminal } from './terminalView'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer, screenKeysFor } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
 import { ChoiceDock } from './Dock'
 import { usePolling } from './hooks'
@@ -33,6 +33,8 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   const approval = (data?.approval as Approval | null) ?? null
   const attention = data?.attention ?? null
   const bridge = bridgeOf(attention)
+  const screenCard = bridge ? null : approval ?? attention
+  const screenKeys = screenKeysFor(data?.agent ?? pane.agent, screenCard)
   const notice = replyNotice && data && bridgeNoticeMatches(replyNotice, data) ? replyNotice : null
   if (replyNotice && data && !notice) setReplyNotice(null)
   const plan = bridge ? undefined : data?.plan
@@ -71,7 +73,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
       return true
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 409) {
-        setSendError(failure.hold ? errorText(failure) : 'The chat changed. Check it, then try again.')
+        setSendError(failure.hold || (screenKeys !== undefined && path === 'key') ? errorText(failure) : 'The chat changed. Check it, then try again.')
         await refresh()
       } else setSendError(errorText(failure))
       return false
@@ -82,7 +84,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
     if (!data || disabled || writing.current) return null
     writing.current = true
     setBusy(true)
-    try { await api('dialog', { session: pane.id, thread: data.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, holdEpoch: data.holdEpoch, ...action }); return null }
+    try { await api('dialog', { session: pane.id, thread: data.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, holdEpoch: data.holdEpoch, screenPrompt: attention.screenPrompt, ...action }); return null }
     catch (failure) { return errorText(failure) }
     finally { writing.current = false; setBusy(false); await refresh() }
   }
@@ -132,7 +134,8 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
       {error ? <p role="alert">{error}</p> : !data ? <Loading />
         : plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
         : (approval || attention) && <ChoiceDock key={bridge ? `bridge:${pane.id}` : approval?.text_id ?? approval?.id ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={plan} agent={agent} disabled={disabled}
-            onChoose={choose} onKey={key => write('key', { key }, true)}
+            onChoose={choose} screenKeys={screenKeys} onKey={key => write('key', { key, screenPrompt: screenCard?.screenPrompt }, true)}
+            onPermissionsTab={tab => write('key', { key: 'Right', permissionsTab: tab, screenPrompt: attention?.screenPrompt }, false)}
             onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
       {notice && <p role="status">{notice.text}</p>}
       {!error && reply && <form className="side-pin-reply-field" onSubmit={event => { event.preventDefault(); send() }}>

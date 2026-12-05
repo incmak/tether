@@ -647,13 +647,23 @@ def read(entry, frame=None, run=subprocess.run, *, parse_screen=None):
 
 
 def allowed(dialog):
-    """tmux keys the dialog's own footer offers. Esc always closes; a list always takes the arrow keys."""
+    """tmux keys proved by the footer or by the parsed list, tabs or slider."""
     keys = {key['key'] for hint in dialog['hints'] for key in hint['keys'] if key['key']}
-    keys.add('Escape')
-    if any(block['type'] == 'list' for block in dialog['blocks']):
+    items = _items(dialog)
+    if sum(item['selected'] for item in items) == 1 and (
+            dialog['focus'] == 'search' or len(items) > 1 or any(
+                block['type'] == 'list' and (block['more_above'] or block['more_below']) for block in dialog['blocks'])):
         keys.update(('Up', 'Down'))
-    if dialog.get('tab_focus'):
+    if dialog.get('tab_focus') and dialog.get('tab') in (dialog.get('tabs') or []) and len(dialog['tabs']) > 1:
         keys.update(('Left', 'Right'))
+    if dialog.get('tab') in (dialog.get('tabs') or []) and any(
+            block['type'] == 'tabs' and len(block['tabs']) > 1 for block in dialog['blocks']):
+        keys.add('Tab')
+    # The original Plugins tab strip cycles with Tab even when its list has focus.
+    if (dialog['title'] == 'Plugins'
+            and dialog.get('tabs') == ['Discover', 'Installed', 'Marketplaces', 'Errors', 'Stats']
+            and dialog.get('tab') in dialog['tabs']):
+        keys.add('Tab')
     return keys
 
 
@@ -665,28 +675,66 @@ class Changed(RuntimeError):
     """The dialog on screen is not the one the browser acted on."""
 
 
-def act(entry, body, run=subprocess.run, sleep=time.sleep):
+def act(entry, body, run=subprocess.run, sleep=time.sleep, *, require_binding=False):
     """Do one action of the card on the real dialog. The caller holds SEND_LOCK and has verified the pane.
 
     Actions: key (one of `allowed`), row (move the cursor to a list row, then optionally press Up or Down), tab (open a tab), scale (set the slider),
     filter (replace the text of the search box). Each step reads the screen again; a dialog that closed or changed
     stops the action.
     """
+    import ask_bridge
+    from terminal_input import ScreenPromptChanged, screen_key_prompt, screen_revision, screen_stamp
+
+    epoch = None
+    latest = None
+
     def look():
-        dialog = read(entry, run=run)
+        nonlocal latest
+        if require_binding:
+            stamp = screen_stamp(entry)
+            frame = capture(entry, run)
+            dialog = read(entry, frame, run)
+            if dialog is None:
+                raise ScreenPromptChanged(entry)
+            kind, binding = screen_key_prompt(entry, frame, run, dialog=dialog)
+            if (kind != 'dialog' or not binding or screen_stamp(entry) != stamp
+                    or epoch is None and binding['screenPrompt'] != body.get('screenPrompt')
+                    or epoch is not None and screen_revision(entry, 'dialog-epoch', dialog['title']) != epoch):
+                raise ScreenPromptChanged(entry)
+        else:
+            dialog = read(entry, run=run)
         if dialog is None or dialog['title'] != body.get('title'):
+            if require_binding:
+                raise ScreenPromptChanged(entry)
             raise Changed('The dialog changed. Review it before you try again.')
+        latest = dialog
         return dialog
 
-    def press(*keys):
-        run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
+    def typing_offered(dialog):
+        return (any(block['type'] == 'search' for block in dialog['blocks'])
+                and any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']))
+
+    def press(*keys, editing=False):
+        with ask_bridge.screen_reply(entry):
+            if require_binding:
+                expected = latest
+                dialog = look()
+                if dialog != expected or (not typing_offered(dialog) if editing else not set(keys) <= allowed(dialog)):
+                    raise ScreenPromptChanged(entry)
+            run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
         sleep(STEP)
 
     def type_text(text):
         # One character per call: Claude Code's /resume search drops text that arrives in one burst (it reads as a
         # paste). A lone ";" is tmux's command separator, so it goes escaped.
         for char in text:
-            run([paths.TMUX, 'send-keys', '-l', '-t', entry['id'], '--', '\\;' if char == ';' else char], check=True, capture_output=True, timeout=5)
+            with ask_bridge.screen_reply(entry):
+                if require_binding:
+                    expected = latest
+                    dialog = look()
+                    if dialog['mode'] != expected['mode'] or not typing_offered(dialog):
+                        raise ScreenPromptChanged(entry)
+                run([paths.TMUX, 'send-keys', '-l', '-t', entry['id'], '--', '\\;' if char == ';' else char], check=True, capture_output=True, timeout=5)
             sleep(TYPE_STEP)
         sleep(STEP)
 
@@ -697,11 +745,11 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
                 [item['selected'] for item in _items(dialog)], [item['text'] for item in _items(dialog)][:1],
                 [block.get('value', block.get('tab')) for block in dialog['blocks'] if block['type'] in ('scale', 'search', 'tabs', 'options')])
 
-    def step(dialog, *keys, state=marks, tries=SETTLE):
+    def step(dialog, *keys, state=marks, tries=SETTLE, editing=False):
         """Press, then wait for Claude Code to draw the result. A decision on a screen that is not drawn yet presses
         the next key too early: the cursor then goes past its row, and a tab row wraps around."""
         before = state(dialog)
-        press(*keys)
+        press(*keys, editing=editing)
         for _ in range(tries):
             dialog = look()
             if state(dialog) != before:
@@ -710,12 +758,18 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         return dialog, state(dialog) != before
 
     dialog = look()
+    if require_binding:
+        epoch = screen_revision(entry, 'dialog-epoch', dialog['title'])
+        if epoch is None:
+            raise ScreenPromptChanged(entry)
     action = body.get('action')
     if action in ('key', 'filter') and body.get('mode') != dialog['mode']:
         raise Changed('The dialog changed. Review it before you try again.')
     if action == 'key':
         key = body.get('key')
-        if key not in allowed(dialog):
+        if not isinstance(key, str) or key not in allowed(dialog):
+            if require_binding:
+                raise ScreenPromptChanged(entry)
             raise ValueError('This dialog does not offer that key.')
         press(key)
         return
@@ -726,6 +780,8 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         # then: Up on the first row or Down on the last row shows the rows past the list, in this same action.
         if then not in (None, 'Up', 'Down'):
             raise ValueError('Invalid key.')
+        if require_binding and then is not None and then not in allowed(dialog):
+            raise ScreenPromptChanged(entry)
         idle = 0
         for _ in range(60):
             items = _items(dialog)
@@ -762,7 +818,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
                             if re.search(r'\btabs?\b', hint['effect']) and key['key'] not in ('Left', 'Right', 'Tab')), None)
             if cycle:
                 key = 'Tab'  # Tab goes forward and wraps. An arrow after it would go back and forth (seen in /plugin).
-            elif dialog.get('tab_focus'):
+            elif dialog.get('tab_focus') or offered.get('Right') == offered.get('Left') == 'to switch':
                 key = 'Right' if dialog['tabs'].index(want) > dialog['tabs'].index(dialog['tab']) else 'Left'
             elif to_tabs:
                 key = to_tabs
@@ -836,7 +892,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             if box is None or not any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']):
                 raise RuntimeError('Could not open the search box. Use the terminal for this dialog.')
         if box['value']:
-            dialog, _ = step(dialog, *['BSpace'] * len(box['value']))
+            dialog, _ = step(dialog, *['BSpace'] * len(box['value']), editing=True)
             box = next((block for block in dialog['blocks'] if block['type'] == 'search'), None)
             if box is None or box['value'] or not any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']):
                 raise RuntimeError('Could not clear the search box. Use the terminal for this dialog.')
