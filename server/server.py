@@ -801,7 +801,7 @@ def monitor_notices():
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
-                               current=review_links.approved_commits)
+                               current=review_links.approved_commits, claim=review_links.claim_approval)
         except Exception as exc:  # auto-merge must never stop the monitor
             print(f'auto-merge observe failed: {exc!r}', file=sys.stderr)
         try:

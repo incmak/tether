@@ -233,6 +233,7 @@
 .auto-merge-outcome { flex: none; font-size: 11px; font-weight: 600; line-height: 1; padding: 5px 8px; border-radius: 999px; background: var(--hover); color: var(--text); }
 .auto-merge-would_merge, .auto-merge-merged { color: var(--accent-ink); }
 .auto-merge-failed { color: var(--error); }
+.auto-merge-unknown { color: var(--attention); }
 .auto-merge-decision details > .setting-note, .auto-merge-checks { margin: 0 12px 10px; }
 .auto-merge-checks li { display: grid; grid-template-columns: 3.2em 1fr; gap: 8px; padding: 4px 0; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .auto-merge-checks li > span:last-child { min-width: 0; }
