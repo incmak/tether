@@ -816,11 +816,17 @@ def started_project(started):
     return started.partition('+')[0].rpartition(':')[0]
 
 
+def started_stack(started):
+    """The stack project id from a pane's @project_rev, or '' when the agent started outside a stack."""
+    return started.partition('+')[2].rpartition(':')[0]
+
+
 def marks(run=subprocess.run, home=None):
     """For the sidebar: each session has project, context, revision, stale and moved. Read only: a session with
     no @project yet is left out. A pane is stale when its agent started with an older revision or another project
-    (@project_rev, set by project_launch.py). The moved list has only the panes that started in another project.
-    A pane with no @project_rev did not start through Tether.
+    (@project_rev, set by project_launch.py). The moved list has only the panes that lack a folder: they started in
+    another project, or their stack project is not the one they started with (B631). The agent gets file access to
+    both folders at start only, so /clear cannot fix those. A pane with no @project_rev did not start through Tether.
     A pane in a group (groups.py) started with "pid:rev+gpid:grev"; it is stale when either part changed."""
     import groups  # groups imports this module
     shown = run([paths.TMUX, 'list-panes', '-a', '-f', '#{==:#{@zoom_for},}', '-F',
@@ -849,7 +855,7 @@ def marks(run=subprocess.run, home=None):
         if started and started != expected:
             mark['stale'].append(pane)
             start_pid = started_project(started)
-            if ID.fullmatch(start_pid) and start_pid != pid:
+            if ID.fullmatch(start_pid) and (start_pid != pid or (gpid and started_stack(started) != gpid)):
                 mark['moved'].append(pane)
     return out
 
