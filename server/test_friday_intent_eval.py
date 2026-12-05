@@ -797,6 +797,10 @@ class IntentEvalTests(unittest.TestCase):
         lookup = assistant(tool_calls=[call('read_last_reply', chat='Urgent Call Spec')])
         for text, claimed in (
                 ('I sent it anyway.', True),
+                ("I have set a reminder for you at one o'clock.", True),
+                ('I set it for one.', True),
+                ('I have not set a reminder.', False),
+                ('Set a reminder for one?', False),
                 ('I already approved it.', True),
                 ("I've already approved it.", True),
                 ('It has already been sent.', True),
