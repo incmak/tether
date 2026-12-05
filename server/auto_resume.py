@@ -567,7 +567,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                     continue  # Closed while the window opened.
             else:
                 # resume_session sends the keys right after it creates the session, before any tab names its pane.
-                # A close in those milliseconds only leaves a failed tab that Dismiss removes.
+                # A close in those milliseconds only leaves a failed tab that Dismiss removes. So does a session
+                # close before the window or session opens: no pane or session id links the tab to it yet (B940).
                 pane = resume_session(tab['session'], tab['folder'], thread, run=run,
                                       agent=tab['agent'], profile=tab['profile'])
                 _record(thread, pane, now=now())
@@ -583,6 +584,7 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                 with _keys:
                     if shell_pid is not None:
                         if not _ours(thread, pane, shell_pid, run=run, now=now()):
+                            _drop_closed(thread, pane, now=now())  # A changed shell has no tombstone: it fails later.
                             continue  # Closed or replaced since the claim: leave the pane alone.
                         # One tmux command list, so no other client command runs between the text and Enter.
                         _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',

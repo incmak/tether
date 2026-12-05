@@ -1258,6 +1258,18 @@ class AutoResumeTests(unittest.TestCase):
                 self.assertEqual(self.saved()['tabs'], {})
                 self.assertEqual(auto_resume.notice()['failed'], 0)
 
+    def test_session_close_before_the_session_id_of_a_restored_shell_is_saved_drops_the_tab(self):
+        def act(argv):
+            if argv[1] == 'display-message' and argv[-1] == '#{session_id}' and argv[argv.index('-t') + 1] == '%7':
+                self.tmux.before = lambda argv: None
+                auto_resume.forget_session('$1', run=self.tmux, now=lambda: self.clock)
+        self.tmux.before = act
+        self._resume_beside_restored_pane(pane_current_command='zsh')
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.saved()['tabs'], {})
+        self.assertEqual(auto_resume.notice()['failed'], 0)
+        self.assertIn('%7', self.tmux.panes)  # the restored shell is not ours to remove
+
     def test_window_closed_before_its_id_is_saved_drops_the_tab_and_sends_nothing(self):
         created = []
         original = auto_resume.new_window_after
