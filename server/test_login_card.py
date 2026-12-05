@@ -323,8 +323,9 @@ class LoginRegressions(unittest.TestCase):
         entry = {'id': '%fixture', 'agent': 'claude'}
         with patch.object(terminal_input, 'verify'):
             terminal_input.type_text(entry, '-literal-code', enter=True, login_url=URL, run=run)
-            self.assertEqual(calls[-2][1:], ['send-keys', '-t', '%fixture', '-l', '--', '-literal-code'])
-            self.assertEqual(calls[-1][1:], ['send-keys', '-t', '%fixture', 'Enter'])
+            self.assertEqual([call[1:] for call in calls if call[1] == 'send-keys'],
+                             [['send-keys', '-t', '%fixture', '-l', '--', '-literal-code',
+                               ';', 'send-keys', '-t', '%fixture', 'Enter']])
             for screen in ('❯ existing draft', SIGN_IN.replace('prompted >', 'prompted > existing'),
                            SIGN_IN + '\n' + SIGN_IN.replace('prompted >', 'prompted > existing')):
                 calls.clear()

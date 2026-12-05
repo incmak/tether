@@ -1126,11 +1126,14 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         with patch.object(terminal, 'verify'):
-            terminal.type_text(self.CLAUDE, 'my answer', enter=True, run=run)
+            with self.assertRaises(terminal.ScreenPromptChanged):
+                terminal.type_text(self.CLAUDE, 'my answer', enter=True, run=run)
+            terminal.type_text(self.CLAUDE, 'my answer', run=run)
+            terminal.type_text(dict(self.CLAUDE, agent='codex'), 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
 
 
 class PanelAndProgramTests(unittest.TestCase):

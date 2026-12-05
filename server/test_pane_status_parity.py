@@ -39,7 +39,9 @@ def fingerprints():
                                                    # B670's live captures: test_elicitation_screens checks them.
                                                    'claude_2.1.337_elicitation',
                                                    # B691's live captures: test_claude_dialog checks them.
-                                                   'claude_2.1.337_dialogs'))
+                                                   'claude_2.1.337_dialogs',
+                                                   # B695's captures: test_claude_screen_parsers checks the new keys.
+                                                   'claude_2.1.337_screen_keys', 'claude_2.1.332_approvals'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
@@ -90,6 +92,11 @@ def fingerprints():
                     # The baseline masks it and compares the rest of the parser output with origin/main.
                     if (card := status.get('approval')) and card.pop('text_id', None):
                         card['id'] = 'masked'
+                    if agent == 'claude':
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
                 observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()

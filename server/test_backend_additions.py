@@ -78,85 +78,90 @@ class BackendTests(unittest.TestCase):
         return handler.respond.call_args.args if handler.respond.called else None
 
     def test_control_c_uses_existing_guards_and_tmux_key(self):
-        self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-c'})[0], 200)
+        entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        body = {'session': '%12', 'thread': CHAT, 'key': 'C-c', 'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+        self.assertEqual(self.request('/mobile/api/key', body)[0], 200)
         self.verify.assert_called_once()
         self.assertEqual(self.run.call_args.args[0], [paths.TMUX, 'send-keys', '-t', '%12', 'C-c'])
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'key': 'C-c'})[0], 409)
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-z'})[0], 400)
 
     def test_stop_escape_returns_restored_text_under_send_lock(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True}
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True,
+                'holdEpoch': server.ask_bridge.pending.epoch('%12')}
 
-        def stop(config):
+        def stop(config, *, require_working):
             self.assertIs(config, entry)
             self.assertTrue(server.SEND_LOCK.locked())
-            self.verify.assert_called_once_with(entry)
+            self.assertTrue(require_working)
             return {'restored': 'write about rivers'}
 
-        with patch.object(terminal, 'stop_turn', side_effect=stop) as restore:
+        with patch.object(terminal_input, 'stop_turn', side_effect=stop) as restore:
             self.assertEqual(self.request('/mobile/api/key', body),
                              (200, {'accepted': True, 'restored': 'write about rivers'}))
-            restore.assert_called_once_with(entry)
+            restore.assert_called_once_with(entry, require_working=True)
             self.run.assert_not_called()
             self.assertEqual(self.request('/mobile/api/key', {**body, 'thread': OTHER})[0], 409)
             self.assertEqual(self.request('/mobile/api/key', body, headers={'X-Codex-Mobile': ''})[0], 403)
             self.assertEqual(restore.call_count, 1)
 
     def test_stop_restoration_requires_claude_escape_and_literal_true(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        with patch.object(terminal, 'stop_turn') as restore, \
-                patch.object(terminal, 'drop_double_escape', return_value=False):
-            for agent, key, flag in (('claude', 'Escape', 1), ('claude', 'Escape', False),
-                                     ('claude', 'C-c', True), ('codex', 'Escape', True),
-                                     ('antigravity', 'Escape', True)):
-                entry['agent'] = agent
-                body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag}
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                self.assertEqual(self.run.call_args.args[0][-1], key)
+        hold_epoch = server.ask_bridge.pending.epoch('%12')
+        with patch.object(terminal_input, 'stop_turn') as restore:
+            for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
+                                             ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
+                                             ('antigravity', 'Escape', True, 200)):
+                with self.subTest(agent=agent, key=key, stop=flag):
+                    entry['agent'] = agent
+                    body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag, 'holdEpoch': hold_epoch}
+                    self.run.reset_mock()
+                    code, payload = self.request('/mobile/api/key', body)
+                    self.assertEqual(code, status)
+                    if status == 409:
+                        self.assertIn('The terminal prompt changed', payload['error'])
+                        self.run.assert_not_called()
+                    else:
+                        self.assertEqual(payload, {'accepted': True})
+                        self.assertEqual(self.run.call_args.args[0][-1], key)
             restore.assert_not_called()
 
-    def test_double_escape_guard_uses_a_fake_clock_and_keeps_response_contract(self):
-        import terminal_input as terminal
+    def test_double_escape_guard_uses_a_fake_clock(self):
         entry = {'id': '%esc-guard', 'agent': 'claude', 'thread': CHAT, 'writable': True}
-        self.entries.return_value = [entry]
-        body = {'session': entry['id'], 'thread': CHAT, 'key': 'Escape'}
         screen = ['──────────\n❯ \n──────────\n']
         clock = [100.0]
-        with patch.dict(terminal._escape_seen, clear=True), \
-                own_time(terminal, monotonic=Mock(side_effect=lambda: clock[0])), \
-                patch.object(terminal, 'capture', side_effect=lambda *args, **kwargs: screen[0]), \
-                patch('builtins.print') as log:
-            def press():
-                self.run.reset_mock()
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                return [call.args[0][-1] for call in self.run.call_args_list if 'send-keys' in call.args[0]]
+        with patch.dict(terminal_input._escape_seen, clear=True), \
+                own_time(terminal_input, monotonic=Mock(side_effect=lambda: clock[0])), \
+                patch.object(terminal_input, 'capture', side_effect=lambda *args, **kwargs: screen[0]):
+            def dropped():
+                return terminal_input.drop_double_escape(entry, self.run)
 
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .5
-            self.assertEqual(press(), [])
-            log.assert_called_once()
-            self.assertIn('Escape', log.call_args.args[0])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
+            clock[0] += .5
+            self.assertTrue(dropped())
             clock[0] += 1.0
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
             clock[0] += .2
             screen[0] = '──────────\n❯ Keep this draft\n──────────\n'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = (Path(__file__).parent / 'test_fixtures/pickers/claude_rewind_150x39.txt').read_text()
-            self.assertEqual(press(), ['Escape'])  # Esc must still cancel an open picker.
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = 'No input box on screen'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = '──────────\n❯ \n──────────\n'
             entry['agent'] = 'codex'
-            self.assertEqual(press(), ['Escape'])
-            log.assert_called_once()
+            self.assertFalse(dropped())
 
     def test_chat_folder_validates_and_resolves(self):
         self.assertEqual(server.chat_folder('~'), str(self.root.resolve()))

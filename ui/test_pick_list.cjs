@@ -7,8 +7,9 @@ const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./brow
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const PICKER = { id: 'picker-1', reason: 'picker', title: 'Rewind', subtitle: 'Restore the code and the chat to the point before…', text: 'Rewind',
+  screenPrompt: 'rewind-screen', screenKeys: ['Up', 'Down', 'Enter', 'Escape'],
   items: [{ text: 'Fix the login bug', selected: false }, { text: 'Add the tests', selected: true }, { text: '(current)', selected: false }], more_above: 4, more_below: 0 }
-const MULTI = { ...PICKER, id: 'picker-2', title: 'Select tools',
+const MULTI = { ...PICKER, id: 'picker-2', title: 'Select tools', screenPrompt: 'select-tools-screen', screenKeys: ['Up', 'Down', 'Enter', 'Escape', 'Space'],
   choice: { selection: 'multi', focus: 0, filter: null, tabs: null, items: [{ id: 1, text: 'Read', selected: true, checked: true }, { id: 2, text: 'Write', selected: false, checked: false }], more_above: 0, more_below: 0, hints: [] },
   items: [{ text: 'Read', selected: true }, { text: 'Write', selected: false }], more_above: 0 }
 const MENU = { id: 'menu-1', reason: 'menu', menu_verified: 'a'.repeat(64), question: 'Select Model and Effort', text: 'Select Model and Effort',
@@ -18,7 +19,8 @@ const MENU = { id: 'menu-1', reason: 'menu', menu_verified: 'a'.repeat(64), ques
 const TICKS = { id: 'menu-2', reason: 'menu', menu_verified: 'b'.repeat(64), question: 'Choose features?', text: 'Choose features?',
   options: [{ id: 1, text: '☐ Alpha', detail: '', selected: true }, { id: 2, text: '☐ Beta', detail: '', selected: false }, { id: 3, text: '☐ Gamma', detail: '', selected: false }],
   choice: { selection: 'multi', focus: 0, filter: null, tabs: null, items: [{ id: 1, text: 'Alpha', selected: true, checked: true }, { id: 2, text: 'Beta', selected: false, checked: false }, { id: 3, text: 'Gamma', selected: false, checked: false }], more_above: 0, more_below: 0, hints: ['Space to toggle', 'Enter to confirm', 'Esc to cancel'] } }
-const CASES = { picker: PICKER, multi: MULTI, menu: MENU, ticks: TICKS, unverified: { ...TICKS, menu_verified: false } }
+const CASES = { picker: PICKER, multi: MULTI, menu: MENU, ticks: TICKS, unverified: { ...TICKS, menu_verified: false },
+  'old-backend': { ...PICKER, screenPrompt: undefined, screenKeys: undefined } }
 // The list name each pick must carry: the picker title, or the question of a numbered menu.
 const HEADINGS = { picker: 'Rewind', multi: 'Select tools', menu: 'Select Model and Effort', ticks: 'Choose features?' }
 
@@ -28,7 +30,7 @@ function fixtures(attention, agent) {
     reminders: emptyApiFixtures.reminders,
     undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
-    chat: { messages: [{ id: 'm1', role: 'user', text: 'Start.', time: '2026-11-17T08:00:00Z' }], busy: false, thread: pane.thread, agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Idle', approval: null, attention },
+    chat: { messages: [{ id: 'm1', role: 'user', text: 'Start.', time: '2026-11-17T08:00:00Z' }], busy: false, thread: pane.thread, agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Idle', approval: null, attention, holdEpoch: 'picker:7' },
     footer: { observed: true, model: agent, mode: 'default', notices: [] },
     'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
     update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
@@ -103,7 +105,9 @@ async function main() {
           return response.request().postDataJSON()
         }
         const picks = () => sent.filter(item => item.endpoint === 'pick').map(item => !Array.isArray(item.labels) ? `bad labels ${JSON.stringify(item)}`
-          : item.heading !== HEADINGS[state] ? `bad heading ${JSON.stringify(item.heading)}` : `${item.row}:${item.labels[item.row].replace('\n', '|')}:${item.then}:${item.labels.length}`)
+          : item.heading !== HEADINGS[state] ? `bad heading ${JSON.stringify(item.heading)}`
+          : item.screenPrompt !== fixture.chat.attention.screenPrompt || item.holdEpoch !== fixture.chat.holdEpoch ? 'wrong binding or hold epoch'
+          : `${item.row}:${item.labels[item.row].replace('\n', '|')}:${item.then}:${item.labels.length}`)
         const noKeys = () => { if (sent.some(item => item.endpoint === 'key')) errors.push(`Done used the unchecked key route: ${JSON.stringify(sent)}`) }
         // One Tab stop per list; the arrow keys move the focus and the Tab stop with it, and send nothing.
         const roving = async rowSelector => {
@@ -144,6 +148,13 @@ async function main() {
             if (picks().join() !== '1:Write:Space:2,0:Read:Enter:2') errors.push(`picks: ${picks().join()}`)
             noKeys()
           }
+        } else if (state === 'old-backend') {
+          for (const button of await dock.locator('.pick-list button, .choice-keys button').all()) {
+            if (await button.innerText() === 'Open terminal') continue
+            if (!await button.isDisabled()) errors.push(`unbound key is enabled: ${await button.innerText()}`)
+            await button.dispatchEvent('click')
+          }
+          if (choiceWrites().length) errors.push(`old backend got key writes: ${JSON.stringify(choiceWrites())}`)
         } else if (state === 'unverified') {
           await dock.getByText('Answer this in the terminal.', { exact: true }).waitFor()
           const terminal = dock.getByRole('button', { name: 'Open terminal', exact: true })
