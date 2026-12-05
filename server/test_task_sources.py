@@ -445,10 +445,17 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([row['list'] for row in first['tasks']], ['Plan Five', 'Plan Five'])
         self.assertEqual(first['tasks'][0]['due']['date'], '2026-11-20')
         self.assertEqual(first['tasks'][0]['link'],
-                         'https://planner.cloud.microsoft/webui/v1/plan/plan-5/view/board/task/a%2Fb')
+                         f'https://planner.cloud.microsoft/webui/plan/plan-5/view/board/task/a%2Fb?tid={TENANT}')
         self.poll()
         self.assertEqual(self.calls.count('/planner/plans/plan-5?$select=title'), 1)
         self.assertEqual(self.active(), [])
+
+    def test_planner_link_adds_tid_only_for_a_tenant_guid(self):
+        link = task_sources._planner_link
+        self.assertEqual(link('p%2F1', 't%3F2', TENANT),
+                         f'https://planner.cloud.microsoft/webui/plan/p%2F1/view/board/task/t%3F2?tid={TENANT}')
+        for tenant in ('contoso.com', None, ''):
+            self.assertEqual(link('p', 't', tenant), 'https://planner.cloud.microsoft/webui/plan/p/view/board/task/t')
 
     def test_planner_plan_without_access_keeps_other_tasks(self):
         self.pages[PLANNER] = page({'id': '1', 'planId': 'gone', 'title': 'Old plan task', 'percentComplete': 0},

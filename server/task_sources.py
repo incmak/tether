@@ -5,8 +5,11 @@ atomically. A source publishes only after all of its pages were read. Only an ex
 
 To Do uses the web app home: Graph exposes no task web URL and the app's task routes do not consistently use Graph
 IDs (https://techcommunity.microsoft.com/discussions/to-do/how-to-link-to-todo-tasks/502415).
-Planner uses the current basic-plan task route reproduced in this example:
-https://community.powerplatform.com/forums/thread/details/?threadid=56c509e3-b3bb-f011-bbd2-000d3a151ca1
+Planner has no documented task web URL either. Links use the basic-plan route from the newest sources,
+/webui/plan/{plan}/view/board/task/{task}?tid={tenant} (Microsoft Q&A 6087651, 2026-12-01, and
+https://christine-payton.com/creating-a-clickable-link-to-a-planner-task-in-power-bi/). The older /webui/v1/plan/
+route has a single community source. Not checked against a live task yet (B388): if it stops opening the task, link
+PLANNER_HOME instead. tid is added only for a tenant GUID; a domain tenant gets the link without it.
 """
 import argparse
 import contextlib
@@ -36,6 +39,7 @@ EVERY = 300
 TODO_HOME = 'https://to-do.office.com/tasks/'
 PLANNER_HOME = 'https://planner.cloud.microsoft/'
 UNNAMED_PLAN = 'Plan without access'
+_TENANT_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 TODO_FIELDS = 'id,title,status,importance,dueDateTime,reminderDateTime,isReminderOn,lastModifiedDateTime'
 TODO_FILTER = "status ne 'completed'"
 WINDOWS_ZONES = {'India Standard Time': 'Asia/Kolkata', 'GMT Standard Time': 'Europe/London',
@@ -205,6 +209,14 @@ def _todo(client):
                 yield _task('todo', item, name, TODO_HOME)
 
 
+def _planner_link(plan, task, tenant):
+    """plan and task arrive URL-quoted. tenant: graph.json's tenant, a GUID or a domain."""
+    link = f'{PLANNER_HOME}webui/plan/{plan}/view/board/task/{task}'
+    if isinstance(tenant, str) and _TENANT_ID.fullmatch(tenant):
+        link += '?' + urlencode({'tid': tenant})
+    return link
+
+
 _PLAN_NAMES = {}  # (tenant, app, account, plan) -> (expires, title), only used under the sync lock
 
 
@@ -237,7 +249,7 @@ def _planner(client, config, now):
                 raise TaskError('Microsoft returned a Planner plan without a title.', 502)
             _PLAN_NAMES[cache_key] = (now + 3600, name)
         name = _PLAN_NAMES[cache_key][1]
-        link = f'{PLANNER_HOME}webui/v1/plan/{plan}/view/board/task/{task}'
+        link = _planner_link(plan, task, config.get('tenant'))
         yield _task('planner', item, name, link)
 
 
