@@ -2879,7 +2879,7 @@ class ReviewLinksTests(unittest.TestCase):
                         self.alert.assert_not_called()
                     self.assert_one_cap(rounds, reviewer='%21')
 
-    def test_only_a_sole_reviewer_without_counts_adopts_a_stopped_reviewers_history(self):
+    def test_overlapping_reviewers_keep_separate_counts_until_only_one_remains(self):
         for own_count in (0, 1):
             with self.subTest(own_count=own_count):
                 self.file.write_text('[]')
@@ -2902,13 +2902,10 @@ class ReviewLinksTests(unittest.TestCase):
 
                 review_links.remove('%13', '%22')
                 self.observe()
-                expected = {f'%21:{THREAD}': {'rounds': own_count or 2}}
-                if own_count:
-                    expected[f'%12:{THREAD}'] = {'rounds': 2}
                 cap, = (row for row in self.rows() if row.get('cap'))
-                self.assertEqual(cap['counts'], expected)
+                self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 2 + own_count}})
 
-    def test_granted_replacement_moves_one_whole_entry_and_its_restart_baseline(self):
+    def test_granted_replacement_folds_all_counts_and_their_restart_baselines(self):
         self.add(worker_thread=WORKER_THREAD)
         self.add(reviewer='%22', worker_thread=WORKER_THREAD, reset=False)
         rows = self.rows()
@@ -2923,42 +2920,183 @@ class ReviewLinksTests(unittest.TestCase):
 
         self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
         cap, = (row for row in self.rows() if row.get('cap'))
-        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3, 'stale_rounds': 1},
-                                         f'%22:{THREAD}': {'empty_rounds': 2}})
-        self.assertEqual(cap['restart']['counts'], {f'%21:{THREAD}': {'rounds': 2, 'stale_rounds': 1},
-                                                    f'%22:{THREAD}': {'empty_rounds': 2}})
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3, 'empty_rounds': 2, 'stale_rounds': 1}})
+        self.assertEqual(cap['restart']['counts'],
+                         {f'%21:{THREAD}': {'rounds': 2, 'empty_rounds': 2, 'stale_rounds': 1}})
+        self.assertEqual(review_links.paused(), {'%13': ['%21']})
 
+    def test_replacement_without_counts_takes_the_largest_stale_run_and_its_baseline(self):
+        self.add(worker_thread=WORKER_THREAD)
+        self.add(reviewer='%22', worker_thread=WORKER_THREAD, reset=False)
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        cap.update(limit=5, grant_rounds=3)
+        self.set_counts(cap, '%12', rounds=3, stale_rounds=1)
+        self.set_counts(cap, '%22', empty_rounds=1, stale_rounds=2)
+        self.set_counts(cap.setdefault('restart', {}), '%12', rounds=2, stale_rounds=1)
+        self.set_counts(cap['restart'], '%22', empty_rounds=1)
+        self.file.write_text(json.dumps(rows))
+        review_links.remove('%13')
+
+        self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3, 'empty_rounds': 1, 'stale_rounds': 2}})
+        self.assertEqual(cap['restart']['counts'], {f'%21:{THREAD}': {'rounds': 2, 'empty_rounds': 1}})
+
+    def count_one_overlapping_review(self, **first_counts):
+        self.add(worker_thread=WORKER_THREAD)
+        rows = self.rows()
+        self.set_counts(next(row for row in rows if row.get('cap')), '%12', **first_counts)
+        self.file.write_text(json.dumps(rows))
         self.entries.append(dict(self.reviewer, id='%21'))
         self.states['%21'] = 'Idle'
         self.turn_source = lambda _: 'review-feedback'
+        self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.reply.return_value = FINDINGS
+        self.observe(**{'%21': 'Working'})
+        self.observe(**{'%21': 'Idle'})
+        self.assert_one_cap(1, reviewer='%21')
+
+    def test_stopping_overlapping_reviewer_pauses_at_three_without_more_feedback(self):
+        self.count_one_overlapping_review(rounds=2)
+        self.request_review()
+        self.assertTrue(next(link for link in self.links() if link['reviewer'] == '%21')['awaiting'])
+        self.assertTrue(review_links.remove('%13', '%12'))
+
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3}})
+        self.assertEqual(review_links.paused(), {'%13': ['%21']})
+        self.send.reset_mock()
+        self.observe(**{'%21': 'Working'})
+        self.observe(**{'%21': 'Idle'})
+        self.request_review()
+        self.send.assert_not_called()
+        self.alert.assert_called_once_with(
+            'Review paused', '“Fix the bug” reached the round limit (3 rounds). '
+            'Tap Allow 2 more rounds in Tether or answer in that tab to restart reviews.', '%13')
+
+    def test_closing_overlapping_reviewer_keeps_empty_rounds_separate_and_stops_on_next_findings(self):
+        self.count_one_overlapping_review(rounds=1, empty_rounds=1)
+        review_links.close('%12')
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 2, 'empty_rounds': 1}})
+        self.assertEqual(review_links.paused(), {})
+
         self.request_review()
         self.send.reset_mock()
         self.reply.return_value = FINDINGS
         self.observe(**{'%21': 'Working'})
         self.observe(**{'%21': 'Idle'})
+        self.assert_mak_stop(reviewer='%21')
+        self.assert_one_cap(3, reviewer='%21')
+        self.request_review()
         self.send.assert_called_once()
-        self.assertIn('Feedback from the reviewer tab (%21)', self.send.call_args.args[1])
-        self.assert_one_cap(4, reviewer='%21')
-        self.assertEqual(review_links.paused(), {})
-        self.alert.assert_not_called()
+        self.assert_mak_alert()
 
-    def test_orphan_selection_uses_stale_rounds_and_breaks_ties_by_rounds(self):
-        for first, second in (({'rounds': 1}, {'stale_rounds': 2}),
-                              ({'empty_rounds': 2}, {'rounds': 1, 'empty_rounds': 1})):
-            with self.subTest(first=first, second=second):
+    def test_stopping_overlapping_reviewer_pauses_at_five_and_still_accepts_a_grant(self):
+        self.add(worker_thread=WORKER_THREAD)
+        self.add(reviewer='%21', worker_thread=WORKER_THREAD, name='Surviving review', reset=False)
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.turn_source = lambda _: 'review-feedback'
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        cap.update(limit=5, grant_rounds=3)
+        self.set_counts(cap, '%12', rounds=3)
+        self.set_counts(cap, '%21', empty_rounds=2)
+        self.file.write_text(json.dumps(rows))
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.assertTrue(next(link for link in self.links() if link['reviewer'] == '%21')['awaiting'])
+        self.assertTrue(review_links.remove('%13', '%12'))
+
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3, 'empty_rounds': 2}})
+        self.assertEqual(cap['name'], 'Surviving review')
+        self.assertIs(cap['paused'], True)
+        with self.assertRaisesRegex(ValueError, 'Mak can allow 2 more rounds'):
+            self.add(reviewer='%22', worker_thread=WORKER_THREAD, reset=False)
+        self.send.reset_mock()
+        self.reply.return_value = FINDINGS
+        self.observe(**{'%21': 'Working'})
+        self.observe(**{'%21': 'Idle'})
+        self.request_review()
+        self.send.assert_not_called()
+        self.alert.assert_called_once_with(
+            'Review paused', '“Surviving review” reached the round limit (5 rounds). '
+            'Tap Allow 2 more rounds in Tether or answer in that tab to restart reviews.', '%13')
+        state = review_links.grantable()['%13']
+        self.assertEqual(state['rounds'], 5)
+        self.assertEqual(review_links.grant('%13', WORKER_THREAD, state['token']), 7)
+
+    def test_survivor_keeps_its_own_stale_run_and_baseline(self):
+        for stale in (0, 1):
+            with self.subTest(stale=stale):
                 self.file.write_text('[]')
-                self.add(worker_thread=WORKER_THREAD, reset=False)
-                self.add(reviewer='%22', worker_thread=WORKER_THREAD, reset=False)
+                self.add(worker_thread=WORKER_THREAD)
+                self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
                 rows = self.rows()
                 cap = next(row for row in rows if row.get('cap'))
-                self.set_counts(cap, '%12', **first)
-                self.set_counts(cap, '%22', **second)
+                self.set_counts(cap, '%12', rounds=1, stale_rounds=2)
+                self.set_counts(cap, '%21', rounds=1, stale_rounds=stale)
+                self.set_counts(cap.setdefault('restart', {}), '%12', stale_rounds=2)
+                self.set_counts(cap['restart'], '%21', rounds=1, stale_rounds=stale)
                 self.file.write_text(json.dumps(rows))
-                review_links.remove('%13')
 
-                self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+                self.assertTrue(review_links.remove('%13', '%12'))
                 cap, = (row for row in self.rows() if row.get('cap'))
-                self.assertEqual(cap['counts'], {f'%12:{THREAD}': first, f'%21:{THREAD}': second})
+                kept = {'stale_rounds': stale} if stale else {}
+                self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 2, **kept}})
+                self.assertEqual(cap['restart']['counts'], {f'%21:{THREAD}': {'rounds': 1, **kept}})
+
+    def test_folding_a_stale_cap_keeps_the_pause_and_refuses_a_grant(self):
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                self.file.write_text('[]')
+                self.add(worker_thread=WORKER_THREAD)
+                self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                cap['paused'] = paused
+                self.set_counts(cap, '%12', rounds=2, stale_rounds=3)
+                self.set_counts(cap, '%21', rounds=1)
+                self.file.write_text(json.dumps(rows))
+
+                self.assertTrue(review_links.remove('%13', '%12'))
+                cap, = (row for row in self.rows() if row.get('cap'))
+                self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3}})
+                self.assertEqual(review_links.paused(), {'%13': ['%21']})
+                self.assertEqual(review_links.grantable(), {})
+                with self.assertRaisesRegex(ValueError, 'consecutive approvals could not be verified'):
+                    review_links.grant('%13', WORKER_THREAD, '')
+
+    def test_in_flight_feedback_folds_once_into_a_survivor_with_counts(self):
+        self.count_one_overlapping_review(rounds=1)
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.request_review()
+        during_send = []
+
+        def stop_on_send(entry, *_):
+            if entry == self.worker:
+                stopped = review_links.remove('%13', '%12')
+                cap, = (row for row in self.rows() if row.get('cap'))
+                during_send.append((stopped, cap['counts'], cap.get('pending_adoption')))
+
+        self.send.reset_mock()
+        self.send.side_effect = stop_on_send
+        self.finish_review(FINDINGS)
+        self.assertEqual(during_send, [(True, {f'%12:{THREAD}': {'rounds': 1},
+                                              f'%21:{THREAD}': {'rounds': 1}}, True)])
+        self.send.assert_called_once()
+        self.request_review()
+        self.send.assert_called_once()
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {f'%21:{THREAD}': {'rounds': 3}})
+        self.assertNotIn('pending_adoption', cap)
+        self.assertEqual(review_links.paused(), {'%13': ['%21']})
+        self.alert.assert_called_once()
 
     def test_a_reviewer_with_a_live_sibling_takes_its_own_counts_from_before_its_thread_was_known(self):
         self.file.write_text('[]')
