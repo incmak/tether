@@ -1224,6 +1224,10 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         counts = Counter(confirmation_lines(text))
         return next((line for line in reversed(lines) if counts[line] > previous[line]), None)
 
+    def settled(text):
+        menu = choice_state.claude_confirm_menu(text)
+        return not picker_open('claude', text) and (menu is None or menu['title'] != 'Switch model?')
+
     mark = claude_transcript_mark(entry) if agent == 'claude' else None
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
@@ -1256,6 +1260,9 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
                 if confirmation_matches(agent, message, model_label):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
+            # Claude can write the receipt before it clears the dialog or picker from the pane.
+            if agent == 'claude' and wait_screen(entry, settled, run, sleep, COMMAND_TIMEOUT, stable=True) is None:
+                raise PickerError(f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
             return {**result, 'message': message}
     message = 'Could not confirm the model change. Check the terminal view.'
     if agent == 'claude':

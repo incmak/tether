@@ -3206,7 +3206,7 @@ class ModelPickerTests(unittest.TestCase):
                         result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
                         self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
                         self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2)
+                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_effort_probe_survives_a_slow_slider_redraw(self):
         import model_picker
@@ -3578,6 +3578,30 @@ class ModelPickerTests(unittest.TestCase):
                 result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_waits_for_a_stable_screen_after_the_transcript_receipt(self):
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for stale, frames, receipt_read, cleanup_read, keys in (
+                ('switch dialog', [dialog, dialog, dialog, idle, idle], 1, 5, ['s', 'Enter']),
+                ('picker', [picker, picker, idle, idle], 0, 4, ['s'])):
+            with self.subTest(stale=stale):
+                cleanup = Mock(return_value='')
+                result, sent = self.transcript_switch(
+                    picker, frames,
+                    {receipt_read: [lambda: self.receipt_record('set', message)], cleanup_read: [cleanup]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+                cleanup.assert_called_once_with()  # after two settled frames, apply checks the screen once more
+
+    def test_claude_reports_the_confirmed_model_if_the_switch_dialog_stays_open(self):
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        result, keys = self.transcript_switch(picker, [dialog], {1: [lambda: self.receipt_record('set', message)]})
+        self.assertIsInstance(result, model_picker.PickerError)
+        self.assertEqual(str(result), f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
         self.assertEqual(keys, ['s', 'Enter'])
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
