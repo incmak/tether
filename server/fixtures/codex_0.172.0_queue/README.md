@@ -90,15 +90,68 @@ A blank logical line appears as a blank screen row.
 `_codex_composer_end` stops at that row. Tether keeps the text in
 Codex when it cannot verify the complete composer.
 
-A wrapped row can fill the composer width exactly (117 of 120) and end
-in a short word, such as `to` before `wrap`. That is a wrap at a space.
-Only a word longer than the row can split without a space, so Tether
-keeps the text in Codex only when the words at the break add up to more
-than the row width.
+## What the screen shows and what Tether does with it
 
-Live `pull_back` runs on 2026-12-05 (Codex 0.172.0, 120 columns unless
-named) returned the exact text for: one row; a wrapped row; a typed
-break and a wrapped first paragraph at 60 columns; a typed break at an
-ambiguous spot and its soft-wrap twin from the same screen rows; three
-paragraphs with full 117-column rows. A stale `expect` and a composer
-draft refused before the edit key.
+Live checks on Codex 0.172.0, 2026-12-05. Repeat them after a Codex
+update (AGENTS.md, terminal screens).
+
+- Indentation shows in the composer: `def f():`, a typed break and
+  `    return 1` draw `› def f():` and `      return 1` (the 2-column
+  prefix and 4 spaces). Tether keeps any text with an indented row in
+  Codex, because a tab at the start of a row cannot be told from a space.
+- A tab draws as one space in the composer and as nothing in the queue
+  preview: the paste `tab<TAB>here  two` shows `› tab here  two` and
+  `↳ tabhere  two`. Both use the same SGR as typed text. Tether compares
+  the composer rows with the preview rows of the entry (whitespace at row
+  ends aside), so a tab that the preview shows makes it keep the text.
+- An entry that the preview cuts (a `    …` row or a clipped token) goes
+  back to Codex's input box. Tether does not copy it, because a tab past
+  the cut cannot be checked.
+- Codex breaks a line after a hyphen with no space: `'word ' * 22 +
+  'well-known tail'` at 120 columns draws rows ending `well-` and
+  `known tail`. Its textarea uses textwrap defaults (Unicode line
+  breaking and the hyphen splitter, `textarea/wrapping.rs` in the Codex
+  source), so it can also break after `/` and between CJK characters.
+  Tether turns a confirmed wrap into a space only between characters
+  that have no line-break opportunity without a space
+  (`_wrap_requires_space`: ASCII letters and digits, `,.:;` before a
+  letter, `)]` before a letter or digit, a letter or digit before `([`,
+  a straight quote next to ASCII). Other breaks keep the text in Codex.
+- A wrapped row can fill the composer width (117 of 120) and end in a
+  short word, such as `to` before `wrap`. That is a wrap at a space.
+  `_split_word` keeps the text only when a word longer than the row could
+  have been split there.
+- Whitespace at a soft-wrap point hangs past the row edge, and tmux trims
+  it. A double space or a tab exactly at a wrap comes back as one space.
+  Every draft of two or more rows gets the cursor probe, so a space run
+  that looks like a short row and a typed break is caught as a wrap and
+  kept.
+- At 40 rows the composer shows at most 24 rows. With 23 or more rows the
+  footer leaves the screen, so the composer does not verify. From 25 rows
+  it scrolls and its first row ends with `↑`. Tether keeps such text.
+- `clear_draft` takes about 95 ms per line (20 lines: 1.89 s). Tether
+  stops before the edit key, a probe key or the clear when 4 s have passed
+  since the request arrived (the page waits 10 s). Once the clear starts,
+  the page always gets the text.
+
+## Live `pull_back` runs (Codex 0.172.0, 2026-12-05)
+
+The 120-column runs used commit 78d9eb0a. The 60-column runs used commit
+475755d3, which adds the probe of every multi-row draft (35e6e6ae). The
+120-column multi-row cases have ambiguous breaks, so they were probed on
+both commits.
+
+| Pane | Case | Result |
+| --- | --- | --- |
+| 120 columns | Typed break where the row ends near the edge | Returned with `\n` |
+| 120 columns | The same rows with a space instead of the break | Returned with a space |
+| 120 columns | Indented second line | Kept in Codex |
+| 120 columns | Tab in the text | Kept in Codex |
+| 120 columns | Wrap after `well-` | Kept in Codex |
+| 120 columns | One row, `say hi` | Returned |
+| 60 columns | Typed break before `tail line` where the row ends near the edge | Returned with `\n` |
+| 60 columns | The same with a space (soft-wrap twin) | Returned with a space |
+| 60 columns | Indented second line | Kept in Codex |
+
+Before the edit key, a stale `expect` and a composer draft are refused
+with no key press.
