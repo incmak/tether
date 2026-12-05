@@ -257,7 +257,7 @@ def _draft_kept(entry):
     return terminal_input.DraftKept(message)
 
 
-def _logical_line_starts(entry, draft, run, sleep, check_budget):
+def _logical_line_starts(entry, draft, run, sleep, check_budget, ambiguous):
     """Read logical line starts and verify that the cursor returns to the original end."""
     start = None
     row_ends = [(2 + _terminal_columns(row), index) for index, row in enumerate(draft)]
@@ -310,7 +310,8 @@ def _logical_line_starts(entry, draft, run, sleep, check_budget):
             raise _draft_kept(entry)
         if next_row < len(draft) and move('Right', end) != (2, next_row):
             raise _draft_kept(entry)
-    if not home_changed_rows:
+    # Only an ambiguous break needs proof that Home is logical; typed breaks read the same either way.
+    if ambiguous and not home_changed_rows:
         version = terminal_input._codex_package_version(entry)
         core = re.fullmatch(r'v?(\d+\.\d+\.\d+)(?:[-+][\w.-]+)?', version or '')
         if core is None or core[1] not in LOGICAL_HOME_VERSIONS:
@@ -319,8 +320,9 @@ def _logical_line_starts(entry, draft, run, sleep, check_budget):
 
 
 def _split_word(upper, lower, available):
-    """A full upper row can end inside a word longer than the row, with no space dropped. Only such a word can be
-    split, so short words at the break mean a wrap at a space (live: rows of 117 at 120 columns ending in "to")."""
+    """True when a full upper row can end inside a word longer than the row (break_words, no space dropped).
+    Other breaks without a space (after a hyphen, a slash, between CJK characters) are refused by
+    _wrap_requires_space; this check covers only the long-word split between two allowed characters."""
     if _terminal_columns(upper) != available or not lower.split():
         return False
     return _terminal_columns(upper.rsplit(' ', 1)[-1]) + _terminal_columns(lower.split()[0]) > available
@@ -332,7 +334,8 @@ def _wrap_requires_space(upper, lower):
     upper_alnum = u.isascii() and u.isalnum()
     lower_alnum = l.isascii() and l.isalnum()
     quotes = "\"'"
-    return (u in quotes or l in quotes
+    # LB19: no break on either side of a straight quote. Only next to ASCII: East Asian rules differ (LB19a).
+    return (u in quotes and l.isascii() and not l.isspace() or l in quotes and u.isascii() and not u.isspace()
             or upper_alnum and (lower_alnum or l in '([')
             or u in ',.:;' and l.isascii() and l.isalpha()
             or u in ')]' and lower_alnum)
@@ -388,11 +391,17 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
     if last['text'] != expect or len(queued) != count:
         raise RuntimeError('The Codex queue changed. Check the queued messages, then try again.')
 
-    run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
+    def over_budget():
+        return started is not None and clock() - started > 4.0
 
     def check_budget():
-        if started is not None and clock() - started > 4.0:
+        if over_budget():
             raise _draft_kept(entry)
+
+    if over_budget():
+        # The page stops waiting after 10 s. Nothing has moved yet, so refuse instead of starting late.
+        raise RuntimeError('Tether waited too long to pull back the queued message. Nothing changed; try again.')
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
 
     for _ in range(10):
         sleep(.15)
@@ -417,10 +426,12 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
     # The composer has a 2-column prompt and keeps the last column free: a 117-column row fits at 120, 118 wraps.
     available = width - 3
     wraps = _wrap_rows(draft, available)
-    if wraps:
+    if len(draft) > 1:
+        # Probe every break, not only ambiguous ones: a run of spaces hanging past the row edge looks like a short
+        # row followed by a typed break, so "the next word fits" alone cannot prove a typed break.
         if key in PROBE_KEYS or any(_split_word(draft[i - 1], draft[i], available) for i in wraps):
             raise _draft_kept(entry)
-        starts = _logical_line_starts(entry, draft, run, sleep, check_budget)
+        starts = _logical_line_starts(entry, draft, run, sleep, check_budget, bool(wraps))
         confirmed_wraps = set(range(1, len(draft))) - starts
         if (not confirmed_wraps <= wraps
                 or any(not _wrap_requires_space(draft[i - 1], draft[i]) for i in confirmed_wraps)):

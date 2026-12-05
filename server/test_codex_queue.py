@@ -532,7 +532,7 @@ class PullBackTests(unittest.TestCase):
 
     def test_keeps_draft_when_request_budget_expires(self):
         for rows, width, expiry_key, expected_keys in (
-                (['simple draft'], 120, None, ['S-Left']),
+                (['simple draft'], 120, 'S-Left', ['S-Left']),
                 ([NEAR_EDGE, TAIL], 60, 'Home', ['S-Left', 'Home']),
                 ([NEAR_EDGE, TAIL], 60, 'End', ['S-Left', 'Home', 'End'])):
             with self.subTest(expiry_key=expiry_key):
@@ -547,6 +547,30 @@ class PullBackTests(unittest.TestCase):
                 with self.assertRaises(terminal_input.DraftKept):
                     codex_queue.pull_back(self.entry, expect, 1, run, Mock(), started=100.0, clock=clock)
                 self.assertEqual(self.send_keys(run), expected_keys)
+
+    def test_refuses_before_the_edit_key_when_the_budget_already_expired(self):
+        # A long wait for the send lock: the page gives up at 10 s, so nothing may move after 4 s.
+        before, after, _, _ = self.synthetic_pull(['simple draft'])
+        run = self.run_tmux(before, after, width=120)
+        with self.assertRaisesRegex(RuntimeError, 'waited too long'):
+            codex_queue.pull_back(self.entry, 'simple draft', 1, run, Mock(), started=100.0, clock=lambda: 104.01)
+        self.assertEqual(self.send_keys(run), [])
+
+    def test_probes_unambiguous_breaks_and_keeps_a_space_run_read_as_a_typed_break(self):
+        # "short" + "next" looks like a typed break (the next word fits), but spaces hanging past the edge can make it
+        # a wrap. The probe decides; a wrap where the rule saw a typed break is a contradiction, so the text stays.
+        rows = ['short', 'next']
+        before, after, _, start = self.synthetic_pull(rows)
+        run = self.run_tmux(before, *([after] * 6), width=60, probe=self.cursor_model(start, rows, (0,)))
+        with self.assertRaises(terminal_input.DraftKept):
+            codex_queue.pull_back(self.entry, 'short\nnext', 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left', 'Home', 'End'])
+
+    def test_quote_allows_a_space_only_next_to_ascii(self):
+        self.assertTrue(codex_queue._wrap_requires_space('say "', 'hi'))
+        self.assertTrue(codex_queue._wrap_requires_space('word', '"x'))
+        self.assertFalse(codex_queue._wrap_requires_space('say "', '汉字'))
+        self.assertFalse(codex_queue._wrap_requires_space('汉', '"x'))
 
     def test_returns_verified_text_when_clear_is_interrupted(self):
         before, after, _, start = self.synthetic_pull(['say hi'])
@@ -570,21 +594,21 @@ class PullBackTests(unittest.TestCase):
 
     def test_recovers_multiline_and_wrapped_text_and_clears_draft(self):
         captures = (
-            ('queued_three_60col', 'after_pull_multiline_60col', 60, 3, MULTILINE, MULTILINE, None),
-            ('queued_two', 'after_pull_wrapped', 120, 2, WRAPPED, WRAPPED, 35),
+            ('queued_three_60col', 'after_pull_multiline_60col', 60, 3, MULTILINE, MULTILINE, (0, 1)),
+            ('queued_two', 'after_pull_wrapped', 120, 2, WRAPPED, WRAPPED, (0,)),
         )
-        for before, after, width, count, expect, recovered, first_probe_row in captures:
+        # Every draft of two or more rows is probed, typed breaks too.
+        for before, after, width, count, expect, recovered, starts in captures:
             with self.subTest(frame=before):
                 self.verify.reset_mock()
                 queued = styled_frame(before, PULL_FIXTURES)
                 draft = styled_frame(after, PULL_FIXTURES)
                 empty = styled_frame('working_empty_queue_after_key', PULL_FIXTURES)
-                cursor = None
-                keys = []
-                if first_probe_row is not None:
-                    rows = [row[2:] for row in frame(after, PULL_FIXTURES).splitlines()[first_probe_row:37]]
-                    cursor = self.cursor_model(first_probe_row, rows, (0,))
-                    keys = ['Home', 'End']
+                lines = frame(after, PULL_FIXTURES).splitlines()
+                first = max(i for i, line in enumerate(lines) if line.startswith('› '))  # the composer, not history
+                rows = [line[2:] for line in lines[first:first + 2]]
+                cursor = self.cursor_model(first, rows, starts)
+                keys = ['Home', 'End'] if starts == (0,) else ['Home', 'Left', 'Home', 'End', 'Right', 'End']
                 run = self.run_tmux(queued, queued, draft, *([draft] * len(keys)), draft, empty,
                                     width=width, probe=cursor)
                 sleep = Mock()
