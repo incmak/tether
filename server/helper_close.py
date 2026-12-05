@@ -10,11 +10,9 @@ A task helper stays until its owner is gone: its result can matter to the user.
 A tab that works, waits on a prompt, or that someone views stays open. Timers start fresh after a server restart.
 Each close writes a tab.close audit record with its reason.
 """
-import queue
 import re
 import subprocess
 import sys
-import threading
 import time
 
 import audit
@@ -112,32 +110,6 @@ def _thread(entry):
     return thread if isinstance(thread, str) and UUID.fullmatch(thread) else None
 
 
-_AUDITS = queue.Queue()
-_AUDIT_START = threading.Lock()
-_audit_thread = None
-
-
-def _audit_later(summary, detail):
-    """Queue a tab.close record. The audit writer can wait on a file lock; the close sweep must not."""
-    global _audit_thread
-    _AUDITS.put((summary, detail))
-    with _AUDIT_START:
-        if _audit_thread is None or not _audit_thread.is_alive():
-            _audit_thread = threading.Thread(target=_write_audits, daemon=True, name='helper-close-audit')
-            _audit_thread.start()
-
-
-def _write_audits():
-    while True:
-        summary, detail = _AUDITS.get()
-        try:
-            audit.record('tab.close', summary, actor={'source': 'server'}, **detail)
-        except Exception as exc:  # noqa: BLE001 - one bad record must not stop the writer
-            print(f'helper close audit failed: {exc!r}', file=sys.stderr)
-        finally:
-            _AUDITS.task_done()
-
-
 def _owner(record):
     if record.get('moved_by') == 'user':
         return helper_tabs.placement_owner(record)
@@ -181,7 +153,12 @@ class Closer:
             return []
         by_id = {entry['id']: entry for entry in entries}
         links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
-        worker_of = {reviewer: worker for worker, reviewers in links.items() for reviewer in reviewers}
+        worker_of = {}
+        workers_by_reviewer = {}
+        for worker, reviewers in links.items():
+            for reviewer, state in reviewers.items():
+                worker_of[reviewer] = worker
+                workers_by_reviewer.setdefault(reviewer, {})[worker] = state
         idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now)
                 for pane, (record, _, _) in panes.items()}
         self.active = {pane: when for pane, when in self.active.items() if pane in panes}
@@ -216,18 +193,30 @@ class Closer:
             (log or (lambda text: print(text, file=sys.stderr)))(f'closed helper tab {pane}: {reason}')
             name = helper_tabs.visible_name(by_id[pane]) or pane
             detail = {'condition': condition}
-            audit_role = role or ('reviewer' if worker_pane is not None else record.get('kind'))
+            workers = workers_by_reviewer.get(pane)
+            audit_role = role or ('reviewer' if workers else record.get('kind'))
             owner, _ = _owner(record)
             if isinstance(audit_role, str):
                 detail['role'] = audit_role
             if isinstance(owner, str):
                 detail['owner'] = owner
-            if worker_pane is not None:
-                detail['worker'] = worker_pane
-                detail['link'] = links[worker_pane][pane]
+            if workers:
+                detail['worker'] = ' '.join(sorted(workers))
+                held = sorted(worker for worker, state in workers.items() if state == 'held')
+                if len(held) == len(workers):
+                    detail['link'] = 'held'
+                elif held:
+                    detail['link'] = 'partly held'
+                    detail['held'] = ' '.join(held)
+                else:
+                    detail['link'] = 'linked'
             elif audit_role == 'reviewer':
                 detail['link'] = 'ended'
-            _audit_later(f'Closed helper tab {name}: {reason}', dict(pane=pane, **detail))
+            try:
+                audit.record_soon('tab.close', f'Closed helper tab {name}: {reason}',
+                                  actor={'source': 'server'}, pane=pane, **detail)
+            except Exception as exc:
+                print(f'helper close audit failed: {exc!r}', file=sys.stderr)
         self.since = {key: when for key, when in self.since.items() if key in seen}
         return closed
 

@@ -56,6 +56,7 @@ _LEGACY_LOCK_TIMEOUT = 0.25
 _LEGACY_TIMED_OUT = False
 _LEGACY_WARNED = False
 _PENDING = '.pending.jsonl'
+_SPOOL = '.spool'
 _TAB_LOCK = threading.Lock()
 _TABS = {}
 _PRUNED = set()
@@ -174,17 +175,22 @@ def folder():
 _folder = folder
 
 
+def _try_flock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            raise
+        return False
+    return True
+
+
 def _take_legacy_lock(fd):
     global _LEGACY_TIMED_OUT, _LEGACY_WARNED
     wait = 0 if _LEGACY_TIMED_OUT else _LEGACY_LOCK_TIMEOUT
     deadline = None
     while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
-        else:
+        if _try_flock(fd):
             _LEGACY_TIMED_OUT = False
             return True
         if not wait:
@@ -205,8 +211,11 @@ def _take_legacy_lock(fd):
 
 
 @contextlib.contextmanager
-def _locked(folder):
-    with _LOCK:
+def _locked(folder, *, blocking=True):
+    if not _LOCK.acquire(blocking=blocking):
+        yield None
+        return
+    try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if fcntl is None:
             with _legacy_fd(folder) as fd:
@@ -221,11 +230,18 @@ def _locked(folder):
                 raise OSError('Invalid audit writer lock.')
             if stat.S_IMODE(info.st_mode) != 0o200:
                 os.fchmod(writer, 0o200)
-            fcntl.flock(writer, fcntl.LOCK_EX)
+            if blocking:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+            elif not _try_flock(writer):
+                yield None
+                return
             with _legacy_fd(folder) as fd:
-                yield fd if _take_legacy_lock(fd) else None
+                held = _take_legacy_lock(fd) if blocking else _try_flock(fd)
+                yield fd if held else None
         finally:
             os.close(writer)
+    finally:
+        _LOCK.release()
 
 
 @contextlib.contextmanager
@@ -354,16 +370,47 @@ def _pending_stamp(folder):
     return None
 
 
+def _spool_files(folder):
+    return sorted((folder / _SPOOL).glob('*.json'))
+
+
+def _spool_entry(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError('Invalid audit spool file.')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                entry = json.load(stream)
+        finally:
+            os.close(fd)
+        if _valid(entry):
+            return entry
+    except FileNotFoundError:  # Replay can remove the file after a reader lists it.
+        return None
+    except (OSError, ValueError, RecursionError):
+        pass
+    _warn(f'could not read spool file {path.name}.')
+    return None
+
+
+def _queued_entries(folder, pending_stamp, spool_files):
+    if pending_stamp:
+        yield from _entries(folder / _PENDING)
+    for path in spool_files:
+        entry = _spool_entry(path)
+        if entry is not None:
+            yield entry
+
+
 def _replay(folder, lock, today):
-    if not _pending_stamp(folder):
-        return
-    pending = folder / _PENDING
     cutoff = today - timedelta(days=RETENTION_DAYS)
     ids_by_day = {}
-    for entry in sorted(_entries(pending), key=lambda entry: entry['id']):
+
+    def append_once(entry):
         day = _utc_day(entry['at'])
         if day < cutoff:
-            continue
+            return
         path = folder / f'{day}.jsonl'
         if day not in ids_by_day:
             ids_by_day[day] = {existing['id'] for existing in _entries(path)}
@@ -373,40 +420,57 @@ def _replay(folder, lock, today):
             _mark_clock_reversal(lock, path, entry)
             _append(path, line)
             ids.add(entry['id'])
-    fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
-    try:
-        os.ftruncate(fd, 0)
-    finally:
-        os.close(fd)
+    if _pending_stamp(folder):
+        pending = folder / _PENDING
+        for entry in sorted(_entries(pending), key=lambda entry: entry['id']):
+            append_once(entry)
+        fd = os.open(pending, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)
+
+    for path in _spool_files(folder):
+        entry = _spool_entry(path)
+        if entry is not None:
+            append_once(entry)
+            path.unlink()
+
+
+def _build_entry(kind, summary, *, project, actor, detail, old=MISSING, new=MISSING, undo=False):
+    if kind not in KINDS:
+        _warn('unknown kind.')
+        return None
+    setting = KINDS[kind] == 'settings'
+    if setting and old is not MISSING and new is not MISSING and old == new:
+        return None
+    entry = {'kind': kind, 'summary': clip(' '.join(summary.split()), 200), 'actor': _resolve_actor(actor)}
+    if setting:
+        for key, value in (('old', old), ('new', new)):
+            if _scalar(value):
+                entry[key] = clip(value, 120)
+    if isinstance(project, str) and project:
+        entry['project'] = project
+    if undo:
+        entry['undo'] = True
+    safe = {}
+    for key, value in detail.items():
+        if not _scalar(value) or any(word in key.casefold() for word in _SECRET_KEYS):
+            continue
+        safe[key] = clip(value, 200)
+        if len(safe) == 8:
+            break
+    if safe:
+        entry['detail'] = safe
+    return entry
 
 
 def record(kind, summary, *, old=MISSING, new=MISSING, project=None, actor=None, undo=False, **detail):
     """Write one action. An audit failure must never fail the action itself."""
     try:
-        if kind not in KINDS:
-            _warn('unknown kind.')
+        entry = _build_entry(kind, summary, old=old, new=new, project=project, actor=actor, undo=undo, detail=detail)
+        if entry is None:
             return None
-        setting = KINDS[kind] == 'settings'
-        if setting and old is not MISSING and new is not MISSING and old == new:
-            return None
-        entry = {'kind': kind, 'summary': clip(' '.join(summary.split()), 200), 'actor': _resolve_actor(actor)}
-        if setting:
-            for key, value in (('old', old), ('new', new)):
-                if _scalar(value):
-                    entry[key] = clip(value, 120)
-        if isinstance(project, str) and project:
-            entry['project'] = project
-        if undo:
-            entry['undo'] = True
-        safe = {}
-        for key, value in detail.items():
-            if not _scalar(value) or any(word in key.casefold() for word in _SECRET_KEYS):
-                continue
-            safe[key] = clip(value, 200)
-            if len(safe) == 8:
-                break
-        if safe:
-            entry['detail'] = safe
         folder = _folder()
         with _locked(folder) as lock:
             at = float(time.time())
@@ -422,6 +486,40 @@ def record(kind, summary, *, old=MISSING, new=MISSING, project=None, actor=None,
                 path = folder / f'{day}.jsonl'
                 _mark_clock_reversal(lock, path, entry)
                 _append(path, line)
+        return entry
+    except Exception as exc:
+        _warn(f'could not record ({type(exc).__name__}).')
+        return None
+
+
+def record_soon(kind, summary, *, project=None, actor=None, **detail):
+    """Publish a record to disk before trying to replay it without waiting for audit locks."""
+    try:
+        entry = _build_entry(kind, summary, project=project, actor=actor, detail=detail)
+        if entry is None:
+            return None
+        at = float(time.time())
+        entry.update(id=f'{int(at * 1000):016d}-{secrets.token_hex(3)}', at=at)
+        line = (json.dumps(entry, allow_nan=False) + '\n').encode('utf-8')
+        folder = _folder()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        spool = folder / _SPOOL
+        spool.mkdir(mode=0o700, exist_ok=True)
+        name = entry['id'] + '.json'
+        temp = spool / (name + '.tmp')
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(line)
+            os.rename(temp, spool / name)
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
+        with _locked(folder, blocking=False) as lock:
+            if lock is not None:
+                today = _utc_day(at)
+                _replay(folder, lock, today)
+                _prune(folder, today)
         return entry
     except Exception as exc:
         _warn(f'could not record ({type(exc).__name__}).')
@@ -510,10 +608,9 @@ def query(text=None, kinds=None, project=None, actor=None, since=None, until=Non
     actor = actor.casefold() if actor else None
     folder = _folder()
     pending = {}
-    if _pending_stamp(folder):
-        # Replay publishes day files before it truncates the spool. Read the spool first.
-        for entry in _entries(folder / _PENDING):
-            pending.setdefault(_utc_day(entry['at']), []).append(entry)
+    # Replay publishes day files before it removes queued entries. Read the queued entries first.
+    for entry in _queued_entries(folder, _pending_stamp(folder), _spool_files(folder)):
+        pending.setdefault(_utc_day(entry['at']), []).append(entry)
     days = {day for day, _ in _day_files(folder)} | pending.keys()
     matches = []
     seen = set()
@@ -547,20 +644,25 @@ def facets():
     global _FACETS
     folder = _folder()
     pending_stamp = _pending_stamp(folder)
+    spool_files = _spool_files(folder)
+    spool_stamp = [(path.name, _file_stamp(path)) for path in spool_files]
     files = []
     for _, path in _day_files(folder):
         stamp = _file_stamp(path)
         if stamp:
             files.append((path.name, stamp))
-    key = (folder, pending_stamp, files)
+    key = (folder, pending_stamp, spool_stamp, files)
     cached = _FACETS
     if cached is not None and cached[0] == key:
         return cached[1]
     kinds = Counter()
     projects, actors = set(), set()
-    pending = list(_entries(folder / _PENDING)) if pending_stamp else []
+    pending = list(_queued_entries(folder, pending_stamp, spool_files))
     # Replay may have created new day files since the cache key was collected.
-    day_paths = (path for _, path in _day_files(folder)) if pending_stamp else (folder / name for name, _ in files)
+    if pending_stamp or spool_files:
+        day_paths = (path for _, path in _day_files(folder))
+    else:
+        day_paths = (folder / name for name, _ in files)
     seen = set()
     for entry in chain(chain.from_iterable(_entries(path) for path in day_paths), pending):
         if entry['id'] in seen:

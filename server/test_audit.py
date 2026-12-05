@@ -38,7 +38,9 @@ class AuditTests(unittest.TestCase):
         self.enterContext(mock.patch.object(audit, '_LEGACY_WARNED', False))
         self.enterContext(mock.patch.object(audit, '_TABS', {}))
         self.folder = paths.CONFIG / 'audit'
+        self.enterContext(mock.patch.object(audit, '_folder', return_value=self.folder))
         self.pending = self.folder / '.pending.jsonl'
+        self.spool = self.folder / '.spool'
         self.today = self.folder / f'{TODAY}.jsonl'
 
     @contextmanager
@@ -184,6 +186,83 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(self.pending.exists())
 
     @unittest.skipIf(audit.fcntl is None, 'requires flock')
+    def test_record_soon_spools_when_writer_lock_is_held(self):
+        self.folder.mkdir()
+        self.assertEqual(audit.facets()['kinds'], [])
+        writer = self.folder / '.writer.lock'
+        with writer.open('wb') as held:
+            audit.fcntl.flock(held, audit.fcntl.LOCK_EX)
+            entry = audit.record_soon('tab.close', 'Closed tab', project='Tether', actor={'source': 'server'})
+            path, = self.spool.iterdir()
+            self.assertEqual(path.name, entry['id'] + '.json')
+            self.assertEqual([json.loads(line) for line in path.read_bytes().splitlines()], [entry])
+            self.assertEqual(stat.S_IMODE(self.spool.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertFalse(self.today.exists())
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(audit.query()['entries'], [entry])
+            self.assertEqual(audit.facets(), {
+                'kinds': [{'id': 'tab.close', 'group': 'tabs', 'count': 1}],
+                'projects': ['Tether'], 'actors': ['server'],
+            })
+
+        for _ in range(2):
+            audit.prune()
+            self.assertEqual(list(audit._entries(self.today)), [entry])
+            self.assertEqual(list(self.spool.iterdir()), [])
+            self.assertEqual(audit.facets()['kinds'][0]['count'], 1)
+
+    def test_record_soon_spools_when_process_lock_is_held(self):
+        with audit._LOCK:
+            entry = audit.record_soon('tab.close', 'Closed tab')
+            self.assertEqual(audit.query()['entries'], [entry])
+            self.assertFalse(self.today.exists())
+
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    @unittest.skipIf(audit.fcntl is None, 'requires flock')
+    def test_record_soon_spools_without_waiting_on_legacy_lock(self):
+        with self.hold_legacy_lock(), mock.patch.object(audit.time, 'sleep') as sleep:
+            entry = audit.record_soon('tab.close', 'Closed tab')
+            sleep.assert_not_called()
+            self.assertFalse(self.today.exists())
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(audit.query()['entries'], [entry])
+
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+
+    def test_replay_unlinks_a_spool_file_already_appended_to_the_day(self):
+        entry = audit.record('tab.close', 'Already appended')
+        self.spool.mkdir()
+        path = self.spool / (entry['id'] + '.json')
+        path.write_text(json.dumps(entry) + '\n')
+        self.assertEqual(audit.query()['entries'], [entry])
+        self.assertEqual(audit.facets()['kinds'][0]['count'], 1)
+
+        audit.prune()
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+        self.assertFalse(path.exists())
+
+    def test_replay_leaves_bad_spool_files_and_replays_valid_ones(self):
+        with audit._LOCK:
+            entry = audit.record_soon('tab.close', 'Closed tab')
+        corrupt = self.spool / '0000000000000000-000000.json'
+        corrupt.write_text('invalid json\n')
+        unreadable = self.spool / '0000000000000000-000001.json'
+        unreadable.mkdir()
+        warnings = StringIO()
+        with redirect_stderr(warnings):
+            audit.prune()
+
+        self.assertIn(corrupt.name, warnings.getvalue())
+        self.assertIn(unreadable.name, warnings.getvalue())
+        self.assertEqual(list(audit._entries(self.today)), [entry])
+        self.assertEqual(set(self.spool.iterdir()), {corrupt, unreadable})
+
+    @unittest.skipIf(audit.fcntl is None, 'requires flock')
     def test_replay_skips_ids_already_appended_and_drops_expired_and_invalid_entries(self):
         expired = audit.record('lesson.add', 'Expired')
         self.clock.return_value += 91 * DAY
@@ -302,9 +381,11 @@ class AuditTests(unittest.TestCase):
     def test_without_fcntl_records_and_reads_day_files(self):
         with mock.patch.object(audit, 'fcntl', None):
             entry = audit.record('lesson.add', 'No flock')
+            self.clock.return_value += 1
+            soon = audit.record_soon('tab.close', 'Closed tab')
             audit.prune()
-            self.assertEqual(audit.query()['entries'], [entry])
-            self.assertEqual(list(audit._entries(self.today)), [entry])
+            self.assertEqual(audit.query()['entries'], [soon, entry])
+            self.assertEqual(list(audit._entries(self.today)), [entry, soon])
             self.assertFalse((self.folder / '.writer.lock').exists())
             self.assertFalse(self.pending.exists())
 
