@@ -614,7 +614,9 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                 existing = _tmux(bound, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', '#{pane_id}')
                 panes = existing.stdout.splitlines() if existing.returncode == 0 else []
             if panes:
-                pane = new_window_after(panes[-1], bound, cwd=tab['folder'], group=tab['options'].get('@group', ''))
+                # Detached: a person attached to this session keeps typing in their own pane, not in this one.
+                pane = new_window_after(panes[-1], bound, cwd=tab['folder'], group=tab['options'].get('@group', ''),
+                                        detached=True)
                 cleanup = True
                 if not _record(thread, pane, server, now=now()):
                     _tmux(bound, 'kill-pane', '-t', pane)

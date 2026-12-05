@@ -551,6 +551,8 @@ class AutoResumeTests(unittest.TestCase):
         commands = [call[1] for call in self.tmux.calls]
         self.assertEqual(commands.count('new-window'), 1)
         self.assertNotIn('new-session', commands)
+        # Detached, so a client attached to the session keeps its window and a person's keys stay in their pane.
+        self.assertIn('-d', next(call for call in self.tmux.calls if call[1] == 'new-window'))
         self.assertEqual(tab['state'], 'resuming')
         self.assertIs(tab['reused'], False)
         pane = tab['pane']
