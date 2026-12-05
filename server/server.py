@@ -46,6 +46,7 @@ import subagent_stop
 import activity
 import broadcast
 import catalog
+import canary_fix
 import claude_probe
 import claude_canary
 import codex_canary
@@ -770,6 +771,8 @@ def task_answer(body, tree):
 
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
+    start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
+                               repo=Path(__file__).resolve().parent.parent)
     while True:
         try:
             entries = current_sessions()
@@ -778,12 +781,13 @@ def monitor_notices():
             time.sleep(2)
             continue
         _observe_push(entries)
+        fix = partial(start_canary_fix, entries=entries)
         try:
-            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
         except Exception as exc:
             print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
         try:
-            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+            codex_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
         except Exception as exc:
             print(f'Codex canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
