@@ -94,6 +94,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         except codex_tasks.Unchecked as exc:
             version = terminal_input._agent_version(entry) or 'unknown'
             raise Refused(409, f'Tether could not check this tab for Codex {version} background work: {exc}') from exc
+        if work.get('turn'):
+            raise Refused(409, 'Codex is running a turn. Wait until it finishes, then try again.')
         if work['terminals']:
             raise Refused(409, 'Stop its background terminals first: a restart ends them. '
                                'Type /stop in the tab, or /ps to see them.')

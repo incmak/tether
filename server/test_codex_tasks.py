@@ -1,6 +1,6 @@
 """Codex background work checks against captured rollouts and process trees."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from datetime import datetime
+from contextlib import nullcontext
 from functools import partial
 from io import BytesIO
 import json
@@ -38,8 +38,6 @@ class CodexTasksTests(unittest.TestCase):
         self.enterContext(patch.object(procinfo, 'open_fd_file', side_effect=lambda *_: BytesIO(
             json.dumps(dict(type='session_meta', timestamp='2026-12-05T07:00:00Z',
                             payload={'id': THREAD})).encode() + b'\n')))
-        self.enterContext(patch.object(procinfo, 'start_ticks', return_value=100))
-        self.enterContext(patch.object(procinfo, 'start_ms', return_value=1000))
         self.owner_holds_root = True
         self.daemon_holds_root = True
         db = agents.codex_database()
@@ -71,14 +69,15 @@ class CodexTasksTests(unittest.TestCase):
         held = self.daemon_holds_root if pid == 101 else self.owner_holds_root
         return [('7', self.rollout)] if held else []
 
-    def check(self, fixture='background_terminal', *, edits=None):
+    def check(self, fixture='background_terminal', *, edits=None, check_untracked=False):
         capture = json.loads((FIXTURES / (fixture + '.json')).read_text())
         self.rows = {row['pid']: row for row in capture['processes']}
         owner = capture['owner_pid']
         if edits:
             edits(owner)
         table = {pid: (row['ppid'], row['state']) for pid, row in self.rows.items()}
-        return codex_tasks.background_terminals({'owner_pid': owner, 'thread': THREAD}, table=table)
+        with (nullcontext() if check_untracked else patch.object(codex_tasks, '_check_untracked')):
+            return codex_tasks.background_terminals({'owner_pid': owner, 'thread': THREAD}, table=table)
 
     def test_embedded_terminal_counts_once_even_with_a_different_thread_id(self):
         self.assertEqual(self.check(), [{'pid': 3472384, 'command': 'codex-linux-san'}])
@@ -161,6 +160,17 @@ class CodexTasksTests(unittest.TestCase):
         with self.assertRaisesRegex(codex_tasks.Unchecked, 'could not find the Codex history writer'):
             self.check('after_stop', edits=self.daemon_rows)
 
+    def test_daemon_with_a_root_writer_and_no_visible_work_cannot_clear(self):
+        self.owner_holds_root = False
+
+        def edits(owner):
+            self.daemon_rows(owner)
+            for pid in range(102, 107):
+                del self.rows[pid]
+
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'app-server'):
+            self.check('after_stop', edits=edits, check_untracked=True)
+
     def test_daemon_fallback_refuses_a_read_only_root_descriptor(self):
         self.owner_holds_root = False
         with patch.object(procinfo, 'fd_flags', return_value=0):
@@ -200,9 +210,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.owner = capture['owner_pid']
         self.rows = {row['pid']: row for row in capture['processes']}
         self.host = next(pid for pid, row in self.rows.items() if row['comm'] == 'codex-code-mode')
-        self.now = datetime.fromisoformat(capture['captured_at']).timestamp()
         folder = Path(self.enterContext(TemporaryDirectory()))
-        (folder / 'uptime').write_text(f"{capture['uptime_seconds']} 0\n")
         self.paths = {}
         self.fdinfo = folder / str(self.owner) / 'fdinfo'
         self.fdinfo.mkdir(parents=True)
@@ -221,8 +229,6 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.fds = self.enterContext(patch.object(procinfo, 'fd_targets', side_effect=self.fd_targets))
         self.enterContext(patch.object(procinfo, 'fd_flags', partial(procinfo.fd_flags, proc=folder)))
         self.enterContext(patch.object(procinfo, 'open_fd_file', partial(procinfo.open_fd_file, proc=folder)))
-        self.enterContext(patch.object(procinfo, 'start_ms', partial(procinfo.start_ms, proc=folder)))
-        self.enterContext(patch.object(procinfo.os, 'sysconf', return_value=capture['clock_ticks_per_second']))
         self.folder = folder
         self.db_path = folder / 'state.sqlite'
         db = sqlite3.connect(self.db_path)
@@ -255,10 +261,11 @@ class EmbeddedWorkTests(unittest.TestCase):
     def environ(self, pid):
         return [f'{key}={value}'.encode() for key, value in self.rows[pid]['tags'].items()]
 
-    def check(self):
+    def check(self, *, check_untracked=False):
         table = {pid: (row['ppid'], row['state']) for pid, row in self.rows.items()}
-        return codex_tasks.background_work({'owner_pid': self.owner, 'thread': self.thread},
-                                           table=table, now=self.now)
+        with (nullcontext() if check_untracked else
+              patch.object(codex_tasks, '_check_untracked')):
+            return codex_tasks.background_work({'owner_pid': self.owner, 'thread': self.thread}, table=table)
 
     @staticmethod
     def records(path):
@@ -281,12 +288,149 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.child.write_bytes((BUSY / 'rollout-subagent-finished.jsonl').read_bytes())
 
     def wait_cell(self, output, cell='1', *, arguments=None):
-        turn = 'wait-turn'
+        turn = 'wait-' + str(len(self.records(self.root)))
         self.append(self.root, 'event_msg', dict(type='task_started', turn_id=turn))
-        self.append(self.root, 'response_item', dict(type='function_call', name='wait', call_id='wait-call',
+        self.append(self.root, 'response_item', dict(type='function_call', name='wait', call_id=turn,
                                                     arguments=arguments or json.dumps({'cell_id': cell})))
-        self.append(self.root, 'response_item', dict(type='function_call_output', call_id='wait-call', output=output))
+        self.append(self.root, 'response_item', dict(type='function_call_output', call_id=turn, output=output))
         self.append(self.root, 'event_msg', dict(type='task_complete', turn_id=turn))
+
+    def index_child(self, child, path, parent=None):
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, 'closed')", (parent or self.thread, child))
+            db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (child, str(path)))
+
+    def yield_child_cell(self, *, finish=True):
+        turn = next(record['payload']['turn_id'] for record in reversed(self.records(self.child))
+                    if record['payload']['type'] == 'task_started')
+        self.append(self.child, 'response_item', dict(type='custom_tool_call', name='exec', call_id='child-exec'))
+        self.append(self.child, 'response_item', dict(type='custom_tool_call_output', call_id='child-exec',
+                                                     output='Script running with cell ID 1'))
+        if finish:
+            self.append(self.child, 'event_msg', dict(type='task_complete', turn_id=turn))
+
+    def close_child(self, target, *, output='{"previous_status":"running"}', later=None):
+        self.append(self.root, 'event_msg', dict(type='task_started', turn_id='close-turn'))
+        self.append(self.root, 'response_item', dict(type='function_call', namespace='multi_agent_v1',
+                                                    name='close_agent', call_id='close-call',
+                                                    arguments=json.dumps({'target': target.upper()})))
+        self.append(self.root, 'event_msg', dict(type='item_completed', turn_id='close-turn',
+                                                item=dict(type='CollabAgentToolCall', tool='close_agent',
+                                                          receiver_thread_ids=[target])))
+        self.append(self.root, 'response_item', dict(type='function_call_output', call_id='close-call',
+                                                     output=output))
+        records = self.records(self.root)
+        records[-1]['timestamp'] = '2026-12-05T07:16:41.000Z'
+        self.write(self.root, records)
+        if later is not None:
+            self.append(self.root, 'response_item', later)
+        self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='close-turn'))
+
+    def test_reopened_child_turn_with_held_writer_stays_busy_at_old_rollout_time(self):
+        self.wait_cell('Script completed')
+        self.index_child(self.subagent, self.child)
+        self.close_child(self.subagent)
+        records = self.records(self.child)
+        for record in records:
+            record['timestamp'] = '2026-12-05T07:00:00Z'
+        self.write(self.child, records)
+        self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
+
+    def test_reopened_child_turn_without_writer_is_unchecked_even_after_parent_close(self):
+        self.wait_cell('Script completed')
+        self.index_child(self.subagent, self.child)
+        self.close_child(self.subagent)
+        del self.paths['80']
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'open.*subagent turn'):
+            self.check()
+
+    def test_successful_close_retires_finished_grandchild_cell_with_no_writer(self):
+        self.wait_cell('Script completed')
+        self.yield_child_cell()
+        intermediate = '01a22294-1111-7222-8333-123456789abd'
+        path = self.folder / 'rollout-intermediate.jsonl'
+        meta = self.records(self.child)[0]
+        self.write(path, [dict(meta, payload={'id': intermediate, 'subagent_history_start_ordinal': 1})])
+        self.index_child(intermediate, path)
+        self.index_child(self.subagent, self.child, intermediate)
+        del self.paths['80']
+        self.close_child(intermediate)
+        self.assertEqual(self.check()['cells'], [])
+        self.paths['80'] = self.child
+        self.assertEqual(self.check()['cells'][0]['thread'], self.subagent)
+        del self.paths['80']
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'temporary Codex chats'):
+            self.check(check_untracked=True)
+
+    def test_followup_to_grandchild_after_close_keeps_closed_tree_cells_pending(self):
+        self.wait_cell('Script completed')
+        self.yield_child_cell()
+        self.index_child(self.subagent, self.child)
+        grandchild = '01a22294-1111-7222-8333-123456789abd'
+        path = self.folder / 'rollout-grandchild.jsonl'
+        meta = self.records(self.child)[0]
+        self.write(path, [dict(meta, payload={'id': grandchild, 'agent_path': '/root/timer/worker',
+                                              'subagent_history_start_ordinal': 1})])
+        self.index_child(grandchild, path, self.subagent)
+        del self.paths['80']
+        initial = self.records(self.root)
+        for target in ('/root/timer/worker', 'timer/worker', grandchild.upper()):
+            with self.subTest(target=target):
+                self.write(self.root, initial)
+                self.close_child(self.subagent, later=dict(type='function_call', namespace='agents',
+                                                          name='followup_task', call_id='followup',
+                                                          arguments=json.dumps({'target': target})))
+                self.assertEqual(self.check()['cells'], [{'thread': self.subagent, 'name': 'Archimedes', 'cell': '1'}])
+
+    def test_other_tool_results_cannot_be_code_mode_results(self):
+        for index, (args, output) in enumerate((
+            ({'namespace': 'dynamic', 'name': 'report'}, 'Script completed'),
+            ({'namespace': 'mcp__service', 'name': 'exec'}, 'Script running with cell ID 99'),
+            ({'type': 'local_shell_call', 'call_id': None, 'id': 'other'}, 'Script completed'),
+        )):
+            with self.subTest(args=args):
+                turn = f'other-turn-{index}'
+                call_id = args.get('id', turn)
+                self.append(self.root, 'event_msg', dict(type='task_started', turn_id=turn))
+                self.append(self.root, 'response_item', dict(type='function_call', call_id=call_id,
+                                                             arguments='{}') | args)
+                self.append(self.root, 'response_item', dict(type='function_call_output', call_id=call_id,
+                                                             output=output))
+                self.append(self.root, 'event_msg', dict(type='task_complete', turn_id=turn))
+                self.assertEqual([cell['cell'] for cell in self.check()['cells']], ['1'])
+
+    def test_code_mode_notify_uses_the_existing_call_without_changing_cells(self):
+        original = next(record['payload'] for record in reversed(self.records(self.root))
+                        if record['payload'].get('type') == 'custom_tool_call')
+        self.append(self.root, 'event_msg', dict(type='task_started', turn_id='notified-turn'))
+        self.append(self.root, 'response_item', dict(type='custom_tool_call_output', name='exec',
+                                                     call_id=original['call_id'],
+                                                     output='Script running with cell ID 99'))
+        self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='notified-turn'))
+        self.assertEqual([cell['cell'] for cell in self.check()['cells']], ['1'])
+
+    def test_missing_call_refuses_even_when_output_has_no_code_mode_header(self):
+        self.append(self.root, 'event_msg', dict(type='task_started', turn_id='orphan-turn'))
+        self.append(self.root, 'response_item', dict(type='function_call_output', call_id='missing', output='Done'))
+        self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='orphan-turn'))
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'without a matching call'):
+            self.check()
+
+    def test_idle_root_without_inhibitor_cannot_clear_untracked_threads(self):
+        self.load_after_capture()
+        self.root.write_bytes((BUSY / 'rollout-root-collected.jsonl').read_bytes())
+        self.rows[self.owner]['argv'] = ['codex', '-c', 'features.prevent_idle_sleep=true']
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'temporary Codex chats'):
+            self.check(check_untracked=True)
+
+    def test_inhibitor_reports_a_running_turn_even_when_rollouts_look_idle(self):
+        self.load_after_capture()
+        self.root.write_bytes((BUSY / 'rollout-root-collected.jsonl').read_bytes())
+        self.rows[99] = dict(ppid=self.owner, state='S', comm='systemd-inhibit', tags={}, sid=self.owner,
+                             start_ticks=0, argv=['systemd-inhibit', '--what=idle', '--mode=block',
+                                                  '--who', 'codex', '--why', 'Codex is running an active turn',
+                                                  'sleep', '2147483647'])
+        self.assertTrue(self.check(check_untracked=True).get('turn'))
 
     def test_read_only_root_fd_without_daemon_refuses(self):
         (self.fdinfo / '67').write_text('flags:\t0\n')
@@ -326,7 +470,8 @@ class EmbeddedWorkTests(unittest.TestCase):
                            [(self.thread, 'intermediate'), ('intermediate', self.subagent)])
             db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", ('intermediate', str(intermediate)))
             db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (self.subagent, str(self.child)))
-        self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'open subagent turn without a writer'):
+            self.check()
         self.child.unlink()
         with self.assertRaises(codex_tasks.Unchecked):
             self.check()
@@ -379,19 +524,19 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.write(self.child, [*self.records(self.child), dict(own_start, ordinal=boundary)])
         self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
 
-    def test_stale_unmatched_subagent_start_refuses(self):
+    def test_stale_unmatched_subagent_start_stays_busy_with_writer(self):
         records = self.records(self.child)
         for record in records:
             record['timestamp'] = '2026-12-05T07:00:00.000Z'
         self.write(self.child, records)
-        with self.assertRaisesRegex(codex_tasks.Unchecked, 'old Codex subagent turn'):
-            self.check()
+        self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': 'Archimedes'}])
 
-    def test_forward_clock_step_keeps_the_old_cell_pending(self):
-        self.now += 5 * 60
-        with self.assertRaises(codex_tasks.Unchecked):
-            self.check()
+    def test_old_cell_stays_pending_until_a_wait_reports_it_missing(self):
         self.load_after_capture()
+        records = self.records(self.root)
+        for record in records:
+            record['timestamp'] = '2026-12-05T07:00:00Z'
+        self.write(self.root, records)
         self.assertEqual(self.check()['cells'], [{'thread': self.thread, 'name': None, 'cell': '1'}])
         self.wait_cell('Script failed\nexec cell 1 not found')
         self.assertEqual(self.check()['cells'], [])
@@ -439,46 +584,25 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.wait_cell('Script completed')
         self.assertEqual(self.check()['cells'], [{'thread': self.subagent, 'name': 'Archimedes', 'cell': '1'}])
 
-    def test_only_a_later_successful_parent_close_retires_child_work(self):
+    def test_only_a_successful_parent_close_retires_a_finished_childs_cells(self):
         self.wait_cell('Script completed')
-        with sqlite3.connect(self.db_path) as db:
-            db.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, 'closed')", (self.thread, self.subagent))
-            db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (self.subagent, str(self.child)))
+        self.index_child(self.subagent, self.child)
         del self.paths['80']
-        self.append(self.child, 'response_item', dict(type='custom_tool_call', name='exec', call_id='child-exec'))
-        self.append(self.child, 'response_item', dict(type='custom_tool_call_output', call_id='child-exec',
-                                                     output='Script running with cell ID 1'))
-        turn = 'close-turn'
-        self.append(self.root, 'event_msg', dict(type='task_started', turn_id=turn))
-        self.append(self.root, 'response_item', dict(type='function_call', namespace='multi_agent_v1',
-                                                    name='close_agent', call_id='close-call',
-                                                    arguments=json.dumps({'target': self.subagent.upper()})))
+        self.yield_child_cell()
         initial = self.records(self.root)
         for output in ('Close failed', '{"previous_status":"running"}'):
             with self.subTest(output=output):
                 self.write(self.root, initial)
-                self.append(self.root, 'event_msg', dict(
-                    type='item_completed', turn_id=turn,
-                    item=dict(type='CollabAgentToolCall', tool='close_agent', status='completed',
-                              receiver_thread_ids=[self.subagent], agents_states={self.subagent: 'running'})))
-                self.append(self.root, 'response_item', dict(type='function_call_output', call_id='close-call',
-                                                             output=output))
-                records = self.records(self.root)
-                records[-1]['timestamp'] = '2026-12-05T07:16:41.000Z'
-                self.write(self.root, records)
-                self.append(self.root, 'event_msg', dict(type='task_complete', turn_id=turn))
+                self.close_child(self.subagent, output=output)
                 work = self.check()
                 if output == 'Close failed':
                     self.assertTrue(work['cells'])
-                    self.assertTrue(work['subagents'])
                 else:
                     self.assertFalse(work['cells'])
                     self.assertFalse(work['subagents'])
                     self.append(self.child, 'event_msg', dict(type='task_started', turn_id='new-turn'))
-                    records = self.records(self.child)
-                    records[-1]['timestamp'] = '2026-12-05T07:16:42.000Z'
-                    self.write(self.child, records)
-                    self.assertTrue(self.check()['subagents'])
+                    with self.assertRaisesRegex(codex_tasks.Unchecked, 'open subagent turn'):
+                        self.check()
 
     def test_legacy_fork_with_copied_cell_refuses_attribution(self):
         self.load_after_capture()
@@ -498,19 +622,15 @@ class EmbeddedWorkTests(unittest.TestCase):
         del self.rows[self.host]
         self.assertEqual(self.check()['cells'][0]['cell'], '1')
 
-    def test_host_generation_uses_earliest_recognised_host_and_prioritises_its_cells(self):
-        earlier = self.rows[self.host].copy()
-        self.rows[self.host]['start_ticks'] += 1000
+    def test_cell_order_uses_rollout_position_even_with_a_clock_step(self):
         self.append(self.root, 'event_msg', dict(type='task_started', turn_id='new-yield'))
         self.append(self.root, 'response_item', dict(type='custom_tool_call', name='exec', call_id='new-exec'))
         self.append(self.root, 'response_item', dict(type='custom_tool_call_output', call_id='new-exec',
                                                     output='Script running with cell ID 2'))
         self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='new-yield'))
-        self.assertEqual([item['cell'] for item in self.check()['cells']], ['2', '1'])
-        earlier['argv'] = ['different-host', '--listen', 'grpc+stdio://']
-        self.rows[99] = earlier
-        self.assertEqual([item['cell'] for item in self.check()['cells']], ['1', '2'])
-        earlier['argv'] = ['/work/bin/code-mode-host']
+        records = self.records(self.root)
+        records[-2]['timestamp'] = '2026-12-05T06:00:00Z'
+        self.write(self.root, records)
         self.assertEqual([item['cell'] for item in self.check()['cells']], ['1', '2'])
 
     def test_renamed_turn_start_refuses_even_with_an_old_pair(self):
@@ -586,15 +706,15 @@ class EmbeddedWorkTests(unittest.TestCase):
         with self.assertRaisesRegex(codex_tasks.Unchecked, 'outside a known turn'):
             self.check()
 
-    def test_running_root_turn_refuses_but_a_crash_leftover_can_clear(self):
+    def test_open_root_turn_refuses_with_or_without_a_code_mode_host(self):
         self.wait_cell('Script completed')
         self.append(self.root, 'event_msg', {'type': 'task_started', 'turn_id': 'later'})
-        with self.assertRaisesRegex(codex_tasks.Unchecked, 'running turn'):
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'open turn'):
             self.check()
         self.load_after_capture()
-        self.now += 300
         del self.rows[self.host]
-        self.assertEqual(self.check()['cells'], [])
+        with self.assertRaisesRegex(codex_tasks.Unchecked, 'open turn'):
+            self.check()
 
     def test_unknown_code_mode_output_refuses_even_without_a_host(self):
         records = self.records(self.root)
@@ -637,12 +757,13 @@ class EmbeddedWorkTests(unittest.TestCase):
         with self.assertRaises(codex_tasks.Unchecked):
             self.check()
 
-    def test_capture_counts_python_hook_but_excludes_systemd_inhibit(self):
+    def test_capture_counts_python_hook_but_excludes_partial_inhibitor_argv(self):
         capture = json.loads((BUSY / 'hook.json').read_text())
         # Use placeholders for the stat fields the capture did not measure.
         self.rows.update({row['pid']: dict(row, state='S', start_ticks=0) for row in capture['processes']})
         work = self.check()
         self.assertEqual(work['hooks'], [{'pid': 2763990, 'command': 'python3'}])
+        self.assertNotIn('turn', work)
         self.assertEqual(work['terminals'], [])
 
     def test_session_leader_tagged_as_a_terminal_is_excluded_from_hooks(self):

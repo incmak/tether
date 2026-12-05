@@ -175,6 +175,7 @@ class RestartTests(unittest.TestCase):
     def test_codex_refusals_report_the_first_kind_of_background_work(self):
         self.entry['agent'] = 'codex'
         for work, message in [
+            ({'turn': True}, 'Codex is running a turn. Wait until it finishes, then try again.'),
             ({'subagents': [{'name': 'Archimedes'}], 'cells': [{'cell': '1'}]},
              'A Codex subagent (Archimedes) is still working: a restart ends it. Wait until it finishes.'),
             ({'subagents': [{'name': None}]},

@@ -25,28 +25,39 @@ and children tagged as terminals.
 - The daemon path requires an owner with no writable rollout descriptor and a live
   same-user daemon that holds the indexed root rollout open for writing. It checks
   tagged terminals in the owner's tree and in the trees of daemons with those writers.
-  The check does not verify the Unix socket peer.
+  With no busy evidence, the guard returns cannot verify because the process check
+  cannot account for all app-server threads and cells.
 - Every own response item must be within a recognised turn. Tagged user goal updates and
   Guardian's tagged developer reminder can appear between turns. A line without a final
   newline blocks restart. Turn-scoped events must match a recognised turn. Codex can
   complete a terminal or record subagent activity after its originating turn ends.
   The parent review uses an explicit review entry item in place of a normal turn start.
-- A Code Mode status without a matching call blocks restart. A cancelled wait or a
-  wait that fails to parse its arguments leaves the cell pending. An unknown wait
-  result blocks restart if a later terminal wait has not resolved the affected cell.
-- Every uncollected yield stays pending. The owner start and the earliest recognised
-  host start determine which cells to show first. The same wait can collect a live cell
-  or confirm that a stale cell is missing. For an evicted v2 subagent, a follow-up task
-  reloads it and starts a turn so it can wait.
-- A successful v1 `close_agent` call result in the parent's history retires the closed
-  child's open turn and cells when it follows the child's last own record and the child
-  has no held writer. A completion item alone also occurs after failed closes.
-  An old open child turn still blocks restart without that proof. Legacy child history
-  with no fork ordinal can contain copied parent work. The check refuses to assign an
-  open turn or pending cell from that history to the child.
+- The check joins every tool output to an earlier call in its own rollout after the
+  fork boundary. Only `exec` and `wait` results carry Code Mode status. A cancelled
+  wait or an argument error leaves the cell pending. An unknown wait result blocks
+  restart while the affected cell remains pending. A Code Mode `notify()` output
+  carries arbitrary text and shares the original exec ID. An exec with an unknown
+  outcome returns cannot verify.
+- An open root turn returns cannot verify. An open child turn with a held writer
+  reports busy. An open child turn without a writer returns cannot verify. A child
+  rollout must carry its own turn end. An owner start time, host start time, terminal
+  screen, or close result cannot substitute for that record.
+- A successful v1 `close_agent` result in an ancestor's rollout can retire cells in
+  the closed tree. A later tool call that names the tree in the same rollout, or a
+  call in another rollout whose order cannot be proved, keeps the cells pending.
+  A held writer also keeps the cells pending. A close never clears a turn. Legacy
+  child history without a fork ordinal returns cannot verify when the guard cannot
+  assign the turn or cell to its owner.
+- A yielded cell stays pending until the guard sees its terminal wait or can apply
+  the close rule. It stays pending if the guard sees no Code Mode host. The same
+  wait can collect a live cell or report that it is missing. For an evicted v2
+  subagent, a follow-up task can reload it and start a turn so it can wait.
 - A local hook is a direct session-leader child without a nonempty `CODEX_TOOL_CALL_ID`.
-  Remote hooks and hooks with no process can escape the check. A subagent with neither
-  a persisted rollout nor a spawn edge has no external evidence. Detecting it requires
-  a read-only snapshot from the owning Codex runtime, such as app-server
-  `thread/loaded/list` once Tether tabs can expose a runtime snapshot. Work can start
-  between the check and the restart. macOS is unverified.
+  A direct Codex idle-inhibitor process reports a running turn. The inhibitor tracks
+  the displayed chat. Its absence cannot prove all threads idle, even with
+  `prevent_idle_sleep` enabled.
+- Temporary `/side` chats can run without rollouts or spawn edges while the root
+  looks idle. They can yield Code Mode cells and reopen agents. The guard returns
+  cannot verify when visible evidence accounts for no busy work. It needs a
+  read-only runtime snapshot that accounts for all threads and their cells to prove
+  the tab idle. Work can start between the check and a restart. macOS is unverified.
