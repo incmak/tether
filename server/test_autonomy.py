@@ -285,8 +285,8 @@ class Reviewers(Base):
         self.assertIn('with the strongest model and high effort.', default)
         self.assertIn('with its default model and medium effort.', default)
         self.assertIn('Do not start a reviewer tab. Review the change yourself.', default)
-        self.assertIn(f'`python3 {Path(autonomy.__file__).parent / "agent_tab_cli.py"} start --reviews-me '
-                      '--agent AGENT [--model MODEL] [--effort EFFORT]`.', default)
+        self.assertIn(f'`/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '
+                      '--agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
         self.assertNotIn('The user set', default)
         value = reviewers(critical={'agent': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'xhigh'},
                           normal={'effort': 'high'}, light={'agent': 'none'})
@@ -384,7 +384,9 @@ class Hook(Base):
             self.assertIn(f'{tier.title()} reviewer: Codex, model gpt-new, effort ultra', text)
         for word in ('AskUserQuestion', 'Claude Code', 'UserPromptSubmit', 'hooks'):
             self.assertNotIn(word, text)
-        self.assertIn('agent_tab_cli.py', text)
+        tab_cli = f'/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"}'
+        self.assertIn(f'start reviewers with `{tab_cli} start`, run as its own command.', text)
+        self.assertIn('--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.', text)
         for level in range(6):
             text = autonomy.rules({'level': level, 'source': 'global'}, agent='codex')
             for word in ('AskUserQuestion', 'Claude Code', 'hooks'):

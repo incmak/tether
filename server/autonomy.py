@@ -57,7 +57,8 @@ RULES = (
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
     'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
     'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
-    'placement choices. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
+    'placement choices. Split large work with your own subagents and start reviewers with '
+    f'`{paths.agent_cli("agent_tab_cli.py")} start`, run as its own command. When the task '
     'is done, hand the next open backlog item of this project to a new tab (see Backlog): skip items marked doing, items in the Inbox, and items '
     'that need a product, business or safety decision from the user. Take the oldest item that is left. If none is left, '
     'stop. Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
@@ -416,8 +417,8 @@ def reviewer_rules(reviewers):
     lines = [
         REVIEWER_HEADING,
         *(f'- {choice}' for choice in REVIEWER_CHOICES),
-        f'Start a reviewer with `python3 {HERE / "agent_tab_cli.py"} start --reviews-me --agent AGENT '
-        '[--model MODEL] [--effort EFFORT]`.',
+        f'Start a reviewer with `{paths.agent_cli("agent_tab_cli.py")} start --reviews-me --agent AGENT '
+        '[--model MODEL] [--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.',
     ]
     for name in TIERS:
         tier = reviewers[name]

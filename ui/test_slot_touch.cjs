@@ -160,12 +160,12 @@ async function main() {
     await lift(); await input('touchMove', [await point('.slot[data-slot="1"]')]); await shot('tablet-carry'); await input('touchCancel'); await clean()
     await lift(); await page.setViewportSize({ width: 390, height: 844 }); await clean(); await input('touchCancel')
     for (const [dx, label] of [[-160, 'Alpha'], [160, 'Beta']]) {
-      const phoneTitle = await point('.chat-header .chat-title')
+      const phoneTitle = await point('.chat-header .chat-title:visible')
       await input('touchStart', [phoneTitle])
       await input('touchMove', [{ x: phoneTitle.x + dx, y: phoneTitle.y }])
       await input('touchEnd')
       await clean()
-      await page.waitForFunction(label => document.querySelector('.chat-title h1').innerText === label, label)
+      await page.waitForFunction(label => [...document.querySelectorAll('.chat-title h1')].find(title => title.getClientRects().length)?.innerText === label, label)
     }
     console.log('Touch: reduced motion, tablet size, unmount cleanup and pinned-header swipe pass')
 
