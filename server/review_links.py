@@ -63,7 +63,7 @@ SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at', 'scope_att
 
 
 class ScopeUnconfirmed:
-    """The gate log cannot establish a worktree for this request. `attempt` identifies the row or gap for retries."""
+    """The worktree or its state is unverified. `attempt` identifies a gate row or gap for retries."""
 
     def __init__(self, attempt=None, reason=None):
         self.attempt = attempt if isinstance(attempt, str) and attempt else None
@@ -71,6 +71,7 @@ class ScopeUnconfirmed:
 
 
 SCOPE_UNCONFIRMED = ScopeUnconfirmed()  # an unconfirmed scope with no known attempt
+SCOPE_UNREADABLE = ScopeUnconfirmed()  # Git could not establish whether held work changed
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
 DEFERRED = re.compile(r'DEFERRED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
@@ -1322,7 +1323,9 @@ def _follow_up_change(link, worker, scope):
                       folder=link.get('review_folder'))
     folder, at = before.get('folder'), before.get('at')
     fields = ('commit', 'dirty', 'mark')
-    if (at is None or scope is None) and all(before.get(field) is None for field in fields):
+    held_work = link.get('held_work')
+    unknown = (None, SCOPE_UNREADABLE if held_work else None)
+    if not held_work and (at is None or scope is None) and all(before.get(field) is None for field in fields):
         return False, None  # no verdict baseline
     # With no saved folder, resolve it as the verdict's HEAD read did: the usual request rule.
     entry = dict(_review_entry(worker, folder), review_after=at) if folder else worker
@@ -1330,17 +1333,17 @@ def _follow_up_change(link, worker, scope):
     if isinstance(live, ScopeUnconfirmed):
         return None, live
     if not isinstance(live, dict) or not isinstance(live.get('commit'), str):
-        return None, None
+        return unknown
     dirty, mark, before_mark = live.get('dirty'), live.get('mark'), before.get('mark')
     if type(dirty) is not bool or not isinstance(mark, str):
-        return None, None
+        return unknown
     if at is not None and folder and live.get('folder') and live['folder'] != folder:
         return True, live  # a newer gate record selected a worktree with no baseline
     changed = (before.get('commit') not in (None, live['commit'])
                or type(before.get('dirty')) is bool and dirty != before['dirty']  # a new or removed draft
                or before_mark is not None and not review_scope.same_work_mark(before_mark, mark))
     if not changed and any(before.get(field) is None for field in fields):
-        return None, None
+        return unknown
     return changed, live
 
 
@@ -2551,12 +2554,14 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return link
         if turn_trigger and link.get('approved_turn'):
             if resumed_work:
+                if cap.get('unreadable'):
+                    return link  # Keep the held completion until Mak retries the scope.
                 link['seen_working'] = True  # Hold can preserve the turn after a later notice clears this flag.
             untimed = link.get('follow_up_untimed_at')
             target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
             if isinstance(target, ScopeUnconfirmed):
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt,
-                                       reason=target.reason)
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=target is not SCOPE_UNREADABLE,
+                                       settle=not turn_unavailable, attempt=target.attempt, reason=target.reason)
             turn_trigger = target is not None
             if resumed_work and not turn_trigger and (
                     not link.get('approved_turn') or link.get('follow_up_untimed_at') != untimed):

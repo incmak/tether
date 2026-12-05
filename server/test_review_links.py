@@ -10962,6 +10962,57 @@ class ApprovalTurnTimingFixture(ApprovalTurnFixture):
         self.assertEqual(self.send.call_args.args[0], self.worker)
 
 class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
+    def resume_held_commit(self, *, finish_only=False):
+        self.approve_current_work()
+        self.assertTrue(review_links.hold(self.worker['id'], self.reviewer['id']))
+        self.observe("Working")
+        self.live.update(commit=self.NEXT, mark="new work")
+        self.observe()
+        if finish_only:
+            source, _, finished_at = self.turn_source
+            self.turn_source = source, None, finished_at
+        self.assertTrue(review_links.resume(self.worker['id'], self.reviewer['id']))
+
+    def assert_held_commit_is_reviewed_after_scope_recovers(self, failed_scope, *, finish_only=False):
+        self.resume_held_commit(finish_only=finish_only)
+        read = self.scope
+        failures = [failed_scope] * review_links.VERIFY_TICKS
+        self.scope = lambda entry: failures.pop() if failures else read(entry)
+
+        for _ in range(8):
+            self.observe()
+
+        self.assertEqual(failures, [])
+        self.assertIn(f"Commit under review: {self.NEXT}", self.assert_follow_up_requested())
+        self.assertEqual(review_links.paused(), {})
+
+    def test_held_commit_gets_review_after_git_scope_recovers(self):
+        self.assert_held_commit_is_reviewed_after_scope_recovers(None)
+
+    def test_held_commit_with_only_a_finish_time_gets_review_after_git_status_recovers(self):
+        unreadable_status = {**self.live, "commit": self.NEXT, "dirty": None}
+        self.assert_held_commit_is_reviewed_after_scope_recovers(unreadable_status, finish_only=True)
+
+    def test_resume_alerts_once_if_git_scope_stays_unreadable(self):
+        self.resume_held_commit()
+        read = self.scope
+        self.scope = Mock(return_value=None)
+        self.alert = Mock()
+
+        for _ in range(10):
+            self.observe()
+
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(review_links.paused(), {self.worker['id']: [self.reviewer['id']]})
+        self.alert.assert_called_once()
+        self.assertIn("cannot read the commit", self.alert.call_args.args[1])
+
+        self.scope = read
+        self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        self.worker_turn()  # Mak's next turn retries the now-readable scope.
+        self.assertIn(f"Commit under review: {self.NEXT}", self.assert_follow_up_requested())
+
     def test_late_short_commit_with_same_reply_requests_review(self):
         self.approve_current_work()
         for _ in range(6):
