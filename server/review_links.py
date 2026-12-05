@@ -1143,10 +1143,11 @@ def _finding_binding(link):
 
 def _same_finding_scope(binding, scope):
     return (binding is not None and isinstance(scope, dict) and scope.get('dirty') is False
-            and (scope.get('commit'), scope.get('folder'), scope.get('repo')) == binding)
+            and (scope.get('commit'), scope.get('folder')) == binding[:2])
 
 
 def _verified_finding_scope(binding, scope):
+    # Verify the repository through the live worktree's common Git directory.
     return _same_finding_scope(binding, scope) and _call(review_scope.repo_identity, binding[1]) == binding[2]
 
 

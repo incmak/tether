@@ -1,6 +1,7 @@
 """The watcher spends the same cap allowance as a browser grant."""
 import unittest_isolated  # noqa: F401
 from pathlib import Path
+import subprocess
 import tempfile
 from time import time
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import audit
 import review_links
+import review_scope
 import server
 from test_review_links import CLAUDE_DONE, THREAD, WORKER_THREAD, claude, claude_final, codex, own_time, write_records
 
@@ -20,13 +22,16 @@ def report(opened, fixed='none', needs_mak='no'):
 class AutoGrantTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = root
+        self.folder = root / 'worker'
+        self.git('init', '-q', '-b', 'main', str(self.folder), cwd=root)
+        self.revision = None
+        self.revise(0)
         self.enterContext(patch.object(review_links, 'FILE', root / 'review-links.json'))
         self.enterContext(patch.object(review_links, '_last_sent', {}))
         self.enterContext(patch.object(audit, '_folder', return_value=root / 'audit'))
         self.now = time()
         self.enterContext(own_time(review_links, time=lambda: self.now, monotonic=lambda: self.now))
-        self.repo = {'path': '/fixture/.git', 'dev': 1, 'ino': 2}
-        self.enterContext(patch.object(review_links.review_scope, 'repo_identity', return_value=self.repo))
         transcript = root / 'worker.jsonl'
         transcript.touch()
         self.worker = dict(id='%13', agent='claude', thread=WORKER_THREAD, registry=True, writable=True,
@@ -37,16 +42,31 @@ class AutoGrantTests(unittest.TestCase):
         self.level = 5
         self.finished = 'The patch is ready.\n\nNeeds you: no'
         self.verdicts = {}
-        self.head = ''
         self.user_started = None
         self.add(self.reviewer)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                               '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', *args],
+                              cwd=cwd or self.folder, capture_output=True, check=True, text=True,
+                              timeout=10).stdout.strip()
+
+    def revise(self, index):
+        if self.revision != index:
+            self.git('commit', '--allow-empty', '-qm', f'Revision {index}')
+            self.revision = index
+        self.head = self.git('rev-parse', 'HEAD')
 
     def add(self, reviewer, *, reset=False):
         review_links.add(worker='%13', worker_thread=WORKER_THREAD, reviewer=reviewer['id'],
                          reviewer_thread=reviewer['thread'], name='Task', agent='claude', reset=reset)
 
     def scope(self, entry):
-        return {'commit': self.head, 'folder': '/fixture', 'repo': self.repo, 'dirty': False, 'mark': self.head}
+        scope = review_scope.scope(entry.get('review_folder') or self.folder, light=True)
+        return dict(scope, mark=scope['commit']) if scope is not None else None
+
+    def commit(self, entry):
+        return review_scope.head(entry.get('review_folder') or self.folder)
 
     def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None, fresh=None, timed=True):
         self.now += 10
@@ -61,14 +81,14 @@ class AutoGrantTests(unittest.TestCase):
             self.entries, lambda entry: {'state': state if entry is self.worker else 'Idle'},
             self.send, lambda entry: self.finished or '', alert=self.alert,
             review_reply=review_reply,
-            work_mark=lambda entry: self.head, commit=lambda entry: self.head,
+            work_mark=self.commit, commit=self.commit,
             scope=self.scope if scope is None else scope,
             turn_source=lambda entry: (source, self.user_started if source == 'user' else self.now - 3,
                                        self.now - 2 if timed else None),
             level=lambda entry: self.level, worker_reply=lambda entry: self.finished, fresh=fresh)
 
     def request(self, index, *, new_task=False, repeat_user=False):
-        self.head = f'{index:040x}'
+        self.revise(index)
         self.observe(state='Working')
         if new_task:
             self.user_started = self.now + 1
@@ -99,6 +119,51 @@ class AutoGrantTests(unittest.TestCase):
         self.assertEqual(self.grants(), [grant])
         self.assertEqual(self.paused()['rounds'], 5)
         self.assertTrue(self.alert.called)
+
+    def test_a_scope_from_the_real_git_reader_earns_the_grant(self):
+        self.start_task()
+        self.block(3)
+        self.assertEqual(self.auto_limits(), [5])
+
+    def test_progress_in_a_linked_worktree_uses_its_common_repository(self):
+        main = self.folder
+        linked = self.root / 'linked'
+        self.git('worktree', 'add', '-q', '--detach', str(linked))
+        self.folder = linked
+        self.assertEqual(review_scope.repo_identity(linked), review_scope.repo_identity(main))
+        self.start_task()
+        self.block(3)
+        self.assertEqual(self.auto_limits(), [5])
+
+    def test_a_sibling_worktree_with_the_same_head_cannot_take_over_the_grant(self):
+        self.start_task()
+        self.request(3)
+        linked = self.root / 'linked'
+        self.git('worktree', 'add', '-q', '--detach', str(linked))
+        self.assertEqual(review_scope.repo_identity(linked), review_scope.repo_identity(self.folder))
+        self.assertEqual(review_scope.head(linked), self.head)
+
+        def fresh(entry):
+            self.folder = linked
+            return {'state': 'Idle'}
+
+        self.observe({'%12': report('id-3', 'id-2')}, fresh=fresh)
+        self.assertEqual(self.auto_limits(), [])
+        self.assertEqual(self.paused()['rounds'], 3)
+
+    def test_a_different_repository_with_the_same_path_and_head_keeps_the_pause(self):
+        self.start_task()
+        self.request(3)
+        replacement = self.root / 'replacement'
+        self.git('clone', '-q', '--no-hardlinks', str(self.folder), str(replacement), cwd=self.root)
+        original_repo = review_scope.repo_identity(self.folder)
+        self.folder.rename(self.root / 'original')
+        replacement.rename(self.folder)
+        self.assertEqual(review_scope.head(self.folder), self.head)
+        self.assertNotEqual(review_scope.repo_identity(self.folder), original_repo)
+        self.observe({'%12': report('id-3', 'id-2')})
+        self.assertEqual(self.auto_limits(), [])
+        self.assertEqual(self.paused()['rounds'], 3)
 
     def test_auto_and_browser_grant_use_the_same_limit_and_audit_record(self):
         self.start_task()
@@ -203,7 +268,7 @@ class AutoGrantTests(unittest.TestCase):
 
     def test_a_user_answer_without_an_end_time_still_restarts_manually(self):
         self.assert_automatic_then_waits('Ready.', report('id-4'))
-        self.head = f'{6:040x}'
+        self.revise(6)
         self.observe(state='Working')
         self.user_started = self.now + 1
         self.observe(source='user', timed=False)
@@ -256,7 +321,7 @@ class AutoGrantTests(unittest.TestCase):
         with audit.acting('ui'):
             self.assertEqual(review_links.grant('%13', WORKER_THREAD, self.paused()['token']), 13)
         self.observe()
-        self.head = f'{12:040x}'
+        self.revise(12)
         self.observe(state='Working')
         self.observe(source='review-grant')
         self.observe({'%12': report('new')})
@@ -270,12 +335,20 @@ class AutoGrantTests(unittest.TestCase):
         self.assertEqual(self.grants(), [])
         self.assertEqual(self.paused()['rounds'], 3)
 
-    def test_the_plain_grant_request_and_prose_are_not_product_asks(self):
+    def test_prose_beside_a_plain_grant_request_keeps_the_pause(self):
         self.start_task()
         self.finished = ('Choose between A and B in the next review.\nPlease continue the review.\n\n'
                          'What I need from you:\n\n1. Tap Allow 2 more rounds in Tether.\n\nNeeds you: yes')
         self.block(3)
-        self.assertEqual(len(self.grants()), 1)
+        self.assertEqual(self.auto_limits(), [])
+        self.assertEqual(self.paused()['rounds'], 3)
+
+    def test_a_plain_listed_grant_request_earns_the_grant(self):
+        self.start_task()
+        self.finished = ('What I need from you:\n\n1. Tap Allow 2 more rounds in Tether.\n\n'
+                         'Next: Tap Allow 2 more rounds.\n\nNeeds you: yes')
+        self.block(3)
+        self.assertEqual(self.auto_limits(), [5])
 
     def test_only_the_plain_grant_request_can_earn_a_grant_with_a_yes_status(self):
         self.start_task()
@@ -379,7 +452,7 @@ class AutoGrantTests(unittest.TestCase):
         self.request(3)
         scope = Mock(side_effect=[self.scope(self.worker), None])
         self.observe({'%12': report('id-3', 'id-2')}, scope=scope)
-        self.assertEqual(scope.call_args.args[0]['review_folder'], '/fixture')
+        self.assertEqual(scope.call_args.args[0]['review_folder'], str(self.folder))
         self.assertEqual(self.paused()['rounds'], 3)
         self.assertEqual(self.grants(), [])
 
@@ -406,7 +479,7 @@ class AutoGrantTests(unittest.TestCase):
         self.request(3)
 
         def fresh(entry):
-            self.head = 'b' * 40
+            self.revise(4)
             return {'state': 'Idle'}
 
         self.observe({'%12': report('id-3', 'id-2')}, fresh=fresh)
