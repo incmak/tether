@@ -324,13 +324,23 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const headerFromControl = useRef(false)
   const [limit, setLimit] = useState(() => scrollByPane.get(pane.id)?.limit ?? 40)
   const chatQuery = `session=${encodeURIComponent(pane.id)}&limit=${limit}&preview=${liveReplyPreview ? 1 : 0}${pane.agent === 'shell' ? '&mode=shell' : ''}`
+  // A chat without a box (a held desk slot or panel column, B693) is not on screen. The server counts watch=1 and an open
+  // stream as watching, and push.py sends no notification for a watched chat, so this chat polls slowly without either.
+  const [onScreen, setOnScreen] = useState(true)
+  useEffect(() => {
+    const panel = panelRef.current
+    if (!panel) return
+    const observer = new ResizeObserver(() => setOnScreen(panel.getClientRects().length > 0))
+    observer.observe(panel)
+    return () => observer.disconnect()
+  }, [])
   const fetchChat = useCallback(async (signal: AbortSignal) => {
     const early = await takeBootChat(chatQuery)  // index.html asked for this chat while the app downloaded (B24)
     if (early) return normalizeBridge(early.data as ChatData)
-    return api<ChatData>(`chat?${chatQuery}${document.visibilityState === 'visible' ? '&watch=1' : ''}`, undefined, signal)
-  }, [api, chatQuery])
+    return api<ChatData>(`chat?${chatQuery}${onScreen && document.visibilityState === 'visible' ? '&watch=1' : ''}`, undefined, signal)
+  }, [api, chatQuery, onScreen])
   const streamPath = useCallback((shown?: ChatData) => `stream?${chatQuery}&delta=1${shown?.version ? `&have=${encodeURIComponent(shown.version)}` : ''}`, [chatQuery])
-  const { data: received, error, loading, refresh } = usePolling(fetchChat, 1500, streamPath, chatCache.get(pane.id))
+  const { data: received, error, loading, refresh } = usePolling(fetchChat, onScreen ? 1500 : 15000, onScreen ? streamPath : undefined, chatCache.get(pane.id))
   useLayoutEffect(() => { if (received) cacheChat(pane.id, received) }, [pane.id, received])
   // Everything below reads a clean transcript. `transcript` says whether the server sent a list at all.
   const data = useMemo(() => cleanChat(received), [received])
@@ -845,11 +855,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (readUpTo.current === undefined || !readAloud) { readUpTo.current = lastReply?.id ?? null; return }
     if (state === 'Working' || !lastReply || lastReply.id === readUpTo.current) return
     readUpTo.current = lastReply.id
-    if (document.visibilityState !== 'visible') return
+    if (document.visibilityState !== 'visible' || !onScreen) return
     speak(lastReply.text, lastReply.text, handsFree && micOk && writable ? () => {
       if (shownDraft.current === draftMount) setListenRequest(count => count + 1)
     } : undefined)
-  }, [data, received, state, lastReply, readAloud, handsFree, micOk, writable, draftMount])
+  }, [data, received, state, lastReply, readAloud, handsFree, micOk, writable, draftMount, onScreen])
   useEffect(() => () => stopSpeaking(), [])
   const [pending, setPendingState] = useState<Pending[]>(() => pendingByPane.get(pane.id) ?? [])
   // A running `!` command shows in the thread with its live output, so its queued bubble is hidden.
