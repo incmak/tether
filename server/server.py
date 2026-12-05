@@ -61,6 +61,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
+from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
@@ -4732,7 +4733,7 @@ class Handler(BaseHTTPRequestHandler):
                         return footer.parse(capture(config, styled=True))
                     result = footer.set_mode(read_mode,
                                              lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'], check=True, capture_output=True, timeout=5),
-                                             body.get('mode'))
+                                             body.get('mode'), version=agent_version(config))
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/key':

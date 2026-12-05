@@ -196,9 +196,11 @@ def parse(styled, *, visible_keys=False):
         elif loose and loose[2] != '❯':
             result['agents'].append({'name': loose[2], 'task': loose[3].strip(), 'detail': '', 'main': loose[1] == '●'})
         elif stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped):
-            mode, *tasks = re.sub(r'\s*\(shift\+tab to cycle\)', '', stripped).split(' · ')
+            mode, *tasks = stripped.split(' · ')
+            tasks = [re.sub(r'\s*\(shift\+tab to cycle\)', '', task) for task in tasks]
+            # The cycle hint only ends the label. A hint anywhere else leaves the label unknown, so mode_key refuses it.
             # "⧉ …" is the IDE context (open file or selected lines), not background work.
-            result['mode'] = mode
+            result['mode'] = mode.removesuffix(' (shift+tab to cycle)')
             result['tasks'] = [task.strip() for task in tasks if task.strip() and not task.strip().startswith('⧉')]
             result['ide'] = next((task.replace('⧉', '').strip() for task in tasks if task.strip().startswith('⧉')), '')
         elif not result['status']:
@@ -219,19 +221,36 @@ def parse(styled, *, visible_keys=False):
 
 
 MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
+# The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'.
+# Captures: server/fixtures/claude_2.1.337_modes and older claude_* folders. Bypass is the label claude_hooks.MODES uses.
+MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accept', '⏸ plan mode on': 'plan',
+               '⏵⏵ auto mode on': 'auto', '⏵⏵ bypass permissions on': 'bypass'}
+# The newest Claude Code version whose mode labels were captured and switched live.
+CHECKED_MODES = '2.1.337'
 
 
 def mode_key(mode):
-    """Return the key for a parsed Claude mode. Manual and an absent label mean default."""
-    text = (mode or '').lower()
-    if mode == '⏸ manual mode on' or text in ('', 'default', 'dontask'):
+    """Return the key for an exact Claude mode label, or None. No label (older versions) and the hook state values
+    'default' and 'dontAsk' mean default."""
+    if (mode or '').lower() in ('', 'default', 'dontask'):
         return 'default'
-    return next((key for key in MODES[1:] if re.search(r'\b' + key + r'\b', text)), None)
+    return MODE_LABELS.get(mode)
 
 
-def set_mode(read, press, target, sleep=time.sleep, tries=6):
+def unknown_mode(mode, version=None):
+    if version and version != CHECKED_MODES:
+        detail = f'Claude Code {version} may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+    elif version:
+        detail = f'Tether does not know this label on Claude Code {version}.'
+    else:
+        detail = f'A newer Claude Code version may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+    return f'Unknown permission mode {mode!r}. {detail} Use the terminal view.'
+
+
+def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
     """Press Shift+Tab until the footer shows the target mode. read() returns the footer; press() sends one Shift+Tab.
-    Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for."""
+    Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for.
+    version: the running Claude Code version, named when a label is unknown."""
     if target not in MODES:
         raise ValueError('Unknown mode.')
     def current_mode():
@@ -241,8 +260,7 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6):
         mode = result.get('mode')
         current = mode_key(mode)
         if current is None:
-            raise RuntimeError(f'Unknown permission mode {mode!r}. A new Claude Code version may have changed it. '
-                               'Use the terminal view.')
+            raise RuntimeError(unknown_mode(mode, version))
         return current
 
     current = current_mode()

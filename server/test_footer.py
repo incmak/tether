@@ -555,17 +555,49 @@ class ModeTests(unittest.TestCase):
 
     def test_set_mode_explains_why_the_footer_cannot_be_used(self):
         cases = (
-            (screen('❯', below='  ⏸ foo mode on'),
-             "Unknown permission mode '⏸ foo mode on'. A new Claude Code version may have changed it. Use the terminal view."),
-            ('No input box', 'Cannot read the permission mode. Widen the pane or use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), None,
+             "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
+             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
+             "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
+             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.337',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.337. "
+             'Use the terminal view.'),
+            ('No input box', '2.1.340', 'Cannot read the permission mode. Widen the pane or use the terminal view.'),
         )
-        for frame, message in cases:
-            with self.subTest(frame=frame):
+        for frame, version, message in cases:
+            with self.subTest(frame=frame, version=version):
                 press = Mock()
                 with self.assertRaises(RuntimeError) as raised:
-                    footer.set_mode(lambda: footer.parse(frame), press, 'auto')
+                    footer.set_mode(lambda: footer.parse(frame), press, 'auto', version=version)
                 self.assertEqual(str(raised.exception), message)
                 press.assert_not_called()
+
+    def test_set_mode_never_presses_on_a_near_miss_of_a_known_label(self):
+        # Review of b9ebaf0c: the cycle hint inside the label, or a known word in an unknown label, must not pass.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        auto = (MODE_SCREENS / 'idle_auto_120col.txt').read_text()
+        frames = (
+            manual.replace('⏸ manual mode on', '⏸ manual mode (shift+tab to cycle) on'),
+            manual.replace('⏸ manual mode on', '⏸ auto mode off'),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on (shift+tab to cycle) on'),
+            auto.replace('⏵⏵ auto mode on (shift+tab to cycle)', '⏵⏵ auto mode (shift+tab to cycle) on'),
+            auto.replace('⏵⏵ auto mode on', '⏵⏵ auto mode on now'),
+            auto.replace('⏵⏵ auto mode on', '⏸ auto mode on'),
+        )
+        for frame in frames:
+            self.assertNotIn(frame, (manual, auto))
+            for target in footer.MODES:
+                with self.subTest(frame=frame.splitlines()[-1], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, '^Unknown permission mode'):
+                        footer.set_mode(lambda: footer.parse(frame), press, target, sleep=lambda _: None)
+                    press.assert_not_called()
+
+    def test_hint_is_still_dropped_from_tasks(self):
+        parsed = footer.parse(screen('❯', below='  ⏵⏵ auto mode on (shift+tab to cycle) · 2 shells'))
+        self.assertEqual((parsed['mode'], parsed['tasks']), ('⏵⏵ auto mode on', ['2 shells']))
 
 
 class PermissionDialogTests(unittest.TestCase):
