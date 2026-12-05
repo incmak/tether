@@ -757,9 +757,10 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  '- Work on an item when the user asks, or when your autonomy level tells you to work the backlog. '
                  'Run `start` first. When finished, run `done` with the commit, PR, or outcome.\n'
                  '- An item that is not the task this tab was started for goes to a new tab, at every autonomy level, also mid-work. '
+                 'First `hand B12`; if refused, pick another. '
                  'Write a handoff note in the work-notes folder (goal, state, decisions, evidence, files, open PRs and branches, what not to redo). '
                  'Run `agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`; TASK gives the note path and says to run `start B12` first. '
-                 'Then leave the item and report the new tab name. Hand off one item, then stop.\n')
+                 'Report the new tab name. Hand off one item, then stop.\n')
     reminder = shlex.join((sys.executable, str(Path(__file__).resolve().with_name('agent_reminder_cli.py'))))
     tools = ('\n## Tether tools\n'
              'Use Tether tools first. Use outside apps (Outlook, Microsoft To Do, calendar events, cron or CronCreate) '

@@ -50,6 +50,8 @@ SOURCE = re.compile(r'(?<!\s)\s*\((?:claude|codex)(?: · [^()·]+)*\)\s*$')
 ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, like #B12. The UI gives IDs the same way (backlogItems.ts).
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
+HANDOFF = 'handoff to a new tab'
+CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
 ARCHIVE_STAMP = re.compile(rf' \(moved {tether_zone.STAMP_PATTERN}\)$')
 WORKTREE = re.compile(r'gitdir:\s*(.+?)/\.git/worktrees/')
@@ -820,7 +822,7 @@ def _pane_hint(kind, block):
     if kind in ('backlog.start', 'backlog.done'):
         doing = _last_status(block[1:], '- Doing:')
         if doing:
-            who = doing.split(':', 1)[1].strip()
+            who = _doing_owner(doing.split(':', 1)[1].strip())
             if SOURCE.fullmatch(f'({who})') and (pane := PANE_HINT.search(who)):
                 return pane[1]
     return None
@@ -886,18 +888,19 @@ def _audit_changes(before, after, *, observed=False, archived=None, old_archived
     for ref, (project, title, stage, doing) in current.items():
         short = audit.clip(title, 80)
         block = blocks.get(ref, ())
+        started = 'handed to a new tab' if doing is not None and HANDOFF in doing else 'started'
         if ref not in previous:
             record('backlog.add', f'{ref} added: {short}', project=project, block=block)
             if observed and stage != 'ready':  # an add and a start or done that the server saw in one change
                 record(f'backlog.{"start" if stage == "building" else "done"}',
-                       f'{ref} {"started" if stage == "building" else "done"}: {short}', project=project, block=block)
+                       f'{ref} {started if stage == "building" else "done"}: {short}', project=project, block=block)
             continue
         old_project, _, old_stage, old_doing = previous[ref]
         if project != old_project:
             record('backlog.move', f'{ref} moved: {short}', project=project,
                    from_project=old_project or 'Inbox', to_project=project or 'Inbox')
         if stage == 'building' and (stage != old_stage or doing != old_doing):
-            record('backlog.start', f'{ref} started: {short}', project=project, block=block)
+            record('backlog.start', f'{ref} {started}: {short}', project=project, block=block)
         elif stage == 'done' and stage != old_stage:
             record('backlog.done', f'{ref} done: {short}', project=project, block=block)
         elif stage == 'ready' and stage != old_stage:
@@ -1035,6 +1038,58 @@ def start(query, who, project='', notes=None):
     return _change(change)
 
 
+def _claim_id(ref, pane, chat):
+    found = ID_QUERY.fullmatch(_one_line(ref))
+    if not found:
+        raise invalid('Write the item ID, like B12.')
+    if not pane and not chat:
+        raise invalid('Run this command from an agent tab with a pane or chat ID.')
+    return int(found[1])
+
+
+def _drop_doing(lines, at, end):
+    lines[at + 1:end] = [line for line in lines[at + 1:end] if not line.lstrip().startswith('- Doing:')]
+
+
+def hand(ref, who, pane, chat, project='', note=''):
+    """Reserve an open item for a new tab. This tab owns the claim until the new tab starts it."""
+    number = _claim_id(ref, pane, chat)
+    note = note.replace('\r', r'\r').replace('\n', r'\n')
+    status = f'  - Doing: {_one_line(who)} · {HANDOFF}'
+    if note:
+        status += f' · note {note}'
+
+    def change(lines):
+        at = _by_id(lines, number, need_open=True)
+        end = _item_end(lines, at)
+        doing = _last_status(lines[at + 1:end], '- Doing:')
+        if doing and not _names(doing, pane, chat):
+            worker = _worker(doing.split(':', 1)[1].strip())
+            raise invalid(f'{ref} is in progress by {worker}. Take the next item.')
+        _drop_doing(lines, at, end)
+        lines.insert(at + 1, status)
+        return lines[at]
+    return _change(change)
+
+
+def release(ref, pane, chat, project=''):
+    """Drop this tab's claim on an open item."""
+    number = _claim_id(ref, pane, chat)
+
+    def change(lines):
+        at = _by_id(lines, number, need_open=True)
+        end = _item_end(lines, at)
+        doing = _last_status(lines[at + 1:end], '- Doing:')
+        if doing is None:
+            raise invalid(f'{ref} is not in progress.')
+        if not _names(doing, pane, chat):
+            worker = _worker(doing.split(':', 1)[1].strip())
+            raise invalid(f'{ref} is in progress by {worker}. Only that tab can release it.')
+        _drop_doing(lines, at, end)
+        return lines[at]
+    return _change(change)
+
+
 def mark_done(query, project='', result='', who=''):
     """Tick an open item. A result, and who did it, go in a Done line under it."""
     result, who = _one_line(result), _one_line(who)
@@ -1093,8 +1148,13 @@ def brief(line):
     return f'{"B" + number[1] + " " if number else ""}{_bare(found[2]).strip()}'
 
 
+def _doing_owner(text):
+    return text.partition(f' · {HANDOFF}')[0]
+
+
 def _worker(who):
     """Who works on an item, short: "claude · pane %5". The tmux session and the chat stay in the file."""
+    who = _doing_owner(who)
     parts = [part for part in who.split(' · ') if part and not part.startswith(('tmux ', 'chat '))]
     return ' · '.join(parts) or who.strip()
 
@@ -1155,7 +1215,11 @@ def summary(project, limit=5):
     items = []
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
-        items.append(f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:140])
+        item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'
+        doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+        if doing:
+            item += f' [doing: {_worker(doing.split(":", 1)[1].strip())}]'
+        items.append(item[:140])
     return items[:limit], len(items)
 
 
@@ -1189,12 +1253,18 @@ def project_name(start=None):
 
 PANE_REF = re.compile(r'\bpane (%[0-9]+)\b')
 CHAT_REF = re.compile(r'\bchat ([0-9A-Za-z-]{4,})\b')
+DOING_CHAT = re.compile(rf' · chat ({CHAT_ID})(?= · |$)')
 
 
 def _names(text, pane, chat):
     """True when a record of who did it ("claude · tmux $3 · pane %12 · chat 019a…") names this tab. A record with a
     chat id must name this chat; a pane id alone counts only when the record has no chat id (tmux reuses pane ids)."""
-    chats = CHAT_REF.findall(text)
+    if text.lstrip().startswith('- Doing:'):
+        text = _doing_owner(text)
+        # A CLI chat ID can contain underscores or have fewer than four characters.
+        chats = DOING_CHAT.findall(text) or CHAT_REF.findall(text)
+    else:
+        chats = CHAT_REF.findall(text)
     if chats:
         return bool(chat) and chat in chats
     return bool(pane) and pane in PANE_REF.findall(text)

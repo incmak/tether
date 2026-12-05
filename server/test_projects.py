@@ -152,9 +152,10 @@ class ProjectTests(unittest.TestCase):
                 )
                 handoff = next(line for line in backlog_section.splitlines()
                                if line.startswith('- An item that is not the task this tab was started for goes to a new tab'))
-                for part in ('at every autonomy level, also mid-work', 'handoff note in the work-notes folder',
+                for part in ('at every autonomy level, also mid-work', 'First `hand B12`; if refused, pick another.', 'handoff note in the work-notes folder',
                              'what not to redo', '`agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`',
-                             'run `start B12` first', 'report the new tab name', 'Hand off one item, then stop.'):
+                             'run `start B12` first', 'Report the new tab name',
+                             'Hand off one item, then stop.'):
                     self.assertIn(part, handoff)
 
     def test_tether_tools_guidance_is_separate_from_backlog(self):
