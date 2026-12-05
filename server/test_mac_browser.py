@@ -1013,7 +1013,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
     def test_ask_signed_body_alias_emits_chrome_through_grant_and_end(self):
         from urllib.request import Request, urlopen
         with tempfile.TemporaryDirectory() as folder:
-            proxy = cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), pane_finder=lambda *a: '%12')
+            proxy = cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), caller_check=Mock())
             proxy.signed_access = mac.RoutedAccess(signed.Access(Mock()), self.access)
             proxy.start()
             self.addCleanup(proxy.stop)
@@ -1021,7 +1021,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
             for ident in ('mac', 'chrome'):
                 results = []
                 def request():
-                    body = json.dumps({'text': 'Requested task', 'browser': ident}).encode()
+                    body = json.dumps({'text': 'Requested task', 'pane': '%12', 'browser': ident}).encode()
                     with urlopen(Request(url, data=body), timeout=5) as response:
                         results.append(json.load(response))
                 thread = threading.Thread(target=request)

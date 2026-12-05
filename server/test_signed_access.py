@@ -545,14 +545,15 @@ class AccessTests(Requests, unittest.TestCase):
     def test_loopback_host_origin_and_cli_intake(self):
         # Start only a private bridge. No real tmux environment update or socket lookup occurs.
         with tempfile.TemporaryDirectory() as folder:
-            proxy = browser_cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), pane_finder=lambda *a: '%12')
+            proxy = browser_cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), caller_check=Mock())
             proxy.signed_access = mac_browser.RoutedAccess(self.access, mac_browser.MacAccess(mac_browser.Broker()))
             proxy.start()
             self.addCleanup(proxy.stop)
             url = proxy.url.replace('ws:', 'http:').replace('/cdp/', '/ask-signed/')
             results = []
             def request():
-                with urlopen(Request(url, data=json.dumps({'text': 'Requested task'}).encode()), timeout=5) as response:
+                body = json.dumps({'text': 'Requested task', 'pane': '%12'}).encode()
+                with urlopen(Request(url, data=body), timeout=5) as response:
                     results.append(json.load(response))
             thread = threading.Thread(target=request, daemon=True)
             self.waiters.append(thread)
@@ -633,11 +634,11 @@ class AutomaticAccessTests(unittest.TestCase):
     def test_live_grant_reuse_reaches_cli_output(self):
         with tempfile.TemporaryDirectory() as folder:
             proxy = browser_cdp.Proxy(browser.Browser(), config_path=Path(folder) / 'config.json', env_runner=Mock(),
-                                      pane_finder=lambda *args: '%12')
+                                      caller_check=Mock())
             proxy.signed_access = self.routed
             proxy.start()
             try:
-                env = dict(os.environ, TETHER_CDP_URL=proxy.url, TMUX_PANE='')
+                env = dict(os.environ, TETHER_CDP_URL=proxy.url, TMUX_PANE='%12')
                 command = [sys.executable, agent_browser_cli.__file__, 'ask-signed', 'Read the account']
                 first = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
                 second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)

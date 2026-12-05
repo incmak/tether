@@ -63,7 +63,7 @@ class CliTests(unittest.TestCase):
                 self.send_response(test.code)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(json.dumps(test.result).encode())
+                self.wfile.write(test.result if isinstance(test.result, bytes) else json.dumps(test.result).encode())
 
             do_POST = do_GET
 
@@ -134,6 +134,43 @@ class CliTests(unittest.TestCase):
                 agent_browser_cli.endpoint(value, 'ask')
         for args in ((), ('ask',), ('ask', ''), ('unknown',)):
             self.assertEqual(self.run_cli(*args).returncode, 1)
+
+    def test_ask_http_error_uses_one_bounded_line_without_the_endpoint(self):
+        self.code = 403
+        for error, expected in (
+                ('  Run this\ncommand\tin a Tether tab.  ', 'Run this command in a Tether tab.'),
+                ('a ' * 200 + 'end', ('a ' * 200)[:300]),
+                (f'{self.url} {agent_browser_cli.endpoint(self.url, "ask")} test-token',
+                 '[redacted] [redacted] [redacted]')):
+            with self.subTest(error=error):
+                self.result = {'error': error}
+                before = len(self.requests)
+                run = self.run_cli('ask', 'Task')
+                self.assertEqual((run.returncode, run.stdout, run.stderr),
+                                 (1, f'Tether browser error: {expected}\n', ''))
+                self.assertEqual(len(self.requests), before + 1)
+
+    def test_http_errors_without_a_json_string_keep_the_existing_outputs(self):
+        self.code = 503
+        for result in ({}, {'error': {'token': 'do not print'}}, [], b'<html>unavailable</html>'):
+            with self.subTest(result=result):
+                self.result = result
+                run = self.run_cli('ask', 'Task')
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (1, 'Tether browser error: HTTP 503\n', ''))
+                run = self.run_cli('ask-signed', 'Task')
+                self.assertEqual((run.returncode, run.stdout, run.stderr),
+                                 (1, '{"ok":false,"reason":"request failed"}\n', ''))
+
+    def test_signed_http_error_returns_the_refusal_and_does_not_retry(self):
+        for code, error in ((403, 'Run this command in a Tether tab.'),
+                            (503, 'Tether could not check which tab sent this command. Try again.')):
+            with self.subTest(code=code):
+                self.code, self.result = code, {'error': error}
+                before = len(self.requests)
+                run = self.run_cli('ask-signed', 'Task')
+                output = json.dumps({'ok': False, 'reason': 'refused', 'error': error}, separators=(',', ':')) + '\n'
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (1, output, ''))
+                self.assertEqual(len(self.requests), before + 1)
 
     def test_requests_use_five_second_timeout(self):
         with mock.patch.dict(os.environ, TETHER_CDP_URL=self.url), \

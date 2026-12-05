@@ -95,6 +95,7 @@ def device_name(ua):
 
 
 def actor_from_request(headers):
+    """The pane is a claim. server.Handler checks it before use."""
     client = headers.get('X-Tether-Client')
     pane = headers.get('X-Tether-Pane') or ''
     ua = headers.get('User-Agent') or ''
