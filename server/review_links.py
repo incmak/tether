@@ -32,6 +32,7 @@ from terminal_input import DraftError
 
 FILE = paths.CACHE / 'review-links.json'
 USED_FILE = FILE.with_name(FILE.stem + '-used.json')
+# Undo keeps snapshots for 24 hours (undo_store.MAX_AGE). Approvals older than 24 hours cannot claim.
 USED_APPROVAL_TTL = 7 * 24 * 3600
 MAX_USED_APPROVALS = 2000
 MAX_LINKS = 50
@@ -782,13 +783,14 @@ def _is_repo(value):
 
 
 def _approval_key(link):
-    return [link.get('approved_commit'), link.get('approved_at'), link.get('approved_request')]
+    return link.get('approved_commit'), link.get('approved_request')
 
 
-def _valid_approval_key(key):
-    commit, at, request = key
-    return (isinstance(commit, str) and FULL.fullmatch(commit) and _is_time(at)
-            and (request is None or isinstance(request, str)))
+def _valid_used_entry(entry):
+    if not isinstance(entry, list) or len(entry) != 3:
+        return False
+    commit, request, used_at = entry
+    return isinstance(commit, str) and FULL.fullmatch(commit) and isinstance(request, str) and _is_time(used_at)
 
 
 def _read_used():
@@ -799,21 +801,18 @@ def _read_used():
         return []
     except (OSError, ValueError, RecursionError):
         return None
-    if isinstance(entries, list) and all(isinstance(key, list) and len(key) == 3 and _valid_approval_key(key)
-                                         for key in entries):
+    if isinstance(entries, list) and all(_valid_used_entry(entry) for entry in entries):
         return entries
     return None
 
 
 def _write_used(entries):
-    cutoff = time.time() - USED_APPROVAL_TTL
-    retained = [entry for entry in entries if entry[1] > cutoff][-MAX_USED_APPROVALS:]
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=USED_FILE.parent,
                                          prefix=USED_FILE.name + '.', delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(retained, stream)
+            json.dump(entries, stream)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, USED_FILE)
@@ -830,40 +829,56 @@ def _write_used(entries):
 def approved_commits():
     """Return commit, time, folder, repository, request and used flag for each reviewer's clean approval.
 
-    The folder and repository identify the checkout that the review checked. Older approvals may lack these or
-    the request ID. The used flag is true if auto-merge claimed the approval or the ledger cannot be read.
+    The folder and repository identify the checkout the review checked. Old approvals may lack a request ID.
+    The used flag is true when the ledger contains the commit and request or the ledger cannot be read.
     """
     with _lock:
         result = {}
         used = _read_used()
+        keys = {(commit, request) for commit, request, _ in used or ()}
         for link in _read():
             if _is_link(link) and isinstance(link.get('approved_commit'), str):
                 result.setdefault(link['worker'], {})[link['reviewer']] = {
                     'commit': link['approved_commit'], 'at': link.get('approved_at'),
                     'folder': link.get('approved_folder'), 'repo': deepcopy(link.get('approved_repo')),
-                    'request': link.get('approved_request'), 'used': used is None or _approval_key(link) in used}
+                    'request': link.get('approved_request'), 'used': used is None or _approval_key(link) in keys}
         return result
 
 
-def claim_approval(worker, reviewer, expected):
-    """Consume all the pane's approvals in a ledger that outlives link replacement, including Undo."""
+def claim_approval(worker, reviewer, expected, max_age):
+    """Claim all current approvals for the worker. Keep the claims across link replacement and Undo."""
+    import review_gate
+
     with _lock:
-        rows = _read()
-        # _is_link matches review_gate._row_kind for link rows. Like links_for, include held links.
-        links = [row for row in rows if _is_link(row) and row['worker'] == worker]
+        try:
+            links = review_gate.links_for(worker, FILE)
+        except review_gate.GateRefused:
+            return False
         commit = expected.get('commit')
         if not isinstance(commit, str) or not FULL.fullmatch(commit) or not links:
             return False
         used = _read_used()
-        approvals = [_approval_key(link) for link in links]
-        if used is None or any(key[0] != commit or not _valid_approval_key(key) or key in used for key in approvals):
+        if used is None:
             return False
+        now = time.time()
+        keys = {(used_commit, request) for used_commit, request, _ in used}
+        approvals = {}
+        for row in links:
+            key = _approval_key(row)
+            at = row.get('approved_at')
+            if (key[0] != commit or not isinstance(key[1], str) or key in keys
+                    or not _is_time(at) or at < now - max_age):
+                return False
+            approvals[key] = [*key, now]
         # approved_commits exposes the last row for a reviewer if the store has duplicates.
         link = next((link for link in reversed(links) if link['reviewer'] == reviewer), None)
         if link is None or expected != {key: link.get(f'approved_{key}')
                                         for key in ('commit', 'at', 'folder', 'repo', 'request')}:
             return False
-        _write_used(used + approvals)
+        retained = [entry for entry in used if entry[2] > now - USED_APPROVAL_TTL]
+        if len(retained) + len(approvals) > MAX_USED_APPROVALS:
+            return False
+        _write_used(retained + list(approvals.values()))
         return True
 
 

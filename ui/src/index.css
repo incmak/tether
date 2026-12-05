@@ -22,6 +22,7 @@
   --accent-fill: #b55a3b;  /* filled controls: --accent-text on it is 4.5:1 */
   --accent-ink: #8d462e;   /* accent-colored text: 4.5:1 on each surface. Both tones come from tones.ts; test_contrast.cjs checks them. */
   --attention: #8c6b22;
+  --attention-ink: #735718; /* attention-colored small text: 5.3:1 on --hover */
   --done: #2f8a68;
   --pin: #3f6f8f;
   --advisor: #6b4fc4;
@@ -42,6 +43,7 @@
     --hover: #363630;
     --accent-ink: #de9f8a;
     --attention: #d9b761;
+    --attention-ink: #d9b761;
     --done: #62c49c;
     --pin: #8db8d6;
     --advisor: #b8a4ff;
@@ -63,6 +65,7 @@
   --hover: #363630;
   --accent-ink: #de9f8a;
   --attention: #d9b761;
+  --attention-ink: #d9b761;
   --done: #62c49c;
   --pin: #8db8d6;
   --error: #f09888;

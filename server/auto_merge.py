@@ -15,8 +15,8 @@ Each unknown fails closed: a git error, a timeout, a missing file or a missing a
 
 Modes (paths.CONFIG/auto-merge): "off", "observe" (the default, and what a missing or bad file means) and "enforce".
 Observe records the decision and merges nothing. Enforce pins the Git objects, push URL, credential environment
-and committer identity before it claims the approval. The claim records the merge decision and consumes the approval
-in one write. After the claim, Git uses only the pinned inputs, the private scratch repository and the remote.
+and committer identity before it claims the approval. The claim consumes the approval. Tether records the start
+of the push before it calls Git. After the claim, Git uses only the pinned inputs, scratch and the remote.
 Tether uses a plain fast-forward push. `git revert -m 1 <merge>` undoes the merge. Deploy separately.
 
 The trust ladder gives each area a limit on changed lines. The limit widens after clean merges that Tether made and
@@ -25,6 +25,7 @@ shrinks on a revert. Tether checks the history against the decision log and save
   auto_merge.py check [--cwd DIR] [--approved SHA]   print the decision for a branch. It never merges.
 """
 import argparse
+from contextlib import contextmanager
 import difflib
 import hashlib
 import importlib.util
@@ -32,7 +33,9 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,7 +78,10 @@ MAX_BLOB = 512 * 1024
 GIT_TIMEOUT = 15
 NET_TIMEOUT = 45
 LOCAL_COPY_TIMEOUT = 300
+MAX_LOCAL_CONFIG = 1024 * 1024
 TARGET_TTL = 300        # seconds Settings can reuse the push repository's main
+SETTINGS_WAIT = 3
+TARGET_PENDING = 'Tether is reading origin/main for this repository. Its trust shows when that finishes.'
 HISTORY = 3000           # commits of the main branch the ladder reads
 LOG_KEEP = 2000          # decision records kept
 SHOWN = 30               # decision records the Settings page gets
@@ -90,8 +96,11 @@ REVERT = re.compile(r'This reverts commit ([0-9a-f]{40})')
 
 _lock = threading.RLock()
 _ladder_cache = {}
+_target_lock = threading.Lock()
+_target_fetch_locks = {}
+_target_refreshes = {}
 _target_cache = {}
-_target_errors = {}  # root -> (time, message): Settings does not ask a failing remote again for TARGET_TTL
+_target_errors = {}
 _mode_lock = threading.Lock()
 _grant = None
 RUN = subprocess.run     # tests replace this to prove that observe mode never writes
@@ -109,6 +118,10 @@ class GitError(Exception):
 
 class NotAuthorized(GitError):
     pass
+
+
+class ApprovalUsed(NotAuthorized):
+    """A previous attempt claimed the approval."""
 
 
 class RepositoryChanged(NotAuthorized):
@@ -337,11 +350,6 @@ def _check_bound(named, real, repo, *others):
             raise RepositoryChanged(f'The reviewed folder {named} is now in another repository than the one the review saw.')
 
 
-def main_checkout(folder):
-    common = _git_dir(folder, '--git-common-dir')
-    return str(common.parent if common.name == '.git' else common)
-
-
 def _worker_checkout(folder):
     git_dir = _git_dir(folder, '--git-dir')
     if git_dir == _git_dir(folder, '--git-common-dir'):
@@ -380,7 +388,8 @@ def _scratch(root):
             if not scratch.exists():
                 scratch.mkdir(mode=0o700)
                 _object_git(scratch, 'init', '--bare', '--template=')
-                _target_cache.pop(root, None)
+                with _target_lock:
+                    _target_cache.pop(root, None)
             scratch.chmod(0o700)
             attributes = scratch / 'info/attributes'
             (scratch / 'info').mkdir(exist_ok=True)
@@ -397,11 +406,41 @@ def _scratch(root):
     return scratch
 
 
-def _check_push_url(folder, url):
+@contextmanager
+def _local_config_snapshot(common, identity):
+    """Copy the config from the Git directory the review or caller verified."""
+    try:
+        directory = os.open(common, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            info = os.fstat(directory)
+            if (info.st_dev, info.st_ino) != (identity['dev'], identity['ino']):
+                raise RepositoryChanged('The common Git directory changed before Tether read its config.')
+            # A non-regular file such as a FIFO must not block the regular-file check.
+            fd = os.open('config', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_LOCAL_CONFIG:
+                    raise GitError('The local Git config must be a regular file of at most 1 MiB.')
+                data = source.read(MAX_LOCAL_CONFIG)
+                if os.fstat(source.fileno()).st_size > MAX_LOCAL_CONFIG:
+                    raise GitError('The local Git config must be at most 1 MiB.')
+        finally:
+            os.close(directory)
+        cache = paths.CACHE / 'auto-merge-config'
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache) as snapshot:
+            snapshot.write(data)
+            snapshot.flush()
+            yield snapshot.name
+    except OSError as exc:
+        raise GitError('Could not read and copy the local Git config.') from exc
+
+
+def _check_push_url(snapshot, url):
     if not url or url.startswith(('-', '+')) or '\n' in url:
         raise GitError(f'{REMOTE} does not have a usable push URL.')
-    config = _git(folder, 'config', '--null', '--get-regexp',
-                  r'^(remote\..*|url\..*\.(insteadof|pushinsteadof))$', check=False)
+    config = _run_git((), 'config', '--file', snapshot, '--null', '--get-regexp',
+                      r'^(remote\..*|url\..*\.(insteadof|pushinsteadof))$', check=False)
     if config.returncode not in (0, 1):
         raise GitError('Could not check Git URL rewrites.')
     for item in config.stdout.split('\0')[:-1]:
@@ -414,9 +453,9 @@ def _check_push_url(folder, url):
             raise GitError(f'Git would rewrite the push URL for {REMOTE} again.')
 
 
-def _push_url(root):
+def _push_url(snapshot):
     for key in ('pushurl', 'url'):
-        result = _git(root, 'config', '--local', '--null', '--get-all', f'remote.{REMOTE}.{key}', check=False)
+        result = _run_git((), 'config', '--file', snapshot, '--null', '--get-all', f'remote.{REMOTE}.{key}', check=False)
         if result.returncode == 1:
             continue
         if result.returncode == 0:
@@ -427,45 +466,53 @@ def _push_url(root):
     raise GitError(f'{REMOTE} must have exactly one push URL.')
 
 
-def _fetch_target(root, scratch, verify=None):
-    """Return the push URL, target SHA and credential env. Verify the binding before each network command."""
-    try:
-        url = _push_url(root)
-        _check_push_url(root, url)
-        # Git treats a colon before the first slash as a transport or an SSH host.
-        if not re.match(r'^[^/]*:', url):
-            url = str(Path(root) / url)
-        env = _object_env(root)  # the credential lookup runs git in `root`: before the check, not after it
+def _fetch_target(root, scratch, verify=None, identity=None):
+    """Refresh the scratch target. Verify the binding before network commands and pin the URL to the Git directory."""
+    with _target_lock:
+        refresh = _target_fetch_locks.setdefault(root, threading.Lock())
+    with refresh:
         try:
-            needs_seed = _object_git(scratch, 'show-ref', '--verify', '--quiet', SCRATCH_TARGET_REF,
-                                     check=False).returncode == 1
-        except GitError:
-            needs_seed = False
-        if needs_seed:
+            if identity is None:
+                identity = _repo_identity(_git_dir(root, '--git-common-dir').resolve())
+            with _local_config_snapshot(identity['path'], identity) as snapshot:
+                url = _push_url(snapshot)
+                _check_push_url(snapshot, url)
+            # Git treats a colon before the first slash as a transport or an SSH host.
+            if not re.match(r'^[^/]*:', url):
+                url = str(Path(root) / url)
+            env = _object_env(root)  # the credential lookup in root comes before the binding check
+            try:
+                needs_seed = _object_git(scratch, 'show-ref', '--verify', '--quiet', SCRATCH_TARGET_REF,
+                                         check=False).returncode == 1
+            except GitError:
+                needs_seed = False
+            if needs_seed:
+                if verify is not None:
+                    verify()
+                try:
+                    # The seed makes the fetch incremental. Index-pack checks its objects and no decision reads its ref.
+                    _object_git(scratch, 'fetch', '--no-tags', '--no-write-fetch-head', str(root),
+                                '+refs/remotes/origin/main:refs/auto-merge/seed', timeout=LOCAL_COPY_TIMEOUT)
+                except GitError:
+                    pass
             if verify is not None:
                 verify()
-            try:
-                # The seed only makes the network fetch incremental. Index-pack checks every object. No decision reads the seed ref.
-                _object_git(scratch, 'fetch', '--no-tags', '--no-write-fetch-head', str(root),
-                            '+refs/remotes/origin/main:refs/auto-merge/seed', timeout=LOCAL_COPY_TIMEOUT)
-            except GitError:
-                pass
-        if verify is not None:
-            verify()
-        sha = _remote_main(scratch, url, env)
-        if sha is None:
-            raise GitError(f'The push repository has no unique {TARGET} branch.')
-        if verify is not None:
-            verify()
-        _object_git(scratch, 'fetch', '--no-tags', '--no-write-fetch-head', url,
-                    f'+{TARGET_REF}:{SCRATCH_TARGET_REF}', network=True, env=env)
-        _object_git(scratch, 'cat-file', '-e', sha + '^{commit}')
-    except GitError:
-        _target_cache.pop(root, None)
-        raise
-    _target_cache[root] = time.monotonic(), (url, sha)
-    _target_errors.pop(root, None)
-    return url, sha, env
+            sha = _remote_main(scratch, url, env)
+            if sha is None:
+                raise GitError(f'The push repository has no unique {TARGET} branch.')
+            if verify is not None:
+                verify()
+            _object_git(scratch, 'fetch', '--no-tags', '--no-write-fetch-head', url,
+                        f'+{TARGET_REF}:{SCRATCH_TARGET_REF}', network=True, env=env)
+            _object_git(scratch, 'cat-file', '-e', sha + '^{commit}')
+        except GitError:
+            with _target_lock:
+                _target_cache.pop(root, None)
+            raise
+        with _target_lock:
+            _target_cache[root] = time.monotonic(), identity, sha
+            _target_errors.pop(root, None)
+        return url, sha, env
 
 
 def _remote_main(scratch, url, env):
@@ -918,7 +965,7 @@ def records():
 
 
 def record(decision):
-    """Add one decision. Skip repeated wait and would_merge decisions for the same commit."""
+    """Add one decision. Skip repeated waits and observe decisions. Keep both records for a push attempt."""
     key = ('root', 'head', 'mode', 'outcome')
     marks = [item['ok'] for item in decision.get('checks', [])]
     with _lock:
@@ -1130,14 +1177,20 @@ def ladder(root, scratch, rules, target_sha):
 
 
 def restore(root, name):
-    """The user puts an area that fell to rung 0 back on the first rung."""
+    """Put an area that fell to rung 0 back on the first rung in the same repository."""
     if not isinstance(root, str) or not isinstance(name, str) or not AREA_NAME.fullmatch(name):
         raise AutoMergeError(400, 'Choose an area.')
     try:
-        if main_checkout(root) != root:
+        common = _git_dir(root, '--git-common-dir')
+        if str(common.parent if common.name == '.git' else common) != root:
             raise AutoMergeError(400, 'Choose a repository.')
+        identity = _repo_identity(common.resolve())
+        logged = next((item.get('root_id') for item in reversed(records()) if item.get('root') == root), None)
+        verify = _logged_repository_check(root, logged)
+        if logged is not None and logged != identity:
+            raise RepositoryChanged(f'{root} now holds another repository than the one in the decision log.')
         scratch = _scratch(root)
-        _, target_sha, _ = _fetch_target(root, scratch)
+        _, target_sha, _ = _fetch_target(root, scratch, verify, logged if logged is not None else identity)
         rules = rules_at(scratch, target_sha)
         with _lock:
             levels = ladder(root, scratch, rules, target_sha) if rules else {}
@@ -1178,13 +1231,12 @@ def _committer_identity(folder):
 
 
 def evaluate(folder, approved, tab=None, repo=None):
-    """(decision, plan) for the branch in `folder`. Git can write objects during fetch and trial merge.
+    """Return a decision and a merge plan. A failed check returns no plan.
 
-    tab: the worker tab's own folder. When given (B368), `folder` is resolved once to its real path and must be a
-    checkout of the tab's repository (one `--git-common-dir`), and that repository must be `repo`, the one the review
-    saw (review_scope.repo_identity), both checked before any fetch. A refused folder is not
-    logged as `root`: Settings reads trust from each logged root. decision: the record for the log and the Settings
-    page. plan: what merge() needs, or None when a check failed."""
+    When tab is given, the reviewed folder and the tab must still share the Git directory named by repo.
+    Read the push URL from that directory. A repository change clears the log root so Settings skips it.
+    Fetch and trial merge may write objects in scratch.
+    """
     decision = {'at': int(time.time()), 'folder': str(folder), 'approved': approved if isinstance(approved, str) else None,
                 'checks': [], 'areas': {}, 'outcome': 'wait'}
     checks = decision['checks']
@@ -1235,7 +1287,7 @@ def evaluate(folder, approved, tab=None, repo=None):
         if verify is not None:
             verify()
         _fetch_head(source, scratch, head)
-        url, target_sha, env = _fetch_target(root, scratch, verify)
+        url, target_sha, env = _fetch_target(root, scratch, verify, root_id)
         if _ancestor(scratch, head, target_sha):
             decision['outcome'] = 'already'
             return decision, None
@@ -1395,18 +1447,18 @@ def _complete(scratch, *objects):
 
 
 def _push_argv(url, made):
-    """The one push Tether makes: a plain push of one commit to main. Git refuses it unless it is a fast-forward."""
-    argv = ['push', url, f'{made}:{TARGET_REF}']
-    if any(item.startswith(('-', '+')) for item in argv[1:]):
-        raise GitError('The push arguments must not contain an option or a forced refspec.')
-    return argv
+    """Push one commit to main without force. Use porcelain for the status of that ref."""
+    refspec = f'{made}:{TARGET_REF}'
+    if url.startswith(('-', '+')) or refspec.startswith(('-', '+')):
+        raise GitError('The destination and refspec must not contain an option or a forced refspec.')
+    return ['push', '--porcelain', url, refspec]
 
 
-def _fast_forward_push(scratch, url, checked, made, env, confirm):
+def _fast_forward_push(scratch, url, checked, made, env, confirm, before_push):
     """Check the merge commit and look at remote main before the claim. The claim consumes the approval.
 
-    After the claim, push once from scratch with the pinned URL and env. Look once more if the result is unclear.
-    A plain push cannot stop a remote main that is rewound or deleted between the look and the push.
+    Record the start of the push, then push once from scratch. Look once more if the status for main is unclear.
+    A plain push cannot stop a remote main that moves backward or is deleted between the look and the push.
     """
     if not _hash(checked) or not _hash(made):
         raise GitError('The push needs two commit hashes.')
@@ -1419,15 +1471,21 @@ def _fast_forward_push(scratch, url, checked, made, env, confirm):
     if _remote_main(scratch, url, env) != checked:
         raise MainMoved(f'{REMOTE}/{TARGET} moved after the checks. Tether pushed nothing.')
     confirm(final=True)
+    if before_push is not None:
+        before_push()
     try:
         result = _object_git(scratch, *argv, network=True, check=False, env=env)
     except GitError:
         pass  # The push may have reached the remote before Git lost the connection.
     else:
-        if result.returncode == 0:
-            return
-        if any(marker in result.stderr for marker in ('! [rejected]', '! [remote rejected]')):
-            raise MainMoved(f'{REMOTE}/{TARGET} did not accept a plain push, so it moved or refused it. Nothing is forced.')
+        for line in result.stdout.splitlines():
+            fields = line.split('\t', 2)
+            if len(fields) != 3 or fields[1].partition(':')[2] != TARGET_REF:
+                continue
+            if fields[0] == '!':
+                raise MainMoved(f'{REMOTE}/{TARGET} did not accept a plain push, so it moved or refused it. Nothing is forced.')
+            if result.returncode == 0 and fields[0] in (' ', '*'):
+                return
     try:
         seen = _remote_main(scratch, url, env)
     except GitError:
@@ -1437,11 +1495,21 @@ def _fast_forward_push(scratch, url, checked, made, env, confirm):
                           f"{seen[:12] if seen else 'unknown'}. Check {REMOTE}/{TARGET} before you merge it yourself.")
 
 
-def merge(plan, reviewer, job):
+def _current_approval(job):
+    current = job.get('current')
+    if not callable(current):
+        return None
+    try:
+        return current().get(job.get('worker'), {}).get(job.get('reviewer'))
+    except Exception as exc:
+        raise NotAuthorized('Could not read the current reviewer approval.') from exc
+
+
+def merge(plan, reviewer, job, before_push=None):
     """Make the merge commit from the pinned inputs and return its hash after a confirmed push.
 
-    Check the worktree before the claim. The claim consumes the approval and commits the merge decision.
-    After it, Git uses only scratch, the pinned inputs and the remote.
+    Check the worktree and claim the approval before the push. Call before_push after the claim.
+    After the claim, Git uses only scratch, the pinned inputs and the remote.
     """
     if not ENFORCE_AVAILABLE:
         raise NotAuthorized(ENFORCE_UNAVAILABLE)
@@ -1470,7 +1538,7 @@ def merge(plan, reviewer, job):
         def confirm(final):
             """Check the worktree, review gate and binding. Read the approval before the remote look.
 
-            Before the push, claim the approval in one write. Only network commands with pinned inputs follow.
+            Claim the approval before the push. Only network commands with pinned inputs follow.
             """
             problem = _authorization_problem(read_setting(), job.get('approved_at'))
             if problem:
@@ -1505,24 +1573,25 @@ def merge(plan, reviewer, job):
                 refused = 'The reviewer approval changed, or an auto-merge attempt already used it.'
                 # Lock order: _mode_lock, then review_links._lock. review_links never calls auto_merge.
                 try:
-                    claimed = callable(claim) and claim(job['worker'], job['reviewer'], expected) is True
+                    claimed = callable(claim) and claim(job['worker'], job['reviewer'], expected,
+                                                       APPROVAL_HOURS * 3600) is True
                 except Exception as exc:
                     raise NotAuthorized(refused) from exc
                 if not claimed:
+                    live = _current_approval(job)
+                    if live and live.get('used') and all(live.get(key) == expected[key]
+                                                        for key in ('commit', 'request')):
+                        raise ApprovalUsed(refused)
                     raise NotAuthorized(refused)
                 return
 
-            current = job.get('current')
-            try:
-                live = current().get(job.get('worker'), {}).get(job.get('reviewer')) if callable(current) else None
-                matches = live is not None and not live.get('used') and all(live.get(key) == value
-                                                                           for key, value in expected.items())
-            except Exception as exc:
-                raise NotAuthorized('Could not read the current reviewer approval.') from exc
-            if not matches:
+            live = _current_approval(job)
+            if live and live.get('used'):
+                raise ApprovalUsed('An auto-merge attempt already used the reviewer approval.')
+            if live is None or any(live.get(key) != value for key, value in expected.items()):
                 raise NotAuthorized('The reviewer approval changed or is no longer available.')
 
-        _fast_forward_push(scratch, url, plan['target_sha'], made, env, confirm)
+        _fast_forward_push(scratch, url, plan['target_sha'], made, env, confirm, before_push)
     return made
 
 
@@ -1530,16 +1599,17 @@ _merge_lock = threading.Lock()
 
 
 def process(job, alert=None):
-    """Decide one approved commit and, in enforce mode, merge it. Returns the recorded decision, or None.
+    """Decide one approved commit and merge it in Enforce. Skip used approvals and stale requests.
 
-    job: {'folder' (the approved worktree, or None), 'repo' (its repository identity, or None), 'tab' (the tab's own
-    folder), 'commit', 'approved_at', 'worker', 'name', 'reviewer', 'reviewer_agent', 'current', 'request',
-    'used', 'claim'}.
-    The mode is read here, when the work runs, not when the approval was seen."""
+    Read the mode and current approval when the job runs. Return the recorded decision or None.
+    """
     if job.get('used'):
         return None
     setting = read_setting()
     if setting['mode'] == 'off':
+        return None
+    live = _current_approval(job)
+    if live is not None and (live.get('used') or live.get('request') != job.get('request')):
         return None
     if job.get('folder') and (job.get('repo') is not None or job.get('tab') is None):
         decision, plan = evaluate(job['folder'], job.get('commit'), tab=job.get('tab'), repo=job.get('repo'))
@@ -1571,11 +1641,18 @@ def process(job, alert=None):
         decision['outcome'] = 'would_merge'
         decision['note'] = problem
     else:
+        def before_push():
+            decision['attempt'] = secrets.token_hex(8)
+            record({**decision, 'outcome': 'unknown', 'error': 'Tether claimed the approval and started the push. '
+                    'The result was not recorded; check origin/main.'})
+
         with _merge_lock:
             try:
                 # One attempt. When main moved, the branch stays for a new approval or for the user.
-                decision['merge'] = merge(plan, job.get('reviewer_agent'), job)
+                decision['merge'] = merge(plan, job.get('reviewer_agent'), job, before_push)
                 decision['outcome'] = 'merged'
+            except ApprovalUsed:
+                return None
             except GitError as exc:
                 decision['outcome'] = 'unknown' if isinstance(exc, PushUnknown) else 'failed'
                 decision['error'] = str(exc)
@@ -1678,28 +1755,77 @@ def handles(path):
     return path.split('?', 1)[0] == PATH
 
 
-def _trust(root, known, identity=None):
-    """One repository's ladder for the Settings page. known: the repository appears in the decision log.
-    identity: the repository that decision saw. Each network command then runs only while `root` still reads it.
-    A live tab's root has none: the open tab names it."""
-    entry = {'root': root, 'repo': Path(root).name, 'areas': [], 'error': ''}
-    failed = _target_errors.get(root)
-    if failed and time.monotonic() - failed[0] < TARGET_TTL:
-        entry['error'] = failed[1]
-        return entry if known else None
+def _logged_repository_check(root, identity):
+    if identity is None:
+        return None
+
+    def verify():
+        if not _still_repository(root, identity):
+            raise RepositoryChanged(f'{root} now holds another repository than the one in the decision log.')
+
+    return verify
+
+
+def _refresh_target(root, scratch, identity, verify):
+    """Fetch a Settings target and keep any fetch error for the cache lifetime."""
     try:
+        _fetch_target(root, scratch, verify, identity)
+    except GitError as exc:
+        with _target_lock:
+            _target_errors[root] = time.monotonic(), identity, str(exc)
+    finally:
+        with _target_lock:
+            _target_refreshes.pop(root, None)
+
+
+def _target_result(root, identity):
+    """Return (SHA, error) for a fresh result. Hold _target_lock when calling."""
+    now = time.monotonic()
+    for cache, success in ((_target_cache, True), (_target_errors, False)):
+        item = cache.get(root)
+        if item and item[1] == identity and now - item[0] < TARGET_TTL:
+            return (item[2], None) if success else (None, item[2])
+    return None
+
+
+def _settings_target(root, scratch, identity, verify, deadline):
+    """Join the Settings refresh until the request's deadline."""
+    with _target_lock:
+        result = _target_result(root, identity)
+        if result is not None:
+            return result
+        refresh = _target_refreshes.get(root)
+        if refresh is None:
+            refresh = threading.Thread(target=_refresh_target, args=(root, scratch, identity, verify),
+                                       daemon=True, name='auto-merge-target')
+            _target_refreshes[root] = refresh
+            refresh.start()
+    refresh.join(max(0, deadline - time.monotonic()))
+    with _target_lock:
+        return _target_result(root, identity)
+
+
+def _trust(root, known, identity=None, *, deadline=None):
+    """Read one repository's ladder. Wait briefly for its target refresh.
+
+    Show fetch errors for repositories in the decision log. Check a logged identity before network commands.
+    """
+    entry = {'root': root, 'repo': Path(root).name, 'areas': [], 'error': ''}
+    try:
+        verify = _logged_repository_check(root, identity)
+        if identity is None:
+            identity = _repo_identity(_git_dir(root, '--git-common-dir').resolve())
         scratch = _scratch(root)
-        cached = _target_cache.get(root)
-        if cached and time.monotonic() - cached[0] < TARGET_TTL:
-            _, target_sha = cached[1]
-        elif identity is not None:
-            def same_repository():
-                if not _still_repository(root, identity):
-                    raise RepositoryChanged(f'{root} now holds another repository than the one in the decision log.')
-            _, target_sha, _ = _fetch_target(root, scratch, same_repository)
-        else:
-            _, target_sha, _ = _fetch_target(root, scratch)
-        _target_errors.pop(root, None)
+        if deadline is None:
+            deadline = time.monotonic() + SETTINGS_WAIT
+        result = _settings_target(root, scratch, identity, verify, deadline)
+        if result is None:
+            entry['error'] = TARGET_PENDING
+            return entry if known else None  # an open repository outside the log shows only once it has trust
+        target_sha, error = result
+        if error is not None:
+            entry['error'] = error
+            return entry if known else None
         entry['target'] = f'{REMOTE}/{TARGET}'
         rules = rules_at(scratch, target_sha)
         if rules is None:
@@ -1710,7 +1836,6 @@ def _trust(root, known, identity=None):
         # A repository Tether cannot read is listed only when it has decisions: other open repositories are not
         # part of auto-merge, and their remote errors do not belong on the Settings page.
         entry['error'] = str(exc)
-        _target_errors[root] = time.monotonic(), entry['error']
         return entry if known else None
     for area in rules:
         level = levels[area['name']]
@@ -1732,9 +1857,18 @@ def _still_repository(root, identity):
 def state(roots=()):
     setting = read_setting()
     found = records()
-    shown = [{key: item.get(key) for key in ('at', 'mode', 'outcome', 'repo', 'root', 'branch', 'head', 'target', 'name',
-                                              'subject', 'checks', 'areas', 'files', 'merge', 'error', 'note')}
-             for item in reversed(found[-SHOWN:])]
+    shown, attempts = [], set()
+    for item in reversed(found):
+        attempt = item.get('attempt')
+        if isinstance(attempt, str):
+            if attempt in attempts:
+                continue
+            attempts.add(attempt)
+        shown.append({key: item.get(key) for key in ('at', 'mode', 'outcome', 'repo', 'root', 'branch', 'head',
+                                                    'target', 'name', 'subject', 'checks', 'areas', 'files',
+                                                    'merge', 'error', 'note')})
+        if len(shown) == SHOWN:
+            break
     logged, refused, identities = [], [], {}
     for item in reversed(found):
         root = item.get('root')
@@ -1750,8 +1884,9 @@ def state(roots=()):
         else:
             refused.append(root)
     trust = []
+    deadline = time.monotonic() + SETTINGS_WAIT
     for root in [*logged[:4], *[root for root in roots if root not in logged][:4]]:
-        entry = _trust(root, root in logged, identities.get(root))
+        entry = _trust(root, root in logged, identities.get(root), deadline=deadline)
         if entry is not None:
             trust.append(entry)
     return {**setting, 'enforce_available': ENFORCE_AVAILABLE,
