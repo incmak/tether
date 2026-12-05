@@ -128,6 +128,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.work_mark = None
         self.review_reply = None
         self.turn_source = None
+        self.turn_reply = None
+        self.request_send = None
         self.scope = None
         self.commit = None
         self.folder = None
@@ -174,7 +176,8 @@ class ReviewLinksTests(unittest.TestCase):
                              self.status, self.send, self.reply, alert=self.alert, work_mark=self.work_mark,
                              review_reply=self.review_reply, turn_source=self.turn_source,
                              level=self.level, parent=self.parent,
-                             scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder)
+                             scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
+                             turn_reply=self.turn_reply, request_send=self.request_send)
 
     def test_idle_review_forwards_anchored_reply_before_unrelated_turn(self):
         path, request = self.review_transcript()
@@ -3618,8 +3621,9 @@ class ReviewLinksTests(unittest.TestCase):
             'parent_send_at': (now - 12, now - 7), 'parent_window_at': (now - 9, now - 4),
             'feedback_turn': (dict(sent_at=now - 2, phase='pending'), dict(sent_at=now - 1, phase='queued')),
         }
+        # Scope recovery is only valid on a cap row. No legacy link can carry one.
         fields = tuple(field for field in review_links.CAP_FIELDS
-                       if field not in ('counts', 'mak_grants', 'grant_pending'))
+                       if field not in ('counts', 'mak_grants', 'grant_pending', 'scope_recovery'))
         link = dict(worker='%13', worker_thread=WORKER_THREAD, name='Fix the bug')
 
         # Exercise all fields together, then omit each field in turn from each source.
@@ -9265,7 +9269,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('Commit under review', self.send.call_args.args[1])
         self.assertNotIn('unreadable', self.links()[0])
         self.assertNotIn('paused', self.links()[0])
-        self.assertIn('scope_resumed_at', self.links()[0])
+        self.assertIn('scope_reset', self.links()[0])
         self.commit = lambda entry: self.NEXT  # git answers again
         self.finish_review(f'APPROVED {self.HASH}')  # the reviewer repeats the old approval
         self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list))
@@ -9276,6 +9280,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos[self.worker['cwd']] = self.REPO
         self.turn_source = lambda entry: 'background'
         self.reply.return_value = f'Committed {self.NEXT}.'
+        self.turn_reply = Mock(side_effect=self.reply)
         self.scope = Mock(return_value=dict(commit=self.NEXT, dirty=False, folder=self.worker['cwd']))
         rows = self.rows()
         next(row for row in rows if row.get('cap'))['unreadable'] = True
@@ -9334,39 +9339,187 @@ class ReviewLinksTests(unittest.TestCase):
             self.assertNotIn('unreadable', link)
             self.assertEqual(link['review_commit'], oid)
             self.assertEqual(link['review_folder'], candidate)
-            self.assertFalse(set(review_links.SCOPE_RETRY_FIELDS) & link.keys())
+            self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+        for link in (row for row in self.rows() if review_links._is_link(row)):
+            self.assertTrue(set(review_links.SCOPE_RETRY_FIELDS).isdisjoint(link))
         self.alert.assert_not_called()
 
-    def test_agent_scope_recovery_restarts_a_peers_expired_wait(self):
+    def test_agent_scope_recovery_skips_a_peer_bound_to_another_repository(self):
         self.entries.append(dict(self.reviewer, id='%21'))
         self.states['%21'] = 'Idle'
         self.add(reviewer='%21', reset=False)
         self.unreadable_review()
+        other_repo = {**self.REPO, 'ino': self.REPO['ino'] + 1}
         rows = self.rows()
         next(row for row in rows if row.get('reviewer') == '%21').update(
-            scope_since=1, scope_ticks=4, scope_retry_at=61, scope_attempt='gate row')
+            approved_repo=other_repo,
+            deferred=dict(commit=self.HASH, dirty=False, mark='previous', folder='/other', wait='commit'))
         self.file.write_text(json.dumps(rows))
-        live = self.scope.return_value
-        pending = review_links.ScopeUnconfirmed('gate row')
-        self.scope.side_effect = [live, pending, pending, live]
+        self.folder = Mock(return_value=self.worker['cwd'])
+        self.commit = Mock(return_value=self.NEXT)
 
-        with own_time(review_links, time=self.clock):
-            self.request_review()
-            self.send.assert_called_once()
-            peer = next(link for link in self.links() if link['reviewer'] == '%21')
-            self.assertNotIn('unreadable', peer)
-            self.assertEqual(peer['scope_since'], self.clock.return_value)
-            self.assertEqual(peer['scope_ticks'], 1)
-            self.observe()
+        self.request_review()
+        self.observe()
 
-        self.assertEqual([call.args[0]['id'] for call in self.send.call_args_list], ['%12', '%21'])
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
+        peer = next(link for link in self.links() if link['reviewer'] == '%21')
+        self.assertEqual(peer['approved_repo'], other_repo)
+        self.assertNotIn('review_commit', peer)
+        self.folder.assert_not_called()
         self.alert.assert_not_called()
 
+    def test_named_scope_recovery_waits_for_the_reviewer(self):
+        self.unreadable_review()
+        live = self.scope.return_value
+        candidate = live['folder']
+        pending = review_links.ScopeUnconfirmed('gate row', folder=candidate)
+        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == candidate else pending
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        self.send.assert_not_called()
+        self.assertNotIn('unreadable', self.links()[0])
+        self.scope.reset_mock()
+
+        self.observe(**{'%12': 'Idle'})
+        self.observe()
+
+        self.send.assert_called_once()
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
+        self.scope.assert_called_once_with(dict(self.worker, review_folder=candidate))
+        self.alert.assert_not_called()
+
+    def test_named_scope_recovery_retries_failed_delivery(self):
+        self.unreadable_review()
+        live = self.scope.return_value
+        pending = review_links.ScopeUnconfirmed('gate row', folder=live['folder'])
+        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == live['folder'] else pending
+        self.request_send = Mock(side_effect=[False, True])
+
+        self.request_review()
+        self.assertEqual(self.request_send.call_count, 1)
+        link, = self.links()
+        self.assertNotIn('scope_recovery_sent', link)
+        self.assertFalse(link.get('awaiting'))
+
+        self.observe()
+        self.observe()
+        self.assertEqual(self.request_send.call_count, 2)
+        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.request_send.call_args.args[1])
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+
+    def test_named_scope_recovery_drops_a_target_that_changes_before_delivery(self):
+        self.unreadable_review()
+        self.states['%12'] = 'Waiting'
+        self.request_review()
+        self.scope.return_value = dict(self.scope.return_value, commit=self.HASH)
+        self.scope.reset_mock()
+
+        self.observe(**{'%12': 'Idle'})
+        self.observe()
+
+        self.scope.assert_called_once_with(dict(self.worker, review_folder=self.worker['cwd']))
+        self.send.assert_not_called()
+        self.alert.assert_not_called()
+        link, = self.links()
+        self.assertNotIn('unreadable', link)
+        self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+
+    def test_agent_scope_recovery_preserves_a_rejected_held_completion(self):
+        self.unreadable_review()
+        reply = 'The work is ready.'
+        self.reply.return_value = reply
+        self.turn_source = Mock(return_value=('background', 100, 101))
+        review_links.hold('%13', '%12')
+        self.request_review()
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12').update(
+            confirm_commit=self.HASH, follow_up_folder=self.worker['cwd'])
+        self.file.write_text(json.dumps(rows))
+        review_links.resume('%13', '%12')
+
+        self.observe()
+        self.observe()
+
+        link, = self.links()
+        self.assertTrue(link.get('held_work'))
+        self.assertEqual(link['confirm_commit'], self.HASH)
+        self.assertEqual(link['follow_up_folder'], self.worker['cwd'])
+        self.assertEqual(link['scope_retry_seen'], 101)
+        self.assertTrue(link['unreadable'])
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+        self.turn_reply.assert_called_once_with(self.worker)
+
+        self.turn_source.return_value = ('background', 102, 103)
+        self.reply.return_value = f'Committed {self.NEXT}.'
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.assertNotIn('held_work', self.links()[0])
+
+    def test_scope_wait_after_user_clear_survives_clock_rollback(self):
+        self.unreadable_review()
+        self.turn_source = lambda entry: 'user'
+        self.states['%12'] = 'Waiting'
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row')
+        rows = self.rows()
+        next(row for row in rows if row.get('cap'))['scope_reset'] = 'old reset'
+        next(row for row in rows if row.get('reviewer') == '%12').update(
+            scope_reset='old reset', scope_since=895, scope_retry_at=905, scope_ticks=4, scope_attempt='gate row')
+        self.file.write_text(json.dumps(rows))
+
+        with own_time(review_links, time=Mock(return_value=1000)) as clock:
+            self.request_review()
+            self.assertNotIn('unreadable', self.links()[0])
+            cap = next(row for row in self.rows() if row.get('cap'))
+            self.assertNotEqual(cap['scope_reset'], 'old reset')
+            self.states['%12'] = 'Idle'
+            for now, failures in ((900, 1), (902, 2), (906, 3)):
+                clock.return_value = now
+                self.observe()
+                link, = self.links()
+                self.assertEqual(link['scope_since'], 900)
+                self.assertEqual(link['scope_ticks'], failures)
+                stored = next(row for row in self.rows() if row.get('reviewer') == '%12')
+                self.assertEqual(stored['scope_reset'], cap['scope_reset'])
+            clock.return_value = 900 + review_links.SCOPE_WAIT
+            self.observe()
+
+        self.assertTrue(self.links()[0]['unreadable'])
+        self.alert.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_agent_scope_retry_ignores_a_hash_in_a_prior_turn(self):
+        self.unreadable_review()
+
+        def event(kind):
+            return {'type': 'event_msg', 'payload': {'type': kind}}
+
+        write_records(Path(self.worker['transcript']), [
+            event('task_started'), codex('user', 'First turn'),
+            codex('assistant', self.reply.return_value, phase='final_answer'), event('task_complete'),
+            event('task_started'), codex('user', 'Next turn'),
+            codex('assistant', 'Checking.', phase='commentary'), event('task_complete'),
+        ])
+        self.turn_reply = server.review_worker_reply
+        self.request_review()
+
+        self.assertTrue(self.links()[0].get('unreadable'))
+        self.scope.assert_not_called()
+        self.send.assert_not_called()
+        self.assertIsNone(self.turn_reply(self.worker))
+
     def test_agent_cannot_retry_unreadable_scope_without_exact_clean_head_in_same_repo(self):
-        for case in ('short hash', 'adjacent word', 'wrong hash', 'dirty', 'repository mismatch',
-                     'unreadable repository', 'unreadable scope'):
+        cases = ('short hash', 'adjacent word', 'wrong hash', 'dirty', 'repository mismatch',
+                 'unreadable repository', 'unreadable scope')
+        for finished, case in enumerate(cases, start=101):
             with self.subTest(case=case):
                 self.unreadable_review()
+                self.turn_source = lambda entry: ('background', 100, finished)
                 live = self.scope.return_value
                 if case == 'short hash':
                     self.reply.return_value = self.NEXT[:12]
@@ -9398,6 +9551,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_agent_clears_unreadable_scope_but_keeps_round_and_stale_limits(self):
         for count, paused in product(('rounds', 'stale_rounds'), (False, True)):
             with self.subTest(count=count, paused=paused):
+                self.alert.reset_mock()
                 self.unreadable_review()
                 rows = self.rows()
                 cap = next(row for row in rows if row.get('cap'))
@@ -9407,11 +9561,18 @@ class ReviewLinksTests(unittest.TestCase):
                 self.request_review()
                 link, = self.links()
                 self.assertNotIn('unreadable', link)
-                self.assertEqual(link['paused'], paused)
+                self.assertTrue(link['paused'])
                 self.assertEqual(link[count], review_links.MAX_ROUNDS)
                 self.assertEqual(link['cap_reset'], 'unchanged')
                 self.send.assert_not_called()
-                self.alert.assert_not_called()
+                if paused:
+                    self.alert.assert_not_called()
+                elif count == 'rounds':
+                    self.alert.assert_called_once_with('Review paused', '“Fix the bug” reached the round limit '
+                        '(3 rounds). Tap Allow 2 more rounds in Tether or answer in that tab to restart reviews.', '%13')
+                else:
+                    self.alert.assert_called_once_with('Review needs you', '“Fix the bug”: 3 approvals in a row could '
+                        'not be verified for the current commit. Answer in that tab to restart reviews.', '%13')
 
     def test_agent_retries_unreadable_scope_on_between_ticks_approval_follow_up(self):
         self.bind()
@@ -9817,7 +9978,8 @@ class ServerWatcherTests(unittest.TestCase):
                                    level=server.review_level, parent=ANY,
                                    scope=server.review_scope_of, commit=server.review_commit,
                                    fresh=server.fresh_status, folder=server.review_folder,
-                                   request_send=send, worker_reply=server.auto_grant_worker_reply)
+                                   request_send=send, worker_reply=server.auto_grant_worker_reply,
+                                   turn_reply=server.review_worker_reply)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -9841,7 +10003,8 @@ class ServerWatcherTests(unittest.TestCase):
                                         level=server.review_level, parent=ANY,
                                         scope=server.review_scope_of, commit=server.review_commit,
                                         fresh=server.fresh_status, folder=server.review_folder,
-                                        request_send=send, worker_reply=server.auto_grant_worker_reply)
+                                        request_send=send, worker_reply=server.auto_grant_worker_reply,
+                                        turn_reply=server.review_worker_reply)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 
@@ -10466,6 +10629,8 @@ class ApprovalTurnFixture(unittest.TestCase):
         self.send = Mock()
         self.verdict = None
         self.worker_reply = "Done."
+        self.reviewer_state = "Idle"
+        self.turn_reply = None
         self.turn_source = ("user", 980.0, 990.0)
         self.turn_started_at = None
         self.next_turn_source = "user"
@@ -10492,7 +10657,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         def status(entry):
             if entry["id"] == self.worker["id"]:
                 return {"state": worker_state}
-            return {"state": "Idle"}
+            return {"state": self.reviewer_state}
 
         review_links.observe(
             [self.worker, self.reviewer], status, self.send,
@@ -10500,6 +10665,7 @@ class ApprovalTurnFixture(unittest.TestCase):
             alert=getattr(self, 'alert', None), work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
             review_reply=lambda entry, request_id: self.verdict,
             turn_source=lambda entry: self.turn_source, folder=getattr(self, 'folder', None),
+            turn_reply=self.turn_reply,
         )
 
     def worker_turn(self):
@@ -10773,7 +10939,11 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
 
     def test_named_clean_head_recovers_paused_review_in_real_candidate_worktree(self):
-        self.record_gate_check(folder=str(self.reviewed))  # A legacy row cannot prove a landing.
+        self.record_gate_check(**self.gate_fields(self.reviewed), at=time.time())
+        self.git('reflog', 'expire', '--expire=never', '--all', cwd=self.reviewed)
+        pending = self.scope(self.worker)
+        self.assertIsInstance(pending, review_links.ScopeUnconfirmed)
+        self.assertEqual(pending.folder, str(self.reviewed))
         self.alert = Mock()
         self.worker_turn()
         self.now += review_links.SCOPE_WAIT
@@ -10783,14 +10953,25 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
 
         head = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
         self.worker_reply = f'Completed commit `{head}`.'
+        transcript = self.root / 'worker.jsonl'
+        write_records(transcript, [claude('user', 'Report the clean commit'), claude_final(self.worker_reply),
+                                   CLAUDE_DONE])
+        self.worker['transcript'] = str(transcript)
+        self.turn_reply = server.review_worker_reply
         self.next_turn_source = 'background'
+        self.reviewer_state = 'Waiting'
         self.worker_turn()
+        self.send.assert_not_called()
 
+        self.reviewer_state = 'Idle'
+        self.observe()
+        self.observe()
         self.send.assert_called_once()
         self.alert.assert_called_once()
         self.assertIn(f'Commit under review: {head} in {shlex.quote(str(self.reviewed))}.',
                       self.send.call_args.args[1])
         self.assertFalse(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
+        self.assertIsInstance(self.scope(self.worker), review_links.ScopeUnconfirmed)
 
     def test_request_with_missing_gate_history_alerts_then_retries_after_a_commit(self):
         rotated = self.gate_log.with_name(self.gate_log.name + '.1')

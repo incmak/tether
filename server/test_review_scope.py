@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -36,6 +37,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.git('commit', '-qm', 'Start', '--allow-empty')
         self.start_head = self.git('rev-parse', 'HEAD')
         self.git('worktree', 'add', '-qb', 'work', str(self.work))
+        self.work_attempt_at = time.time()
         self.work_check = self.gate_fields(self.work, 'Work')
         self.git('commit', '-qm', 'Work', '--allow-empty', cwd=self.work)
         self.entry = {'id': '%13', 'agent': 'claude', 'thread': SESSION, 'cwd': str(self.start),
@@ -346,7 +348,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertNotEqual(live['ino'], row['reflog']['ino'])
 
     def test_landed_commit_is_confirmed_after_reflog_rewrite(self):
-        row = self.gate_fields(self.start, 'Second commit')
+        row = dict(self.gate_fields(self.start, 'Second commit'), at=time.time())
         self.git('commit', '--allow-empty', '-qm', 'Second commit')
         self.assertIs(server.commit_gate.record_landed(row), True)
         self.rewrite_reflog(row, '--expire=never')
@@ -354,7 +356,7 @@ class ReviewFolderTests(unittest.TestCase):
 
     def test_landed_worktree_merge_is_confirmed_after_reflog_rewrite(self):
         self.git('commit', '--allow-empty', '-qm', 'Other branch')
-        row = dict(self.gate_fields(self.work, 'Merge from main'),
+        row = dict(self.gate_fields(self.work, 'Merge from main'), at=time.time(),
                    verdict='skip', reason='merge', merge_heads=[self.git('rev-parse', 'HEAD')])
         self.git('merge', '--no-ff', '-m', 'Merge from main', 'main', cwd=self.work)
         self.assertIs(server.commit_gate.record_landed(row), True)
@@ -362,20 +364,46 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertIs(server.commit_gate.record_landed(row), True)
 
     def test_aborted_commit_is_uncertain_after_reflog_rewrite(self):
-        row = self.gate_fields(self.work)
+        row = dict(self.gate_fields(self.work), at=time.time())
         self.assertIs(server.commit_gate.record_landed(row), False)
         self.rewrite_reflog(row, '--expire=never')
         self.assertIsNone(server.commit_gate.record_landed(row))
 
-    def test_pruned_landing_is_uncertain_after_reflog_rewrite(self):
+    def test_replaced_reflog_ignores_an_older_identical_landing(self):
+        message = 'Same commit'
+        old_at = int(time.time()) - 120
+        previous = {**os.environ, 'GIT_COMMITTER_DATE': f'{old_at} +0000'}
+        self.git('commit', '--allow-empty', '-qm', message, env=previous)
+        self.git('reset', '--hard', 'HEAD^')
+        row = dict(self.gate_fields(self.start, message), at=old_at + 1.5)
+        self.assertIs(server.commit_gate.record_landed(row), False)
+        self.rewrite_reflog(row, '--expire=never')
+        self.assertIsNone(server.commit_gate.record_landed(row))
+        # Git records whole seconds. A reflog entry in the hook's second can confirm a landing.
+        self.assertIs(server.commit_gate.record_landed(dict(row, at=old_at + 0.5)), True)
+
+    def test_replaced_reflog_needs_a_usable_hook_time_and_ident_timestamp(self):
         row = self.work_check
+        self.rewrite_reflog(row, '--expire=never')
+        self.assertIsNone(server.commit_gate.record_landed(row))
+        for at in (None, '1600000000', True, float('inf'), float('nan')):
+            with self.subTest(at=at):
+                self.assertIsNone(server.commit_gate.record_landed(dict(row, at=at)))
+        path = Path(row['git_dir']['path']) / 'logs' / 'HEAD'
+        prefix, sep, ident = path.read_bytes().rpartition(b'> ')
+        _, _, suffix = ident.partition(b' ')
+        path.write_bytes(prefix + sep + b'bad ' + suffix)
+        self.assertIsNone(server.commit_gate.record_landed(dict(row, at=self.work_attempt_at)))
+
+    def test_pruned_landing_is_uncertain_after_reflog_rewrite(self):
+        row = dict(self.work_check, at=self.work_attempt_at)
         self.git('reset', '--hard', row['head'], cwd=self.work)
         self.assertIs(server.commit_gate.record_landed(row), True)
         self.rewrite_reflog(row, '--expire=now', '--expire-unreachable=now')
         self.assertIsNone(server.commit_gate.record_landed(row))
 
     def test_replaced_reflog_reads_only_complete_entries_in_the_tail(self):
-        row = self.work_check
+        row = dict(self.work_check, at=self.work_attempt_at)
         self.rewrite_reflog(row, '--expire=never')
         path = Path(row['git_dir']['path']) / 'logs' / 'HEAD'
         last = path.read_bytes().splitlines(keepends=True)[-1]

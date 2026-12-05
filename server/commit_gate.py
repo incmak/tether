@@ -1271,11 +1271,12 @@ def reflog_position_key(start):
     return offset, ino, dev
 
 
-def _head_reflog_entries(path, start, *, replacement=False):
-    """Read all (old, new, message) HEAD entries since start, or None if the reflog cannot be read."""
+def _head_reflog_entries(path, start, *, replaced_since=None):
+    """Read (old, new, message) HEAD entries since start, or since the hook time in a replaced reflog."""
     if path is None or (position := reflog_position_key(start)) is None:
         return None
     offset, ino, dev = position
+    replacement = replaced_since is not None
     try:
         if not stat_module.S_ISREG(path.lstat().st_mode):
             return None
@@ -1311,10 +1312,12 @@ def _head_reflog_entries(path, start, *, replacement=False):
             old, new = old.decode('ascii'), new.decode('ascii')
             if not GIT_OID.fullmatch(old) or not GIT_OID.fullmatch(new):
                 return None
-            parsed = re.fullmatch(rb'[^<>\0]* <[^<>\0]*> \d+ [+-]\d{4}(?:\t([^\0]*))?', ident)
+            parsed = re.fullmatch(rb'[^<>\0]* <[^<>\0]*> (\d+) [+-]\d{4}(?:\t([^\0]*))?', ident)
             if parsed is None:
                 return None
-            entries.append((old, new, parsed[1] or b''))
+            if replacement and int(parsed[1]) < replaced_since:
+                continue
+            entries.append((old, new, parsed[2] or b''))
         return entries
     except (OSError, ValueError):
         return None
@@ -1380,7 +1383,10 @@ def _confirm_landing(row, *, deadline):
     entries = _head_reflog_entries(path, start)
     replacement = entries is None
     if replacement and time.monotonic() < deadline:
-        entries = _head_reflog_entries(path, start, replacement=True)
+        at = row.get('at')
+        if type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at < 0:
+            return None
+        entries = _head_reflog_entries(path, start, replaced_since=math.floor(at))
     if entries is None or time.monotonic() >= deadline:
         return None
     # Check non-commit moves in the same batch. A matching tree on one of those makes the result uncertain.

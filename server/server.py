@@ -835,7 +835,8 @@ def monitor_notices():
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
-                             folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply)
+                             folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
+                             turn_reply=review_worker_reply)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -2271,7 +2272,7 @@ def auto_grant_worker_reply(entry):
 
 
 def review_worker_reply(entry):
-    """Read a stable, finished native reply. An older turn cannot authorize a grant."""
+    """Read the latest finished turn's final reply, or None when it has no final reply."""
     agent = entry.get('agent')
     if agent not in ('claude', 'codex') or entry.get('ambiguous'):
         return None
@@ -2291,7 +2292,7 @@ def review_worker_reply(entry):
         after = os.stat(path)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
                 after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-            return reply
+            return reply or None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None
