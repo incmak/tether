@@ -1,5 +1,6 @@
 """The shared backlog: no live tmux or agent. Several processes write at once, as the server and agents do."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
 import json
 import multiprocessing
 import os
@@ -37,6 +38,16 @@ def _ticker(home, count):
         except projects.ProjectError as exc:
             if exc.status != 409:
                 raise
+
+
+def _hander(home, barrier, pane, results):
+    paths.TETHER = Path(home)
+    barrier.wait()
+    try:
+        backlog.hand('B1', f'claude · pane {pane} · chat c{pane[1:]}', pane, f'c{pane[1:]}')
+        results.put(pane)
+    except projects.ProjectError:
+        results.put('')
 
 
 class BacklogTests(unittest.TestCase):
@@ -435,6 +446,110 @@ class BacklogTests(unittest.TestCase):
         with self.assertRaises(projects.ProjectError):
             backlog.start('B1', 'claude')
 
+    def test_first_tab_to_hand_an_item_keeps_the_only_claim(self):
+        line = backlog.add('Fix login')
+        who = 'claude · tmux $9 · pane %4 · chat first'
+        self.assertEqual(backlog.hand('B1', who, '%4', 'first'), line)
+        with self.assertRaisesRegex(projects.ProjectError, r'B1 is in progress by claude · pane %4\. Take the next item\.'):
+            backlog.hand('B1', 'codex · pane %5 · chat second', '%5', 'second')
+        self.assertEqual(self.text(), f'{line}\n  - Doing: {who} · handoff to a new tab\n')
+
+    def test_tabs_that_hand_one_item_at_the_same_moment_leave_one_claim(self):
+        # The check and the write share one lock: a check under one lock and a write under another lets two win.
+        context = multiprocessing.get_context('fork')
+        line = backlog.add('Fix login')
+        for round_ in range(5):
+            with self.subTest(round=round_):
+                panes = [f'%{n}' for n in range(1, 9)]
+                barrier, results = context.Barrier(len(panes)), context.Queue()
+                workers = [context.Process(target=_hander, args=(self.home, barrier, pane, results)) for pane in panes]
+                for worker in workers:
+                    worker.start()
+                won = [results.get(timeout=60) for _ in workers]
+                for worker in workers:
+                    worker.join(60)
+                    self.assertEqual(worker.exitcode, 0)
+                winners = [pane for pane in won if pane]
+                self.assertEqual(len(winners), 1)
+                self.assertEqual(self.text(), f'{line}\n  - Doing: claude · pane {winners[0]} · chat c{winners[0][1:]} · handoff to a new tab\n')
+                backlog.release('B1', winners[0], f'c{winners[0][1:]}')
+
+    def test_hand_refuses_a_worker_claim_from_another_chat_in_the_same_pane(self):
+        backlog.add('Fix login')
+        backlog.start('B1', 'codex · pane %4 · chat worker')
+        claimed = self.text()
+        with self.assertRaisesRegex(projects.ProjectError, 'Take the next item'):
+            backlog.hand('B1', 'codex · pane %4 · chat other', '%4', 'other')
+        self.assertEqual(self.text(), claimed)
+
+    def test_repeated_hand_replaces_the_owners_note(self):
+        line = backlog.add('Fix login')
+        who = 'codex · chat a_b'
+        backlog.hand('B1', who, '', 'a_b', note='/notes/first.md')
+        backlog.hand('B1', who, '', 'a_b', note='/notes/second.md')
+        self.assertEqual(self.text(), f'{line}\n  - Doing: {who} · handoff to a new tab · note /notes/second.md\n')
+
+    def test_start_transfers_a_handoff_to_the_new_tab(self):
+        line = backlog.add('Fix login', details=['Keep this detail'])
+        backlog.hand('B1', 'claude · pane %4 · chat first', '%4', 'first', note='/notes/handoff.md')
+        who = 'codex · pane %5 · chat second'
+        notes = []
+        self.assertEqual(backlog.start('B1', who, notes=notes), line)
+        self.assertEqual(notes, ['  - Keep this detail'])
+        self.assertEqual(self.text(), f'{line}\n  - Doing: {who}\n  - Keep this detail\n')
+
+    def test_handoff_appears_as_doing_in_the_lists_link_and_board(self):
+        backlog.add('Fix login', project='tether')
+        backlog.hand('B1', 'claude · pane %4 · chat first', '%4', 'first')
+        label = 'B1 Fix login [doing: claude · pane %4]'
+        self.assertEqual(backlog.list_brief('tether'), f'tether:\n- {label}')
+        self.assertEqual(backlog.summary('tether'), ([label], 1))
+        self.assertEqual(backlog.linked('%4', 'first'), [{'id': 'B1', 'title': 'Fix login', 'state': 'doing', 'open': True}])
+        self.assertEqual(backlog.board_items()[0]['stage'], 'building')
+
+    def test_release_drops_only_the_owners_doing_line(self):
+        backlog.save('- [ ] Fix login\n  - Doing: claude · pane %4 · chat first\n\n  - Keep this detail\n'
+                     '  - Done: a leftover status line\n- [x] Finished\n', backlog.read()['version'])
+        claimed = self.text()
+        for ref, pane, chat, message in (
+            ('B1', '%4', 'other', r'in progress by claude · pane %4\. Only that tab can release it\.'),
+            ('B1', '', '', 'agent tab'),
+            ('B2', '%4', 'first', 'already done'),
+            ('Fix login', '%4', 'first', 'Write the item ID, like B12'),
+        ):
+            with self.subTest(ref=ref, chat=chat), self.assertRaisesRegex(projects.ProjectError, message):
+                backlog.release(ref, pane, chat)
+            self.assertEqual(self.text(), claimed)
+        self.assertEqual(backlog.release('B1', '%4', 'first'), '- [ ] Fix login #B1')
+        released = claimed.replace('  - Doing: claude · pane %4 · chat first\n', '')
+        self.assertEqual(self.text(), released)
+        with self.assertRaisesRegex(projects.ProjectError, r'B1 is not in progress\.'):
+            backlog.release('B1', '%4', 'first')
+        self.assertEqual(self.text(), released)
+
+    def test_note_text_cannot_name_a_claim_owner(self):
+        line = backlog.add('Fix login')
+        backlog.hand('B1', 'claude · pane %4', '%4', '', note='/notes/chat other · pane %5.md')
+        claimed = self.text()
+        self.assertEqual(backlog.linked('%4', '')[0]['state'], 'doing')
+        self.assertEqual(backlog.linked('%5', 'other'), [])
+        with self.assertRaisesRegex(projects.ProjectError, 'Only that tab can release it'):
+            backlog.release('B1', '%5', 'other')
+        self.assertEqual(self.text(), claimed)
+        self.assertEqual(backlog.release('B1', '%4', ''), line)
+
+    def test_hand_requires_an_open_item_id_and_a_tab_identity(self):
+        backlog.save('- [ ] Fix login\n- [x] Finished\n', backlog.read()['version'])
+        before = self.text()
+        for ref, pane, chat, message in (
+            ('Fix login', '%4', 'first', 'Write the item ID, like B12'),
+            ('B2', '%4', 'first', 'already done'),
+            ('B1', '', '', 'agent tab'),
+        ):
+            with self.subTest(ref=ref), self.assertRaisesRegex(projects.ProjectError, message):
+                backlog.hand(ref, 'claude', pane, chat)
+            self.assertEqual(self.text(), before)
+
     def test_summary_names_the_first_open_items_and_counts_all(self):
         self.assertEqual(backlog.summary('tether'), ([], 0))
         backlog.save('- [ ] Mine\n- [x] Old\n\n## tether\n- [ ] A (codex · chat a)\n- [ ] B\n\n## other\n- [ ] C\n', backlog.read()['version'])
@@ -449,6 +564,48 @@ class BacklogTests(unittest.TestCase):
             self.assertIn('  - Doing: claude · chat abc', self.text())
             self.assertEqual(agent_backlog_cli.main(['done', 'B1', 'shipped in PR 9']), 0)
         self.assertRegex(self.text(), r'^- \[x\] Fix it #B1\n  - Done: \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} · shipped in PR 9 \(claude · chat abc\)\n$')
+
+    def test_cli_hand_refuses_missing_relative_and_directory_notes_without_writing(self):
+        import agent_backlog_cli
+        backlog.add('Fix login')
+        before = self.text()
+        env = {'TMUX_PANE': '', 'CLAUDE_CODE_SESSION_ID': 'first', 'CODEX_THREAD_ID': ''}
+        for note in (str(Path(self.home) / 'missing.md'), 'relative.md', self.home):
+            with (self.subTest(note=note), mock.patch.dict(os.environ, env),
+                  mock.patch('sys.stdout', new_callable=io.StringIO) as out,
+                  mock.patch('sys.stderr', new_callable=io.StringIO) as err):
+                self.assertEqual(agent_backlog_cli.main(['hand', 'B1', '--note', note]), 1)
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(err.getvalue(), 'Backlog error: --note must be an absolute path to an existing regular file.\n')
+            self.assertEqual(self.text(), before)
+
+    def test_cli_hand_and_release_print_the_result_and_use_the_selected_agent(self):
+        import agent_backlog_cli
+        backlog.add('Fix login')
+        note = Path(self.home) / 'handoff  note.md'
+        note.write_text('Fix login\n')
+        env = {'TMUX_PANE': '%4', 'CLAUDE_CODE_SESSION_ID': 'first', 'CODEX_THREAD_ID': 'second'}
+        with (mock.patch.dict(os.environ, env), mock.patch.object(agent_backlog_cli, 'tmux_session', return_value='$9'),
+              mock.patch('sys.stdout', new_callable=io.StringIO) as out):
+            self.assertEqual(agent_backlog_cli.main(['hand', '#b1', '--note', str(note), '--agent', 'claude']), 0)
+            self.assertIn(f'  - Doing: claude · tmux $9 · pane %4 · chat first · handoff to a new tab · note {note}\n', self.text())
+            self.assertEqual(agent_backlog_cli.main(['release', 'B1', '--agent', 'claude']), 0)
+        self.assertEqual(out.getvalue().splitlines(), [
+            'Handed: B1 Fix login',
+            'Now start the new tab. Its task must run start B1 first; that takes the claim. '
+            'If the start fails, keep this reservation and ask the user; run release B1 if the handoff is dropped.',
+            'Released: B1 Fix login',
+        ])
+        self.assertEqual(self.text(), '- [ ] Fix login #B1\n')
+
+    def test_cli_hand_refuses_malformed_tab_identity(self):
+        import agent_backlog_cli
+        backlog.add('Fix login')
+        env = {'TMUX_PANE': '4', 'CLAUDE_CODE_SESSION_ID': 'wrong value', 'CODEX_THREAD_ID': 'second'}
+        with (mock.patch.dict(os.environ, env), mock.patch('sys.stderr', new_callable=io.StringIO) as err):
+            self.assertEqual(agent_backlog_cli.main(['hand', 'B1', '--agent', 'claude']), 1)
+        self.assertEqual(err.getvalue(), 'Backlog error: Run this command from an agent tab with a pane or chat ID.\n')
+        self.assertEqual(self.text(), '- [ ] Fix login #B1\n')
 
     def test_reword_and_move_keep_the_id_source_and_details(self):
         backlog.save('## other-app\n- [ ] A long title (claude · chat a) #B1\n  - Doing: claude\n\n## tether\n- [ ] Other #B2\n', backlog.read()['version'])
@@ -500,6 +657,28 @@ class BacklogAuditTests(unittest.TestCase):
         backlog.start('B56', 'claude', project='Build')
         backlog.start('B56', 'claude', project='Build')
         self.assert_entry('backlog.start', 'B56 started: Write the release notes', 'Docs')
+
+    def test_hand_audits_the_handoff_and_release_audits_the_move_to_ready(self):
+        backlog.hand('B56', 'claude · pane %4 · chat first', '%4', 'first', project='Build')
+        self.assert_entry('backlog.start', 'B56 handed to a new tab: Write the release notes', 'Docs')
+        backlog.release('B56', '%4', 'first')
+        entries = {entry['kind']: entry for entry in audit.query()['entries']}
+        self.assertEqual(set(entries), {'backlog.start', 'backlog.move'})
+        release = entries['backlog.move']
+        self.assertEqual(release['summary'], 'B56 moved to Ready: Write the release notes')
+        self.assertEqual(release['detail'], {'from_stage': 'building', 'to_stage': 'ready'})
+
+    def test_observed_add_and_hand_keep_the_handoff_label_and_pane(self):
+        backlog.observe()
+        with mock.patch.object(backlog, '_audit_writable', return_value=False):
+            backlog.add('Follow up', project='Docs')
+            backlog.hand('B58', 'claude · pane %4 · chat first', '%4', 'first', note='/notes/(pane %5).md')
+        backlog.observe()
+        entries = {entry['kind']: entry for entry in audit.query()['entries']}
+        self.assertEqual(set(entries), {'backlog.add', 'backlog.start'})
+        hand = entries['backlog.start']
+        self.assertEqual(hand['summary'], 'B58 handed to a new tab: Follow up (seen in the file)')
+        self.assertEqual(hand['actor']['pane'], '%4')
 
     def test_done_records_the_actor_and_ignores_archiving(self):
         backlog.mark_done('B57')

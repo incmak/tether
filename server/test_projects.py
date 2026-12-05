@@ -152,9 +152,10 @@ class ProjectTests(unittest.TestCase):
                 )
                 handoff = next(line for line in backlog_section.splitlines()
                                if line.startswith('- An item that is not the task this tab was started for goes to a new tab'))
-                for part in ('at every autonomy level, also mid-work', 'handoff note in the work-notes folder',
+                for part in ('at every autonomy level, also mid-work', 'First `hand B12`; if refused, pick another.', 'handoff note in the work-notes folder',
                              'what not to redo', '`agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`',
-                             'run `start B12` first', 'report the new tab name', 'Hand off one item, then stop.'):
+                             'run `start B12` first', 'Report the new tab name',
+                             'Hand off one item, then stop.'):
                     self.assertIn(part, handoff)
 
     def test_tether_tools_guidance_is_separate_from_backlog(self):
@@ -375,6 +376,16 @@ class ProjectTests(unittest.TestCase):
         # No heading, or no room for it: the marker alone still says that text was cut.
         self.assertEqual(projects._fit([((4, 0), 'plain\n' + 'body\n' * 100)], 150), [note])
         self.assertEqual(projects._fit([((4, 0), '\n### Project notes\n' + 'body\n' * 100)], len(note) + 5), [note])
+
+    def test_start_text_keeps_the_doing_marker_of_a_long_title(self):
+        import backlog
+        title = 'Long backlog title ' * 5 + 'end'  # 98 characters
+        backlog.add(title, project='tether')
+        backlog.hand('B1', 'claude · tmux $9 · pane %4 · chat first', '%4', 'first')
+        text = projects.render(PID, home=self.home, backlog_project='tether')
+        shown = next(line for line in text.splitlines() if line.startswith('- B1 '))
+        self.assertTrue(shown.endswith(' [doing: claude · pane %4]'), shown)
+        self.assertIn(title[:95], shown)
 
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):
