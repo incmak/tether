@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 import attention
+from approval_labels import one_time_index, reject_index
 import injected_prompts
 import paths
 from notification_priority import classify
@@ -353,13 +354,13 @@ RISKY = re.compile(r'\brm\b|\brmdir\b|\bdelete\b|\bdrop\b|\btruncate\b|--force\b
 
 
 def quick_approval(approval):
-    """The approval id when a notification may offer Approve and Deny: a live plain prompt with a one-time Yes and a No.
+    """The approval id when a live prompt has known one-time and reject choices.
     Plan menus and folder-trust prompts need the full view, so they get no buttons."""
     if not isinstance(approval, dict) or not approval.get('actionable') or not approval.get('id'):
         return None
     texts = [str(option.get('text', '')) for option in approval.get('options') or [] if isinstance(option, dict)]
-    once = any(re.match(r'Yes\b', text, re.I) and not re.search(r'always|don.t ask|remember|auto|manually|trust', text, re.I) for text in texts)
-    deny = any(re.match(r'No\b', text, re.I) for text in texts)
+    once = one_time_index(texts) is not None
+    deny = reject_index(texts) is not None
     special = any(re.search(r'keep planning|trust|auto mode|manually approve', text, re.I) for text in texts)
     summary = ' '.join(re.sub(r'[\u2500-\u257f]', ' ', str(approval.get('text') or '')).split())
     # Risky or long requests are approved in the app, where the whole request is on screen.

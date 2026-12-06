@@ -21,6 +21,7 @@ from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, cap
 import antigravity
 import antigravity_provider
 import approval_identity
+from approval_labels import APPROVAL_ONCE, APPROVAL_REJECT, one_time_index, reject_index
 import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
@@ -543,8 +544,6 @@ def capture_screen(entry, lines=80, run=subprocess.run):
 COUNTDOWN = re.compile(r'(block\s+this\s+request\s+in\s+)(?:\d+[:hms.]?\s?)+', re.I)
 DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
-APPROVAL_REJECT = re.compile(r'(?:No\b|Reject\b|Cancel\b|Exit\b|Don.t trust\b|Do not trust\b)', re.I)
-APPROVAL_ONCE = re.compile(r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', re.I)
 # The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
 # paths and command names (its consent-row factory); a path prints bold and may be absolute, ~/ or relative.
 CLAUDE_PERMISSION_ALLOW = re.compile(
@@ -619,10 +618,10 @@ def approval(screen, claude=False, *, show_unknown=False):
             choices.append((i, bool(match[1]), match[2]))
             choice_numbers.append(len(choices))
             columns.append(match.start(2))
-    reject = next((i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])), None)
+    reject = reject_index(c[2] for c in choices)
     if not choices or (reject is None and not (
             claude and (plan or CLAUDE_PERMISSION_QUESTION.fullmatch(question)
-                        and any(APPROVAL_ONCE.fullmatch(choice[2]) for choice in choices)))):
+                        and one_time_index(choice[2] for choice in choices) is not None))):
         return None
     selected = next((i for i, c in enumerate(choices) if c[1]), None)
     # Fingerprint includes the visible tool request, independent of cursor position.
@@ -688,7 +687,7 @@ def approval(screen, claude=False, *, show_unknown=False):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    once = next((i for i, option in enumerate(options) if APPROVAL_ONCE.fullmatch(option['text'])), None)
+    once = one_time_index(option['text'] for option in options)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -4165,6 +4164,12 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     if target is None:
         if claude:
             raise ScreenPromptChanged(entry)
+        if entry['agent'] == 'antigravity':
+            version = _agent_version(entry)
+            changed = f'Antigravity {version}' if version else 'An Antigravity update'
+            option = 'one-time' if action == 'approve' else 'reject'
+            raise RuntimeError(f'This approval has no {option} option Tether knows. '
+                               f'Answer it in the app. {changed} may have changed its screen.')
         raise RuntimeError('That approval choice is unavailable. Review it again.')
     if feedback is not None:
         if (entry.get('agent') != 'claude' or not plan_menu(pending)

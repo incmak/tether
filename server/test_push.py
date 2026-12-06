@@ -350,6 +350,12 @@ class PushTests(unittest.TestCase):
         command = {'id': 'abc', 'actionable': True, 'text': '╭──╮\n│ Bash command │\n│   git push -q example-user HEAD │\n│ Push the branch │',
                    'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)')}
         cases = [(command, True),
+                 (dict(command, options=options('Yes, run command',
+                                                'Yes, and always allow in this conversation',
+                                                'Yes, and always allow for commands that start with echo',
+                                                'No, cancel')), True),
+                 (dict(command, options=options('Yes, allow access', 'No, deny access')), False),
+                 (dict(command, options=options('Yes, run command again to rewind', 'No, cancel')), False),
                  (dict(command, actionable=False), False),
                  (dict(command, id=None), False),
                  (dict(command, options=options('Yes, auto mode', 'Yes, manually approve edits', 'No, keep planning')), False),
@@ -360,6 +366,10 @@ class PushTests(unittest.TestCase):
                  (dict(command, text='Bash command\n  git push -qf origin main'), False),
                  (dict(command, text='Bash command\n  gcloud run deploy api'), False),
                  (dict(command, text='Bash command\n  echo ' + 'x' * 200), False)]
+        cases.extend((dict(command, options=options(label, 'No, cancel')), False) for label in (
+            'Yes, elevate', 'Yes, allow tool call', 'Yes, and always allow access',
+            'Yes, grant permission for X', 'Yes, run command (y)', 'Yes, run command.',
+        ))
         for approval, offered in cases:
             with self.subTest(options=approval['options'][0]['text'], actionable=approval['actionable'], id=approval['id']):
                 send = Mock()
