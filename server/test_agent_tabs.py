@@ -942,6 +942,22 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None,
                                                        'reason': 'the name is 81 characters, over 80'}))
 
+    def test_name_refuses_names_that_do_not_reach_the_linker_in_backticks(self):
+        payload = {'action': 'name', 'pane': '%13'}
+        for name, reason in (
+                ('README', '"README" in backticks may open as a file, not a tab'),
+                ('notes.md', '"notes.md" in backticks may open as a file, not a tab'),
+                ('B12 fix/review', '"B12 fix/review" in backticks may open as a file, not a tab'),
+                ('fix`now', 'the name has a backtick, so it cannot sit in backticks'),
+                ('%3', 'the name "%3" reads as a pane ID, which links to that pane')):
+            with self.subTest(name=name):
+                self.entries[1].update(pane_name=name, agent_name='')
+                self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None, 'reason': reason}))
+        self.entries[1].update(pane_name='README', agent_name='Docs review')
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'Docs review'}))
+        self.entries[1].update(pane_name='B69 review v2.0 notes', agent_name='')  # a space: never a bare file name
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'B69 review v2.0 notes'}))
+
     def test_name_reports_unnamed_own_unknown_and_invalid_panes(self):
         for pane, status, reply in (
                 ('%13', 200, {'pane': '%13', 'name': None, 'reason': 'the tab has no name'}),

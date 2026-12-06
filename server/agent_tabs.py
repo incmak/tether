@@ -70,6 +70,24 @@ def link_target(text, entries, current):
     return here[0] if len(here) == 1 else None
 
 
+# Inline code that reads as a file opens the file, not a tab (mediaPath in ui/src/MediaLink.tsx). This check is wider
+# than mediaPath on purpose: a name it refuses is described in words, and a name it passes never opens a file.
+_FILE_NAMES = {'Makefile', 'Dockerfile', 'README', 'LICENSE', 'Procfile', 'Gemfile', 'Justfile', 'CODEOWNERS'}
+_FILE_SUFFIX = re.compile(r'\.[A-Za-z0-9]{0,9}[A-Za-z][A-Za-z0-9]{0,9}$')
+
+
+def _code_trouble(name):
+    """Why `name` in backticks would not reach the tab linker, or ''."""
+    if '`' in name:
+        return 'the name has a backtick, so it cannot sit in backticks'
+    if '/' in name or (not any(char.isspace() for char in name)
+                       and (name in _FILE_NAMES or _FILE_SUFFIX.search(name))):
+        return f'"{name}" in backticks may open as a file, not a tab'
+    if helper_tabs.PANE.fullmatch(name):
+        return f'the name "{name}" reads as a pane ID, which links to that pane'
+    return ''
+
+
 def _tab_name(pane, caller, entries):
     if not isinstance(pane, str) or not helper_tabs.PANE.fullmatch(pane):
         raise ValueError('Choose a pane ID such as %12.')
@@ -82,11 +100,13 @@ def _tab_name(pane, caller, entries):
 
     names = [name for name in _link_names(target) if name]
     for name in names:
-        if link_target(name, entries, caller) is target:
+        if not _code_trouble(name) and link_target(name, entries, caller) is target:
             return {'pane': pane, 'name': name}
 
     if not names:
         reason = 'the tab has no name'
+    elif trouble := next(filter(None, map(_code_trouble, names)), ''):
+        reason = trouble
     elif (length := next((length for length in map(_link_length, names) if length > 80), None)) is not None:
         reason = f'the name is {length} characters, over 80'
     else:
