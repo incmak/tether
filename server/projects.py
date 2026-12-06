@@ -201,9 +201,11 @@ def _read_settings_journal(folder):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise _InvalidSettingsJournal('Journal is not a regular file')
         with os.fdopen(fd, 'rb', closefd=False) as source:
-            raw = source.read(4096)
+            raw = source.read(4097)
     finally:
         os.close(fd)
+    if len(raw) > 4096:
+        raise _InvalidSettingsJournal('Project settings journal is too large')
     try:
         change = json.loads(raw)
     except (ValueError, RecursionError) as exc:
@@ -935,7 +937,12 @@ def marks(run=subprocess.run, home=None):
         gpid = next((g['project'] for g in groups.parse(raw) if g['id'] == label), '') if label else ''
         if gpid:
             if gpid not in revisions:
-                revisions[gpid] = meta(gpid)['revision']
+                try:
+                    revisions[gpid] = meta(gpid)['revision']
+                except (OSError, ProjectError):
+                    revisions[gpid] = None  # An unreadable stack leaves this pane unmarked, not every session.
+            if revisions[gpid] is None:
+                continue
             expected += f'+{gpid}:{revisions[gpid]}'
         if started and started != expected:
             mark['stale'].append(pane)

@@ -255,6 +255,32 @@ class ProjectSettingsTests(unittest.TestCase):
         self.assertEqual({session: mark['project'] for session, mark in marks.items()}, {'$2': ALIAS})
         self.assertEqual([call.args[0] for call in read.call_args_list], [PID, ALIAS])
 
+    def test_marks_keeps_other_sessions_when_a_stack_project_is_unreadable(self):
+        stack = 'c1b2c3d4e5f6'
+        projects.set_instructions(PID, 'Project A rules', 0)
+        projects.set_instructions(ALIAS, 'Project B rules', 0)
+        (projects.bundle(stack) / 'project.json').mkdir(parents=True)
+        layout = json.dumps([{'id': 'gaaaaaaaa', 'name': 'Docs', 'project': stack}])
+        panes = (f'$1\t{PID}\t%1\t{PID}:1+{stack}:1\tgaaaaaaaa\t{layout}\n'
+                 f'$1\t{PID}\t%2\t{PID}:0\t\t{layout}\n'
+                 f'$2\t{ALIAS}\t%3\t{ALIAS}:0\t\t\n')
+        marks = projects.marks(Mock(return_value=SimpleNamespace(returncode=0, stdout=panes)), self.home)
+        self.assertEqual({session: (mark['project'], mark['stale']) for session, mark in marks.items()},
+                         {'$1': (PID, ['%2']), '$2': (ALIAS, ['%3'])})
+
+    def test_an_oversized_record_is_quarantined_not_read_as_its_first_4096_bytes(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        head = json.dumps({'revision': 1, 'path': 'INSTRUCTIONS.md', 'previous': None, 'next': None})
+        record = (head[:-1] + ' ' * (4096 - len(head)) + '}').encode() + b'\xff trailing bytes'
+        self.assertEqual(json.loads(record[:4096])['revision'], 1)
+        journal.write_bytes(record)
+        with patch.object(sys, 'stderr', new_callable=io.StringIO):
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+        kept, = (self.folder / '.settings-quarantine').glob(f'*/{journal.name}')
+        self.assertEqual(kept.read_bytes(), record)
+        self.assertFalse(journal.exists())
+
     def test_repeated_bad_records_keep_only_the_three_newest_quarantines(self):
         projects.set_instructions(PID, 'Original rules.', 0)
         journal = self.folder / projects.SETTINGS_JOURNAL
