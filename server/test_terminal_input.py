@@ -729,6 +729,20 @@ class AntigravityTrustKeyTests(unittest.TestCase):
                     with self.assertRaises(terminal.ScreenPromptChanged):
                         terminal.require_antigravity_type_screen(self.entry, run)
 
+    def test_guards_allow_task_panel_composers_and_refuse_tasks_overlays(self):
+        fixtures = FIXTURES / 'antigravity_1.5.25_tasks'
+        for fixture in sorted(fixtures.glob('*.ansi')):
+            for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                with self.subTest(fixture=fixture.name, guard=guard.__name__):
+                    run = Mock(return_value=SimpleNamespace(stdout=fixture.read_text(encoding='utf-8')))
+                    if fixture.stem.startswith('overlay_'):
+                        with self.assertRaises(terminal.ScreenPromptChanged):
+                            guard(self.entry, run)
+                    else:
+                        self.assertIsNone(guard(self.entry, run))
+                    run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                                check=True, capture_output=True, text=True, timeout=5)
+
     def test_live_status_exposes_no_raw_keys_for_antigravity_trust(self):
         for width in (120, 50, 36):
             with self.subTest(width=width):
