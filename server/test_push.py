@@ -385,6 +385,20 @@ class PushTests(unittest.TestCase):
                     self.assertNotIn('approval', payload)
                     self.assertTrue(payload['body'].startswith('Needs approval: Bash command'))
 
+    def test_antigravity_approval_push_offers_approve_without_deny(self):
+        # B967 cut: an Antigravity notification offers Approve and Open; a quick Deny is not bound to the verified chooser.
+        approval = {'id': 'abc', 'actionable': True, 'text': 'Requesting permission for:\n   sleep 2',
+                    'options': [{'id': 1, 'text': 'Yes, run command'}, {'id': 2, 'text': 'No, cancel'}],
+                    'answers': {'approve': 1, 'reject': 2}}
+        for agent, deny in (('antigravity', False), ('claude', None), ('codex', None)):
+            with self.subTest(agent=agent):
+                send = Mock()
+                notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
+                notifier.observe(dict(self.entry, agent=agent, thread='t1'), {'state': 'Approval', 'approval': approval})
+                payload = send.call_args.args[0]
+                self.assertEqual(payload['approval'], 'abc')
+                self.assertEqual(payload.get('deny'), deny)
+
     def test_notifier_does_not_send_while_watched(self):
         self.poll(True)
         send = Mock()

@@ -481,6 +481,8 @@ class Notifier:
         if quick:
             # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if entry.get('agent') == 'antigravity':
+                payload['deny'] = False  # Approve and Open only: a quick Deny is not bound to the verified chooser (B967).
             if 'holdEpoch' in status:
                 payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

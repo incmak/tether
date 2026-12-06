@@ -4194,6 +4194,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
 
     if choice is None and action not in ('approve', 'reject'):
         raise ValueError('Invalid approval action.')
+    if choice is None and action == 'reject' and entry.get('agent') == 'antigravity':
+        # Only an older notification sends this: Antigravity notifications offer Approve and Open (B967). Refuse before
+        # reading the screen, so no key reaches the pane; the app's Deny names its row (choice).
+        raise RuntimeError('Deny from a notification is off for Antigravity. Open the tab to answer.')
     verify(entry, run)
     pending = look('The approval changed. Reload and review it again.')
     if not pending['actionable']:

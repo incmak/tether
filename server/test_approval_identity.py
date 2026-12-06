@@ -330,7 +330,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                     return self.run_tmux(command, **kwargs)
 
                 with patch.object(terminal.time, 'sleep', side_effect=AssertionError('Cursor moved immediately')):
-                    terminal.respond_approval(self.entry, identifier, action='reject', run=run)
+                    terminal.respond_approval(self.entry, identifier, choice=4, run=run)  # the app's Deny row
                 self.assertEqual(trace, [0, 0, 'Down', 1, 1, 'Down', 2, 2, 'Down', 3, 3, 'Enter'])
 
     def test_antigravity_command_refuses_stale_id_changed_screen_or_moved_cursor(self):
@@ -390,10 +390,35 @@ class ApprovalIdentityTests(unittest.TestCase):
                             return self.run_tmux(command, **kwargs)
 
                         with self.assertRaises(RuntimeError):
-                            terminal.respond_approval(self.entry, identifier, action=action, run=run)
+                            terminal.respond_approval(self.entry, identifier, run=run,
+                                                      **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
                         self.assertNotIn('Enter', self.keys)
                         # Captures: 1 first read, 2 before Down, 3 cursor check, 4 before the second Down.
                         self.assertEqual(self.keys, ['Down'] if last_capture == 4 else [])
+
+    def test_antigravity_notification_deny_refuses_with_zero_keys(self):
+        # B967 cut: Antigravity notifications offer Approve and Open only. A Deny from an older notification refuses
+        # before it reads the screen, so it sends no key, also on the reviewer's case (footer changed before the tap).
+        changes = {'verified chooser': lambda screen: screen,
+                   'footer changed before the tap': lambda screen: re.sub(
+                       r'  ↑/↓ Navigate[^\n]*', '  Press y to also run the next one', screen, count=1)}
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    identifier = self.identifier()
+                    self.screen = change(self.screen)
+                    commands = []
+
+                    def run(command, **kwargs):
+                        commands.append(command[1])
+                        return self.run_tmux(command, **kwargs)
+
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, 'Open the tab'):
+                        terminal.respond_approval(self.entry, identifier, action='reject', run=run)
+                    self.assertEqual(self.keys, [])
+                    self.assertNotIn('send-keys', commands)
 
     def test_antigravity_command_unknown_label_refuses_and_names_the_known_version(self):
         # A renamed one-time row leaves the chooser readable but without a target; a renamed reject row hides the chooser.
@@ -405,7 +430,8 @@ class ApprovalIdentityTests(unittest.TestCase):
                 identifier = self.identifier() if new != 'Decline' else 'shown-before-the-update'
                 self.keys.clear()
                 with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
-                    terminal.respond_approval(self.entry, identifier, action=action, run=self.run_tmux)
+                    terminal.respond_approval(self.entry, identifier, run=self.run_tmux,
+                                              **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
                 self.assertEqual(self.keys, [])
 
     def test_antigravity_one_time_label_needs_the_whole_command_chooser(self):

@@ -170,7 +170,9 @@ async function notify(payload) {
     data: { session: payload.session, thread: payload.thread, approval: payload.approval, holdEpoch: payload.holdEpoch, body: payload.body,
       review: payload.review, go: payload.go, reminder: payload.reminder, occ: payload.occ },
     // A plain yes/no prompt gets Approve and Deny (the server picked it as safe to answer from here); others get Urgent only.
-    actions: payload.approval ? [{ action: 'approve', title: 'Approve' }, { action: 'deny', title: 'Deny' }]
+    // Antigravity gets Approve and Open (deny: false): its quick Deny is not bound to the verified chooser (B967).
+    actions: payload.approval ? [{ action: 'approve', title: 'Approve' },
+      payload.deny === false ? { action: 'open', title: 'Open' } : { action: 'deny', title: 'Deny' }]
       : payload.review ? [{ action: 'resend', title: 'Ask again' }, { action: 'latest', title: 'Send this reply' }]
       : payload.reminder ? [{ action: 'reminder-done', title: 'Done' }, { action: 'reminder-snooze', title: 'Snooze 1 h' }]
       : payload.session ? [{ action: 'mute', title: 'Urgent only' }, { action: 'agents', title: 'All agents' }] : [],
