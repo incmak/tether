@@ -1346,7 +1346,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             'two newlines': b'gitdir: ' + path + b'\n\n',
             'space after path': b'gitdir: ' + path + b' \n',
         }
-        modes = [0o755] + ([0o111] if os.geteuid() != 0 and hasattr(os, 'O_PATH') else [])
+        modes = [0o755] + ([0o111, 0o444, 0] if os.geteuid() != 0 and hasattr(os, 'O_PATH') else [])
         for mode in modes:
             for name, data in shapes.items():
                 with self.subTest(shape=name, mode=oct(mode)):

@@ -1552,6 +1552,13 @@ def _read_git_entry(dot_git):
         except (OSError, ValueError):
             return 'file', None, ()
         try:
+            try:
+                # Git stops at a Git directory that it cannot search (mode 0 or 0444): the gitfile names nothing.
+                os.stat('HEAD', dir_fd=git_dir, follow_symlinks=False)
+            except PermissionError:
+                return 'file', None, ()
+            except FileNotFoundError:
+                pass
             identity = _opened_identity(target, git_dir)
         finally:
             os.close(git_dir)
