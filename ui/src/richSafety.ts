@@ -1,11 +1,12 @@
 import { MarkdownManager } from '@tiptap/markdown'
 import { parse, postprocess, preprocess } from 'micromark'
 import { gfmFootnote } from 'micromark-extension-gfm-footnote'
+import { richExtensions } from './richExtensions'
 
 export type RichBlock = 'html' | 'frontMatter' | 'footnote'
 
-const manager = new MarkdownManager()
-const frontMatter = /^---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?=\r?\n|$)/
+let manager: MarkdownManager | undefined
+const frontMatter = /^---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?=\n|$)/
 const footnoteSyntax = { extensions: [gfmFootnote()] }
 
 function hasHtml(value: unknown): boolean {
@@ -23,11 +24,16 @@ function hasGfmFootnote(text: string): boolean {
 }
 
 export function richBlocks(text: string): RichBlock[] {
-  // Tiptap declares this method private. It uses the same marked defaults and tokenizers as Rich.
-  const tokens = manager['createLexer']().lex(text)
+  if (!manager) {
+    const { extensions, markdownOptions } = richExtensions()
+    manager = new MarkdownManager({ ...markdownOptions, extensions })
+  }
+  const normalized = text.replace(/\r\n?/g, '\n')
+  // Tiptap's private lexer includes the table tokenizer, which fills cell.tokens before parse.
+  const tokens = manager['createLexer']().lex(normalized)
   const blocks: RichBlock[] = []
   if (hasHtml(tokens)) blocks.push('html')
-  if (frontMatter.test(text)) blocks.push('frontMatter')
-  if (Object.keys(tokens.links).some(key => key.startsWith('^')) || hasGfmFootnote(text)) blocks.push('footnote')
+  if (frontMatter.test(normalized)) blocks.push('frontMatter')
+  if (Object.keys(tokens.links).some(key => key.startsWith('^')) || hasGfmFootnote(normalized)) blocks.push('footnote')
   return blocks
 }
