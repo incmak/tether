@@ -293,6 +293,8 @@ function BacklogBones() {
 interface Undo { label: string; change: Change }
 /** Wait for saves before leaving, or ask before discarding unsaved changes. */
 type BacklogGuard = RefObject<(leave: () => void, confirm?: () => void) => void>
+/** Reports whether the backlog holds work a full-page Sign in would lose. `check` reads it at once, for typed text that renders nothing here. */
+export type BacklogHold = (held: boolean, check: () => boolean) => void
 
 // The order and "Added by" stay per browser. Search, status and project start fresh each time.
 // A search from the command menu ignores the saved "Added by", so the item it names is not hidden.
@@ -324,7 +326,7 @@ const projectValue = (project: string | null) => project === null ? ALL : projec
 const projectOf = (value: string) => value === ALL ? null : value === INBOX ? '' : value.slice(2)
 const STATUS_ICONS: Record<StatusFilter, LucideIcon> = { open: Inbox, doing: Timer, done: CircleCheck, all: Layers }
 
-export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: (held: boolean) => void }) {
+export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold }) {
   const page = layout === 'page'
   const [previousQuery, setPreviousQuery] = useState(initialQuery)
   const [view, setViewState] = useState(() => readView(initialQuery))
@@ -396,10 +398,18 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const remember = useCallback((next: Saved) => { current.current = next; setSaved(next) }, [])
   const fetchLatest = useCallback((signal?: AbortSignal) => api<Saved>(PATH, undefined, signal), [api])
 
+  // The same typed text the Close guard asks about, plus every save in flight or held.
+  const holding = useCallback(() => {
+    const { item, draft, conflict, failed } = latest.current
+    const text = current.current?.text
+    return !!item.trim() || !!typedRow.current.trim() || queue.current.length > 0 || !!queueRun.current || !!draftSave.current
+      || (draft !== null && (draft !== text || !!conflict || !!failed))
+  }, [])
+
   const work = useCallback(() => {
     if (queueRun.current) return queueRun.current
     // Publish the hold before the first request can report a 401.
-    onHold?.(true)
+    onHold?.(true, holding)
     setSaving(true)
     const pending = (async () => {
       let applied = true
@@ -445,7 +455,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     })().finally(() => { queueRun.current = null; setSaving(false) })
     queueRun.current = pending
     return pending
-  }, [api, fetchLatest, onHold, remember, setFailed])
+  }, [api, fetchLatest, holding, onHold, remember, setFailed])
 
   /** Show a checklist change now and save it in order. false: it cannot be made, and nothing changed. */
   const change = useCallback((made: Change, offer?: Undo) => {
@@ -472,7 +482,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     if (value === base.text && !failed && !over) return Promise.resolve(true)
     const attempt = draftAttempt.current?.value === value ? draftAttempt.current : { value, key: crypto.randomUUID() }
     draftAttempt.current = attempt
-    onHold?.(true)
+    onHold?.(true, holding)
     setSaving(true)
     saves.current += 1
     const pending = (async () => {
@@ -500,7 +510,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     })().finally(() => { draftSave.current = null; setSaving(false) })
     draftSave.current = pending
     return pending
-  }, [api, fetchLatest, onHold, remember, setConflict, setDraft, setFailed])
+  }, [api, fetchLatest, holding, onHold, remember, setConflict, setDraft, setFailed])
 
   const load = useCallback(async (signal: AbortSignal) => {
     const started = saves.current
@@ -586,9 +596,9 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   }, [settle, guardRef])
 
   useEffect(() => {
-    onHold?.(unsaved || saving || !!queueRun.current || !!draftSave.current)
+    onHold?.(holding(), holding)
   })
-  useEffect(() => () => onHold?.(false), [onHold])
+  useEffect(() => () => onHold?.(false, () => false), [onHold])
 
   // A page close can stop a save that has not reached the server.
   useEffect(() => {
@@ -1011,7 +1021,7 @@ function SheetResize({ sheet, sizing, resized }: { sheet: RefObject<HTMLDialogEl
 /** The backlog as a sheet, or as a full page with a side list of views and projects. Closing asks first only when text would be lost. */
 export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, query = '', onResize, onHold }: {
   api: Api; onClose: () => void; panes?: Pane[]; onOpenPane?: (pane: Pane) => void
-  page?: boolean; query?: string; onResize?: () => void; onHold?: (held: boolean) => void
+  page?: boolean; query?: string; onResize?: () => void; onHold?: BacklogHold
 }) {
   const guard: BacklogGuard = useRef(leave => leave())
   // What waits for "Leave anyway": closing. The switch between the sheet and the page keeps this component, so nothing is lost.

@@ -34,7 +34,7 @@ import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
 import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
-import { BacklogSheet } from './Backlog'
+import { BacklogSheet, type BacklogHold } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
@@ -186,7 +186,11 @@ const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].fil
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
   const [backlogHolds, setBacklogHolds] = useState(false)
-  const showSignIn = unauthorized && !backlogHolds
+  // Typed backlog text does not re-render App, so the check reads it when a 401 arrives.
+  const backlogCheck = useRef<() => boolean>(() => false)
+  const holdBacklog = useCallback<BacklogHold>((held, check) => { backlogCheck.current = check; setBacklogHolds(held) }, [])
+  // eslint-disable-next-line react-hooks/refs -- read at render on purpose: typed text lives in refs
+  const showSignIn = unauthorized && !backlogHolds && !backlogCheck.current()
   useKeyboardState()
   useWindowControls(!showSignIn)
   const api: Api = useCallback(async <T,>(...[path, body, signal, method, timeout, priority, op]: Parameters<Api>) => {
@@ -1499,7 +1503,7 @@ function App() {
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
     {view && picking !== null && picking < view.slots.length && <SlotPicker index={picking} sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} slots={view.slots} onPane={id => { showInSlot(id, picking); setPicking(null) }} onSession={target => { showSession(target); setPicking(null) }} onClose={() => setPicking(null)} />}
     {project && sessions.some(item => item.id === project.session && (!project.group || item.groups?.some(group => group.id === project.group))) && <ProjectSheet key={`${project.session}/${project.group ?? ''}`} api={api} session={sessions.find(item => item.id === project.session)!} group={project.group ? sessions.find(item => item.id === project.session)!.groups?.find(item => item.id === project.group) : undefined} mark={marks[project.session]} pin={project.pin} onChanged={loadMarks} onClose={() => setProject(null)} />}
-    {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={setBacklogHolds}
+    {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
       onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} />}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
       onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => setRemindersOpen(false)} />}
