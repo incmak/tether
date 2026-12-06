@@ -1493,7 +1493,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try {
       return await write('key', { session: pane.id, thread: data?.thread ?? null, key, holdEpoch: options?.card ? options.holdEpoch : data?.holdEpoch,
         screenPrompt: key === 'C-c' ? undefined : options ? options.screenPrompt : screenCard?.screenPrompt,
-        permissionsTab: options?.permissionsTab, ...(options?.card ? { card: true } : {}) })
+        permissionsTab: options?.permissionsTab, ...(options?.card ? { card: true } : {}), ...(key === 'Escape' ? { escape: 'key' } : {}) })
     } finally { setActing(false) }
   }
   // Open Claude's /permissions dialog. No queued bubble: the dialog opens over the chat, even while Claude works.

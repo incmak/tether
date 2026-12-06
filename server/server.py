@@ -1744,6 +1744,7 @@ def choose(identifier=None, *, allow_stale=True, refresh=False, entries=None):
     return entry
 
 
+AGY_ESCAPE_OLD_PAGE = 'This page is out of date, so Tether did not send Escape. Reload the page, then try again.'
 SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
 
 
@@ -5118,6 +5119,11 @@ class Handler(BaseHTTPRequestHandler):
                     elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('stop') is True:
                         from terminal_input import stop_antigravity
                         stop_antigravity(config)
+                    elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('escape') != 'key':
+                        # B911: a page from before the Stop check sends Stop as a bare Escape. Pages now mark an
+                        # intended Escape key, so refuse an unmarked one until the page reloads.
+                        self.respond(409, {'error': AGY_ESCAPE_OLD_PAGE})
+                        return
                     else:
                         verify(config)
                         if key == 'r':

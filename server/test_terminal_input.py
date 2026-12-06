@@ -21,13 +21,14 @@ def frame(name, suffix='txt'):
 
 
 class AntigravityStopTests(unittest.TestCase):
-    ENTRY = {'id': '%45', 'agent': 'antigravity', 'agent_version': '1.5.25'}
+    # The same shape as a live Antigravity entry: no agent_version field (B911 review 1).
+    ENTRY = {'id': '%45', 'agent': 'antigravity', 'thread': 'agy-thread', 'owner_pid': 4242, 'writable': True}
     BUSY = FIXTURES / 'antigravity_1.5.25_busy'
     WORKING = FIXTURES / 'antigravity_1.5.22_working'
     STOP = FIXTURES / 'antigravity_1.5.25_stop'
     IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
-    UNKNOWN = ('Tether cannot read the Antigravity status row, so it did not send Escape. '
-               'Open the tab to check.')
+    UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.')
 
     def setUp(self):
         self.tmux = Mock()
@@ -69,12 +70,25 @@ class AntigravityStopTests(unittest.TestCase):
 
     def test_stop_refuses_hidden_composer_with_version_hint(self):
         for name in ('approval_command.ansi', 'overlay_tasks.ansi'):
-            for version in ('1.5.25', None):
-                with self.subTest(fixture=name, version=version):
-                    self.screen(self.WORKING / name)
-                    hint = f'Antigravity {version}' if version else 'An Antigravity update'
-                    self.refuses(dict(self.ENTRY, agent_version=version),
-                                 f'{self.UNKNOWN} {hint} may have changed its screen.')
+            with self.subTest(fixture=name):
+                self.screen(self.WORKING / name)
+                self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stop_refuses_when_spinner_and_footer_disagree(self):
+        # Review 1: one signal alone must not send Escape, and must not claim the turn finished either.
+        for path in sorted(self.STOP.glob('working_*.ansi')):
+            text = terminal.ANSI_SGR.sub('', path.read_text())
+            rows = text.splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith('esc to cancel'))
+            idle_footer = rows[:footer] + ['? for shortcuts' + rows[footer][len('esc to cancel'):]] + rows[footer + 1:]
+            spinner = next(i for i, row in enumerate(rows) if terminal.AGY_STATUS_ROW.match(row.rstrip()))
+            no_spinner = rows[:spinner] + rows[spinner + 1:]
+            for label, changed in (('idle footer', idle_footer), ('no spinner', no_spinner)):
+                with self.subTest(fixture=path.name, change=label):
+                    self.assertIs(terminal.antigravity_screen_working('\n'.join(changed)), label == 'idle footer')
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
 
     def test_stale_busy_hook_does_not_override_idle_screen(self):
         self.screen(self.WORKING / 'idle_after_escape_draft.ansi')

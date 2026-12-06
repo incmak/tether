@@ -137,7 +137,8 @@ class BackendTests(unittest.TestCase):
               patch.object(terminal_input, 'stop_antigravity', return_value={}) as stop_agy):
             for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
                                              ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
-                                             ('antigravity', 'Escape', 1, 200), ('antigravity', 'C-c', True, 200),
+                                             ('antigravity', 'Escape', 1, 409), ('antigravity', 'Escape', False, 409),
+                                             ('antigravity', 'Escape', None, 409), ('antigravity', 'C-c', True, 200),
                                              ('antigravity', 'Escape', True, 200)):
                 with self.subTest(agent=agent, key=key, stop=flag):
                     entry['agent'] = agent
@@ -146,8 +147,11 @@ class BackendTests(unittest.TestCase):
                     code, payload = self.request('/mobile/api/key', body)
                     self.assertEqual(code, status)
                     if status == 409:
-                        self.assertIn('The terminal prompt changed', payload['error'])
+                        # B911: Claude's prompt check, or an Antigravity Escape from a page older than the Stop check.
+                        self.assertIn('The terminal prompt changed' if agent == 'claude' else 'This page is out of date',
+                                      payload['error'])
                         self.run.assert_not_called()
+                        stop_agy.assert_not_called()
                     else:
                         self.assertEqual(payload, {'accepted': True})
                         if agent == 'antigravity' and key == 'Escape' and flag is True:
@@ -192,7 +196,14 @@ class BackendTests(unittest.TestCase):
             read.assert_called_once()
             self.run.assert_not_called()
             read.reset_mock()
-            self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
+            # A page from before the Stop check sends Stop as a bare Escape (React) or with stop false (legacy).
+            for old in (body, {**body, 'stop': False}, {**body, 'escape': 'Escape'}):
+                with self.subTest(old=old):
+                    self.assertEqual(self.request('/mobile/api/key', old),
+                                     (409, {'error': server.AGY_ESCAPE_OLD_PAGE}))
+            read.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(self.request('/mobile/api/key', {**body, 'escape': 'key'}), (200, {'accepted': True}))
             read.assert_not_called()
             self.run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
                                             check=True, capture_output=True, timeout=5)

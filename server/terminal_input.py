@@ -1055,14 +1055,13 @@ class ScreenPromptChanged(RuntimeError):
 
 
 class AntigravityStopRefused(ScreenPromptChanged):
-    def __init__(self, entry, working):
+    def __init__(self, working):
         if working is False:
             message = 'Antigravity already finished this turn, so Tether did not send Escape.'
         else:
-            version = _agent_version(entry)
-            changed = f'Antigravity {version}' if version else 'An Antigravity update'
-            message = ('Tether cannot read the Antigravity status row, so it did not send Escape. '
-                       f'Open the tab to check. {changed} may have changed its screen.')
+            # A live entry has no agy version (agy writes none Tether can read), so name the version Tether knows.
+            message = ('Tether cannot verify that Antigravity is working, so it did not send Escape. '
+                       'Open the tab to check.' + AGY_SCREEN_CHANGED)
         RuntimeError.__init__(self, message)
 
 
@@ -3179,6 +3178,19 @@ def antigravity_screen_working(plain_screen):
     return None
 
 
+def antigravity_stop_state(plain_screen):
+    """B911: True when the spinner row and the footer both show a working turn, False when both show an idle
+    composer, None when the composer is hidden or the two disagree."""
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    if not (box := _antigravity_composer(rows)):
+        return None
+    working = _antigravity_working_above(rows, box[0])
+    busy_footer = box[2].startswith((AGY_BUSY_HINT, '  ' + QUEUE_HINT))
+    if working == busy_footer:
+        return working
+    return None
+
+
 def antigravity_input_box(lines, *, busy_ok=False):
     """Return the framed composer bounds when the composer can receive input."""
     rows = [row.rstrip() for row in lines]
@@ -3633,10 +3645,9 @@ def stop_antigravity(entry, run=subprocess.run):
     if entry.get('agent') != 'antigravity':
         raise ValueError('Antigravity Stop requires an Antigravity session.')
     verify(entry, run)
-    screen = capture(entry, run, join_wrapped=True)
-    working = antigravity_screen_working(screen)
+    working = antigravity_stop_state(capture(entry, run, join_wrapped=True))
     if working is not True:
-        raise AntigravityStopRefused(entry, working)
+        raise AntigravityStopRefused(working)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
         check=True, capture_output=True, timeout=5)
     return {}

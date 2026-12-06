@@ -513,7 +513,7 @@ for (const button of document.querySelectorAll('#attention-keys button'))
     if (!pendingAttention || button.hidden || button.disabled) return;
     const key = button.dataset.key;
     const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : {};
-    if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding});
+    if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding, ...(key === 'Escape' ? {escape: 'key'} : {})});
   });
 document.querySelector('#attention-type').addEventListener('submit', event => {
   event.preventDefault();
@@ -1204,7 +1204,7 @@ for (const button of modelKeys.querySelectorAll('button')) button.addEventListen
   button.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: modelSession, thread: modelThread, key, holdEpoch: modelEpoch, ...binding})});
+      body: JSON.stringify({session: modelSession, thread: modelThread, key, holdEpoch: modelEpoch, ...binding, ...(key === 'Escape' ? {escape: 'key'} : {})})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not send key.');
     document.querySelector('#model-error').textContent = '';
