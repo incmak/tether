@@ -190,9 +190,10 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       await checkMenu(modeMenu, '[role="menuitemradio"]')
       await modeMenu.getByRole('menuitemradio', { name: 'Strip', exact: true }).tap()
       await hide(modeMenu)
-      await recent.tap()
+      // B1099: picking Strip shows the strip at once.
       const strip = page.locator('.recent-tabs-row')
       await show(strip)
+      assert.equal(await recent.getAttribute('aria-expanded'), 'true')
       assert.ok((await strip.locator('.recent-open').first().boundingBox()).height >= 44)
       await strip.getByRole('button', { name: /^Lead integration reviews/ }).tap()
       await show(page.locator('.chat-panel[data-pane="%1"]'))
