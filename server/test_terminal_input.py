@@ -247,16 +247,14 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         self.assertIn(message, str(error.exception))
         events = self.after_approval_read()
         self.assertNotIn(self.enter, events)
-        reads = round(terminal.AGY_COMMAND_BUDGET / .05)
-        self.assertEqual(events, [call.sleep(.2), self.verify, self.capture, *self.poll * reads])
+        reads = round(terminal.AGY_COMMAND_BUDGET / .05) - 1  # no read starts at the deadline
+        self.assertEqual(events, [call.sleep(.2), self.verify, self.capture, *self.poll * reads, call.sleep(.05)])
 
     def test_reads_the_command_after_the_pause_before_enter(self):
         for name, message in (
             ('help_settled_w120', '/help'), ('help_settled_w50', '/help'),
             ('args_settled_w50', '/rename b878 probe name'), ('new_settled_w120', '/new'),
             ('cs_settled_w120', '/cs'), ('exitalias_settled_w120', '/quit'),
-            # A pasted newline where a wrap would not be due.
-            ('multi_settled_w120', '/goal first line\nsecond line'),
         ):
             with self.subTest(name=name):
                 self.submit(message, self.empty, self.slash / f'{name}.ansi', self.help_panel)
@@ -267,12 +265,9 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         # Review 1: the old compact compare took these as the same command.
         for message, name in (('/rename b878probename', 'args_settled_w50'),
                               ('/rename b878 probe  name', 'args_settled_w50'),
-                              ('/goal first line second line', 'multi_settled_w120'),
-                              ('/goal ' + 'x' * 70 + ' finish the river essay with a long tail\nof words',
-                               'goal_settled_w120')):
+                              ('/goal first line second line', 'multi_settled_w120')):
             with self.subTest(message=message):
-                expected = ('too long for Tether to check' if message.endswith('\nof words')
-                            else 'The agent input changed during delivery')
+                expected = 'The agent input changed during delivery'
                 with self.assertRaises(terminal.DraftError) as error:
                     self.submit(message, self.empty, self.slash / f'{name}.ansi')
                 self.assert_refused(error, expected)
@@ -307,7 +302,10 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                         screen.replace('esc to cancel', 'esc to cancel · enter to confirm'),
                         # Review 2: AGY_FOOTER reads this as the right-hand status column.
                         screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm'),
-                        screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Hydrogen · press enter')):
+                        screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Hydrogen · press enter'),
+                        # Review 3: arbitrary text ending in an effort label, and a model agy 1.5.25 did not show.
+                        screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm · high'),
+                        screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high')):
             with self.subTest(changed=changed.splitlines()[-6:]):
                 with self.assertRaises(terminal.DraftError) as error:
                     self.submit('/help', self.empty, changed)
@@ -329,8 +327,7 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                 self.submit('/help', self.empty, self.empty)
         deadline = .04 + .2 + terminal.AGY_COMMAND_BUDGET
         self.assertNotIn(self.enter, self.tmux.mock_calls)
-        self.assertLessEqual(max(starts), deadline + 1e-9)
-        self.assertAlmostEqual(max(starts), deadline)  # the last read starts at the deadline, not before
+        self.assertLessEqual(max(starts) + .04, deadline + 1e-9)  # the last read that runs also ends in time
 
     def test_verify_time_counts_against_the_read_budget(self):
         # Review 2: verify takes 0.01 s and a capture 0.04 s. No capture starts after the deadline, a match there
@@ -357,6 +354,65 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         self.assertEqual(len(starts), 9)  # the approval read and 8 reads; the 9th would start after the deadline
         self.assertLessEqual(max(starts), deadline + 1e-9)
         self.assertTrue(all(seconds >= 0 for seconds in sleeps), sleeps)
+
+    def unsent(self, message):
+        """Refused before the paste: nothing reaches the pane."""
+        self.tmux.reset_mock()
+        with self.assertRaises(terminal.DraftError) as error:
+            terminal.submit(self.entry, message, self.tmux.run)
+        self.assertEqual(self.tmux.mock_calls, [])
+        return str(error.exception)
+
+    def test_refuses_wide_characters_and_line_breaks_before_the_paste(self):
+        # Review 3: agy wraps by terminal columns; 18 wide characters drew the same rows with a space or a newline
+        # before "finish" (live, 50 columns). Coordinator: refuse wide, ambiguous-width and newline commands.
+        for message in ('/goal ' + '界' * 18 + ' finish', '/goal ' + '界' * 18 + '\nfinish',
+                        '/goal first line\nsecond line', '/rename b878 ±1', '/rename ｂ878', '/rename e\u0301'):
+            with self.subTest(message=message):
+                self.assertIn('Tether sent nothing', self.unsent(message))
+
+    def test_narrow_non_ascii_keeps_the_column_check(self):
+        # Neighbor: a narrow accented letter (width N, unlike é which is A) is one column, so the screen check still works.
+        screen = (self.slash / 'args_settled_w50.ansi').read_text().replace('probe name', 'probe ñoño')
+        self.submit('/rename b878 probe ñoño', self.empty, screen, self.help_panel)
+        self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter, call.sleep(.3), self.capture)
+
+    def timed(self, message, screens, verify_cost, capture_cost):
+        """Run submit with verify and capture taking time on the fake clock. Returns the capture start times."""
+        starts = []
+        original = self.tmux.capture
+
+        def capture(entry, run, **options):
+            starts.append(self.now)
+            self.now += capture_cost(len(starts))
+            return original.side_effect(entry, run, **options)
+
+        def verify(*args, **options):
+            self.now += verify_cost(len(starts))
+
+        with patch.object(terminal, 'capture', capture), patch.object(terminal, 'verify', verify):
+            self.submit(message, *screens)
+        return starts
+
+    def test_a_read_counts_only_if_it_starts_and_ends_before_the_deadline(self):
+        # Review 3: the first verify took 0.81 s; a capture started at 0.78 s and ended at 0.82 s.
+        # Coordinator: such reads do not count, so Enter does not go.
+        budget = terminal.AGY_COMMAND_BUDGET
+        cases = (('slow first verify', lambda reads: budget + .01 if reads == 1 else 0, lambda reads: 0),
+                 ('read across the deadline', lambda reads: budget - .02 if reads == 1 else 0,
+                  lambda reads: .04 if reads == 2 else 0))
+        for label, verify_cost, capture_cost in cases:
+            with self.subTest(label):
+                with self.assertRaisesRegex(terminal.DraftError, 'in time, so it did not press Enter') as error:
+                    self.timed('/help', [self.empty, self.help_draft], verify_cost, capture_cost)
+                self.assertNotIn(self.enter, self.tmux.mock_calls)
+
+    def test_a_read_that_ends_before_the_deadline_counts(self):
+        # Neighbor: a read from 0.70 s to 0.74 s shows the command, so Enter goes once.
+        starts = self.timed('/help', [self.empty, self.help_draft, self.help_panel],
+                            lambda reads: .7 if reads == 1 else 0, lambda reads: .04 if reads == 2 else 0)
+        self.assertEqual([round(start, 6) for start in starts[1:2]], [round(.2 + .7, 6)])
+        self.assertEqual(self.tmux.mock_calls.count(self.enter), 1)
 
     def test_waits_for_a_late_paste_then_presses_enter_once(self):
         # Right after the paste agy 1.5.25 can show an empty box, a hidden box, or part of the text.

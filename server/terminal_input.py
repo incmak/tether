@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
@@ -4028,17 +4029,30 @@ AGY_MENU_HINT = '  ↑/↓ Navigate · enter Select'
 AGY_MENU_LEGEND = AGY_MENU_HINT + ' · tab Complete'
 AGY_MENU_ROW = re.compile(r'(> |  )(/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
 AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
-# The footer under the menu: the hint, then optionally agy's status column as the 1.5.25 captures show it
-# ("accept-edits · " mode, model · effort, " · 1 task(s) · /tasks"). Other text there refuses.
-AGY_MENU_FOOTER = re.compile(re.escape(AGY_BUSY_HINT) + r'(?: {2,}(?:[a-z]+(?:-[a-z]+)* · )?[A-Z][^·]*?'
-                             r' · (?:minimal|low|medium|high|xhigh|max)(?: · \d+ task\(s\) · /tasks)?)?')
+# The footer under the menu: the hint alone, or the hint and agy's status column in a form the 1.5.25 captures show
+# (B878 review 3: a closed list, never free text). A new model or mode refuses with the version hint.
+AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen',)
+AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in ('', 'accept-edits · ')
+                            for model in AGY_KNOWN_MODELS for effort in AGY_KNOWN_EFFORTS)
+AGY_TASKS_STATUS = re.compile(r'(.+) · [1-9]\d* task\(s\) · /tasks')
+
+
+def _antigravity_menu_footer(row):
+    if row == AGY_BUSY_HINT:
+        return True
+    if not row.startswith(AGY_BUSY_HINT + '  '):
+        return False
+    status = row[len(AGY_BUSY_HINT):].strip()
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    return (tasks[1] if tasks else status) in AGY_MENU_STATUS
 
 
 def _antigravity_slash_menu(rows, end):
     """The highlighted command names (the name and its aliases) of the slash menu below the composer's bottom rule
     at rows[end], or None when the rows below are not exactly that menu."""
     below = [row for row in rows[end + 1:] if row]  # agy draws a blank row above the legend
-    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not AGY_MENU_FOOTER.fullmatch(below[-1]):
+    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not _antigravity_menu_footer(below[-1]):
         return None
     names = None
     for row in below[:-2]:
@@ -4054,24 +4068,26 @@ def _antigravity_slash_menu(rows, end):
     return names
 
 
+AGY_UNCHECKABLE = ('Tether checks an Antigravity command on screen before it presses Enter, and it cannot check '
+                   'line breaks or wide characters there. Tether sent nothing. Send this command from the tab.')
+
+
+def antigravity_command_checkable(message):
+    """B878: agy draws a wrapped row and a line break alike, and wraps by terminal columns. Only a one-line command
+    of one-column characters can be checked on screen (East Asian width W, F or A, combining and format characters
+    refuse)."""
+    return '\n' not in message and not any(
+        unicodedata.east_asian_width(char) in 'WFA' or unicodedata.combining(char)
+        or unicodedata.category(char) in ('Mn', 'Me', 'Cf') for char in message)
+
+
 def _antigravity_draft_layout(rows, message, width):
-    """B878: compare the composer rows with the message: 'match', 'differs' or 'ambiguous'. agy 1.5.25 wraps a line
-    that does not fit in `width` columns, and a wrapped row looks the same as a pasted line break (live: the same
-    /goal with a space or a newline at the wrap gave identical rows). So each line of the message must sit on one
-    row, and each line break must come where a wrap would not: else the screen cannot prove the text, 'ambiguous'."""
-    lines = message.rstrip().split('\n')
-    if len(rows) < len(lines):
-        return 'differs'
-    for index, (row, line) in enumerate(zip(rows, lines)):
-        if len(line) > width or index < len(rows) - 1 and len(row) >= width:
-            return 'ambiguous'  # this line wraps, or a full row could have a hidden space or line break after it
-        if row != line:
-            return 'differs'
-        if index + 1 < len(lines):
-            following = lines[index + 1].split(maxsplit=1)
-            if len(row) + 1 + len(following[0] if following else '') > width:
-                return 'ambiguous'  # a space here would wrap to the same rows
-    return 'match' if len(rows) == len(lines) else 'differs'
+    """B878: compare the composer rows with a one-line command of one-column characters: 'match', 'differs', or
+    'ambiguous' when the command is wider than the composer, so agy wraps it and a wrap looks like a line break."""
+    text = message.rstrip()
+    if len(text) > width:
+        return 'ambiguous'
+    return 'match' if rows == [text] else 'differs'
 
 
 def _antigravity_choice_list(rows, command):
@@ -4128,22 +4144,32 @@ def _antigravity_command_ready(entry, run, message):
     return 'ours'
 
 
-def _antigravity_wait_ready(entry, run, message, budget):
-    """Read until the command shows (a loaded host can draw the paste late). The first read always runs; no later
-    capture starts after the deadline, and the last read decides."""
-    deadline = time.monotonic() + budget
+AGY_LATE_READ = ('Tether could not read the Antigravity input box in time, so it did not press Enter. '
+                 'Check the tab before you retry.')
+
+
+def _antigravity_wait_ready(entry, run, message, *, poll):
+    """Read the composer before an Enter. A read counts only when it starts and ends within AGY_COMMAND_BUDGET of
+    the call (B878 review 3). With poll, read again until the command shows (a loaded host can draw the paste
+    late); the last read that counts decides. Without one that counts, refuse."""
+    deadline = time.monotonic() + AGY_COMMAND_BUDGET
     outcome = None
-    while True:
+    while time.monotonic() < deadline:
         verify(entry, run)
-        if outcome is not None and time.monotonic() > deadline:
-            break  # verify took the time left: decide on the last read
+        if time.monotonic() >= deadline:
+            break
         try:
-            outcome = _antigravity_command_ready(entry, run, message)
+            result = _antigravity_command_ready(entry, run, message)
         except DraftError as exc:
-            outcome = exc
-        if outcome == 'ours' or time.monotonic() >= deadline:
+            result = exc
+        if time.monotonic() > deadline:
+            break  # it ended late, so it does not count
+        outcome = result
+        if outcome == 'ours' or not poll:
             break
         time.sleep(max(0., min(.05, deadline - time.monotonic())))
+    if outcome is None:
+        raise DraftError(AGY_LATE_READ)
     if isinstance(outcome, DraftError):
         raise outcome
     return outcome
@@ -4171,6 +4197,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
     parts = [message]
     codex_drafts = ()
     agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
+    if entry['agent'] == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
+        raise DraftError(AGY_UNCHECKABLE)
     if entry['agent'] == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+\.(?i:png|jpe?g|gif|webp))(?=\s|$)'
@@ -4216,7 +4244,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
         for attempt in range(4):
             if not poll:
                 # B878: every Enter follows a fresh read that shows this command; a retry reads once.
-                ready = _antigravity_wait_ready(entry, run, message, 0 if attempt else AGY_COMMAND_BUDGET)
+                ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
                 if ready != 'ours':
                     if attempt:
                         return  # The earlier Enter took effect during the retry pause.
