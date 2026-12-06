@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import stat as stat_module
 import subprocess
 import sys
 import time
@@ -143,6 +144,33 @@ def worktrees(git_dir):
         oid = attrs.get('HEAD', '')
         if 'bare' not in attrs and HASH.fullmatch(oid):
             found.append((folder, oid))
+    return found
+
+
+def worktree_git_dirs(git_dir):
+    """{folder: Git directory identity} for each worktree that Git records in the common Git directory, read from
+    the records themselves (worktrees/NAME/gitdir names FOLDER/.git), or None when the records cannot be read. The main
+    worktree's Git directory is the common directory. A record that cannot be read is left out."""
+    try:
+        common = Path(git_dir).resolve(strict=True)
+        info = os.stat(common, follow_symlinks=False)
+        names = sorted(os.listdir(common / 'worktrees')) if (common / 'worktrees').is_dir() else []
+    except (OSError, RuntimeError, ValueError):
+        return None
+    found = {}
+    if common.name == '.git':
+        found[str(common.parent)] = {'path': str(common), 'dev': info.st_dev, 'ino': info.st_ino}
+    for name in names:
+        admin = common / 'worktrees' / name
+        try:
+            entry = os.stat(admin, follow_symlinks=False)
+            if not stat_module.S_ISDIR(entry.st_mode):
+                continue
+            target = os.fsdecode((admin / 'gitdir').read_bytes().rstrip(b'\r\n'))
+        except (OSError, ValueError):
+            continue
+        if os.path.isabs(target) and os.path.basename(target) == '.git':
+            found[os.path.dirname(target)] = {'path': str(admin), 'dev': entry.st_dev, 'ino': entry.st_ino}
     return found
 
 

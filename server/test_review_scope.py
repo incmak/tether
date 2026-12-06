@@ -314,6 +314,23 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         ])
         self.assertEqual(review_scope.worktrees(str(bare)), [(str(bare_work), work_head)])
 
+    def test_worktree_git_dirs_matches_live_git_directories_before_and_after_move(self):
+        detached = self.root / 'detached'
+        self.git('worktree', 'add', '-q', '--detach', str(detached), self.start_head)
+        common = str(self.start / '.git')
+        expected = {
+            str(folder): dict(zip(('path', 'dev', 'ino'), server.commit_gate.live_git_dir_key(str(folder))))
+            for folder in (self.start, self.work, detached)
+        }
+        self.assertEqual(review_scope.worktree_git_dirs(common), expected)
+
+        moved = self.root / 'moved worktree'
+        self.git('worktree', 'move', str(self.work), str(moved))
+
+        expected[str(moved)] = expected.pop(str(self.work))
+        self.assertEqual(review_scope.worktree_git_dirs(common), expected)
+        self.assertIsNone(review_scope.worktree_git_dirs(str(self.root / 'missing' / '.git')))
+
     def test_worktrees_preserves_non_utf8_path_bytes(self):
         invalid = os.path.join(os.fsencode(self.root), b'wt-\xff')
         replacement = self.root / 'wt-\N{REPLACEMENT CHARACTER}'
