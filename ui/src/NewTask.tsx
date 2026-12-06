@@ -148,13 +148,16 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     const abort = new AbortController()
     let timer = 0
     // `agy models` is a network call: the server fills its list in the background and says so. Ask again until it
-    // is done: 12 × 2.5 s outlasts the server's 20 s limit on agy.
+    // is done: 24 × 2.5 s outlasts two runs of 20 s each (the server's limit on agy), one queued behind the other.
     const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
-      try { localStorage.setItem('tether.newTask.models', JSON.stringify(result)) } catch { /* private mode */ }
+      try {
+        const { claude, codex, antigravity } = result
+        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, ...(antigravity ? { antigravity: [] } : {}) }))
+      } catch { /* private mode */ }
       if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })
-    load(12)
+    load(24)
     return () => { abort.abort(); window.clearTimeout(timer) }
   }, [api])
   // A new session starts in the default folder from Settings, or in the home folder.
