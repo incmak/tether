@@ -194,10 +194,11 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(rows[0]['caller'], '%1')
         return rows[0]
 
-    def post_web_draft(self, text, at=1, live='%1\n'):
+    def post_web_draft(self, text, at=1, live='%1\n', thread=TARGET_THREAD):
         handler = object.__new__(server.Handler)
         handler.command, handler.path = 'POST', '/mobile/api/prefs'
-        body = json.dumps({'changes': {'drafts': {'%2': {'text': text, 'at': at}}}}).encode()
+        key = json.dumps(['%2', thread], separators=(',', ':'))  # chatDraftKey in ui/src/chatDrafts.ts
+        body = json.dumps({'changes': {'drafts': {key: {'text': text, 'at': at}}}}).encode()
         handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': str(len(body)),
                            'X-Codex-Mobile': '1'}
         handler.rfile = io.BytesIO(body)
@@ -244,6 +245,18 @@ class TidyTests(unittest.TestCase):
         late = [row.kwargs for row in self.audit.call_args_list
                 if row.args[0] == 'tab.tidy' and row.kwargs.get('outcome') == 'late-draft']
         self.assertEqual([row['note'] for row in late], [note])
+
+    def test_prefs_ignores_a_late_draft_of_another_conversation(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(prefs_sync, 'FILE', folder / 'prefs.json'))
+        self.enterContext(patch.object(tab_tidy.projects, 'root', return_value=folder))
+        self.project.return_value = ('a1234567890b', 'Test')
+        self.assertEqual(self.act(), {'closed': '%2'})
+        with patch.object(tab_tidy.projects, 'write_note') as write:
+            self.post_web_draft('draft of another chat', thread='00000000-0000-4000-8000-000000000009')
+            write.assert_not_called()
+            self.post_web_draft('draft of the closed chat', at=2)
+        write.assert_called_once()
 
     def test_prefs_ignores_a_late_draft_after_ten_minutes(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -319,7 +332,7 @@ class TidyTests(unittest.TestCase):
 
     def test_coordinator_refuses_when_a_user_message_follows_the_last_reply(self):
         messages = [{'role': 'user', 'text': 'Do the work'},
-                    {'role': 'assistant', 'text': 'Work finished.\nNeeds you: no'},
+                    {'role': 'assistant', 'text': 'Work finished.\nNeeds you: no', 'worked_ms': 5},
                     {'role': 'user', 'text': 'Check the second case'},
                     {'role': 'assistant', 'phase': 'commentary', 'text': 'I will check'}]
         self.last_turn.side_effect = server.last_turn
@@ -327,8 +340,21 @@ class TidyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
                 self.act()
             self.close.assert_not_called()
-            messages.append({'role': 'assistant', 'phase': 'final_answer', 'text': 'Second case passes.'})
+            messages.append({'role': 'assistant', 'phase': 'final_answer', 'text': 'Second case passes.', 'worked_ms': 7})
             self.assertEqual(self.act(), {'closed': '%2'})
+
+    def test_coordinator_refuses_a_turn_without_the_agents_end_record(self):
+        # Codex turn_aborted (and a Claude interrupt) leave no worked_ms; Codex adds a notice after the prose.
+        prose = {'id': '4', 'role': 'assistant', 'text': 'Partial answer.\nNeeds you: no'}
+        aborted = [{'role': 'user', 'text': 'Do the work'}, prose,
+                   {'id': '5', 'role': 'assistant', 'kind': 'notice', 'text': 'Turn interrupted.'}]
+        self.last_turn.side_effect = server.last_turn
+        for messages in (aborted, aborted[:2], [*aborted[:1], dict(prose, worked_ms=3), aborted[2]]):
+            with self.subTest(messages=messages), patch.object(
+                    server, 'snapshot', return_value={'thread': TARGET_THREAD, 'messages': messages}):
+                with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
+                    self.act()
+                self.close.assert_not_called()
 
     def test_coordinator_refuses_done_mark_older_than_user_prompt(self):
         self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}

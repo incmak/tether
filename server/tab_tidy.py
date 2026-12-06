@@ -48,6 +48,7 @@ class _DraftSource:
     pane: str
     title: str
     thread: str | None
+    agent: str
     caller: str
     caller_name: str
     role: str
@@ -296,13 +297,15 @@ def late_drafts(*, read, run, clock=time.time):
             if pane in live:
                 continue
             try:
-                web = read(pane)
+                # Only the closed chat's own draft key: a draft of another conversation in this pane is not this close's.
+                source = closed.source
+                scope = [pane, source.thread] if source.thread else [pane, None, source.agent]
+                web = read(pane, scope=scope)
                 if not web.strip() or web == closed.web:
                     continue
                 with _recent_lock:
                     if _recent_closes.get(pane) is not closed or time.monotonic() - closed.at >= LATE_TTL:
                         continue
-                source = closed.source
                 reason = 'late browser draft after close'
                 note = _save_drafts(closed.project, source, reason, ('', web), projects.write_note, clock, late=True)
                 closed.web = web
@@ -380,7 +383,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     drafts = _drafts(target, case, styled, run, web_draft, detail['version'])
     title = delegate.source_title(target, fallback=pane)
     who = helper_tabs.visible_name(caller) or caller['id']
-    source = _DraftSource(pane, ' '.join(title.splitlines()), helper_tabs._thread(target),
+    source = _DraftSource(pane, ' '.join(title.splitlines()), helper_tabs._thread(target), target['agent'],
                           caller['id'], ' '.join(who.splitlines()), role)
     have_draft = any(draft.strip() for draft in drafts)
     _audit_start(detail)

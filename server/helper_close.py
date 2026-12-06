@@ -48,6 +48,10 @@ def close_pane(pane, run, *, guard=None, hold=None, server=None):
             try:
                 kill([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
             except auto_resume.ServerChanged as exc:
+                if exc.may_have_run:
+                    # tmux lost the server after the kill may have run: not a refusal. undo's CloseJournal then
+                    # reads the outcome and keeps the pending Undo entry while it stays unknown.
+                    raise RuntimeError('tmux did not confirm the close.') from exc
                 raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)

@@ -104,6 +104,33 @@ class MatchingPaneTests(unittest.TestCase):
                     release.assert_not_called()
                 self.assertIsNone(journal.pending)
 
+    def test_lost_server_after_the_kill_keeps_the_pending_undo_entry(self):
+        auto_resume = helper_close.auto_resume
+        pane = '%2'
+        entry = dict(id=pane, tmux_session='$1', agent='shell', pane_pid=22)
+
+        def run(args, **kwargs):
+            if args[-1] == helper_close.CLOSE_FORMAT:
+                return subprocess.CompletedProcess(args, 0, '10:20\t%2\t$1\t22\n', '')
+            if args[1] == 'if-shell':
+                return subprocess.CompletedProcess(args, 1, '', 'lost server\n')  # the kill may have run
+            self.fail(f'Unexpected tmux command {args}')
+
+        def close():
+            helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(entry),
+                                            bucket='idle', server='10:20', fresh=lambda: [entry],
+                                            status=lambda _: {'state': 'Shell'})
+
+        journal = undo.CloseJournal('Closed tab', '10:20')
+        with (patch.object(helper_close.groups, 'closing', return_value=nullcontext()),
+              patch.object(auto_resume, 'forget_pane'), patch.object(helper_close, 'release_reviews'),
+              patch.object(undo, 'kill_outcome', return_value=None) as outcome):
+            with self.assertRaises(RuntimeError) as caught:
+                journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+        self.assertNotIsInstance(caught.exception, helper_tabs.Stale)
+        outcome.assert_called_once()
+        self.assertEqual((journal.pending, journal.closed), (pane, []))
+
 
 class CloserTests(unittest.TestCase):
     def setUp(self):

@@ -1167,24 +1167,27 @@ TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_ta
                '/mobile/api/side-shell/end', '/mobile/api/start', '/mobile/api/merge', '/mobile/api/auto-resume', '/mobile/api/review-stalled', undo_api.PATH} | groups_api.WRITES | task_tree_api.WRITES
 
 
-def _web_draft(pane, *, bounded=False):
-    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait."""
+def _web_draft(pane, *, bounded=False, scope=None):
+    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait.
+    scope: read only the draft of that one chat key ([pane, thread] or [pane, None, agent], chatDrafts.ts)."""
     prefs = prefs_sync.load(bounded=True) if bounded else prefs_sync.load()
     drafts = prefs['prefs'].get('drafts') or {}
     latest_text, latest_at = '', 0
     for key, draft in drafts.items():
         if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
             continue
-        if key != pane:
+        if key != pane or scope is not None:
             if not key.startswith('['):
                 continue
             try:
-                scope = json.loads(key)
+                found = json.loads(key)
             except (ValueError, RecursionError):
                 continue
-            if not (isinstance(scope, list) and scope and scope[0] == pane and
-                    (len(scope) == 2 and isinstance(scope[1], str) or
-                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+            if not (isinstance(found, list) and found and found[0] == pane and
+                    (len(found) == 2 and isinstance(found[1], str) or
+                     len(found) == 3 and found[1] is None and isinstance(found[2], str))):
+                continue
+            if scope is not None and found != list(scope):
                 continue
         at = draft.get('at')
         at = at if isinstance(at, (int, float)) else 0
@@ -2236,7 +2239,8 @@ def last_reply(entry):
 
 
 def last_turn(entry):
-    """Return final prose only when it follows a user message in the current conversation."""
+    """Return final prose only when the agent marked its turn complete and it follows a user message in the current
+    conversation."""
     try:
         thread = helper_tabs.verified_thread(entry)
         if not thread:
@@ -2244,11 +2248,13 @@ def last_turn(entry):
         data = snapshot(entry)
         if data.get('thread') != thread:
             return ''
-        messages = (message for message in reversed(data['messages'])
-                    if not message.get('kind') and message.get('phase') != 'commentary')
+        # worked_ms comes from the agent's own end record (Claude turn_duration, Codex task_complete). An interrupted
+        # or aborted turn has none, and its notice or interrupt message comes after the prose.
+        messages = (message for message in reversed(data['messages']) if message.get('phase') != 'commentary')
         final = next(messages, {})
         text = final.get('text')
-        if final.get('role') == 'assistant' and isinstance(text, str) and text.strip():
+        if (final.get('role') == 'assistant' and not final.get('kind') and 'worked_ms' in final
+                and isinstance(text, str) and text.strip()):
             if any(message.get('role') == 'user' for message in messages):
                 return text
     except Exception:
