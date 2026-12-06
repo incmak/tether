@@ -1,5 +1,6 @@
 """Backend routes use in-memory requests and mocked tmux, never live panes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from functools import partial
 import io
 import json
 import os
@@ -21,6 +22,7 @@ from own_time import own_time
 CHAT = '12345678-1234-1234-1234-123456789abc'
 OTHER = '87654321-1234-1234-1234-123456789abc'
 OWNER_READ = [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}']
+AGY_TRUST_FIXTURES = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
 
 
 class BackendTests(unittest.TestCase):
@@ -133,6 +135,71 @@ class BackendTests(unittest.TestCase):
             [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%12'],
             [paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
         ])
+
+    def test_antigravity_type_refuses_trust_and_allows_idle(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        body = {'session': '%12', 'thread': CHAT, 'text': 'hello', 'enter': True}
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        for enter in (True, False):
+            with self.subTest(enter=enter):
+                self.run.reset_mock()
+                code, payload = self.request('/mobile/api/type', {**body, 'enter': enter})
+                self.assertEqual(code, 409)
+                self.assertIn('Answer with Yes or No in the chat', payload['error'])
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+        self.run.reset_mock()
+        code, payload = self.request('/mobile/api/type', {**body, 'login_url': 'https://example.com/signin'})
+        self.assertEqual(code, 503)
+        self.assertIn('The sign-in prompt changed', payload['error'])
+        self.run.assert_not_called()
+
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        self.assertEqual(self.request('/mobile/api/type', body), (200, {'accepted': True}))
+        self.assertEqual([call.args[0][3:] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'], [
+            ['%12', '-l', '--', 'hello'], ['%12', 'Enter'],
+        ])
+
+    def test_antigravity_trust_blocks_other_terminal_write_routes(self):
+        self.entries.return_value = [
+            {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'owner_pid': 811, 'writable': True},
+        ]
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.multiple(
+            server, live_status=partial(terminal_input.live_status, run=self.run),
+            terminal_submit=partial(terminal_input.submit, run=self.run),
+            menu_choose=partial(terminal_input.menu_choose, run=self.run),
+            picker_choose=partial(terminal_input.picker_choose, run=self.run),
+            terminal_clear_draft=partial(terminal_input.clear_draft, run=self.run),
+        ))
+        self.enterContext(patch.multiple(
+            server.model_picker, options=partial(server.model_picker.options, run=self.run),
+            apply=partial(server.model_picker.apply, run=self.run),
+        ))
+        body = {'session': '%12', 'thread': CHAT}
+        for route, fields, status, error in (
+            ('message', {'message': 'hello'}, 503, 'Respond to the pending approval'),
+            ('message', {'message': '/help'}, 503, 'Respond to the pending approval'),
+            ('menu', {'choice': 1, 'revision': 'a' * 64}, 409, 'changed'),
+            ('pick', {'row': 0, 'labels': ['Yes, I trust this folder'], 'heading': 'Trust'}, 503,
+             'The list is no longer open'),
+            ('model-options', {}, 503, 'waiting for you'),
+            ('model', {'model': '0', 'label': 'Gemini 4 Hydrogen'}, 503, 'waiting for you'),
+            ('mode', {'mode': 'plan'}, 400, 'Modes are for Claude sessions'),
+            ('key', {'key': 'Escape'}, 409, 'Answer with Yes or No in the chat'),
+            ('clear-draft', {}, 503, 'Respond to the pending approval'),
+            ('unqueue', {}, 400, 'Invalid message'),
+        ):
+            with self.subTest(route=route, fields=fields):
+                self.run.reset_mock()
+                code, payload = self.request('/mobile/api/' + route, {**body, **fields})
+                self.assertEqual(code, status, payload)
+                self.assertIn(error, payload['error'])
+                self.assertTrue({'send-keys', 'paste-buffer'}.isdisjoint(
+                    call.args[0][1] for call in self.run.call_args_list))
 
     def test_stop_escape_returns_restored_text_under_send_lock(self):
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}

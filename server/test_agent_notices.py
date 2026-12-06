@@ -183,6 +183,40 @@ class StartupBannerTests(unittest.TestCase):
         self.assertIn('Gemini 4 Hydrogen (High)', text)
         self.assertNotIn('@', text)
 
+    def test_agy_trust_folder_name_does_not_start_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures')
+        screen = (fixtures / 'antigravity_1.5.25_trust' / 'trust_50.txt').read_text()
+        for folder in ('/workspace/Antigravity CLI 1.5.25', '/workspace/\nAntigravity CLI 1.5.25'):
+            with self.subTest(folder=folder):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('/workspace/probe', folder)), '')
+        older = (fixtures / 'antigravity_1.5.24_trust' / 'trust_50.txt').read_text()
+        self.assertEqual(terminal_replies.banner_text('antigravity', older), '')
+
+    def test_agy_banner_requires_exact_header_and_adjacent_logo(self):
+        import terminal_replies
+        for screen in (
+            self.AGY.replace('CLI 1.4.0', 'CLI 1.4.0 notes'),
+            self.AGY.replace('Antigravity CLI 1.4.0', '/workspace/Antigravity CLI 1.4.0'),
+            '  ▄▀▀▄\n\n  /workspace/\n\n  Antigravity CLI 1.5.25\n',
+        ):
+            with self.subTest(screen=screen):
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_trust_marker_suppresses_a_valid_banner_header(self):
+        import terminal_replies
+        self.assertEqual(terminal_replies.banner_text('antigravity', self.AGY + '\n  ❯ No, exit\n'), '')
+
+    def test_agy_narrow_banner_with_logo_on_preceding_row(self):
+        import prompt_actions
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_busy' / 'busy_narrow50.ansi'
+        text = terminal_replies.banner_text('antigravity', prompt_actions.plain(fixture.read_text()))
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
+        self.assertNotIn('@', text)
+
     def test_no_banner_on_other_screens(self):
         import terminal_replies
         self.assertEqual(terminal_replies.banner_text('codex', 'just some output'), '')

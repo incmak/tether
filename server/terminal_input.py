@@ -1054,17 +1054,23 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
-class AntigravityTrustKey(ScreenPromptChanged):
-    def __init__(self):
-        RuntimeError.__init__(self, 'Antigravity is asking whether to trust this folder. '
-                              'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
+class AntigravityWriteRefused(ScreenPromptChanged):
+    def __init__(self, message):
+        RuntimeError.__init__(self, message)
+
+
+AGY_TRUST_MARKER = detection_rules.pattern('antigravity', 'TRUST_MARKER')
 
 
 def refuse_antigravity_trust_key(entry, run=subprocess.run):
     if entry.get('agent') == 'antigravity':
         screen = prompt_actions.plain(capture(entry, run, styled=True))
-        if (approval(screen) or {}).get('_trust'):
-            raise AntigravityTrustKey()
+        if not screen.strip():
+            raise AntigravityWriteRefused('Tether cannot read the Antigravity screen, so it did not send the key. '
+                                          'Open the tab to check.')
+        if AGY_TRUST_MARKER.search(screen) or (approval(screen) or {}).get('_trust'):
+            raise AntigravityWriteRefused('Antigravity is asking whether to trust this folder. '
+                                          'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
 
 
 def screen_stamp(entry):
@@ -3712,6 +3718,7 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         if entry['agent'] == 'claude':
             raise ScreenPromptChanged(entry)  # Unbound text on a Claude screen can answer a prompt (B695).
         verify(entry, run)
+        refuse_antigravity_trust_key(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)

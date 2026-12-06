@@ -478,6 +478,38 @@ class AntigravityTrustKeyTests(unittest.TestCase):
                     run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
                                                 check=True, capture_output=True, text=True, timeout=5)
 
+    def test_guard_refuses_partial_and_older_trust_screens(self):
+        screen = (self.fixtures / 'trust_50.txt').read_text()
+        clipped = '\n'.join(line for line in screen.splitlines() if not line.startswith('Do you trust'))
+        self.assertIsNone(terminal.approval(clipped))
+        older = FIXTURES / 'antigravity_1.5.24_trust' / 'trust_50.txt'
+        for case, frame in (
+            ('clipped', clipped),
+            ('options only', '> Yes, I trust this folder\n  No, exit\n'),
+            ('yes only', '  ❯ Yes, I trust this folder  \n'),
+            ('no only', '  › No, exit  \n'),
+            ('question only', 'Do you trust the contents of this project?\n'),
+            ('workspace only', '  Accessing workspace:  \n'),
+            ('1.5.24', older.read_text()),
+        ):
+            with self.subTest(case=case):
+                run = Mock(return_value=SimpleNamespace(stdout=frame))
+                with self.assertRaisesRegex(terminal.ScreenPromptChanged, 'Answer with Yes or No in the chat'):
+                    terminal.refuse_antigravity_trust_key(self.entry, run)
+                self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
+
+    def test_guard_refuses_whitespace_only_capture(self):
+        run = Mock(return_value=SimpleNamespace(stdout=' \n\t\n'))
+        with self.assertRaisesRegex(terminal.ScreenPromptChanged, 'Tether cannot read the Antigravity screen'):
+            terminal.refuse_antigravity_trust_key(self.entry, run)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
+
+    def test_guard_allows_busy_capture(self):
+        busy = FIXTURES / 'antigravity_1.5.25_busy' / 'busy_narrow50.ansi'
+        run = Mock(return_value=SimpleNamespace(stdout=busy.read_text()))
+        self.assertIsNone(terminal.refuse_antigravity_trust_key(self.entry, run))
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
+
     def test_guard_allows_idle_and_tool_approval_screens(self):
         for fixture in (self.fixtures / 'after_yes_120.txt', self.tool_approval):
             with self.subTest(fixture=fixture.name):

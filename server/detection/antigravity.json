@@ -16,15 +16,22 @@
       ],
       "comment": "Find Antigravity panel navigation or line counts."
     },
+    "TRUST_MARKER": {
+      "regex": "^[ \\t]*(?:[>❯›]?[ \\t]*(?:Yes, I trust this folder|No, exit)|Accessing workspace:)[ \\t]*$|Do you trust the contents of this project\\?",
+      "flags": [
+        "MULTILINE"
+      ],
+      "comment": "Find a folder trust prompt even if only one unwrapped marker is visible."
+    },
     "MODEL_CURRENT": {
       "regex": "\\(curr",
       "flags": [],
       "comment": "Find the current model marker even when it is clipped."
     },
     "BANNER_START": {
-      "regex": "Antigravity CLI \\d",
+      "regex": "^\\s*(?:[▀▄█▌▐░▒▓]+\\s+)?Antigravity CLI \\d+(?:\\.\\d+)+\\s*$",
       "flags": [],
-      "comment": "Find the Antigravity start-up banner: product name and version."
+      "comment": "Match the whole Antigravity startup header row, with or without its logo."
     },
     "BANNER_END": {
       "regex": "^\\s*─{3,}",
