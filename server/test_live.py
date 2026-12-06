@@ -28,7 +28,19 @@ def result(identifier, task, output='/tmp/x.output'):
 
 
 def notice(task, status='completed'):
-    return {'type': 'user', 'message': {'content': f'<task-notification>\n<task-id>{task}</task-id>\n<status>{status}</status>\n</task-notification>'}}
+    return {'type': 'user', 'origin': {'kind': 'task-notification', 'producer': 'session-task'},
+            'message': {'content': f'<task-notification>\n<task-id>{task}</task-id>\n<status>{status}</status>\n</task-notification>'}}
+
+
+def stop(identifier, task):
+    return {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': identifier, 'name': 'TaskStop', 'input': {'task_id': task}}]}}
+
+
+def stop_result(identifier, task, message=None, error=False):
+    # The 2.1.337 TaskStop result shape (toolUseResult message, task_id, task_type, command).
+    message = message or f'Successfully stopped task: {task} (sleep 900)'
+    return {'type': 'user', 'toolUseResult': {'message': message, 'task_id': task, 'task_type': 'local_bash', 'command': 'sleep 900'},
+            'message': {'content': [{'type': 'tool_result', 'tool_use_id': identifier, 'content': message, **({'is_error': True} if error else {})}]}}
 
 
 class LiveTests(unittest.TestCase):
@@ -69,7 +81,7 @@ class LiveTests(unittest.TestCase):
         begin = live._iso('2026-10-31T10:00:00Z')
         self.assertEqual([task['kind'] for task in live.read(self.path, now=begin + 60)['tasks']], ['monitor'])
         self.assertEqual([task for task in live.read(self.path, now=begin + 3600)['tasks'] if task['state'] == 'running'], [])
-        self.write(rows({'type': 'user', 'message': {'content': '<task-notification>\n<task-id>bm1</task-id>\n<event>[Monitor expired after 30m]</event>\n</task-notification>'}}))
+        self.write(rows({'type': 'user', 'origin': {'kind': 'task-notification'}, 'message': {'content': '<task-notification>\n<task-id>bm1</task-id>\n<event>[Monitor expired after 30m]</event>\n</task-notification>'}}))
         self.assertEqual([task for task in live.read(self.path, now=begin + 60)['tasks'] if task['state'] == 'running'], [])
 
     def test_mcp_calls_moved_to_the_background_run_until_their_notice(self):
@@ -113,11 +125,36 @@ class LiveTests(unittest.TestCase):
                                                           'started server-side task T-8, running in the background as task srv0010. Note.'),
                     self.mcp_call('c99'), self.mcp_answer('c99', '<remote-control-device-report/>\n' + tool +
                                                           'started server-side task T-7, running in the background as task srv0011. Note.')]
-        stop = {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 's1', 'name': 'TaskStop', 'input': {'task_id': 'srv0002'}}]}}
-        self.write(rows(*records, stop, notice('srv0003', 'failed')))
+        self.write(rows(*records, stop('s1', 'srv0002'), stop_result('s1', 'srv0002'), notice('srv0003', 'failed')))
         self.assertEqual({call['id']: call['state'] for call in live.mcp_calls(self.path)},
                          {'srv0001': 'running', 'srv0002': 'ended', 'srv0003': 'ended', 'srv0004': 'running', 'srv0005': 'running',
                           'srv0010': 'running', 'srv0011': 'running'})
+
+    def test_only_claudes_own_notice_or_a_confirmed_stop_ends_a_call(self):
+        # Review 5: a TaskStop request, a refused or unconfirmed stop, and a notice quoted in text proved nothing.
+        tool = 'MCP tool "srv/slow" is still running after 120s. It was moved to the background as task '
+        quoted = '<task-notification>\n<task-id>srv0007</task-id>\n<status>completed</status>\n</task-notification>'
+        records = [self.mcp_call('c1'), self.mcp_answer('c1', tool + 'srv0007 and keeps running.'),
+                   stop('s1', 'srv0007'),
+                   stop_result('s1', 'srv0007', 'Permission to use TaskStop was denied.', error=True),
+                   stop('s2', 'srv0007'),
+                   stop_result('s2', 'srv0007', 'Task srv0007 may still be running: the machine that runs it did not confirm the stop.'),
+                   stop('s3', 'srv0007'),
+                   {'type': 'user', 'message': {'content': 'Here is the old notice:\n' + quoted}},
+                   {'type': 'user', 'message': {'content': quoted}},  # typed, not tagged by Claude
+                   {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': quoted, 'origin': {'kind': 'human'}}},
+                   {'type': 'queue-operation', 'operation': 'enqueue', 'content': 'see this ' + quoted},
+                   {'type': 'queue-operation', 'operation': 'enqueue', 'content': quoted + quoted},
+                   {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': quoted}]}}]
+        self.write(rows(*records))
+        self.assertEqual([call['state'] for call in live.mcp_calls(self.path)], ['running'])
+        for proof in (stop_result('s3', 'srv0007'), notice('srv0007'),
+                      {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': quoted, 'origin': {'kind': 'task-notification'}}},
+                      {'type': 'queue-operation', 'operation': 'enqueue', 'content': quoted}):
+            with self.subTest(proof=proof['type']):
+                live._states.clear()
+                self.path.write_text(rows(*records, proof))  # each proof alone
+                self.assertEqual([call['state'] for call in live.mcp_calls(self.path)], ['ended'])
 
     def test_an_unknown_mcp_background_wording_counts_as_running_without_an_id(self):
         # Review 1: refusing to read the transcript would block Sleep for good; a running call ends with its process.

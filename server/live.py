@@ -18,6 +18,7 @@ import procinfo
 
 ENDED = re.compile(r'<status>(completed|failed|killed|stopped|error)</status>|Monitor (?:expired|ended|stopped)|\[Monitor (?:expired|ended|stopped)')
 TASK_ID = re.compile(r'<task-id>([^<]+)</task-id>')
+NOTICE_ONLY = re.compile(r'\s*<task-notification>\n<task-id>[^<\n]+</task-id>\n(?:(?!</?task-notification>).)*</task-notification>\s*', re.S)
 STARTED = re.compile(r'running in background with ID: (\w+)|Monitor started \(task (\w+)')
 OUTPUT = re.compile(r'Output is being written to: (\S+?\.output)')
 # Claude Code moves a long MCP call (auto background after CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS, 2 min) or a server-side
@@ -114,13 +115,16 @@ def _consume(state, record):
                                                 'started': _iso(record.get('timestamp')), 'timeout': data.get('timeout_ms') or data.get('timeoutMs')}
             elif isinstance(part.get('name'), str) and part['name'].startswith('mcp__') and isinstance(part.get('id'), str):
                 state['pending'][part['id']] = {'kind': 'mcp', 'title': part['name'], 'started': _iso(record.get('timestamp'))}
-            elif part.get('name') in ('TaskStop', 'KillShell'):
-                state['ended'].add(data.get('task_id') or data.get('shell_id') or '')
+            elif part.get('name') in ('TaskStop', 'KillShell') and isinstance(part.get('id'), str):
+                state['stopping'][part['id']] = data.get('task_id') or data.get('shell_id') or ''
         return
     if kind != 'user':
         return
     if isinstance(content, list):
         for part in content:
+            if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('tool_use_id') in state['stopping']:
+                _stopped(state, record, part)
+                continue
             if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('tool_use_id') in state['pending']:
                 task = state['pending'].pop(part['tool_use_id'])
                 if task['kind'] == 'mcp':
@@ -136,6 +140,40 @@ def _consume(state, record):
                     if result.get('timeoutMs'):
                         task['timeout'] = result['timeoutMs']
                     state['tasks'][identifier] = task
+
+
+def _notices(record):
+    """The text of the task notices that Claude itself wrote in this record, or ''.
+
+    A notice quoted in a message, a tool result or a reply proves nothing: only these records count (Claude Code
+    2.1.316-2.1.337): a user record and a queued_command attachment tagged origin task-notification, and a queue record
+    whose whole content is one notice (Claude does not tag those, and about a third of the notices on this machine come
+    only that way)."""
+    kind = record.get('type')
+    if kind == 'user' and (record.get('origin') or {}).get('kind') == 'task-notification':
+        content = (record.get('message') or {}).get('content')
+        return content if isinstance(content, str) else '\n'.join(
+            part.get('text', '') for part in content or () if isinstance(part, dict) and part.get('type') == 'text')
+    if kind == 'attachment':
+        attachment = record.get('attachment') if isinstance(record.get('attachment'), dict) else {}
+        origin = attachment.get('origin') if isinstance(attachment.get('origin'), dict) else {}
+        if attachment.get('type') == 'queued_command' and origin.get('kind') == 'task-notification' \
+                and isinstance(attachment.get('prompt'), str):
+            return attachment['prompt']
+    if kind == 'queue-operation' and isinstance(record.get('content'), str) and NOTICE_ONLY.fullmatch(record['content']):
+        return record['content']
+    return ''
+
+
+def _stopped(state, record, part):
+    """A TaskStop counts only when its result confirms the stop (2.1.337 can also answer "may still be running")."""
+    requested = state['stopping'].pop(part['tool_use_id'])
+    result = record.get('toolUseResult') if isinstance(record.get('toolUseResult'), dict) else {}
+    identifier = result.get('task_id') or requested
+    if not part.get('is_error') and isinstance(result.get('message'), str) and isinstance(identifier, str) and re.match(
+            rf'(?:Successfully stopped task: |Successfully stopped background command |Stopped agent ){re.escape(identifier)}\b',
+            result['message']):
+        state['ended'].add(identifier)
 
 
 def _mcp_result(state, task, identifier, content):
@@ -183,7 +221,7 @@ def _load(path, strict):
     stat = path.stat()
     if not state or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
         state = _states[key] = {'inode': stat.st_ino, 'offset': 0, 'goal': None, 'tasks': {}, 'pending': {}, 'ended': set(),
-                                'mcp': {}, 'derived': set()}
+                                'mcp': {}, 'derived': set(), 'stopping': {}}
     with open(path, 'rb') as stream:
         stream.seek(state['offset'])
         chunk = stream.read()
@@ -191,11 +229,6 @@ def _load(path, strict):
     if strict and end != len(chunk):
         raise ValueError('The transcript has an incomplete record.')
     for line in chunk[:end].splitlines():
-        if b'<task-notification>' in line:  # sent as queue-operation, attachment and user records
-            for block in line.decode('utf-8', 'replace').split('<task-notification>')[1:]:
-                found = TASK_ID.search(block)
-                if found and ENDED.search(block):
-                    state['ended'].add(found[1])
         try:
             record = json.loads(line)
         except ValueError:
@@ -204,6 +237,11 @@ def _load(path, strict):
                 raise
             continue
         if isinstance(record, dict):
+            if b'<task-notification>' in line:
+                for block in _notices(record).split('<task-notification>')[1:]:
+                    found = TASK_ID.search(block)
+                    if found and ENDED.search(block):
+                        state['ended'].add(found[1])
             _consume(state, record)
     state['offset'] += end
     return state
