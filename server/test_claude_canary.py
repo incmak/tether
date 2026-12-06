@@ -564,6 +564,26 @@ class CanaryTest(unittest.TestCase):
         self.notify.assert_called_once()
         fix.assert_not_called()
 
+    def test_backlog_read_error_keeps_prior_item_and_saves_the_outcome(self):
+        backlog = canary.backlog
+        prior = dict(item='B919', fix={'state': 'started'}, versions=[VERSION], fix_dir='earlier')
+        for error in (OSError('disk'), backlog.ProjectError('Backlog is too large', 413)):
+            with self.subTest(error=type(error).__name__):
+                with canary._state() as state, patch.object(backlog, 'is_open', side_effect=error):
+                    state['checked'][VERSION] = dict(prior)
+                    state['running'] = dict(version=VERSION, pid=1)
+                    state['attempts'][VERSION] = canary.ATTEMPTS - 1
+                    directory = canary._result_dir(VERSION, self.clock())
+                    result = canary.CLAUDE.result(VERSION, directory)
+                    result['asks']['plain-120'].update(status='inconclusive', reason='Claude did not ask')
+                    canary._finish(state, result, directory, self.clock())
+                saved = self.state()
+                self.assertIsNone(saved['running'])
+                record = saved['checked'][VERSION]
+                self.assertEqual((record['result'], record['item']), ('inconclusive', 'B919'))
+                self.assertNotIn('alert', record)
+                self.assertEqual(self.items, [])
+
     def test_result_summary_counts_each_ask_path(self):
         with canary._state() as state:
             directory = canary._result_dir(VERSION, self.clock())

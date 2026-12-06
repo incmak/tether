@@ -502,7 +502,13 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     owner = tested if tested in targets else version
     checked = state['checked']
     prior_items = {target: checked.get(target, {}).get('item') for target in targets}
-    open_items = {ref for ref in set(prior_items.values()) if ref and backlog.is_open(ref)}
+    open_items = set()
+    for ref in set(prior_items.values()) - {None}:
+        try:
+            if backlog.is_open(ref):
+                open_items.add(ref)
+        except (OSError, backlog.ProjectError):
+            open_items.add(ref)  # Keep the old item when the backlog cannot be read: no duplicate item.
     item = next((prior_items[target] for target in (owner, version) if prior_items[target] in open_items), None)
     for target in targets:
         record = dict(at=now, result=status, dir=result['dir'])
