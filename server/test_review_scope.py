@@ -1229,13 +1229,15 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             'head-symlink': (None, True, True),
         }
         nested_cases = ('fifo', 'dangling', 'same-git-dir', 'core-worktree')
-        outside_cases = ('outside-git-dir', 'absolute-gitfile', 'relative-gitfile')
+        outside_cases = ('outside-git-dir', 'absolute-gitfile', 'relative-gitfile', 'gitfile-nul-tail',
+                         'gitfile-search-only')
         sub_cases = ('detached-head', 'ref-without-space', 'head-symlink')
         for layout in (*partial, *nested_cases, *outside_cases):
             with self.subTest(layout=layout):
-                if layout in ('no-objects-access', 'no-search-access', 'no-access') and os.geteuid() == 0:
+                if layout in ('no-objects-access', 'no-search-access', 'no-access',
+                              'gitfile-search-only') and os.geteuid() == 0:
                     self.skipTest('Git permission checks require a non-root user')
-                if layout == 'no-access' and not hasattr(os, 'O_PATH'):
+                if layout in ('no-access', 'gitfile-search-only') and not hasattr(os, 'O_PATH'):
                     self.skipTest('Reading the identity of an inaccessible directory requires O_PATH')
                 outer, nested, _ = self.nested_gate_row(f'skips-{layout}')
                 sub = nested / 'subdir'
@@ -1287,6 +1289,17 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                         self.git('worktree', 'add', '-qb', 'outside-linked', str(linked), cwd=outside)
                         expected_dir = outside / '.git' / 'worktrees' / linked.name
                         dot_git.symlink_to(linked / '.git')
+                    elif layout in ('gitfile-nul-tail', 'gitfile-search-only'):
+                        # B524 round 13: Git 2.43 reads the gitfile path as a C string (it ends at the first NUL)
+                        # and needs only search permission on the Git directory it names.
+                        linked = outside.with_name(f'outside-{layout}-linked')
+                        self.git('worktree', 'add', '-qb', layout, str(linked), cwd=outside)
+                        expected_dir = outside / '.git' / 'worktrees' / linked.name
+                        tail = b'\0junk\n' if layout == 'gitfile-nul-tail' else b'\n'
+                        dot_git.write_bytes(b'gitdir: ' + os.fsencode(expected_dir) + tail)
+                        if layout == 'gitfile-search-only':
+                            self.addCleanup(expected_dir.chmod, 0o755)
+                            expected_dir.chmod(0o111)
                     else:
                         gitfile = outer / 'relative-gitfile'
                         gitfile.write_text(f'gitdir: {os.path.relpath(expected_dir, sub)}\n', encoding='utf-8')
@@ -1300,7 +1313,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 else:
                     self.git('config', 'core.worktree', str(sub), cwd=nested)
 
-                if layout in ('no-access', 'missing-commondir'):
+                if layout in ('no-access', 'missing-commondir', 'gitfile-nul-tail', 'gitfile-search-only'):
                     self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected_dir))
                 info = expected_dir.stat()
                 expected_key = str(expected_dir.resolve()), info.st_dev, info.st_ino
@@ -1313,6 +1326,48 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 self.assertIsNotNone(scope)
                 self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), expected_key)))
                 self.assertEqual(scope['commit'], expected_head)
+
+    def test_gitfile_entry_read_matches_git_for_each_content_shape(self):
+        # B524 round 13: Tether reads a gitfile as Git 2.43 read_gitfile_gently does, and needs only search
+        # permission on the Git directory it names.
+        linked = self.root / 'linked'
+        self.git('worktree', 'add', '-qb', 'linked', str(linked))
+        target = Path(self.git('rev-parse', '--absolute-git-dir', cwd=linked))
+        path = os.fsencode(target)
+        shapes = {
+            'plain': b'gitdir: ' + path + b'\n',
+            'crlf': b'gitdir: ' + path + b'\r\n',
+            'no newline': b'gitdir: ' + path,
+            'nul tail': b'gitdir: ' + path + b'\0junk\n',
+            'nul tail without newline': b'gitdir: ' + path + b'\0junk',
+            'newline before nul': b'gitdir: ' + path + b'\n\0junk',
+            'nul first': b'gitdir: \0' + path + b'\n',
+            'nul in prefix': b'gitdir:\0 ' + path + b'\n',
+            'two newlines': b'gitdir: ' + path + b'\n\n',
+            'space after path': b'gitdir: ' + path + b' \n',
+        }
+        modes = [0o755] + ([0o111] if os.geteuid() != 0 and hasattr(os, 'O_PATH') else [])
+        for mode in modes:
+            for name, data in shapes.items():
+                with self.subTest(shape=name, mode=oct(mode)):
+                    probe = self.root / f'probe-{name.replace(" ", "-")}-{mode:o}'
+                    probe.mkdir()
+                    (probe / '.git').write_bytes(data)
+                    target.chmod(mode)
+                    try:
+                        env = {**os.environ, 'GIT_CEILING_DIRECTORIES': str(self.root)}
+                        git = subprocess.run(['git', 'rev-parse', '--absolute-git-dir'], cwd=probe, env=env,
+                                             capture_output=True, text=True)
+                        entry = server.commit_gate._read_git_entry(str(probe / '.git'))
+                    finally:
+                        target.chmod(0o755)
+                    self.assertEqual(entry[0], 'file')
+                    if git.returncode == 0:
+                        info = target.stat()
+                        self.assertEqual(git.stdout.strip(), str(target))
+                        self.assertEqual(entry[1], (str(target), info.st_dev, info.st_ino))
+                    else:
+                        self.assertIsNone(entry[1])
 
     def test_failed_row_head_read_pins_row_when_path_is_above_git_top(self):
         outer, nested, row_key = self.nested_gate_row('above-top')

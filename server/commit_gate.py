@@ -1229,11 +1229,13 @@ def live_git_dir_key(folder, *, deadline=None):
 
 def _parse_gitfile(dot_git, data):
     """The Git directory that 'gitdir: ' content names, joined to the folder of dot_git when relative (Git joins it
-    there also when dot_git is a symlink), or None for any other content."""
+    there also when dot_git is a symlink), or None for any other content.
+    As Git 2.43 read_gitfile_gently: strip the CR and LF at the end of the whole content, then the path ends at the
+    first NUL (Git reads it as a C string). 'gitdir: /x\\n\\0junk' keeps the newline in the path, as in Git."""
     if not data.startswith(b'gitdir: ') or len(data) > (1 << 20):
         return None
-    target = data.removeprefix(b'gitdir: ').rstrip(b'\r\n')
-    if not target or b'\0' in target:
+    target = data.removeprefix(b'gitdir: ').rstrip(b'\r\n').partition(b'\0')[0]
+    if not target:
         return None
     return os.path.join(os.path.dirname(dot_git), os.fsdecode(target))
 
@@ -1545,7 +1547,8 @@ def _read_git_entry(dot_git):
         if target is None:
             return 'file', None, ()
         try:
-            git_dir = os.open(target, _ENTRY_OPEN | getattr(os, 'O_DIRECTORY', 0))
+            # Git needs only search permission on the Git directory that a gitfile names.
+            git_dir = os.open(target, _DIR_PATH_OPEN or _ENTRY_OPEN | getattr(os, 'O_DIRECTORY', 0))
         except (OSError, ValueError):
             return 'file', None, ()
         try:
