@@ -1234,7 +1234,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assert_stall_notice(request_id)
 
     def test_worker_stall_notice_turn_preserves_cap_and_starts_no_review(self):
-        for agent in ('codex', 'antigravity'):
+        for agent in ('claude', 'codex', 'antigravity'):
             with self.subTest(agent=agent):
                 self.add()
                 self.worker['agent'] = agent
@@ -1247,10 +1247,13 @@ class ReviewLinksTests(unittest.TestCase):
                 self.observe()
                 self.assert_stall_notice(request_id, resent=True)
                 text = self.send.call_args.args[1]
-                records = ([legacy_prompt(codex('user', text)), codex('assistant', 'Stalled.')]
-                           if agent == 'codex' else
-                           [dict(type='USER_INPUT', step_index=1, content=f'<USER_REQUEST>{text}</USER_REQUEST>'),
-                            dict(type='AGENT_RESPONSE', step_index=2, content='Stalled.')])
+                if agent == 'claude':
+                    records = [legacy_prompt(claude('user', text)), claude_final('Stalled.'), CLAUDE_DONE]
+                elif agent == 'codex':
+                    records = [legacy_prompt(codex('user', text)), codex('assistant', 'Stalled.')]
+                else:
+                    records = [dict(type='USER_INPUT', step_index=1, content=f'<USER_REQUEST>{text}</USER_REQUEST>'),
+                               dict(type='AGENT_RESPONSE', step_index=2, content='Stalled.')]
                 with patch.object(server, 'notification_records', return_value=records):
                     source = server.review_turn_source(self.worker)
                     self.assertEqual(source[0], 'review-stall')
@@ -1265,6 +1268,57 @@ class ReviewLinksTests(unittest.TestCase):
                 for key in ('feedback_turn', 'review_prompts', 'restart'):
                     self.assertNotIn(key, link)
                 self.turn_source = None
+
+    def replay_antigravity_turns_after_stall_notice(self, *, poll_between):
+        self.add()
+        self.worker['agent'] = 'antigravity'
+        self.turn_source = None
+        self.bind()
+        request_id = self.stall_review()
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        self.set_counts(cap, '%12', rounds=2, empty_rounds=1, stale_rounds=1)
+        self.file.write_text(json.dumps(rows))
+        self.observe()
+        self.assert_stall_notice(request_id, resent=True)
+        notice = self.send.call_args.args[1]
+        self.send.reset_mock()
+
+        self.turn_source = server.review_turn_source
+        path = Path(self.worker['transcript'])
+        records = [dict(type='USER_INPUT', step_index=1, content=f'<USER_REQUEST>{notice}</USER_REQUEST>')]
+        with patch.object(server, 'notification_records', return_value=records):
+            write_records(path, records)
+            self.observe(**{'%13': 'Working'})
+            records.append(dict(type='AGENT_RESPONSE', step_index=2, content='Stalled.'))
+            write_records(path, records)
+            if poll_between:
+                self.observe(**{'%13': 'Idle'})
+                self.send.assert_not_called()
+
+            records.append(dict(type='USER_INPUT', step_index=3, content='<USER_REQUEST>Fix the bug.</USER_REQUEST>'))
+            write_records(path, records)
+            self.observe(**{'%13': 'Working'})
+            self.bind(self.NEXT)
+            records.append(dict(type='AGENT_RESPONSE', step_index=4, content='Fixed.'))
+            write_records(path, records)
+            self.observe(**{'%13': 'Idle'})
+
+    def test_antigravity_user_turn_after_stall_notice_requests_review_with_or_without_idle_poll(self):
+        states = []
+        for poll_between in (False, True):
+            self.replay_antigravity_turns_after_stall_notice(poll_between=poll_between)
+            link, = self.links()
+            states.append({key: link[key] for key in ('rounds', 'empty_rounds', 'stale_rounds', 'restart',
+                                                      'review_prompts', 'feedback_turn', 'seen_working')
+                           if key in link})
+            cap, = (row for row in self.rows() if row.get('cap'))
+            states[-1]['counts'] = cap['counts']
+            with self.subTest(poll_between=poll_between):
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.assertEqual(states[0], states[1])
 
     def test_relay_source_requires_exact_stall_notice_head_and_tail(self):
         for resent in (False, True):

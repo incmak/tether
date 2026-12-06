@@ -2413,6 +2413,7 @@ def _idle_source(link, cap, turn_read):
     fresh = finished_at is None or finished_at > cap.get('review_turn_at', float('-inf'))
     clipped = source in ('unknown', 'unknown-background')
     unbound = source == injected_prompts.UNKNOWN_RECEIPT
+    user_after_stall = False
     # Use the prompt's time when visible. An earlier queued prompt can finish after a later send.
     turn_at = started_at if started_at is not None else finished_at
     # An unbound delivery id says nothing about which queued relay, if any, ran.
@@ -2466,17 +2467,15 @@ def _idle_source(link, cap, turn_read):
             cap['feedback_turn'] = {**feedback, 'phase': 'pending'}
         elif after_send and (feedback['phase'] == 'working' or source == 'user' and started_at is not None):
             cap.pop('feedback_turn')
-            # A delivered turn ended unmatched (Antigravity has no prompt time). Retire its marker.
+            # Retire markers for feedback that no longer matches the latest turn.
             if not unbound and cap.get('review_prompts'):
-                if (started_at is None and source == 'user'
-                        and ['review-stall', sent_at] in cap['review_prompts']):
-                    source = 'review-stall'
+                user_after_stall = (source == 'user' and started_at is None and ['review-stall', sent_at] in pending)
                 cap['review_prompts'] = [marker for marker in cap['review_prompts']
                                          if not (isinstance(marker, list) and marker[0] in MARKED_FEEDBACK
                                                  and marker[1] == sent_at)]
                 if not cap['review_prompts']:
                     cap.pop('review_prompts')
-            if source == 'user' and started_at is not None:
+            if source == 'user' and (started_at is not None or user_after_stall):
                 cap.setdefault('restart', _restart_state(cap))
             elif source == 'user' or clipped:
                 source = 'review-feedback'
@@ -2488,10 +2487,10 @@ def _idle_source(link, cap, turn_read):
         # Only a new user prompt can release an upgrade pause. An old turn may still be running at migration.
         if source == 'unknown' or (source == 'user' and started_at is not None
                                    and started_at < cap.get('upgrade_at', float('-inf'))):
-            return 'background', started_at, finished_at, clipped
+            return 'background', started_at, finished_at, clipped, False
     if source in ('unknown', 'unknown-background'):
         source = 'background' if source == 'unknown-background' else 'user'
-    return source, started_at, finished_at, clipped
+    return source, started_at, finished_at, clipped, user_after_stall
 
 
 def _restart_state(cap):
@@ -2818,7 +2817,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     queued_stall_notice = (notice_turn and feedback['phase'] == 'queued'
                            and ['review-stall', feedback['sent_at']] in cap['review_prompts'])
     source = started_at = finished_at = None
-    clipped = False
+    clipped = user_after_stall = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
     read_turn = state == 'Idle' and (
@@ -2872,7 +2871,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             if turn not in sources:
                 sources[turn] = _idle_source(link, cap, turn_reads[key])
-            source, started_at, finished_at, clipped = sources[turn]
+            source, started_at, finished_at, clipped, user_after_stall = sources[turn]
+            if user_after_stall:
+                # The notice masked Working before the transcript identified the user turn.
+                link['seen_working'] = True
     summary = source == 'review-summary'
     stall_turn = source == 'review-stall'
     if (queued_resend and source in ('user', 'tether', 'review-feedback') and not clipped
@@ -2911,6 +2913,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             user_started = started_at if turn_reads[key][0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
             _reset_cap(cap, start, replayed=replayed)
+            if user_after_stall:
+                # Other reviewers of this worker must see the same turn after the shared cap resets.
+                sources[key, cap['cap_reset']] = sources[turn]
             if not replayed and worker_reply is not None and user_started is not None:
                 cap['auto_started'] = user_started
                 created = link.get('created')
