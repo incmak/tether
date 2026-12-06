@@ -3093,6 +3093,27 @@ def accepts_gzip(header, coding='gzip'):
 class Handler(BaseHTTPRequestHandler):
     timeout = 60  # a client that stalls mid-request must not hold a thread forever
 
+    def parse_request(self):
+        # Check Host before any route runs, for every method and both extra listeners (B1066: DNS rebinding).
+        if not super().parse_request():
+            return False
+        # A header parse defect leaves only the fields before it, so a second Host could hide after it.
+        status = 400 if self.headers.defects else auth.host_status(self.headers.get_all('Host', []))
+        if status is None:
+            return True
+        data = (b'Tether does not answer this host name. To reach Tether through your own domain, add the name to '
+                b'MOBILE_TMUX_ALLOWED_HOSTS and restart Tether.\n' if status == 403 else b'Bad request headers.\n')
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+        return False
+
     def respond(self, status, body, content_type='application/json', cache='no-store', headers=None):
         data = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode()
         if (self.command in ('POST', 'DELETE') and status < 300 and self.path.split('?', 1)[0] in TMUX_WRITES

@@ -20,7 +20,9 @@ def isolate():
                       TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp),
                       XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
                       XDG_DATA_HOME=str(home / '.local/share'), XDG_STATE_HOME=str(home / '.local/state'),
-                      GIT_CONFIG_GLOBAL=os.devnull, TETHER_TEST_NO_CCSWAP='1')
+                      GIT_CONFIG_GLOBAL=os.devnull, TETHER_TEST_NO_CCSWAP='1',
+                      # The fixture host names that tests send; evil.test stays out (B1066 Host check).
+                      MOBILE_TMUX_ALLOWED_HOSTS='phone.test,tether.test,share.test,fixture.test,test.example,fixture,local,x')
     tempfile.tempdir = None
     for key, folder in (
         ('MOBILE_TMUX_HOME', 'home'),

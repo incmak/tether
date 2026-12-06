@@ -130,6 +130,13 @@ Do not expose it directly to the internet.
 Use a private network such as Tailscale, or an HTTPS reverse proxy with its own sign-in.
 For proxy authentication, set `MOBILE_TMUX_AUTH=proxy` and retain the loopback bind.
 See the [nginx proxy example](server/deploy/examples/nginx-auth-proxy.conf).
+Add the proxy's host name to `MOBILE_TMUX_ALLOWED_HOSTS`, for example `MOBILE_TMUX_ALLOWED_HOSTS=tether.example.com`.
+
+Tether answers only a request whose `Host` header it knows. This stops DNS rebinding: a web page cannot point its own
+name at `127.0.0.1` and reach Tether. Tether knows `localhost`, any IP address, this machine's Tailscale name, the
+`MOBILE_TMUX_HOST` name and the names in `MOBILE_TMUX_ALLOWED_HOSTS`. It refuses other names with 403.
+Tether reads its Tailscale name from `tailscale status`. On macOS it also tries `/usr/local/bin/tailscale` and the
+App Store app's bundled CLI. If Tether cannot run the CLI, add the Serve name to `MOBILE_TMUX_ALLOWED_HOSTS`.
 
 For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the network.
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
@@ -432,6 +439,7 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 | `MOBILE_TMUX_HOST` | `127.0.0.1` | Listen address. |
 | `MOBILE_TMUX_PORT` | `7683` | Listen port. |
 | `MOBILE_TMUX_AUTH` | `token` | `token` or `proxy`. |
+| `MOBILE_TMUX_ALLOWED_HOSTS` | None | Comma-separated host names that Tether answers, besides `localhost`, IP addresses and the Tailscale name. Add your proxy's or LAN name here. |
 | `MOBILE_TMUX_TRUST_FORWARDED` | Off | Set to `1` only behind a local proxy that replaces `X-Forwarded-For`. Rate limits then use the forwarded client address. |
 | `MOBILE_TMUX_TTYD_PORT` | `7682` | Optional interactive terminal port. |
 | `MOBILE_TMUX_DEV_PREVIEW_PORTS` | `7700-7709` | Ports that forward dev servers for previews. `off` turns previews off. |

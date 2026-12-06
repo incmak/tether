@@ -592,7 +592,7 @@ http.request(computedPath, body)
             def send(method, path, headers):
                 request = object.__new__(handler)
                 request.client_address = ('127.0.0.1', 1)
-                wire = f'{method} {path} HTTP/1.1\r\nHost: fixture\r\n'
+                wire = f'{method} {path} HTTP/1.1\r\nHost: localhost\r\n'
                 wire += ''.join(f'{key}: {value}\r\n' for key, value in headers.items()) + '\r\n'
                 request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
                 request.handle_one_request()
@@ -639,7 +639,7 @@ with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real rou
         for cookie, expected_status in (('', 401), (server.auth.session_value(), 200)):
             request = object.__new__(handler)
             request.client_address = ('127.0.0.1', 1)
-            wire = (f'GET /mobile/api/{path} HTTP/1.1\r\nHost: fixture\r\n'
+            wire = (f'GET /mobile/api/{path} HTTP/1.1\r\nHost: localhost\r\n'
                     f'Cookie: {server.auth.COOKIE}={cookie}\r\n\r\n')
             request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
             request.handle_one_request()
@@ -723,7 +723,7 @@ class InMemoryServer(ThreadingHTTPServer):
     def serve_forever(self):
         request = object.__new__(self.handler)
         request.client_address = ('127.0.0.1', 1)
-        wire = ('GET /mobile/api/sessions HTTP/1.1\r\nHost: fixture\r\n'
+        wire = ('GET /mobile/api/sessions HTTP/1.1\r\nHost: localhost\r\n'
                 f'Cookie: {auth.COOKIE}={auth.session_value()}\r\n\r\n')
         request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
         request.handle_one_request()

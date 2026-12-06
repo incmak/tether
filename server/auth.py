@@ -19,7 +19,9 @@ import math
 import os
 import re
 import secrets
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -96,6 +98,21 @@ def token():
     return value
 
 
+MAC_TAILSCALE_CLIS = ('/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale')
+
+
+def _tailscale_cli():
+    """`tailscale` on PATH; on macOS also the Standalone launcher and the App Store app's bundled CLI.
+
+    A launchd service PATH often lacks /usr/local/bin, and the App Store app installs no launcher at all.
+    """
+    if sys.platform == 'darwin' and shutil.which('tailscale') is None:
+        for path in MAC_TAILSCALE_CLIS:
+            if os.access(path, os.X_OK):
+                return path
+    return 'tailscale'
+
+
 def _tailscale_status():
     """Share parsed status and normalized own IPs for 300 seconds after a successful lookup."""
     global _tailscale_status_cache
@@ -104,9 +121,11 @@ def _tailscale_status():
             expires, result = _tailscale_status_cache
             if time.monotonic() < expires:
                 return result
+        # The macOS app binary picks GUI or CLI mode from terminal variables that a LaunchAgent lacks; force CLI.
+        extra = {'env': {**os.environ, 'TAILSCALE_BE_CLI': '1'}} if sys.platform == 'darwin' else {}
         try:
-            command = subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True,
-                                     timeout=5, check=True)
+            command = subprocess.run([_tailscale_cli(), 'status', '--json'], capture_output=True, text=True,
+                                     timeout=5, check=True, **extra)
             status = json.loads(command.stdout)
             addresses = status['Self']['TailscaleIPs']
             if not isinstance(addresses, list) or not addresses or not all(isinstance(ip, str) for ip in addresses):
@@ -254,6 +273,71 @@ def attempt(client, candidate):
             return 'ok'
         _failures[client] = recent + [now]
     return 'wrong'
+
+
+HOST_HEADER = re.compile(r'(?:\[([0-9a-f:.]+)\]|([a-z0-9.-]+))(?::[0-9]{1,5})?')
+HOST_RETRY = 30  # seconds before another `tailscale status` lookup for a Host name after a failure
+_serve_name_retry = [0.0]
+_serve_name_lock = threading.Lock()
+
+
+def configured_hosts():
+    """MOBILE_TMUX_ALLOWED_HOSTS: comma-separated exact host names, such as a reverse proxy's own domain."""
+    names = {name.strip().lower().removesuffix('.') for name in os.environ.get('MOBILE_TMUX_ALLOWED_HOSTS', '').split(',')}
+    names.add(os.environ.get('MOBILE_TMUX_HOST', '').strip().lower().removesuffix('.'))
+    names.discard('')
+    return names
+
+
+def _serve_name():
+    """This machine's Tailscale name, which Serve forwards as Host; None when unknown.
+
+    The lock holds the retry deadline and the lookup together, so concurrent requests during an outage start one
+    `tailscale status`, not one each.
+    """
+    with _serve_name_lock:
+        if time.monotonic() < _serve_name_retry[0]:
+            return None
+        status, _ = _tailscale_status()
+        try:
+            name = status['Self']['DNSName'].lower().removesuffix('.')
+        except (KeyError, TypeError, AttributeError):
+            name = ''
+        if not name:
+            _serve_name_retry[0] = time.monotonic() + HOST_RETRY
+            return None
+        return name
+
+
+def host_status(values):
+    """DNS rebinding guard: None when the request has one Host header that names this server, else 400 or 403.
+
+    A web page can point a DNS name it controls at 127.0.0.1. The browser then sends that name as Host, and the
+    Origin check passes because Origin and Host agree. So Tether answers only names that a page cannot point here:
+    localhost, an IP address, this machine's Tailscale name, the bind address and MOBILE_TMUX_ALLOWED_HOSTS.
+    Any port passes: Tailscale Serve and proxies forward from other ports than Tether's own.
+    A missing, repeated or malformed Host gets 400 (RFC 9112 section 3.2); a well-formed unknown name gets 403.
+    """
+    if len(values) != 1:
+        return 400
+    match = HOST_HEADER.fullmatch(values[0].strip().lower())
+    if match is None:
+        return 400
+    literal, name = match.groups()
+    if literal is not None:
+        try:
+            return None if ipaddress.ip_address(literal).version == 6 else 400
+        except ValueError:
+            return 400
+    name = name.removesuffix('.')
+    if not name:
+        return 400
+    try:
+        ipaddress.IPv4Address(name)
+        return None
+    except ValueError:
+        pass
+    return None if name == 'localhost' or name in configured_hosts() or name == _serve_name() else 403
 
 
 def same_origin(origin, host):

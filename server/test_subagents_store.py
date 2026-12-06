@@ -71,7 +71,7 @@ class SubagentStoreTests(unittest.TestCase):
 
     def route(self):
         request = Mock()
-        request.makefile.return_value = BytesIO(b'GET /mobile/api/subagents?session=%2512 HTTP/1.0\r\n\r\n')
+        request.makefile.return_value = BytesIO(b'GET /mobile/api/subagents?session=%2512 HTTP/1.0\r\nHost: localhost\r\n\r\n')
         with patch.object(server, 'choose', return_value=self.config), \
                 patch.object(server.auth, 'signed_in', return_value=True), patch.object(server.Handler, 'log_message'):
             server.Handler(request, ('127.0.0.1', 0), None)
