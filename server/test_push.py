@@ -1,15 +1,19 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import base64
 import unittest
 from contextlib import contextmanager, redirect_stderr
 import fcntl
+import file_lock
 import io
 import json
 import multiprocessing
+import stat
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import quote
+from uuid import uuid4
 
 import push
 import server
@@ -61,6 +65,157 @@ def prune_from_friday(store, endpoint, status, start, reached):
                        json.loads(call.kwargs['data'])['tag'] == 'friday-notes' for call in sender.call_args_list)
     finally:
         reached.set()
+
+
+REAL_VAPID_IDENTITY = push._new_vapid_identity
+
+
+def fake_vapid_identity():
+    """A unique key pair, so the key tests do not need pywebpush (the isolated HOME hides its private copy)."""
+    name = uuid4().hex
+    return f'PEM {name}', f'public {name}'
+
+
+def read_vapid_public(path, result, start):
+    if not start.wait(10):
+        raise AssertionError('The parent did not start the key readers.')
+    with patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity):
+        result.write_text(push.vapid_keys(path)[1])
+
+
+def read_vapid_public_at_lock(path, result, reached):
+    exclusive = file_lock.exclusive
+
+    def observe_lock(lock_path, *, legacy):
+        assert lock_path == path.with_name(path.name + '.lock') and legacy is False
+        reached.set()
+        return exclusive(lock_path, legacy=legacy)
+
+    with patch.object(file_lock, 'exclusive', side_effect=observe_lock), \
+            patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity):
+        result.write_text(push.vapid_keys(path)[1])
+
+
+class VapidKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'push_keys.json'
+        self.generate = self.enterContext(patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity))
+
+    def start_process(self, context, target, result, event):
+        process = context.Process(target=target, args=(self.path, result, event))
+        process.start()
+        self.addCleanup(self.close_process, process)
+        return process
+
+    @staticmethod
+    def close_process(process):
+        if process.is_alive():
+            process.kill()
+        process.join(10)
+        process.close()
+
+    def test_child_reuses_key_published_while_it_waits_for_the_lock(self):
+        context = multiprocessing.get_context('spawn')
+        reached = context.Event()
+        lock_path = self.path.with_name(self.path.name + '.lock')
+        result = self.path.with_name('child-public')
+        parent_key = json.dumps({'private_pem': 'parent PEM', 'public': 'parent public'})
+        with file_lock.exclusive(lock_path, legacy=False):
+            child = self.start_process(context, read_vapid_public_at_lock, result, reached)
+            reached_lock = reached.wait(10)
+            self.path.write_text(parent_key)
+        child.join(10)
+        self.assertEqual(child.exitcode, 0)
+        self.assertEqual(result.read_text(), 'parent public')
+        self.assertTrue(reached_lock, 'The child did not reach the file lock.')
+        self.assertEqual(self.path.read_text(), parent_key)
+
+    def test_four_processes_share_one_new_private_key(self):
+        context = multiprocessing.get_context('spawn')
+        start = context.Event()
+        results = [self.path.with_name(f'child-public-{index}') for index in range(4)]
+        children = [self.start_process(context, read_vapid_public, result, start) for result in results]
+        start.set()
+        for child in children:
+            child.join(10)
+            self.assertEqual(child.exitcode, 0)
+        stored = json.loads(self.path.read_text())
+        self.assertTrue(stored['private_pem'])
+        self.assertTrue(stored['public'])
+        self.assertEqual([result.read_text() for result in results], [stored['public']] * 4)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
+
+    def test_existing_key_is_read_without_locking_or_writing(self):
+        original = b'{ "private_pem": "existing PEM", "public": "existing public" }\n'
+        self.path.write_bytes(original)
+        with patch.object(file_lock, 'exclusive') as exclusive:
+            self.assertEqual(push.vapid_keys(self.path), ('existing PEM', 'existing public'))
+        exclusive.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_invalid_content_is_preserved(self):
+        for original in (b'bad JSON', b'[]', b'{}', b'{"private_pem": "", "public": "x"}',
+                         b'{"private_pem": "x", "public": 1}', b'{"private_pem": "x", "public": ""}'):
+            with self.subTest(original=original):
+                self.path.write_bytes(original)
+                with self.assertRaises(push.KeyFileError) as error:
+                    push.vapid_keys(self.path)
+                self.assertIn(str(self.path), str(error.exception))
+                self.assertIn('Tether does not replace an existing push key file', str(error.exception))
+                self.assertIsInstance(error.exception.__cause__, ValueError)
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_read_error_preserves_existing_key_without_generating_one(self):
+        original = b'{"private_pem": "existing PEM", "public": "existing public"}'
+        self.path.write_bytes(original)
+        read_text = Path.read_text
+        denied = PermissionError('key read denied')
+
+        def read(path, *args, **kwargs):
+            if path == self.path:
+                raise denied
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', read):
+            with self.assertRaises(push.KeyFileError) as error:
+                push.vapid_keys(self.path)
+        self.assertIs(error.exception.__cause__, denied)
+        self.generate.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_stale_temporary_files_do_not_affect_creation(self):
+        stale = [self.path.with_suffix('.tmp'), self.path.with_name('.push_keys.json.stale.tmp')]
+        original = '{"private_pem": "stale PEM", "public": "stale public"}'
+        for path in stale:
+            path.write_text(original)
+
+        pem, public = push.vapid_keys(self.path)
+        self.assertNotEqual(public, 'stale public')
+        self.assertEqual(json.loads(self.path.read_text()), {'private_pem': pem, 'public': public})
+        self.assertEqual([path.read_text() for path in stale], [original, original])
+
+    def test_link_collision_returns_the_key_on_disk(self):
+        winner = json.dumps({'private_pem': 'winner PEM', 'public': 'winner public'})
+
+        def publish_winner(_temporary, path):
+            path.write_text(winner)
+            raise FileExistsError(path)
+
+        with patch.object(push.os, 'link', side_effect=publish_winner) as link:
+            self.assertEqual(push.vapid_keys(self.path), ('winner PEM', 'winner public'))
+        link.assert_called_once()
+        self.assertEqual(self.path.read_text(), winner)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
+
+    @unittest.skipUnless(push.available(), 'pywebpush is not installed')
+    def test_real_identity_round_trips(self):
+        self.generate.side_effect = REAL_VAPID_IDENTITY
+        pem, public = push.vapid_keys(self.path)
+        push.Vapid02.from_pem(pem.encode())
+        point = base64.urlsafe_b64decode(public + '=' * (-len(public) % 4))
+        self.assertEqual((len(point), point[0]), (65, 4))
+        self.assertEqual(push.vapid_keys(self.path), (pem, public))
 
 
 class PushSubscriptionTests(unittest.TestCase):

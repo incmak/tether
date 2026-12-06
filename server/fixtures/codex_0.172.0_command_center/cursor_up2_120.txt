@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 10   Needs you 0   Working 0   Ready 1   Inactive 9                                        tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │ Task details
+  ~/apps/tether  9                                                            │
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive       33s ago  │ Assess agent decision evidence
+    ○ Build iPad tab row                              Inactive       34s ago  │ ○ Inactive
+    ○ Read and implement the spec in /srv/work/apps…  Inactive       39s ago  │
+    ○ Build B774 auto-grant cap                       Inactive       41s ago  │ Model: gpt-6.2-sol
+    ○ Review Antigravity task launch                  Inactive        2m ago  │ Reasoning: high
+    ○ Review B774 and B672                            Inactive        4m ago  │
+    ○ Review B507 round 7                             Inactive        4m ago  │ Project
+    ○ Review evidence and decide                      Inactive        5m ago  │ /srv/work/apps/tether
+  › ○ Assess agent decision evidence                  Inactive        5m ago  │
+                                                                              │ Branch
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1                   │ main
+    ○ Reply ready                                     Ready          41s ago  │
+                                                                              │ Last message
+      Show more                                                               │ ANSWER: Choose B. Read .1 and the
+                                                                              │ current log as one consistent
+                                                                              │ snapshot. Use the worktree when the
+                                                                              │ retained records establish the latest
+                                                                              │ eligible landing. Allow the existing
+                                                                              │ fallback only when the available
+                                                                              │ history covers the worker’s process
+                                                                              │ start or review_after. If the lookup
+                                                                              │ reaches a coverage gap, return
+                                                                              │ ScopeUnconfirmed and use the existing
+                                                                              │ retry path with an alert that names
+                                                                              │ the missing history. The first
+                                                                              │ archived row’s at alone cannot prove
+                                                                              │ coverage because the hook records that
+                                                                              │ time before
+                                                                              │
+                                                                              │ Prompt
+                                                                              │ You are the advisor for an agent in
+                                                                              │ …
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

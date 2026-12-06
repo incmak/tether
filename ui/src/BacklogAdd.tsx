@@ -5,6 +5,7 @@ import { ClipboardPlus, X } from 'lucide-react'
 import { errorText } from './api'
 import type { Api, Pane } from './api'
 import { useModal } from './hooks'
+import { writeOutbox } from './outbox'
 import './Backlog.css'
 
 const CHAT = /^[A-Za-z0-9_-]{1,80}$/
@@ -34,9 +35,10 @@ export function BacklogAddSheet({ api, text, pane, onClose, onAdded }: { api: Ap
     if (busy || titleVoice || detailsVoice || !oneLine(item)) return
     setBusy(true); setError('')
     const lines = details.split('\n').map(oneLine).filter(Boolean)
-    api<{ ref: string }>('projects/backlog-add', { text: item, details: lines, ...source ? { source } : {} }).then(added => {
+    writeOutbox<{ ref: string }>(api, 'projects/backlog-add', { text: item, details: lines, ...source ? { source } : {} }, oneLine(item)).then(result => {
       window.getSelection()?.removeAllRanges()
-      onAdded(added.ref ? `Added ${added.ref} to the backlog.` : 'Added to the backlog.')
+      onAdded(result.queued ? 'Saved on this device. Tether adds it to the backlog when the server answers.'
+        : result.data?.ref ? `Added ${result.data.ref} to the backlog.` : 'Added to the backlog.')
       onClose()
     }, failure => { setBusy(false); setError(errorText(failure)) })
   }

@@ -1,10 +1,12 @@
-.workspace:has(> .workspace-tabs) {
+:is(.workspace:has(> .workspace-tabs), .workspace[data-top-tabs], .desktop-top-tabs) {
   --tab-row-fill: var(--sidebar);
   --tab-tools-fill: var(--surface);
   --tab-state-edge: var(--muted);
 }
 
-:is(.with-rail, .tablet-shell) .workspace > .workspace-tabs {
+.desktop-top-tabs > .workspace-tabs,
+.with-rail .workspace > .workspace-tabs,
+.tablet-shell .workspace > .workspace-tabs {
   display: flex;
   flex: none;
   align-items: center;
@@ -13,6 +15,11 @@
   padding-inline: 0 6px;
   background: var(--tab-row-fill);
   cursor: var(--stack-cursor, default);
+}
+
+.desktop-top-tabs > .workspace-tabs {
+  height: var(--desktop-row-height);
+  box-shadow: inset 0 -1px var(--g-line, var(--line));
 }
 
 .workspace-tabs > .pane-tabs {
@@ -94,7 +101,7 @@
   width: 16px;
   height: 16px;
 }
-.workspace-tab-icon > :is(.task-dot, .task-check) {
+.workspace-tab-icon > :is(.task-dot, .task-check, .task-asleep) {
   position: absolute;
   inset-inline-end: -2px;
   bottom: -2px;
@@ -102,6 +109,14 @@
   height: 7px;
   background-color: var(--tab-icon-fill);
   box-shadow: 0 0 0 1px var(--tab-icon-fill);
+}
+/* A sleeping tab (B577): the moon needs a little more room than a dot to stay readable. */
+.workspace-tab-icon > .task-asleep {
+  inset-inline-end: -3px;
+  bottom: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
 }
 .workspace-tab-icon > .task-dot.working { background: var(--accent-ink); }
 .workspace-tab-icon > .task-dot.needs { background: var(--attention); }
@@ -187,7 +202,9 @@
     background: var(--tab-icon-fill);
   }
 }
-:is(.with-rail, .tablet-shell) .workspace > .workspace-tabs > .tab-add {
+.desktop-top-tabs > .workspace-tabs > .tab-add,
+.with-rail .workspace > .workspace-tabs > .tab-add,
+.tablet-shell .workspace > .workspace-tabs > .tab-add {
   display: grid;
   place-items: center;
   flex: 0 0 28px;
@@ -218,10 +235,10 @@
   border-color: var(--text);
   color: var(--surface);
 }
-.workspace:has(> .workspace-tabs) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
-.workspace:has(> .workspace-tabs) .slots.multi { padding-block-start: 0; }
-.workspace:has(> .workspace-tabs) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
-.workspace:has(> .workspace-tabs) .slots.multi > .slot.focused { box-shadow: none; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi { padding-block-start: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot.focused { box-shadow: none; }
 
 :is(.with-rail, .tablet-shell) .compact-chat > .chat-header.workspace-slot-tools {
   height: 34px;

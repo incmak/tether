@@ -7,6 +7,23 @@ Read this file from `origin/main`, not from the worker's branch: a branch must n
 git -C WORKER_FOLDER show origin/main:REVIEW.md
 ```
 
+## Test pause (Mak, 2026-12-05, until 2026-12-26)
+
+Until 2026-12-26, or until Mak ends it earlier:
+- Review rounds follow "Cost rules" below.
+- Do not run the full suite. Read the code and check the worker's live evidence. Run a focused test only when the
+  evidence leaves a real doubt.
+- Missing live evidence for the changed behavior blocks approval. A missing automated test does not.
+- After your round, the worker puts any later findings in the backlog; they do not block.
+Everything else in this file still applies.
+
+## Cost rules (Mak, 2026-12-06)
+
+- You get one round for a normal fix. A risky fix gets at most 3 rounds: it presses keys in terminals, or it touches
+  login, security or deploy. Put every blocking finding in your first round.
+- After the last round, the worker puts any later findings in the backlog; they do not block.
+- One worker tab works on one backlog item. Review that item only.
+
 ## What you review
 
 The request names the commit under review and the worker's folder. Review that commit, not a later one.

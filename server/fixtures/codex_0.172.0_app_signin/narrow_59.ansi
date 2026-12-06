@@ -1,0 +1,40 @@
+  /permissions[2m - choose what Codex is allowed to do[0m
+  /model[2m - choose what model and reasoning effort to use[0m
+  /review[2m - review any changes and find issues[0m
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mThrowaway probe for B1023. Reply only: ok. Do not run[39m
+[38;5;255m  commands.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mok
+
+[2m  Worked for 10s • 13:01
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mUse[39m [38;5;255mthe[39m [38;5;255mGitHub[39m [38;5;255mapp[39m [38;5;255m(ChatGPT[39m [38;5;255mconnector,[39m [38;5;255mnot[39m [38;5;255mthe[39m [38;5;255mgh[39m [38;5;255mCLI)[39m
+[38;5;255m  to list one of my repositories. If it asks to sign in,[39m
+[38;5;255m  wait. Do not run shell commands.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mI’ll use the GitHub connector to look up one repository.
+  If it asks you to sign in, I’ll wait.
+
+[2m◦[0m [1mCalling[0m [38;5;75mcodex_apps.github.list_repositories_by_affiliati…
+[2m[39m    + Show details
+[0m
+
+  [1mGitHub[0m
+
+  [3mSign in to GitHub on ChatGPT to use it in Codex.[0m
+
+  [2mURL[0m
+  https://example.invalid/sign-in/
+  placeholder_000000000000000000000000000000
+
+  Sign in to this app in your browser, then return here.
+
+
+[1;7m› 1. Open sign-in URL
+[0m  2. Back
+  [1mtab[0;2m / [0;1m↑[0;2m [0;1m↓[0;2m move · [0;1menter[0;2m select · [0;1mesc[0;2m close

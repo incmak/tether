@@ -9,7 +9,6 @@ Tether panes, Claude Code lanes and scripts. Codex 0.166 refuses a default `prof
 Tether changes no other line, keeps a one-time backup (config.toml.bak-tether), and keeps the file mode.
 """
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,6 +19,7 @@ import tomllib
 
 TOP_PROVIDER = re.compile(r'^model_provider\s*=.*$', re.M)
 
+import file_lock
 import paths
 import procinfo
 
@@ -29,7 +29,8 @@ CHOICES = ('plan', 'foundry')
 NOT_SET_UP = 'Foundry is not set up on the server yet.'
 PROFILE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 _lock = threading.Lock()
-LOCK_FILE = '.config.toml.tether-lock'
+LOCK_FILE = '.config.toml.tether-lock'  # the lock of earlier versions (file_lock.py)
+WRITER_FILE = '.config.toml.tether-writer.lock'
 _config_lock = threading.Lock()
 
 
@@ -38,14 +39,12 @@ def config_lock(directory):
     """The one lock for every Tether write to config.toml in `directory` (a path or an open directory fd):
     this provider switch and codex_trust.write_trust. A thread lock in this process, an flock across processes."""
     with _config_lock:
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
-        fd = os.open(LOCK_FILE, flags, 0o600, dir_fd=directory) if isinstance(directory, int) \
-            else os.open(Path(directory) / LOCK_FILE, flags, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        if isinstance(directory, int):
+            lock = file_lock.exclusive(WRITER_FILE, legacy=LOCK_FILE, dir_fd=directory)
+        else:
+            lock = file_lock.exclusive(Path(directory) / WRITER_FILE, legacy=Path(directory) / LOCK_FILE)
+        with lock:
             yield
-        finally:
-            os.close(fd)
 
 
 def chosen():

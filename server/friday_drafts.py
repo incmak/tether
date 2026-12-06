@@ -98,27 +98,38 @@ class Runtime:
     spawn: Callable = _spawn
 
 
-def _chat_name(entry):
+def chat_name(entry):
     return entry.get('pane_name') or entry.get('agent_name') or AGENT_NAMES[entry['agent']]
 
 
 def _matches(chat, entries):
     wanted = notes._title(chat).casefold()
     return [entry for entry in entries if wanted and entry.get('agent') in AGENT_NAMES
-            and notes.PANE.fullmatch(entry['id']) and notes._title(_chat_name(entry)).casefold() == wanted]
+            and notes.PANE.fullmatch(entry['id']) and notes._title(chat_name(entry)).casefold() == wanted]
 
 
-def resolve(chat, *, runtime):
+def resolve(chat, *, runtime, check=None):
+    """The one live chat with this spoken name. check(entry): a refusal string or None, returned as 'refusal'."""
     if not isinstance(chat, str) or not chat.strip():
         raise notes.NotesError('Use a chat name.')
-    matches = _matches(chat, runtime.entries())
+    wanted = notes.spoken_chat_names(chat)
+    matches = [entry for entry in runtime.entries() if entry.get('agent') in AGENT_NAMES
+               and notes.PANE.fullmatch(entry['id']) and (title := notes.spoken_form(chat_name(entry)))
+               and title in wanted]
+    if not matches:
+        raise notes.NotesError(f'No chat called {chat}.', 404)
     if len(matches) > 1:
-        names = ', '.join(_chat_name(entry) for entry in matches)
+        names = ', '.join(chat_name(entry) for entry in matches)
         raise notes.NotesError(f'Several chats are called {chat}: {names}. Which one?', 409)
-    if matches and (thread := helper_tabs.verified_thread(matches[0])):
-        entry = matches[0]
-        return {'pane': entry['id'], 'thread': thread, 'name': _chat_name(entry), 'agent': entry['agent']}
-    raise notes.NotesError(f'No chat called {chat}.', 404)
+    entry = matches[0]
+    name = chat_name(entry)
+    thread = helper_tabs.verified_thread(entry)
+    if thread is None:
+        raise notes.NotesError(f'Tether cannot confirm the conversation in {name} yet, so nothing was sent.', 409)
+    target = {'pane': entry['id'], 'thread': thread, 'name': name, 'agent': entry['agent']}
+    if check is not None:
+        target['refusal'] = check(entry)
+    return target
 
 
 def _topic(data, topic_id, *, open_only=False):
@@ -335,7 +346,7 @@ def _data(value):
 
 def _prompt(topic, target, skills, instruction):
     if instruction is None:
-        name = _chat_name(target) if target else topic['chat']
+        name = chat_name(target) if target else topic['chat']
         chat = f'Target chat: {_data(name)}' if name else 'Target chat: unknown.'
         if target:
             chat += f" ({AGENT_NAMES[target['agent']]})"
@@ -646,7 +657,7 @@ def send(topic_id, rev, pane, thread, now=None, *, runtime):
             raise notes.NotesError('This topic was already sent.', 409)
         notes.check_draft_destination(draft, pane, thread)
         entry = _bound(runtime.entries(), pane, thread, TARGET_CHANGED)
-        text, title = revision['text'], _chat_name(entry)
+        text, title = revision['text'], chat_name(entry)
         # Older stored drafts predate the prefix check. Only the server-added skill may precede the prose.
         skill_prefix = f"{revision['skill']}\n\n" if revision['skill'] else ''
         _check_prefix(text.removeprefix(skill_prefix))

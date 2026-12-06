@@ -4,6 +4,7 @@ import type { CSSProperties } from 'react'
 import { useWords } from './words'
 import { FolderPlus, Lightbulb, Network, Plus, X } from 'lucide-react'
 import { TaskDot, TaskFrom } from './TaskChips'
+import { tagColor, tagDot } from './Organize'
 import { moveTabFocus, openFromTab, restoreTabFocus } from './tabsKeyboard'
 import { isTaskAdvisor, taskChildren, taskState, taskStateLabel } from './taskTree'
 import { helperCount } from './helperTabs'
@@ -19,7 +20,7 @@ import type { Session } from './Sidebar'
 import { HOLD_MS } from './gesture'
 import { groupOf, revealLeft, stripKey } from './groups'
 import type { Place, StackColor } from './groups'
-import { SKIP, boxOf, createStripWheel, scrollsItself } from './stripScroll'
+import { SKIP, boxOf, createStripWheel, scrollsItself, scrollTween } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
 import { PopMenu } from './PanelColumn'
 import { TabFitMenu } from './TabMenus'
@@ -80,12 +81,13 @@ interface Props {
   micOk: boolean
   chime: boolean
   onNotice: (text: string) => void
+  /** Tab colors (Organize.tsx, prefs.colors): a dot after the tab's name, as in the sidebar. */
+  colors?: Record<string, string>
 }
 // One shared pill marks the active tab. A side swipe on the chat slides it toward the next tab with the finger.
 const SLIDE_CURVE = 'cubic-bezier(.2,.8,.2,1)'
 const scrollByStrip = new Map<string, number>()  // the strip remounts with each pane: keep the scroll place of each session's stack
 const swipeScroll = new WeakMap<HTMLElement, number>()  // strip scroll when the swipe started
-const scrollTween = new WeakMap<HTMLElement, number>()
 interface TabPosition { left: number; top: number; width: number; height: number }
 const swipePositions = new WeakMap<HTMLElement, { fromId: string; toId: string | null; from: TabPosition; to: TabPosition }>()
 interface TabSnapshot { strip: string; active: string; scroll: number; tabs: Map<string, TabPosition>; pill?: TabPosition }
@@ -146,7 +148,7 @@ const REORDER_CURVE = 'cubic-bezier(.32,.72,0,1)'
 
 // Tabs for the panes of one session. Reorder: long-press a tab, then drag it (a mouse drags at once).
 // A long press without a drag opens the pane actions, as before. Only Tether's order changes; tmux panes stay put.
-export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ session, pane, panelId, onOpenPane, onPaneActions, onSplit, onReorder, onDropGroup, stacks, fixedAdd, workspace, pick, api, onUpdate, micOk, chime, onNotice }, ref) {
+export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ session, pane, panelId, onOpenPane, onPaneActions, onSplit, onReorder, onDropGroup, stacks, fixedAdd, workspace, pick, api, onUpdate, micOk, chime, onNotice, colors }, ref) {
   const strip = useRef<HTMLDivElement>(null)
   const tabRow = useRef<HTMLDivElement>(null)
   const touchRow = workspace?.touch === true
@@ -590,18 +592,19 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const advising = advisor && state === 'working'
       const title = paneTitle(item)
       const index = shownIndex(item)
+      const tag = tagColor(colors?.[item.id])
       const slots = workspace?.slots.flatMap((id, slot) => id === item.id ? [slot] : []) ?? []
-      const accessible = `${title}${index ? ` ${index}` : ''}${item.from ? `, from ${item.from.name}` : ''}, ${advisor ? 'Advisor task' : 'Task'}${item.coordinator ? ', Coordinator' : ''}, ${advising ? 'Advising' : taskStateLabel[state]}${children.length ? `, ${helperCount(children.length)}` : ''}${picked ? ', selected' : ''}${slots.map(slot => `, slot ${slot + 1}${slot === workspace?.focus ? ', Focused' : ''}`).join('')}`
+      const accessible = `${title}${index ? ` ${index}` : ''}${tag ? `, ${tag} color` : ''}${item.from ? `, from ${item.from.name}` : ''}, ${advisor ? 'Advisor task' : 'Task'}${item.coordinator ? ', Coordinator' : ''}, ${advising ? 'Advising' : taskStateLabel[state]}${children.length ? `, ${helperCount(children.length)}` : ''}${picked ? ', selected' : ''}${slots.map(slot => `, slot ${slot + 1}${slot === workspace?.focus ? ', Focused' : ''}`).join('')}`
       const from = <TaskFrom pane={item} tooltip={!cells} />
       const count = children.length > 0 && <span className="task-count" aria-hidden="true">{children.length}</span>
       const label = <>
         {slots.map(slot => <span key={slot} className="tab-slot-number" data-focused={slot === workspace?.focus || undefined} aria-hidden="true">{slot + 1}</span>)}
         {shared ? <WorkspaceTabIcon pane={item} state={state} /> : <TaskDot state={state} label={advising ? 'Advising' : undefined} />}
         {advisor && <Lightbulb size={14} className="tab-advisor" aria-hidden="true" />}
-        <span className="pane-tab-name">{title}</span>{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
+        <span className="pane-tab-name">{title}</span>{tagDot(tag)}{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
         {cells ? (item.from || count) && <span className="stack-tab-chips">
           {item.from && <span className="stack-tab-from">{from}</span>}{count}
-        </span> : <>{from}{count}</>}
+        </span> : <>{item.from && <span className="tab-from">{from}</span>}{count}</>}
       </>
       const content = <><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
       aria-label={accessible} title={cells ? accessible : undefined}

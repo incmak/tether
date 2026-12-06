@@ -25,7 +25,7 @@ CURSORS = '❯›'
 HISTORY = 200        # scrollback rows read for a dialog taller than the pane
 MAX_ROWS = 260
 MARGIN = 4           # a dialog row ends this many columns before the pane edge, or earlier
-INDENT = 3           # every dialog row starts at this column or later; chat rows and the input box start left of it
+DIALOG_INDENTS = (2, 3)  # 3 for 2.1.325, 2 for 2.1.332+
 KEYS = {'enter': ('Enter', 'Enter'), 'return': ('Enter', 'Enter'), 'esc': ('Escape', 'Esc'), 'escape': ('Escape', 'Esc'),
         'space': ('Space', 'Space'), 'tab': ('Tab', 'Tab'), 'shift+tab': ('BTab', 'Shift+Tab'),
         '↑': ('Up', '↑'), '↓': ('Down', '↓'), '←': ('Left', '←'), '→': ('Right', '→'),
@@ -73,7 +73,11 @@ def hints(text):
 GREYS = {(5, 246), (5, 244), (5, 245), 90}   # secondary text in Claude Code's themes
 MONTHS = {'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'}
 SHADES = '·░▒▓█'
-ENTRY_START = re.compile(r'(?<!\+ )(?<!\S)(?=(?:double tap|shift \+|ctrl \+|alt \+|backslash|/[a-z]+ (?:for|to)\b|[!/@] for\b))')
+ENTRY_START = re.compile(
+    r'(?<!\+ )(?<!\S)(?=(?:double tap|shift \+|ctrl \+|alt \+|backslash|'
+    r'(?:ctrl\+(?:shift\+)?[a-z_](?: =/-)?|alt\+[a-z]|shift\+tab|esc esc|\\ then enter) (?:for|to)\b|'
+    r'/[a-z]+ (?:for|to)\b|[!/@] for\b))'
+)
 
 
 def _heatmap(body, index):
@@ -112,6 +116,10 @@ def _paragraph(body, index):
 def _shortcuts(body, index):
     """/help's shortcut table, read column by column into entries ("ctrl + o" / "verbose output"). None when any
     part does not read as "<keys> for|to <effect>": the table then stays as the terminal drew it."""
+    if index:
+        previous, styles = body[index - 1]
+        if previous.strip() and not all(style['bold'] for char, style in zip(previous, styles) if char != ' '):
+            return None  # start at the paragraph or under its heading, never partway into a refused table
     end = _paragraph(body, index)
     rows = [text for text, _ in body[index:end]]
     if len(rows) < 2 or len(re.findall(r' (?:for|to)(?: |$)', ' '.join(rows))) < 4:
@@ -133,6 +141,8 @@ def _shortcuts(body, index):
             cut = last and ' ' not in last and len(last) == widest and not ENTRY_START.match(part)
             text += ('' if cut or not text else ' ') + part
             last = part
+        if not ENTRY_START.match(text):
+            return None  # an unknown key at the start of a column
         for entry in ENTRY_START.split(text):
             match = re.fullmatch(r'(.+?) (?:for|to) (.+)', entry.strip())
             if entry.strip() and not match:
@@ -256,11 +266,18 @@ def _footer(rows):
     return end, []
 
 
+def _task_footer(found):
+    """The task manager has its own reader for these action footers."""
+    return any(hint['text'] in ('x to stop', 'Enter/Space to close', 'Esc/Enter/Space to close') for hint in found)
+
+
 def _item(row, tone, column, cursor):
     text, _ = row
     body = text[column:]
     mark = ''
-    if body[:1] in MARKS and body[1:2] == ' ':
+    if body.startswith('[ ] '):
+        mark, column = '☐', column + 4
+    elif body[:1] in MARKS and body[1:2] == ' ':
         mark, column = body[0], column + 2
     cells = _cells(row, tone, column)
     if not cells:
@@ -306,17 +323,20 @@ def _parse(rows):
         return None
     width = len(rows[rule][0])
     rows = rows[rule + 1:]
-    if any(text.strip() and len(text) - len(text.lstrip()) < INDENT for text, _ in rows):
-        return None  # chat or the input box below the rule: that dialog is closed
     first = next((index for index, row in enumerate(rows) if row[0].strip()), None)
     if first is None:
         return None
+    title_row = rows[first]
+    dialog_indent = len(title_row[0]) - len(title_row[0].lstrip())
+    if dialog_indent not in DIALOG_INDENTS or any(text.strip() and len(text) - len(text.lstrip()) < dialog_indent for text, _ in rows):
+        return None  # chat or the input box below the rule: that dialog is closed
     start, found = _footer(rows)
+    if dialog_indent == 2 and (title_row[0].strip() in ('Select model', 'Switch model?') or _task_footer(found)):
+        return None  # these screens also use two spaces and belong to the model and task readers
     # Secondary text has the colour of the key hints (it depends on the theme). Without hints, the usual greys.
     tone = set(GREYS)
     if found and start < len(rows):
         tone |= {style['fg'] for char, style in zip(*rows[start]) if char != ' ' and style['fg'] is not None}
-    title_row = rows[first]
     if (first + 1 < start and rows[first + 1][0].strip() and len(re.split(r' {2,}', title_row[0].strip())) >= 3
             and not any(style['reverse'] or style['bg'] is not None for style in title_row[1])
             and any(style['reverse'] or style['bg'] is not None for style in rows[first + 1][1])):
@@ -375,9 +395,10 @@ def _parse(rows):
                 blocks[-1]['_closed'] = True
             index += 1
             continue
-        if stripped[0] == '╭' and index + 2 < len(body) and body[index + 2][0].strip()[:1] == '╰':
-            inner = body[index + 1]
-            field = re.sub(r'^\s*│\s?|\s*│\s*$', '', inner[0])
+        boxed_search = stripped[0] == '╭' and index + 2 < len(body) and body[index + 2][0].strip()[:1] == '╰'
+        if boxed_search or stripped.startswith('⌕ '):
+            inner = body[index + 1] if boxed_search else row
+            field = re.sub(r'^\s*│\s?|\s*│\s*$', '', inner[0]) if boxed_search else stripped
             icon = field.lstrip().startswith('⌕')
             value = field.lstrip().lstrip('⌕').strip()
             holder = _all_dim((value, inner[1][inner[0].find(value):inner[0].find(value) + len(value)]), tone) if value else False
@@ -385,7 +406,7 @@ def _parse(rows):
                            'value': '' if holder or value.endswith('…') else value, 'focused': focus == 'search' or not column,
                            '_icon': icon})
             current = previous = None
-            index += 3
+            index += 3 if boxed_search else 1
             continue
         scale = _scale(body, index, tone)
         if scale:
@@ -501,9 +522,13 @@ def _parse(rows):
             fact = None
         if not fact and pair and ' ' * 2 not in pair[2] and styles[indent]['bold'] and not all(style['bold'] for char, style in zip(text, styles) if char != ' '):
             fact = (None, pair[1], pair[2])  # "Help improve our AI models      false": a label and its value
+        last = blocks[-1] if blocks else None
+        open_facts = last and last['type'] == 'facts' and not last.get('_closed')
+        if not fact and open_facts and re.fullmatch(r'\S[^:]{0,40}:', stripped) and all(
+                style['bold'] for char, style in zip(text, styles) if char != ' '):
+            fact = (None, stripped, '')  # /status leaves Setting sources empty with --setting-sources project
         if fact and not re.search(r' {2,}\S+.*:\s', fact[2]):
-            last = blocks[-1] if blocks else None
-            if not (last and last['type'] == 'facts' and not last.get('_closed')):
+            if not open_facts:
                 last = {'type': 'facts', 'rows': []}
                 blocks.append(last)
             value = fact[2].strip()
@@ -513,8 +538,8 @@ def _parse(rows):
             last['rows'].append({'label': fact[1].rstrip(':').strip(), 'value': value})
             index += 1
             continue
-        if (blocks and blocks[-1]['type'] == 'facts' and not blocks[-1].get('_closed') and not styles[indent]['bold'] and index
-                and body[index - 1][0].strip() and (indent > INDENT or _wrapped(body[index - 1][0], stripped, width))):
+        if (open_facts and not styles[indent]['bold'] and index
+                and body[index - 1][0].strip() and (indent > dialog_indent or _wrapped(body[index - 1][0], stripped, width))):
             # A long value wraps under its label, or at the pane edge.
             if side := hints(stripped):
                 side[0]['effect'] += ' ' + blocks[-1]['rows'][-1]['label']
@@ -551,7 +576,7 @@ def _parse(rows):
             if inline:
                 extra.extend(inline)
             else:
-                text_block(stripped, dim, bool(re.search(r'\S {2,}\S|[░▒▓█·─│]{3,}', stripped)), text[INDENT:].rstrip(), text)
+                text_block(stripped, dim, bool(re.search(r'\S {2,}\S|[░▒▓█·─│]{3,}', stripped)), text[dialog_indent:].rstrip(), text)
         index += 1
     for block in blocks:
         block.pop('_closed', None)
@@ -574,7 +599,7 @@ def _parse(rows):
     marked = next((item['text'] for block in blocks if block['type'] == 'list' for item in block['items'] if item.get('selected')), '')
     mode = hashlib.sha256('\0'.join([head['title'], head.get('tab') or '', focus, marked, *(hint['text'] for hint in keys)]).encode()).hexdigest()[:16]
     return {**head, 'blocks': blocks, 'hints': keys, 'focus': focus, 'mode': mode,
-            'text': '\n'.join(text[INDENT:] if text.strip() else '' for text, _ in rows[first:]).strip('\n')}
+            'text': '\n'.join(text[dialog_indent:] if text.strip() else '' for text, _ in rows[first:]).strip('\n')}
 
 
 def dialog_id(dialog):
@@ -597,9 +622,11 @@ def tall(frame):
 def _tall(rows):
     if not rows or any(RULE.match(text) for text, _ in rows):
         return False
-    if any(text.strip() and len(text) - len(text.lstrip()) < INDENT for text, _ in rows):
+    indent = min((len(text) - len(text.lstrip()) for text, _ in rows if text.strip()), default=0)
+    if indent not in DIALOG_INDENTS:
         return False
-    return bool(_footer(rows)[1])
+    found = _footer(rows)[1]
+    return bool(found) and not (indent == 2 and _task_footer(found))
 
 
 def _visible(frame):
@@ -620,13 +647,23 @@ def read(entry, frame=None, run=subprocess.run, *, parse_screen=None):
 
 
 def allowed(dialog):
-    """tmux keys the dialog's own footer offers. Esc always closes; a list always takes the arrow keys."""
+    """tmux keys proved by the footer or by the parsed list, tabs or slider."""
     keys = {key['key'] for hint in dialog['hints'] for key in hint['keys'] if key['key']}
-    keys.add('Escape')
-    if any(block['type'] == 'list' for block in dialog['blocks']):
+    items = _items(dialog)
+    if sum(item['selected'] for item in items) == 1 and (
+            dialog['focus'] == 'search' or len(items) > 1 or any(
+                block['type'] == 'list' and (block['more_above'] or block['more_below']) for block in dialog['blocks'])):
         keys.update(('Up', 'Down'))
-    if dialog.get('tab_focus'):
+    if dialog.get('tab_focus') and dialog.get('tab') in (dialog.get('tabs') or []) and len(dialog['tabs']) > 1:
         keys.update(('Left', 'Right'))
+    if dialog.get('tab') in (dialog.get('tabs') or []) and any(
+            block['type'] == 'tabs' and len(block['tabs']) > 1 for block in dialog['blocks']):
+        keys.add('Tab')
+    # The original Plugins tab strip cycles with Tab even when its list has focus.
+    if (dialog['title'] == 'Plugins'
+            and dialog.get('tabs') == ['Discover', 'Installed', 'Marketplaces', 'Errors', 'Stats']
+            and dialog.get('tab') in dialog['tabs']):
+        keys.add('Tab')
     return keys
 
 
@@ -638,28 +675,66 @@ class Changed(RuntimeError):
     """The dialog on screen is not the one the browser acted on."""
 
 
-def act(entry, body, run=subprocess.run, sleep=time.sleep):
+def act(entry, body, run=subprocess.run, sleep=time.sleep, *, require_binding=False):
     """Do one action of the card on the real dialog. The caller holds SEND_LOCK and has verified the pane.
 
     Actions: key (one of `allowed`), row (move the cursor to a list row, then optionally press Up or Down), tab (open a tab), scale (set the slider),
     filter (replace the text of the search box). Each step reads the screen again; a dialog that closed or changed
     stops the action.
     """
+    import ask_bridge
+    from terminal_input import ScreenPromptChanged, screen_key_prompt, screen_revision, screen_stamp
+
+    epoch = None
+    latest = None
+
     def look():
-        dialog = read(entry, run=run)
+        nonlocal latest
+        if require_binding:
+            stamp = screen_stamp(entry)
+            frame = capture(entry, run)
+            dialog = read(entry, frame, run)
+            if dialog is None:
+                raise ScreenPromptChanged(entry)
+            kind, binding = screen_key_prompt(entry, frame, run, dialog=dialog)
+            if (kind != 'dialog' or not binding or screen_stamp(entry) != stamp
+                    or epoch is None and binding['screenPrompt'] != body.get('screenPrompt')
+                    or epoch is not None and screen_revision(entry, 'dialog-epoch', dialog['title']) != epoch):
+                raise ScreenPromptChanged(entry)
+        else:
+            dialog = read(entry, run=run)
         if dialog is None or dialog['title'] != body.get('title'):
+            if require_binding:
+                raise ScreenPromptChanged(entry)
             raise Changed('The dialog changed. Review it before you try again.')
+        latest = dialog
         return dialog
 
-    def press(*keys):
-        run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
+    def typing_offered(dialog):
+        return (any(block['type'] == 'search' for block in dialog['blocks'])
+                and any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']))
+
+    def press(*keys, editing=False):
+        with ask_bridge.screen_reply(entry):
+            if require_binding:
+                expected = latest
+                dialog = look()
+                if dialog != expected or (not typing_offered(dialog) if editing else not set(keys) <= allowed(dialog)):
+                    raise ScreenPromptChanged(entry)
+            run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
         sleep(STEP)
 
     def type_text(text):
         # One character per call: Claude Code's /resume search drops text that arrives in one burst (it reads as a
         # paste). A lone ";" is tmux's command separator, so it goes escaped.
         for char in text:
-            run([paths.TMUX, 'send-keys', '-l', '-t', entry['id'], '--', '\\;' if char == ';' else char], check=True, capture_output=True, timeout=5)
+            with ask_bridge.screen_reply(entry):
+                if require_binding:
+                    expected = latest
+                    dialog = look()
+                    if dialog['mode'] != expected['mode'] or not typing_offered(dialog):
+                        raise ScreenPromptChanged(entry)
+                run([paths.TMUX, 'send-keys', '-l', '-t', entry['id'], '--', '\\;' if char == ';' else char], check=True, capture_output=True, timeout=5)
             sleep(TYPE_STEP)
         sleep(STEP)
 
@@ -670,11 +745,11 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
                 [item['selected'] for item in _items(dialog)], [item['text'] for item in _items(dialog)][:1],
                 [block.get('value', block.get('tab')) for block in dialog['blocks'] if block['type'] in ('scale', 'search', 'tabs', 'options')])
 
-    def step(dialog, *keys, state=marks, tries=SETTLE):
+    def step(dialog, *keys, state=marks, tries=SETTLE, editing=False):
         """Press, then wait for Claude Code to draw the result. A decision on a screen that is not drawn yet presses
         the next key too early: the cursor then goes past its row, and a tab row wraps around."""
         before = state(dialog)
-        press(*keys)
+        press(*keys, editing=editing)
         for _ in range(tries):
             dialog = look()
             if state(dialog) != before:
@@ -683,12 +758,18 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         return dialog, state(dialog) != before
 
     dialog = look()
+    if require_binding:
+        epoch = screen_revision(entry, 'dialog-epoch', dialog['title'])
+        if epoch is None:
+            raise ScreenPromptChanged(entry)
     action = body.get('action')
     if action in ('key', 'filter') and body.get('mode') != dialog['mode']:
         raise Changed('The dialog changed. Review it before you try again.')
     if action == 'key':
         key = body.get('key')
-        if key not in allowed(dialog):
+        if not isinstance(key, str) or key not in allowed(dialog):
+            if require_binding:
+                raise ScreenPromptChanged(entry)
             raise ValueError('This dialog does not offer that key.')
         press(key)
         return
@@ -699,6 +780,8 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         # then: Up on the first row or Down on the last row shows the rows past the list, in this same action.
         if then not in (None, 'Up', 'Down'):
             raise ValueError('Invalid key.')
+        if require_binding and then is not None and then not in allowed(dialog):
+            raise ScreenPromptChanged(entry)
         idle = 0
         for _ in range(60):
             items = _items(dialog)
@@ -735,7 +818,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
                             if re.search(r'\btabs?\b', hint['effect']) and key['key'] not in ('Left', 'Right', 'Tab')), None)
             if cycle:
                 key = 'Tab'  # Tab goes forward and wraps. An arrow after it would go back and forth (seen in /plugin).
-            elif dialog.get('tab_focus'):
+            elif dialog.get('tab_focus') or offered.get('Right') == offered.get('Left') == 'to switch':
                 key = 'Right' if dialog['tabs'].index(want) > dialog['tabs'].index(dialog['tab']) else 'Left'
             elif to_tabs:
                 key = to_tabs
@@ -809,7 +892,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             if box is None or not any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']):
                 raise RuntimeError('Could not open the search box. Use the terminal for this dialog.')
         if box['value']:
-            dialog, _ = step(dialog, *['BSpace'] * len(box['value']))
+            dialog, _ = step(dialog, *['BSpace'] * len(box['value']), editing=True)
             box = next((block for block in dialog['blocks'] if block['type'] == 'search'), None)
             if box is None or box['value'] or not any(key['label'] == 'Type' for hint in dialog['hints'] for key in hint['keys']):
                 raise RuntimeError('Could not clear the search box. Use the terminal for this dialog.')

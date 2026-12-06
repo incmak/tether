@@ -1,0 +1,52 @@
+/* Settings › Command history (CommandHistory.tsx). It reuses the Activity log layout (ActivityLog.css) and adds the
+   two-line exchange, the per-row delete and the bulk delete dialog. Controls are 34 px, 44 px on touch. */
+.command-history h3:focus { outline: none; }
+.command-history h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.history-bulk { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; margin-left: auto; font-size: 13px; }
+.history-notice { margin: 0 0 10px; color: var(--text); font-size: 13px; }
+
+.history-row { grid-template-columns: 4.5em minmax(0, 1fr) auto; align-items: start; }
+.history-text { gap: 4px; }
+.history-text p { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 8px; margin: 0; line-height: 1.45; }
+.history-who { color: var(--muted); font-size: 12px; font-weight: 600; padding-top: 2px; }
+.history-words { overflow-wrap: anywhere; white-space: pre-wrap; }
+.history-said .history-words { font-weight: 500; }
+.history-answer .history-words { color: var(--text); opacity: .86; }
+.history-failed { color: var(--error); }
+.history-delete { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid transparent; border-radius: var(--radius); background: none; color: var(--muted); cursor: pointer; }
+.history-delete:hover { border-color: var(--line); color: var(--error); }
+.history-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.history-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--error) 45%, var(--line)); border-radius: var(--radius); font-size: 13px; }
+.history-ask > span { flex: 1 1 12em; font-weight: 500; }
+.history-ask button { min-height: 34px; }
+.history-ask .error { flex-basis: 100%; margin: 0; }
+
+.history-dialog { width: min(460px, calc(100vw - 32px)); }
+.history-dialog .error { color: var(--error); margin: 0; }
+.history-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; margin: 0; padding: 0; border: 0; }
+.history-modes legend { grid-column: 1 / -1; margin-bottom: 4px; padding: 0; font-weight: 600; font-size: 13px; }
+.history-modes label { display: flex; align-items: center; gap: 10px; min-height: 36px; font-size: 14px; cursor: pointer; }
+.history-modes input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.history-range { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; padding: 0; border: 0; }
+.history-range label, .history-keyword { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.history-range input, .history-keyword input { min-height: 36px; margin: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font: inherit; font-size: 14px; }
+.history-keyword input { width: 100%; box-sizing: border-box; }
+.history-keyword small { margin: 0; }
+.history-count { min-height: 1.5em; font-weight: 500; }
+/* Browser placeholder grey is about 2.9:1; the muted token meets 4.5:1 (test_contrast.cjs). */
+.command-history input::placeholder, .history-dialog input::placeholder { color: var(--muted); opacity: 1; }
+.history-dialog .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@media (max-width: 420px) {
+  .history-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .history-row .audit-time { grid-column: 1 / -1; }
+  .history-text p { grid-template-columns: 1fr; gap: 0; }
+  .history-bulk { margin-left: 0; }
+  .history-ask > span { flex-basis: 100%; }
+}
+@media (pointer: coarse) {
+  .history-delete, .history-bulk, .history-ask button { min-height: 44px; min-width: 44px; }
+  .history-delete { height: 44px; width: 44px; }
+  .history-range input, .history-keyword input { min-height: 44px; font-size: 16px; }
+  .history-modes label { min-height: 44px; }
+}

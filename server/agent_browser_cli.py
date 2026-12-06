@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import sys
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
@@ -19,11 +20,23 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Playwright MCP already uses it. Do not pass --isolated or launch another browser.
 - In scripts, connect instead of launching: Node `chromium.connectOverCDP(process.env.TETHER_CDP_URL)`, Python `p.chromium.connect_over_cdp(os.environ["TETHER_CDP_URL"])`. Use `browser.contexts[0]`. You get a private context; the user's logins are not in it.
 - Limit: 3 tabs. Close tabs you no longer need.
-- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]` gives you one tab with Mak's sign-ins. The default (`auto`) uses the Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`) for Your Chrome. It prints JSON with a CDP URL. When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
+- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]`
+  gives you one tab with Mak's sign-ins. The default (`auto`) uses the
+  Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`)
+  for Your Chrome. It prints JSON with a CDP URL.
+  When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
+  If this chat already has a live grant, you get that grant again with
+  "reused":true: same tab and end time; --url and --minutes do not apply,
+  so navigate the tab yourself.
 - Use signed-in access only for a task Mak asked for.
 - Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes: send, post or reply as Mak; pay or buy; delete; change account, security or sharing settings; accept terms. You decide what else is risky. When unsure, ask.
 - "reason":"busy" means other chats hold all signed-in tabs. Tell Mak, or ask again later.
-- If the signed CDP URL returns 410 or its socket closes with "Access ended": when the time ran out, ask again if the task still needs it. When Mak ended it, tell Mak and do not ask again unless Mak says so.
+- "reason":"refused" means Tether could not prove the ask came from this tab; "error" says why.
+  Run the command in this tab, not from a detached background process.
+- If the signed CDP URL returns 410 or its socket closes with "Access ended":
+  when the time ran out, ask again if the task still needs it.
+  When Mak ended it, tell Mak and do not ask again unless Mak says so.
+  After Mak ends a grant, this chat's next ask waits for Mak's Allow on the phone.
 - If you need the user in the browser (2FA code, captcha, a password you must not see), run `{command}`, then wait for the user to reply in chat.
 - Sign-ins: the test browser is headless. Ask for signed-in access when the task needs Mak's account; Mak signs in through the panel.'''
 
@@ -88,11 +101,22 @@ def main(args=None):
             raise ValueError('Invalid shared browser response.')
         print('Asked the user. Wait for their reply in chat.')
         return 0
-    except Exception as exc:
-        # Do not expose the endpoint's bearer token in exception messages.
-        reason = f'HTTP {exc.code}' if isinstance(exc, HTTPError) else 'shared browser request failed'
-        print(('off: ' if status else 'Tether browser error: ') + reason)
-        return 1
+    except HTTPError as exc:
+        reason = f'HTTP {exc.code}'
+        if not status:
+            try:
+                with exc:
+                    reply = json.load(exc)
+                if isinstance(reply, dict) and isinstance(reply.get('error'), str):
+                    error = reply['error'].replace(request.full_url, '[redacted]').replace(cdp, '[redacted]')
+                    error = error.replace(cdp.rsplit('/', 1)[-1], '[redacted]')
+                    reason = ' '.join(error.split())[:300]
+            except (OSError, ValueError, HTTPException, RecursionError):
+                pass
+    except Exception:
+        reason = 'shared browser request failed'
+    print(('off: ' if status else 'Tether browser error: ') + reason)
+    return 1
 
 
 def ask_signed(args):
@@ -131,6 +155,15 @@ def ask_signed(args):
             raise ValueError('Invalid signed browser response.')
         print(json.dumps(result, separators=(',', ':')))
         return 0 if result['ok'] else 1
+    except HTTPError as exc:
+        result = {'ok': False, 'reason': 'request failed'}
+        try:
+            with exc:
+                reply = json.load(exc)
+            if isinstance(reply, dict) and isinstance(reply.get('error'), str):
+                result = {'ok': False, 'reason': 'refused', 'error': reply['error']}
+        except (OSError, ValueError, HTTPException, RecursionError):
+            pass
     except TimeoutError:
         result = {'ok': False, 'reason': 'timeout'}
     except Exception:

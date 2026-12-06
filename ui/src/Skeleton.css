@@ -62,6 +62,9 @@ button > .spinner { vertical-align: -2px; }
 /* Settings cards (SettingBones.tsx): bones sit in the real rows, so only the controls need a shape here. */
 .setting-bones .bone-switch { border-radius: 14px; }
 .setting-bones .autonomy-level, .setting-bones .segmented label { cursor: default; }
+/* A bone is a span, so `.segmented span` gives it padding and the control's height. Undo that: a skeleton segment
+   is then as wide as the real one, and the card does not jump when the data lands (B732). */
+.setting-bones .segmented .bone { display: inline-block; min-height: 0; padding: 0; }
 /* Code and log output (CodeBones): one bone per line, in the host's pre box. */
 .sk-code pre { overflow: hidden; }
 .sk-code code { display: block; min-width: 0 !important; }

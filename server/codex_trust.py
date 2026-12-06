@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import stat
+import tomllib
 from pathlib import Path
 
 import approval
@@ -266,7 +267,72 @@ def _open_home(folder, expect):
 def write_trust(key, folder=None, expect=None):
     """Add or set [projects.<key>] trust_level = "trusted". Every step works in one open fd of the Codex folder, so a
     swapped folder cannot redirect the write. The lock is shared with codex_provider; a one-time backup; atomic."""
-    directory = _open_home(Path(folder or home()), expect)
+    _change_config(lambda text: edit(text, key), Path(folder or home()), expect)
+
+
+CANNOT_UNTRUST = 'Tether could not remove the canary trust table safely. Codex config.toml was left unchanged.'
+
+
+def canary_key(key):
+    """Allow only canonical paths inside the Codex canary's throwaway work folders."""
+    if not isinstance(key, str):
+        return False
+    try:
+        path = Path(key)
+        base = (paths.TETHER / 'codex-canary').resolve()
+        parts = path.relative_to(base).parts
+        return (key == str(path.resolve()) and bool(parts) and parts[0].startswith('work-')
+                and len(parts[0]) > len('work-'))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _remove_trust(text, key):
+    try:
+        before = tomllib.loads(text)
+        projects = before.get('projects', {})
+        if not isinstance(projects, dict):
+            raise ValueError
+        if key not in projects:
+            return None  # no approval landed, or a previous cleanup already removed it
+        if projects[key] != {'trust_level': 'trusted'}:
+            raise ValueError
+        lines = text.splitlines(keepends=True)
+        starts = [i for i, line in enumerate(lines) if _header(line) == ['projects', key]]
+        if len(starts) != 1:
+            raise ValueError
+        start = starts[0]
+        # Require the two lines Codex adds. At the end it also adds one blank line before the table.
+        if (lines[start].strip() != f'[projects.{toml_string(key)}]' or start + 1 >= len(lines)
+                or lines[start + 1].strip() != TRUSTED):
+            raise ValueError
+        end = start + 2
+        if start and not lines[start - 1].strip() and not any(line.strip() for line in lines[end:]):
+            start -= 1
+        result = ''.join(lines[:start] + lines[end:])
+        after = tomllib.loads(result)
+        del projects[key]
+        if not projects and 'projects' not in after:
+            del before['projects']  # TOML omits the implicit parent after the last child is removed.
+        if after != before:
+            raise ValueError
+        return result
+    except ValueError:
+        raise TrustError(409, CANNOT_UNTRUST) from None
+
+
+def untrust(key, *, expect):
+    """Remove a recorded canary trust entry and its append separator in the same Codex home."""
+    if not canary_key(key) or not expect:
+        raise TrustError(409, CANNOT_UNTRUST)
+    folder = home()
+    if _identity(folder, follow=False) != expect:
+        raise TrustError(409, CANNOT_UNTRUST)
+    _change_config(lambda text: _remove_trust(text, key), folder, expect)
+
+
+def _change_config(change, folder, expect):
+    directory = _open_home(folder, expect)
     try:
         with codex_provider.config_lock(directory):
             old, mode = _read_regular('config.toml', directory)
@@ -274,7 +340,9 @@ def write_trust(key, folder=None, expect=None):
                 text = (old or b'').decode('utf-8')
             except UnicodeDecodeError:
                 raise TrustError(409, 'Codex config.toml is not UTF-8 text. Tether does not change it.') from None
-            new = edit(text, key)
+            new = change(text)
+            if new is None:
+                return
             if old is not None:
                 try:
                     backup = os.open(BACKUP, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=directory)

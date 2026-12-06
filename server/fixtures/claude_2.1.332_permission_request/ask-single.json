@@ -1,0 +1,32 @@
+{
+  "session_id": "d92a8a18-7d7d-400d-a392-51840de4bba0",
+  "transcript_path": "/srv/project/.claude/projects/project/d92a8a18-7d7d-400d-a392-51840de4bba0.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "122f2e9f-a161-499f-9018-764d9aabdcf0",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "AskUserQuestion",
+  "tool_input": {
+    "questions": [
+      {
+        "question": "Which color?",
+        "header": "Color",
+        "options": [
+          {
+            "label": "Red",
+            "description": "Choose red."
+          },
+          {
+            "label": "Blue",
+            "description": "Choose blue."
+          }
+        ],
+        "multiSelect": false
+      }
+    ]
+  }
+}

@@ -187,8 +187,8 @@ async function main() {
     assert.ok(await focused(keys), 'Returning to chat must restore focus to the … button')
     console.log(`ok terminal opens with focus on the pressed header toggle and closes with focus on the … button (${narrow}px slot)`)
 
-    // The 48px rail frees 12px across three equal slots. The slot remains in the same fold range.
-    await widthIn('Keyboard activation', 397, 399)
+    // Search and terminal fold at 420px. The slot picker stays in the header above 320px.
+    await widthIn('Keyboard activation', 320, 420)
     const [pinResponse] = await Promise.all([
       page.waitForResponse(response => {
         const request = response.request()
@@ -244,7 +244,7 @@ async function main() {
     await page.mouse.click(zoom.x, zoom.y)
     const showAllSlots = header.getByRole('button', { name: 'Show all slots (Alt+Z)', exact: true })
     await showAllSlots.waitFor()
-    assert.equal(await page.locator('.workspace .slot').count(), 1, 'A mouse click in the short-row menu zooms the selected slot')
+    assert.equal(await page.locator('.workspace .slot:not([hidden])').count(), 1, 'A mouse click in the short-row menu zooms the selected slot')
     await showAllSlots.click()
     await page.getByRole('separator', { name: 'Resize rows' }).waitFor()
     await keys.click()
@@ -327,7 +327,8 @@ async function main() {
     // Four slots form a 2×2 grid. Set an unequal column split to reach the smallest tier at the same viewport.
     await open(4, { cols: { 4: [0.25] } })
     const smallest = await widthIn('Slot actions from the menu', 0, 320)
-    await show('Smallest slot', { badge: false, swap: false, zoom: false })
+    await show('Smallest slot', { badge: true, swap: false, zoom: false })
+    assert.equal(await tools.badge.textContent(), '1', 'The slot number stays visible when its picker and Zoom fold')
     await activateMenuItem('Show another pane here')
     await closePickerWithEscape()
     console.log(`ok Enter opens the slot picker and Escape closes it (${smallest}px slot)`)
@@ -338,7 +339,7 @@ async function main() {
     await scrollToMenuButton(menu.getByRole('button').last())
     await menuItem('Zoom this slot Alt+Z').click()
     await showAllSlots.waitFor()
-    assert.equal(await page.locator('.workspace .slot').count(), 1, 'Zoom only shows the selected slot')
+    assert.equal(await page.locator('.workspace .slot:not([hidden])').count(), 1, 'Zoom only shows the selected slot')
     const zoomed = await widthIn('Zoomed slot', 420)
     await show('Zoomed slot', { search: true })
     assert.ok(await focused(keys), 'Zoom must restore focus to the … button')
@@ -372,6 +373,11 @@ async function main() {
     }
     await assertWideSlots()
     await tools.terminal.focus()
+    const panelShortcuts = header.getByRole('group', { name: 'Panel shortcuts' })
+    for (const name of [/^Terminal panel/, 'Changes', 'Browser', 'Files']) {
+      await page.keyboard.press('Tab')
+      assert.ok(await focused(panelShortcuts.getByRole('button', { name })), `Tab must reach the ${name} panel shortcut`)
+    }
     await page.keyboard.press('Tab')
     assert.ok(await focused(keys), 'Tab must focus the … button in slot 1')
     assert.equal(await selectedSlot.getAttribute('data-slot'), '0', 'Slot 1 starts selected')

@@ -650,6 +650,10 @@ def confirm(entry, agent_id, is_task, sleep, *, bound=None):
             confirmed = subagents._listing(entry, include_finished=True)
             agent = next((item for item in confirmed[collection] if item['id'] == agent_id), None)
         if agent is not None and agent['state'] in (('stopped', 'finished', 'failed') if is_task else ('stopped',)):
+            if (bound is not None and agent['state'] == 'stopped' and agent.get('summary') == subagents.SHELL_KILLED
+                    and task_process.exited(bound[0])):
+                # Claude's footer names no stopper. The shell Tether bound before its keys exited.
+                task_process.record(bound[1], confirmed=True)
             return {'ok': True, 'state': agent['state']}
         # Claude's /tasks can stop a shell without a delivered completion record.
         if bound is not None and task_process.exited(bound[0]):

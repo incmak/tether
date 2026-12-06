@@ -1,4 +1,5 @@
 import type { PipecatClient } from '@pipecat-ai/client-js'
+import { audioLevel } from './audioLevel'
 import { DeviceVoice, type VoiceKind } from './deviceVoice'
 
 const fridayPeerConnections = new Set<RTCPeerConnection>()
@@ -22,6 +23,7 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
+export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
 export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
@@ -61,6 +63,8 @@ export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
     return typeof error === 'string' && error ? { ok: false, error } : { ok: false }
   } catch { return { ok: false } }
 }
+
+export class FridayRefused extends Error {}
 
 export class FridayAgent {
   turn: AgentTurn = 'listening'
@@ -121,7 +125,7 @@ export class FridayAgent {
   level() {
     if (this.isMuted && this.turn !== 'speaking') return 0
     const bot = this.voice.kind ? this.voice.level() : this.botLevel
-    return Math.min(1, (this.turn === 'speaking' ? bot : this.micLevel) * 3)
+    return audioLevel((this.turn === 'speaking' ? bot : this.micLevel) * 3)
   }
 
   /** Connect the call. Mic denial stays a DOMException. */
@@ -146,6 +150,8 @@ export class FridayAgent {
     }) as InstanceType<typeof SmallWebRTCTransport> & PeerChannel
     this.transport = transport
     this.approvalConnection = null
+    let opened = false
+    let onStartDrop: (() => void) | undefined
     const client = new PipecatClient({
       transport,
       enableMic: !this.isMuted,
@@ -156,8 +162,8 @@ export class FridayAgent {
           this.audio.srcObject = new MediaStream([track])
           void this.audio.play().catch(() => {})
         },
-        onLocalAudioLevel: level => { this.micLevel = level },
-        onRemoteAudioLevel: level => { this.botLevel = level },
+        onLocalAudioLevel: level => { this.micLevel = audioLevel(level) },
+        onRemoteAudioLevel: level => { this.botLevel = audioLevel(level) },
         onUserStartedSpeaking: () => this.setTurn('listening'),
         onUserStoppedSpeaking: () => this.setTurn('thinking'),
         // Messages sent before the data channel opens are dropped, so tell the server the voice mode again here.
@@ -201,8 +207,14 @@ export class FridayAgent {
           // The server heard no words (noise, echo, or a short overlap): no reply comes, so stop showing thinking.
           else if (message?.t === 'idle') { if (this.turn === 'thinking') this.setTurn('listening') }
         },
-        onDisconnected: () => { this.approvalConnection = null; void this.stopStats(); if (!this.closed) this.events.onClosed('Friday hung up.') },
-        onError: message => { if (!this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
+        onDisconnected: () => {
+          this.approvalConnection = null
+          void this.stopStats()
+          if (this.closed) return
+          if (opened) this.events.onClosed('Friday hung up.')
+          else onStartDrop?.()
+        },
+        onError: message => { if (opened && !this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
       },
     })
     this.client = client
@@ -226,9 +238,18 @@ export class FridayAgent {
           peers.add(this)
         }
       }
+      let dropTimer: ReturnType<typeof setTimeout> | undefined
+      const dropped = new Promise<never>((_, reject) => {
+        onStartDrop = () => {
+          // Give the transport's connect rejection a chance to carry the real reason.
+          dropTimer ??= setTimeout(() => reject(new Error('Friday hung up.')), 0)
+        }
+      })
       try {
-        await withTimeout(client.connect(), 20000, 'Friday did not answer.')
+        await withTimeout(Promise.race([client.connect(), dropped]), 20000, 'Friday did not answer.')
       } finally {
+        onStartDrop = undefined
+        clearTimeout(dropTimer)
         window.RTCPeerConnection = OriginalPeerConnection
       }
     } catch (failure) {
@@ -237,9 +258,20 @@ export class FridayAgent {
         for (const track of Object.values(client.tracks().local)) track?.stop()
       } catch { /* Tracks may be unavailable before device initialization finishes. */ }
       try { void client.disconnect().catch(() => {}) } catch { /* Preserve the startup failure. */ }
+      const cause = failure && typeof failure === 'object' && 'cause' in failure ? failure.cause : undefined
+      if (cause && cause instanceof Response && cause.status >= 400 && cause.status < 500) {
+        const fallback = `Friday refused the call (status ${cause.status}).`
+        let message = fallback
+        try {
+          const body = await withTimeout(cause.json(), 2000, fallback) as { error?: unknown } | null
+          if (typeof body?.error === 'string') message = body.error.trim() || fallback
+        } catch { /* The response may not contain readable JSON. */ }
+        throw new FridayRefused(message)
+      }
       throw failure
     }
     if (!this.closed && !this.statsStop) this.statsTimer = setInterval(() => { void this.reportStats() }, 5000)
+    opened = true
   }
 
   private reportStats() {
@@ -310,7 +342,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string) { this.send('say', { text }) }

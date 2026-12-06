@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 
-import agents
 import audit
 import auth
 import auto_resume
@@ -13,12 +12,11 @@ import auto_stacks
 import caller_pane
 import delegate
 import groups
-import helper_close
 import helper_tabs
 import paths
-import procinfo
 import review_links
 import self_close
+import tab_tidy
 import task_tree
 import task_tree_api
 import undo
@@ -27,6 +25,92 @@ import worktrees
 from terminal_input import UUID, live_status
 
 PATH = '/mobile/api/agent-tab'
+# ECMAScript whitespace used by trim() and \s in the tab linker.
+_LINK_SPACE = ('\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+               '\u2028\u2029\u202f\u205f\u3000\ufeff')
+_TAB_SUFFIX = re.compile(f'[{_LINK_SPACE}]+tab$', re.IGNORECASE | re.ASCII)
+
+
+def _link_length(text):
+    return len(text.encode('utf-16-le', errors='surrogatepass')) // 2
+
+
+def _link_names(entry):
+    return [(entry.get(key) or '').strip(_LINK_SPACE) for key in ('pane_name', 'agent_name')]
+
+
+def _tabs_named(text, entries):
+    wanted = text.lower()
+    return [entry for entry in entries if any(name.lower() == wanted for name in _link_names(entry))]
+
+
+def _link_matches(text, entries):
+    if helper_tabs.PANE.fullmatch(text):
+        return [entry for entry in entries if entry['id'] == text]
+    return _tabs_named(text, entries)
+
+
+def link_target(text, entries, current):
+    """Resolve reply text like tabTarget in ui/src/tabLinks.ts."""
+    exact = text.strip(_LINK_SPACE)
+    if not exact or _link_length(exact) > 80:
+        return None
+    others = [entry for entry in entries if current is None or entry['id'] != current['id']]
+    found = _link_matches(exact, others)
+    if not found:
+        stripped = _TAB_SUFFIX.sub('', exact)
+        if stripped and stripped != exact:
+            found = _link_matches(stripped, others)
+    if len(found) == 1:
+        return found[0]
+    here = [entry for entry in found if current is not None and entry.get('tmux_session') == current.get('tmux_session')]
+    return here[0] if len(here) == 1 else None
+
+
+# Inline code that reads as a file opens the file, not a tab (mediaPath in ui/src/MediaLink.tsx). This check is wider
+# than mediaPath on purpose: a name it refuses is described in words, and a name it passes never opens a file.
+_FILE_NAMES = {'Makefile', 'Dockerfile', 'README', 'LICENSE', 'Procfile', 'Gemfile', 'Justfile', 'CODEOWNERS'}
+_FILE_SUFFIX = re.compile(r'\.[A-Za-z0-9]{0,9}[A-Za-z][A-Za-z0-9]{0,9}$')
+
+
+def _code_trouble(name):
+    """Why `name` in backticks would not reach the tab linker, or ''."""
+    if '`' in name:
+        return 'the name has a backtick, so it cannot sit in backticks'
+    if '/' in name or (not any(char.isspace() for char in name)
+                       and (name in _FILE_NAMES or _FILE_SUFFIX.search(name))):
+        return f'"{name}" in backticks may open as a file, not a tab'
+    if helper_tabs.PANE.fullmatch(name):
+        return f'the name "{name}" reads as a pane ID, which links to that pane'
+    return ''
+
+
+def _tab_name(pane, caller, entries):
+    if not isinstance(pane, str) or not helper_tabs.PANE.fullmatch(pane):
+        raise ValueError('Choose a pane ID such as %12.')
+    target = next((entry for entry in entries if entry['id'] == pane), None)
+    if target is None:
+        raise ValueError(f'No tab {pane} in Tether.')
+    if pane == caller['id']:
+        return {'pane': pane, 'name': None,
+                'reason': 'this is your own tab; Tether does not link a tab in its own chat'}
+
+    names = [name for name in _link_names(target) if name]
+    for name in names:
+        if not _code_trouble(name) and link_target(name, entries, caller) is target:
+            return {'pane': pane, 'name': name}
+
+    if not names:
+        reason = 'the tab has no name'
+    elif trouble := next(filter(None, map(_code_trouble, names)), ''):
+        reason = trouble
+    elif (length := next((length for length in map(_link_length, names) if length > 80), None)) is not None:
+        reason = f'the name is {length} characters, over 80'
+    else:
+        others = [entry for entry in entries if entry['id'] != caller['id']]
+        count = len(_tabs_named(names[0], others))
+        reason = f'{count} tabs share the name "{names[0]}"'
+    return {'pane': pane, 'name': None, 'reason': reason}
 
 
 def review_pair(body):
@@ -53,6 +137,8 @@ def link_pair(body, entries, last_reply, *, reset=False):
         raise ValueError('Review needs Claude or Codex tabs.')
     links = review_links.reviewed_by()
     if reviewer in links.get(worker, []):
+        if reviewer in review_links.held().get(worker, []):
+            raise ValueError('That review link is on hold. The worker or reviewer tab can resume it, or you can stop it.')
         raise ValueError('That review link already exists.')
     pending, visited = [reviewer], set()
     while pending:
@@ -71,61 +157,20 @@ def link_pair(body, entries, last_reply, *, reset=False):
     return {'linked': True}
 
 
-SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
+def self_close_fresh_status(entry):
+    """Skip the status cache for the last check before a self close."""
+    return auto_resume.overlay(entry, live_status(entry))
 
 
-def _agent_exited(target, run):
-    """Two sources agree that no agent runs in the pane: discovery found no agent process, and tmux shows a shell
-    as the foreground command. Then no conversation is left to confirm."""
-    if target is None or target.get('agent') != 'shell':
-        return False
-    try:
-        result = run([paths.TMUX, 'display-message', '-p', '-t', target['id'], '#{pane_pid}\t#{pane_current_command}'],
-                     capture_output=True, text=True, timeout=5)
-        pane_pid, command = result.stdout.strip().split('\t')
-        if result.returncode or not pane_pid.isdigit() or command not in SHELLS:
-            return False
-        # Discovery may be up to a second old: read the process tree again before a close.
-        processes = procinfo.table(fresh=True)
-        tree = agents.descendants(int(pane_pid), processes)
-        registered = agents._pane_registries(agents.claude_registries(processes), target['id'], tree)
-        return int(pane_pid) in processes and agents._pane_agent(int(pane_pid), processes, tree, registered)[0] is None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-
-
-def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
-    """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
-    if body.get('self') is True:
-        # The user asked this tab to close. fresh skips the status cache for the last check before the close.
-        return self_close.schedule(caller, run, status, sessions=sessions, lock=lock,
-                                   fresh=lambda entry: auto_resume.overlay(entry, live_status(entry)))
-    pane = helper_tabs._pane(body)
-    if pane == caller['id']:
-        raise ValueError('To close this tab when the user asks, run `close --self`.')
-    exists, record = helper_tabs.load(pane, run)
-    if not exists:
-        raise ValueError('That session has ended. Select another tab.')
-    target = next((entry for entry in entries if entry['id'] == pane), None)
-    owner = record is not None and record['owner_pane'] == caller['id']
-    linked = set() if owner else review_links.linked_worker_threads(  # empty: no link
-        pane, caller['id'], helper_tabs.verified_thread(caller))
-    if not owner and not linked:
-        raise ValueError('That tab is not a helper of this tab, and this tab does not review it.')
-    exited = _agent_exited(target, run)
-    if not exited and helper_tabs.verified_thread(target) is None:  # closing is final: only a confirmed conversation
-        raise RuntimeError("Tether cannot confirm that helper's conversation right now. Try again in a moment.")
-    if owner:
-        helper_tabs.check(caller['id'], caller, target, record, run, pane=pane)
-    elif not exited and linked - {None, helper_tabs.verified_thread(target)}:
-        raise helper_tabs.Stale('That tab changed conversations since your review started.')
-    if target is not None and status(target)['state'] in ('Working', 'Approval', 'Input needed'):
-        raise RuntimeError('That tab is working or waits on a prompt. Close it after its work is done.')
-    closed = undo.capture_safe(pane, run, entries)
-    name = (closed or {}).get('name') or delegate.source_title(target or {}, fallback=pane)
-    undo.close_tab(pane, run, closed, name)
-    audit.record('tab.close', f'Closed tab {name}', pane=pane)
-    return {'closed': pane}
+def close_tab(body, *, sessions, fresh, run, status, send_lock, **tidy):
+    """Schedule a self-close or prove that another tab can close now."""
+    if tab_tidy.handles(body):
+        return tab_tidy.act(body, via='owner', lock=send_lock, fresh=fresh, run=run, status=status, **tidy)
+    caller = next((entry for entry in fresh() if entry['id'] == body.get('session')), None)
+    if caller is None:
+        raise ValueError(tab_tidy.ENDED)
+    return self_close.schedule(caller, run, status, sessions=sessions, lock=send_lock,
+                               fresh=self_close_fresh_status)
 
 
 def _start_home(body, caller, entries):
@@ -222,18 +267,12 @@ def serve(handler, body, *, task_tree=None, **kwargs):
         handler.respond(403, {'error': 'Local hook authentication required.'})
         return
     claimed = body.get('session')
-    try:
-        caller_pane.verify(handler, claimed)
-    except caller_pane.Mismatch:
-        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
-        return
-    except caller_pane.Unknown:
-        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+    if not caller_pane.gate(handler, claimed, verify=caller_pane.verify):
         return
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
         caller = next((entry for entry in kwargs['sessions']() if entry['id'] == claimed), None) \
-            if body.get('action') in ('start', 'close') else None
+            if body.get('action') in ('start', 'close') and not tab_tidy.handles(body) else None
         if caller is None:
             return _serve(handler, body, task_tree=task_tree, **kwargs)
         name = caller.get('pane_name') or caller.get('agent_name') or caller.get('label') or ''
@@ -269,9 +308,43 @@ def _start_request(body, caller):
     return request
 
 
+def _before_helper_send(helper, run):
+    review_links.check_agent_send(helper, run)
+    review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
+
+
+def _working_tabs(caller, entries, status):
+    session = caller.get('tmux_session')
+    working, unknown = [], []
+    for entry in entries:
+        if (entry['id'] == caller['id'] or entry.get('tmux_session') != session or entry.get('sleeping')
+                or entry.get('agent') not in ('claude', 'codex', 'antigravity')):
+            continue
+        state = (status(entry) or {}).get('state')
+        if state in ('Idle', 'Approval', 'Input needed'):
+            continue
+        (working if state == 'Working' else unknown).append({
+            'pane': entry['id'], 'agent': entry['agent'],
+            'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''})
+    return {'session': session, 'working': working, 'unknown': unknown}
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
-           task_tree=None):
-    if body.get('action') in ('send', 'wait'):
+           task_tree=None, send_lock=None, fresh_status=None,
+           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None):
+    # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
+    # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
+    send_lock = lock if send_lock is None else send_lock
+    action = body.get('action')
+    if tab_tidy.handles(body):
+        tidy = dict(fresh=fresh or sessions, run=run, status=fresh_status or status, timeline=timeline,
+                    last_turn=last_turn, user_prompt_at=user_prompt_at, web_draft=web_draft,
+                    watching=watching, screen_write=screen_write)
+        result = (close_tab(body, sessions=sessions, send_lock=send_lock, **tidy) if action == 'close'
+                  else tab_tidy.act(body, via='owner', lock=send_lock, **tidy))
+        handler.respond(200, result)
+        return
+    if action in ('send', 'wait'):
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
         try:
@@ -280,8 +353,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, send, last_reply, lock,
-                    before_send=lambda helper: review_links.mark_parent_send(
-                        helper['id'], worker_thread=helper_tabs._thread(helper) or ''))
+                    before_send=lambda helper: _before_helper_send(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})
@@ -323,6 +395,17 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         undo.record_tab_start(pane, run)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
         return
+    if body.get('action') in ('working', 'name'):
+        # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.keep_sessions = True
+        result = (_tab_name(body.get('pane'), caller, entries) if body['action'] == 'name'
+                  else _working_tabs(caller, entries, status))
+        handler.respond(200, result)
+        return
     with lock:
         action = body.get('action')
         if action != 'done':
@@ -353,7 +436,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             if caller['id'] not in (body.get('worker'), body.get('reviewer')):
                 raise ValueError('That review link is not on this tab.')
             result = 200, link_pair(body, entries, last_reply)
-        elif action == 'stop':
+        elif action in ('stop', 'hold', 'resume'):
             worker, reviewer = review_pair(body)
             if caller['id'] != worker:
                 if reviewer is None:
@@ -362,25 +445,36 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     reviewer = caller['id']
                 elif reviewer != caller['id']:
                     raise ValueError('That review link is not on this tab.')
-            result = 200, {'stopped': review_links.remove(worker, reviewer)}
+            if action == 'stop':
+                result = 200, {'stopped': review_links.remove(worker, reviewer)}
+            else:
+                change, field = (review_links.hold, 'held') if action == 'hold' else (review_links.resume, 'resumed')
+                if not change(worker, reviewer):
+                    raise ValueError('That review link is not on this tab.')
+                result = 200, {field: True}
         elif action == 'escalate':
             worker = next((entry for entry in entries if entry['id'] == body.get('pane')), {})
             review_links.escalate(body.get('pane'), caller['id'], caller.get('thread'),
                                   worker_thread=helper_tabs._thread(worker) or '')
             result = 200, {'escalated': True}
         elif action == 'close':
-            result = 200, close_tab(body, caller, entries, run, status, sessions, lock)
+            result = 200, close_tab(body, sessions=sessions, fresh=lambda: entries, run=run, status=status,
+                                    send_lock=send_lock)
         elif action == 'list':
             links = review_links.reviewed_by()
+            held = review_links.held()
             by_pane = {entry['id']: entry for entry in entries}
 
-            def row(pane):
+            def row(pane, on_hold):
                 entry = by_pane.get(pane, {})
-                return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''}
+                return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or '',
+                        'held': on_hold}
 
+            pane = caller['id']
             result = 200, {
-                'reviewing': [row(worker) for worker, reviewers in links.items() if caller['id'] in reviewers],
-                'reviewers': [row(reviewer) for reviewer in links.get(caller['id'], [])]}
+                'reviewing': [row(worker, pane in held.get(worker, ()))
+                              for worker, reviewers in links.items() if pane in reviewers],
+                'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])]}
         else:
             raise ValueError('Unknown action.')
     handler.respond(*result)

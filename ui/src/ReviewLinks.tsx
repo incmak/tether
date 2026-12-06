@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { Eye, X } from 'lucide-react'
 import { errorText } from './api'
-import type { Api, Pane } from './api'
+import type { Api, Pane, ReviewStall } from './api'
 import { useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
 import { AgentIcon, agentNames, needsYou, paneTitle } from './Sidebar'
@@ -13,7 +13,7 @@ import './ReviewLinks.css'
 const POP_WIDTH = 300
 const plural = (count: number) => `${count} ${count === 1 ? 'tab' : 'tabs'}`
 
-interface Link { worker: string; reviewer: string; other: Pane | undefined; otherId: string; paused: boolean; rounds?: number }
+interface Link { worker: string; reviewer: string; other: Pane | undefined; otherId: string; paused: boolean; held: boolean; rounds?: number }
 
 export function ReviewGrantButton({ api, pane, onChanged, onToast, onGranted }: {
   api: Api; pane: Pane; onChanged: () => void; onToast: (text: string) => void; onGranted?: () => void
@@ -38,21 +38,54 @@ export function ReviewGrantButton({ api, pane, onChanged, onToast, onGranted }: 
     aria-label={`Allow 2 more rounds for ${paneTitle(pane)}`} onClick={() => void allow(grant)}>Allow 2 more rounds</button>
 }
 
-// The eye in the chat header shows linked tabs and paused reviews.
+// A stalled review (B1051): Tether could not read the reviewer's reply. Ask the reviewer again, or send its latest
+// reply to this tab. The same choice as the push notification; the server checks the review id, so a second answer fails.
+// A refusal shows in the card itself: in the popover, the chat's toast sits outside the modal.
+export function StalledReview({ api, worker, stall, onChanged, onToast, onDone }: {
+  api: Api; worker: string; stall: ReviewStall; onChanged: () => void; onToast: (text: string) => void; onDone?: () => void
+}) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  async function resume(action: 'resend' | 'latest') {
+    setPending(true)
+    setError('')
+    try {
+      await api('review-stalled', { worker, reviewer: stall.reviewer, id: stall.id, action })
+      onToast(action === 'resend' ? 'Asked the reviewer again.' : 'Sent the reviewer’s latest reply.')
+      onDone?.()
+    } catch (failure) {
+      setError(`Not done: ${errorText(failure)}`)
+    } finally {
+      setPending(false)
+      onChanged()
+    }
+  }
+  return <div className="review-stalled">
+    <p>{stall.preview ? <>Latest reply: “{stall.preview}”</> : 'The reviewer’s latest reply is not shown here. Open the reviewer tab to read it.'}</p>
+    <div className="review-stalled-buttons">
+      <button type="button" className="secondary" disabled={pending} onClick={() => void resume('resend')}>Ask again</button>
+      <button type="button" className="secondary" disabled={pending} onClick={() => void resume('latest')}>Send this reply</button>
+    </div>
+    {error && <p className="review-stalled-error" role="alert">{error}</p>}
+  </div>
+}
+
+// The eye in the chat header shows linked tabs, paused reviews and stalled reviews.
 // Each row opens that tab. Its X stops that link.
 export function ReviewLinks({ api, pane, panes, onOpen, onChanged, onToast }: { api: Api; pane: Pane; panes: Pane[]; onOpen: (pane: Pane) => void; onChanged: () => void; onToast: (text: string) => void }) {
   const [at, setAt] = useState<Anchor | null>(null)
   const button = useRef<HTMLButtonElement>(null)
   const byId = new Map(panes.map(item => [item.id, item]))
-  const reviewing: Link[] = panes.filter(item => item.reviewers?.includes(pane.id)).map(item => ({ worker: item.id, reviewer: pane.id, other: item, otherId: item.id, paused: !!item.reviewers_paused?.includes(pane.id), rounds: item.review_grant?.rounds }))
-  const reviewers: Link[] = (pane.reviewers ?? []).map(id => ({ worker: pane.id, reviewer: id, other: byId.get(id), otherId: id, paused: !!pane.reviewers_paused?.includes(id) && !pane.review_grant }))
+  const reviewing: Link[] = panes.filter(item => item.reviewers?.includes(pane.id)).map(item => ({ worker: item.id, reviewer: pane.id, other: item, otherId: item.id, paused: !!item.reviewers_paused?.includes(pane.id), held: !!item.reviewers_held?.includes(pane.id), rounds: item.review_grant?.rounds }))
+  const reviewers: Link[] = (pane.reviewers ?? []).map(id => ({ worker: pane.id, reviewer: id, other: byId.get(id), otherId: id, paused: !!pane.reviewers_paused?.includes(id) && !pane.review_grant, held: !!pane.reviewers_held?.includes(id) }))
   const total = reviewing.length + reviewers.length
+  const stalls = pane.review_stalls ?? []
   if (!total && !pane.review_grant) return null
-  const label = [pane.review_grant && 'Paused review', reviewing.length && `Reviewing ${plural(reviewing.length)}`, reviewers.length && `Reviewed by ${plural(reviewers.length)}`].filter(Boolean).join(' · ')
+  const label = [stalls.length && 'Review stalled', pane.review_grant && 'Paused review', reviewing.length && `Reviewing ${plural(reviewing.length)}`, reviewers.length && `Reviewed by ${plural(reviewers.length)}`].filter(Boolean).join(' · ')
   return <>
     <button ref={button} type="button" className="icon-button review-toggle" aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={!!at}
       onClick={() => { const box = button.current!.getBoundingClientRect(); setAt({ x: box.right - POP_WIDTH, y: box.bottom + 4 }) }}>
-      <Eye size={20} />{total > 1 && <span className="review-count" aria-hidden="true">{total}</span>}
+      <Eye size={20} />{stalls.length ? <span className="review-count review-alert" aria-hidden="true">!</span> : total > 1 && <span className="review-count" aria-hidden="true">{total}</span>}
     </button>
     {at && <ReviewPop api={api} pane={pane} at={at} reviewing={reviewing} reviewers={reviewers} onClose={() => { setAt(null); requestAnimationFrame(() => button.current?.focus()) }}
       onOpen={target => { setAt(null); onOpen(target) }} onChanged={onChanged} onToast={onToast} />}
@@ -74,13 +107,21 @@ function ReviewPop({ api, pane, at, reviewing, reviewers, onClose, onOpen, onCha
     return <li key={link.otherId} className="review-row">
       <button type="button" className="review-go" disabled={!link.other} onClick={() => link.other && onOpen(link.other)}>
         {link.other && <AgentIcon agent={link.other.agent} icon={link.other.pane_icon} size={14} />}
-        <span className="review-text"><span className="review-name" title={name}>{name}</span>{link.paused && <small>{link.rounds === undefined ? 'Review paused.' : `Paused after ${link.rounds} review rounds with open findings.`} Your next prompt in the worker tab restarts it.</small>}</span>
+        <span className="review-text"><span className="review-name" title={name}>{name}</span>{link.paused && <small>{link.rounds === undefined ? 'Review paused.' : `Paused after ${link.rounds} review rounds with open findings.`} Your next prompt in the worker tab restarts it.</small>}{link.held && !link.paused && <small>Review on hold. New turns get no review until the worker or reviewer tab resumes it.</small>}</span>
         {state === 'Working' || needsYou(state ?? '') ? <span className={`state-dot ${state === 'Working' ? 'working' : 'approval'}`} aria-label={state === 'Working' ? 'Working' : 'Needs you'} /> : null}
       </button>
       <button type="button" className="review-stop" disabled={stopping === link.otherId} aria-label={`Stop review link with ${name}`} title="Stop this review" onClick={() => void stop(link)}><X size={14} /></button>
     </li>
   }
   return <dialog {...modal} {...popover} className="sheet popover review-pop" aria-label="Review links">
+    {(pane.review_stalls ?? []).map(stall => {
+      const reviewer = reviewers.find(link => link.reviewer === stall.reviewer)?.other
+      return <section key={stall.id} className="review-paused">
+        <h2>Review stalled</h2>
+        <p>Tether could not find the reply of {reviewer ? `“${paneTitle(reviewer)}”` : `reviewer ${stall.reviewer}`}. Ask the reviewer again, or send its latest reply to this tab.</p>
+        <StalledReview api={api} worker={pane.id} stall={stall} onChanged={onChanged} onToast={onToast} onDone={onClose} />
+      </section>
+    })}
     {pane.review_grant && <section className="review-paused">
       <h2>Paused review</h2>
       <p>Paused after {pane.review_grant.rounds} review rounds with open findings.</p>

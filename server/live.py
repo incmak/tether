@@ -28,12 +28,13 @@ _lock = threading.Lock()
 _TMP = Path('/tmp') if Path('/tmp').is_dir() else Path(tempfile.gettempdir())
 
 
-def codex_goal(config):
+def codex_goal(config, *, strict=False):
     """Read the selected Codex conversation's durable goal without creating a database."""
     if config.get('agent') != 'codex' or not config.get('thread') or config.get('ambiguous'):
         return None
     try:
-        databases = sorted(paths.CODEX.glob('goals_*.sqlite'), key=lambda p: int(p.stem.split('_')[-1]))
+        paths_in_home = (p for p in paths.CODEX.iterdir() if p.match('goals_*.sqlite')) if strict else paths.CODEX.glob('goals_*.sqlite')
+        databases = sorted(paths_in_home, key=lambda p: int(p.stem.split('_')[-1]))
         if not databases:
             return None
         connection = sqlite3.connect(databases[-1].as_uri() + '?mode=ro', uri=True, timeout=.1)
@@ -50,6 +51,8 @@ def codex_goal(config):
                     'time_used_seconds': row['time_used_seconds'], 'set_at': row['created_at_ms'] / 1000,
                     'updated_at': row['updated_at_ms'] / 1000}
     except (OSError, ValueError, sqlite3.Error):
+        if strict:
+            raise
         pass  # Optional data: older Codex versions have no goal store.
     return None
 
@@ -121,18 +124,21 @@ def _tail(path):
         return None
 
 
-def read(path, now=None):
+def read(path, now=None, *, strict=False):
     """{'goal': {...} | None, 'tasks': [...]} for one transcript file."""
     path = Path(path)
+    key = (path, True) if strict else path
     with _lock:
-        state = _states.get(path)
+        state = _states.get(key)
         stat = path.stat()
         if not state or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
-            state = _states[path] = {'inode': stat.st_ino, 'offset': 0, 'goal': None, 'tasks': {}, 'pending': {}, 'ended': set()}
+            state = _states[key] = {'inode': stat.st_ino, 'offset': 0, 'goal': None, 'tasks': {}, 'pending': {}, 'ended': set()}
         with open(path, 'rb') as stream:
             stream.seek(state['offset'])
             chunk = stream.read()
         end = chunk.rfind(b'\n') + 1  # leave a half-written last line for the next read
+        if strict and end != len(chunk):
+            raise ValueError('The transcript has an incomplete record.')
         for line in chunk[:end].splitlines():
             if b'<task-notification>' in line:  # sent as queue-operation, attachment and user records
                 for block in line.decode('utf-8', 'replace').split('<task-notification>')[1:]:
@@ -142,6 +148,9 @@ def read(path, now=None):
             try:
                 record = json.loads(line)
             except ValueError:
+                if strict:
+                    _states.pop(key, None)
+                    raise
                 continue
             if isinstance(record, dict):
                 _consume(state, record)

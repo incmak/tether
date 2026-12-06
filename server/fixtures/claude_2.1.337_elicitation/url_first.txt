@@ -1,0 +1,39 @@
+
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel", "content": {}}, with no answer given.
+
+✻ Brewed for 4s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  No result recorded for 1 call
+  ⎿  probe - ask_form (MCP)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel"}.
+
+
+✻ Brewed for 2s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_url tool once, then report its result in one line.
+
+● Calling probe · 2s…
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  MCP server “probe” wants to open a URL
+
+  Probe: open this page to sign in.
+
+  https://example.com/probe-sign-in
+
+  ❯ Accept    Decline
+
+  Esc to cancel · ←/→ to switch

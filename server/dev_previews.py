@@ -64,6 +64,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import auth
 import paths
 import prefs_sync
+from procinfo import proc_address, unmapped_ip
 
 DEFAULT_PORTS = '7700-7709'
 MAX_POOL = 32
@@ -144,16 +145,6 @@ def pool_ports(environ=os.environ):
 
 
 # listeners ---------------------------------------------------------------------------------------------------------
-def _proc_address(text):
-    """An address from /proc/net/tcp or tcp6: the kernel prints each 32-bit word in the machine's byte order."""
-    raw = bytes.fromhex(text)
-    if len(raw) not in (4, 16):
-        raise ValueError(text)
-    if sys.byteorder == 'little':
-        raw = b''.join(raw[index:index + 4][::-1] for index in range(0, len(raw), 4))
-    return ipaddress.ip_address(raw)
-
-
 def parse_proc_net(text):
     """Listening sockets from /proc/net/tcp or tcp6: [{'address', 'port', 'uid', 'inode'}]. Other lines are skipped."""
     found = []
@@ -163,7 +154,7 @@ def parse_proc_net(text):
             continue
         try:
             address, _, port = fields[1].rpartition(':')
-            found.append({'address': _proc_address(address), 'port': int(port, 16), 'uid': int(fields[7]),
+            found.append({'address': proc_address(address), 'port': int(port, 16), 'uid': int(fields[7]),
                           'inode': int(fields[9])})
         except ValueError:
             continue
@@ -186,11 +177,6 @@ def read_listeners():
     return found
 
 
-def _plain(address):
-    mapped = getattr(address, 'ipv4_mapped', None)
-    return mapped if mapped is not None else address
-
-
 def connection_uid(sock, tries=4, pause=0.02, root='/proc/net'):
     """The uid that owns the other end of a connected loopback socket, from the kernel's socket table (Linux). None
     when the table does not show the connection. This names the very connection, so no other listener can stand in.
@@ -210,7 +196,7 @@ def connection_owner(sock, tries=4, pause=0.02, root='/proc/net'):
     """(uid, inode) of the other end of a connected loopback socket, or None. The inode is 0 until it is accepted."""
     local, peer = sock.getsockname()[:2], sock.getpeername()[:2]
     ends = (ipaddress.ip_address(peer[0]), peer[1], ipaddress.ip_address(local[0]), local[1])
-    ends = (_plain(ends[0]), ends[1], _plain(ends[2]), ends[3])
+    ends = (unmapped_ip(ends[0]), ends[1], unmapped_ip(ends[2]), ends[3])
     suffix, found = ':%04X' % peer[1], None
     for attempt in range(tries):
         for name in ('tcp', 'tcp6'):
@@ -225,7 +211,8 @@ def connection_owner(sock, tries=4, pause=0.02, root='/proc/net'):
                     continue
                 try:
                     here, there = fields[1].rpartition(':'), fields[2].rpartition(':')
-                    row = (_plain(_proc_address(here[0])), int(here[2], 16), _plain(_proc_address(there[0])), int(there[2], 16))
+                    row = (unmapped_ip(proc_address(here[0])), int(here[2], 16),
+                           unmapped_ip(proc_address(there[0])), int(there[2], 16))
                     if row == ends:
                         found = (int(fields[7]), int(fields[9]))
                 except ValueError:

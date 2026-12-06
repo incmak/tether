@@ -1,0 +1,40 @@
+  Agent command center  Group: Status  g
+   All 21   Needs you 0   Working 0   Ready 1   Inactive 20                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │
+  Ready  1                                                                    │
+    ○ Untitled task                                   Ready           2s ago  │
+                                                                              │
+  Inactive  20                                                                │
+    ○ Build iPad tab row                              Inactive        2s ago  │
+    ○ Build B774 auto-grant cap                       Inactive        6s ago  │
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive        8s ago  │
+    ○ Read and implement the spec in /srv/work/apps…  Inactive       11s ago  │
+    ○ Build B824 top row                              Inactive        1m ago  │
+    ○ Reply ready                                     Inactive        2m ago  │
+    ○ Review Antigravity task launch                  Inactive        4m ago  │
+    ○ Review B774 and B672                            Inactive        6m ago  │
+    ○ Review B507 round 7                             Inactive        6m ago  │
+    ○ Review evidence and decide                      Inactive        7m ago  │
+    ○ Assess agent decision evidence                  Inactive        7m ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive       14m ago  │
+    ○ Run live input test                             Inactive       19m ago  │
+    ○ Review B506 Friday consent words                Inactive       26m ago  │
+    ● Read and implement the spec in /srv/work/apps…  Inactive       34m ago  │
+    ○ Review B805 Claude canary                       Inactive       46m ago  │
+    ● Implement /srv/work/apps/tether/.release-work…  Inactive       52m ago  │
+    ● Read and implement the spec at /srv/work/apps…  Inactive       56m ago  │
+    ○ Review B649 offline outbox                      Inactive        1h ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        1h ago  │
+                                                                              │
+  ›   Show more                                                               │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

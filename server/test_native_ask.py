@@ -17,6 +17,52 @@ import terminal_input as terminal
 FIXTURES = Path(__file__).parent / 'test_fixtures/native_ask'
 
 
+class ClaudeConfirmMenuTests(unittest.TestCase):
+    ENTRY = {'id': '%1', 'agent': 'claude'}
+    FOLDER = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+
+    def test_model_switch_card_reads_both_widths_and_refuses_an_unknown_footer(self):
+        revisions = []
+        for width in (120, 47):
+            with self.subTest(width=width), patch.object(terminal, '_attention_seen', {}):
+                frame = (self.FOLDER / f'switch-{width}.ansi').read_text()
+                screen = terminal.ANSI_SGR.sub('', frame)
+                attention = terminal.attention(self.ENTRY, screen, False, styled_screen=frame)
+                self.assertEqual(attention['reason'], 'menu')
+                self.assertTrue(attention['menu_verified'])
+                self.assertEqual([option['text'] for option in attention['options']],
+                                 ['Yes, switch to Fable 5.2', 'No, go back'])
+                revisions.append(attention['menu_verified'])
+                unknown = frame.replace('Esc to cancel', 'Esc to exit')
+                self.assertIsNone(terminal.verified_numbered_menu(self.ENTRY, unknown))
+        self.assertEqual(revisions[0], revisions[1])
+
+    def test_another_numbered_confirm_dialog_can_be_answered(self):
+        frame = ('▔' * 47 + '\n  Use this theme?\n  It applies to this session.\n\n'
+                 '  ❯ 1. Use it\n    2. Go back\n\n  Enter to confirm · Esc to cancel\n')
+        menu = terminal.verified_numbered_menu(self.ENTRY, frame)
+        self.assertIsNotNone(menu)
+        self.assertEqual([option['text'] for option in menu['options']], ['Use it', 'Go back'])
+        selected_second = frame.replace('  ❯ 1.', '    1.').replace('    2.', '  ❯ 2.')
+        keys = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout=selected_second if keys else frame)
+
+        with patch.object(terminal, 'verify'):
+            terminal.menu_choose(self.ENTRY, 2, 'Go back', run=run, sleep=lambda _: None,
+                                 revision=terminal.menu_digest(menu))
+        self.assertEqual(keys, ['Down', 'Enter'])
+
+        for partial in (frame.split('\n', 1)[1], frame.replace('    2. Go back\n', ''),
+                        frame.replace('    2.', '  ❯ 2.'), frame + '❯ New prompt\n',
+                        frame.replace('    2. Go back', '    3. Go back')):
+            with self.subTest(frame=partial):
+                self.assertIsNone(terminal.verified_numbered_menu(self.ENTRY, partial))
+
+
 class NativeAskTests(unittest.TestCase):
     def frame(self, name):
         return (FIXTURES / (name + '.txt')).read_text()
@@ -91,7 +137,17 @@ class NativeAskTests(unittest.TestCase):
                         self.assertEqual(payload['ask_current']['index'], 0)
 
 
-class NativeAskKeyRouteTests(unittest.TestCase):
+class ScreenPromptKeyRouteTests(unittest.TestCase):
+    entry = {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True, 'agent_version': '2.1.337'}
+    screen = (Path(__file__).parent / 'fixtures/claude_2.1.337_screen_keys/approval-bash-120.ansi').read_text()
+
+    def body(self, key, **payload):
+        return {'session': self.entry['id'], 'thread': self.entry['thread'], 'key': key,
+                'holdEpoch': server.ask_bridge.pending.epoch(self.entry['id']), **payload}
+
+    def binding(self, entry=None):
+        return terminal.screen_key_prompt(self.entry if entry is None else entry, self.screen)[1]['screenPrompt']
+
     def request(self, body, entries):
         handler = object.__new__(server.Handler)
         handler.path = '/mobile/api/key'
@@ -105,26 +161,98 @@ class NativeAskKeyRouteTests(unittest.TestCase):
             handler.do_POST()
         return handler.respond.call_args.args
 
-    def test_phone_digit_reaches_selected_pane_once_without_card_focus_chord(self):
+    def test_matching_visible_approval_sends_one_key_to_selected_pane(self):
         entries = [{'id': '%11', 'thread': 'other', 'agent': 'claude', 'writable': True},
-                   {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True}]
+                   dict(self.entry)]
+        body = self.body('Enter', screenPrompt=self.binding(entries[1]))
+
+        def fresh_frame(entry, run, styled=False):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(styled)
+            self.assertIs(entry, entries[1])
+            return self.screen
+
         with patch.object(server, 'verify') as verify, patch.object(server, 'card_key') as card, \
+                patch.object(terminal, 'capture', side_effect=fresh_frame), \
                 patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
-            self.assertEqual(self.request({'session': '%12', 'thread': 'ask', 'key': '1'}, entries),
-                             (200, {'accepted': True}))
+            self.assertEqual(self.request(body, entries), (200, {'accepted': True}))
             verify.assert_called_once_with(entries[1])
             card.assert_not_called()
-            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', '1'],
+            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Enter'],
                                         check=True, capture_output=True, timeout=5)
             run.reset_mock()
-            self.assertEqual(self.request({'session': '%12', 'thread': 'old', 'key': '1'}, entries)[0], 409)
+            self.assertEqual(self.request(dict(body, thread='old'), entries)[0], 409)
             run.assert_not_called()
 
+    def test_old_page_and_disappeared_prompt_refuse_before_sending_a_key(self):
+        binding = self.binding()
+        body = self.body('Enter')
+        with patch.object(server, 'verify'), patch.object(terminal, 'capture', return_value='❯ draft') as capture, \
+                patch.object(server.subprocess, 'run') as run:
+            code, payload = self.request(body, [self.entry])
+            self.assertEqual(code, 409)
+            self.assertIn('The terminal prompt changed', payload['error'])
+            self.assertIn('Claude Code 2.1.337', payload['error'])
+            capture.assert_not_called()
+            self.assertEqual(self.request(dict(body, screenPrompt=binding), [self.entry])[0], 409)
+            run.assert_not_called()
+
+    def test_hold_epoch_is_checked_before_screen_binding(self):
+        body = self.body('Enter', screenPrompt=self.binding(), holdEpoch='prior-hold')
+        with patch.object(server, 'verify') as verify, patch.object(terminal, 'capture') as capture, \
+                patch.object(server.subprocess, 'run') as run:
+            code, payload = self.request(body, [self.entry])
+            self.assertEqual(code, 409)
+            self.assertTrue(payload['hold'])
+            verify.assert_not_called()
+            capture.assert_not_called()
+            run.assert_not_called()
+
+    def test_escape_requires_binding_on_claude_permission_or_composer(self):
+        body = self.body('Escape')
+        binding = self.binding()
+        with patch.object(server, 'verify'), patch.object(terminal, 'capture') as capture, \
+                patch.object(server.subprocess, 'run') as run, patch.dict(terminal._escape_seen, clear=True):
+            for frame in (self.screen, '──────────\n❯ \n──────────\n'):
+                with self.subTest(frame=frame):
+                    capture.return_value = frame
+                    self.assertEqual(self.request(body, [self.entry])[0], 409)
+            capture.assert_not_called()
+            run.assert_not_called()
+            capture.return_value = self.screen
+            self.assertEqual(self.request(dict(body, screenPrompt=binding), [self.entry]), (200, {'accepted': True}))
+            run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+                                        check=True, capture_output=True, timeout=5)
+
+    def test_identical_screen_after_transcript_change_refuses_old_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            transcript.write_text('{}\n')
+            entry = dict(self.entry, transcript=transcript)
+            binding = self.binding(entry)
+            transcript.write_text('{}\n{}\n')
+            with patch.object(server, 'verify'), patch.object(terminal, 'capture', return_value=self.screen), \
+                    patch.object(server.subprocess, 'run') as run:
+                self.assertEqual(self.request(self.body('Enter', screenPrompt=binding), [entry])[0], 409)
+                run.assert_not_called()
+
     def test_owner_refusal_does_not_report_success_or_send_a_key(self):
-        entry = {'id': '%12', 'thread': 'ask', 'agent': 'claude', 'writable': True}
+        body = self.body('Enter', screenPrompt=self.binding())
         with patch.object(server, 'verify', side_effect=RuntimeError('The agent restarted.')), \
-                patch.object(server.subprocess, 'run') as run, patch('builtins.print'):
-            self.assertEqual(self.request({'session': '%12', 'thread': 'ask', 'key': '1'}, [entry])[0], 503)
+                patch.object(terminal, 'capture') as capture, patch.object(server.subprocess, 'run') as run, \
+                patch('builtins.print'):
+            self.assertEqual(self.request(body, [self.entry])[0], 503)
+            capture.assert_not_called()
+            run.assert_not_called()
+
+    def test_stale_heads_up_binding_refuses_before_reading_or_writing_the_draft(self):
+        body = self.body('1', card=True, screenPrompt='old-heads-up')
+        send = terminal.card_key
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=self.screen), \
+                patch.object(terminal, 'prompt_draft') as draft, patch.object(server.subprocess, 'run') as run, \
+                patch.object(server, 'card_key', side_effect=lambda *args, **kw: send(*args, run=run, **kw)):
+            self.assertEqual(self.request(body, [self.entry])[0], 409)
+            draft.assert_not_called()
             run.assert_not_called()
 
 
@@ -239,6 +367,138 @@ class OneRowGutterAskTests(unittest.TestCase):
         self.assertIsNotNone(current)
         self.assertEqual(current['question'], '│ ' + self.asks['plain84'][0]['question'])
         self.assertIsNone(terminal.verified_numbered_menu(self.entry('plain84'), frame))
+
+
+class FreeRowAskTests(unittest.TestCase):
+    """Claude 2.1.335 live captures of a one-question ask with a free answer."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_free'
+    CAPTURES = ('cursor1-120', 'freerow-empty-120', 'freerow-empty-47', 'freerow-text-120', 'freerow-text-47')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        asks = json.loads((self.DIR / 'asks.json').read_text())
+        self.question = asks['budget'][0]
+        self.typed = asks['typed']
+        transcript = Path(temp.name) / 'budget.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': 'tool-budget', 'name': 'AskUserQuestion',
+             'input': {'questions': asks['budget']}}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        self.entry = {'id': '%free', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def test_reads_the_own_answer_row(self):
+        labels = [option['label'] for option in self.question['options']]
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                current = choice_state.ask_current(self.frame(name))
+                self.assertIsNotNone(current)
+                self.assertEqual(current['question'], self.question['question'])
+                options = current['options']
+                self.assertEqual([item['label'] for item in options[:3]], labels)
+                free, chat = options[3:]
+                self.assertEqual(free['kind'], 'free')
+                self.assertEqual(' '.join(filter(None, (free['label'], free['description']))),
+                                 self.typed if name.startswith('freerow-text') else 'Type something.')
+                self.assertEqual((chat['kind'], chat['label']), ('chat', 'Chat about this'))
+                self.assertEqual([item['id'] for item in options if item['selected']],
+                                 [1 if name == 'cursor1-120' else 4])
+
+    def test_verifies_the_same_menu_with_or_without_a_draft(self):
+        initial = terminal.verified_numbered_menu(self.entry, self.frame('cursor1-120'))
+        self.assertIsNotNone(initial)
+        revision = terminal.menu_digest(initial)
+        self.assertTrue(revision)
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry, self.frame(name))
+                self.assertIsNotNone(menu)
+                self.assertEqual(menu['question'], self.question['question'])
+                self.assertEqual(terminal.menu_digest(menu), revision)
+
+    def test_menu_choose_pastes_and_submits_the_own_answer(self):
+        start = self.frame('cursor1-120')
+        # Derive the two intermediate frames from cursor1 by moving only the ❯ marker.
+        marker = '\x1b[38;5;153m❯\x1b[39m'
+        clear = start.replace(marker, ' ', 1)
+        frames = [start] + [clear.replace(f'\n  \x1b[38;5;246m{row}.', f'\n{marker} \x1b[38;5;246m{row}.', 1)
+                            for row in (2, 3)] + [self.frame('freerow-empty-120')]
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(self.entry, start))
+        sent = []
+        loaded = None
+        screen = start
+
+        def run(argv, **kwargs):
+            nonlocal screen, loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+                screen = frames[sent.count('Down')]
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+                screen = self.frame('freerow-text-120')
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=lambda *a, **kw: screen):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=lambda _: None, revision=revision)
+        self.assertEqual(sent, ['Down', 'Down', 'Down', ('paste', self.typed.encode()), 'Enter'])
+
+    def replay_own_answer_clear(self, sent, *, stale_reads):
+        draft = self.frame('freerow-text-120')
+        empty = self.frame('freerow-empty-120')
+        menu = terminal.verified_numbered_menu(self.entry, draft)
+        revision = terminal.menu_digest(menu)
+        reads_after_clear = 0
+        loaded = None
+        elapsed_ms = 0
+
+        def run(argv, **kwargs):
+            nonlocal loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+            return subprocess.CompletedProcess(argv, 0)
+
+        def capture(*args, **kwargs):
+            nonlocal reads_after_clear
+            if 'End' not in sent or ('paste', loaded) in sent:
+                return draft
+            reads_after_clear += 1
+            if stale_reads is None or reads_after_clear <= stale_reads:
+                return draft
+            return empty
+
+        def sleep(seconds):
+            nonlocal elapsed_ms
+            elapsed_ms += round(seconds * 1000)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=sleep, revision=revision)
+
+    def test_menu_choose_waits_for_the_own_answer_row_to_clear(self):
+        sent = []
+        self.replay_own_answer_clear(sent, stale_reads=5)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2), ('paste', self.typed.encode()), 'Enter'])
+
+    def test_menu_choose_times_out_when_the_own_answer_row_never_clears(self):
+        sent = []
+        with self.assertRaisesRegex(RuntimeError, 'Could not clear the old answer'):
+            self.replay_own_answer_clear(sent, stale_reads=None)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2)])
+
+    def test_bare_chip_with_multi_question_hint_is_refused(self):
+        frame = self.frame('freerow-empty-120')
+        single_hint = 'Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        multi_hint = 'Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        self.assertIn(single_hint, frame)
+        self.assertIsNone(choice_state.ask_current(frame.replace(single_hint, multi_hint)))
 
 
 class EllipsisAskTests(unittest.TestCase):

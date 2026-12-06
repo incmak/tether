@@ -36,6 +36,7 @@
 .text-viewer.editing .text-viewer-head .primary.sm { min-width: 64px; }
 
 .text-edit-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px 8px 18px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.text-edit-bar .view-switch button[aria-disabled="true"] { color: var(--muted); font-weight: 400; }
 .text-edit-hint { margin: 0; color: var(--muted); font-size: 13px; }
 .text-edit-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; color: var(--error); font-size: 13px; }
 .text-edit-note p { margin: 0; }

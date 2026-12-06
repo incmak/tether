@@ -3,6 +3,7 @@ const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { desktopLinux, tabletDesktopSite, assertBrowserIdentity } = require('./android_browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ENTRY = path.join(DIST, 'index.html')
@@ -36,7 +37,8 @@ async function main() {
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://localhost:${server.address().port}`
-    browser = await getBrowser()
+    // The tablet case overrides navigator.platform. The shared browser keeps the reduced value and denies context CDP sessions.
+    browser = await getBrowser({ local: true })
     const context = browser.contexts()[0]
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
     page = await context.newPage()
@@ -72,6 +74,11 @@ async function main() {
       localStorage.clear()
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
+      window.filesPickerCalls = []
+      window.showOpenFilePicker = async options => {
+        window.filesPickerCalls.push(options)
+        return []
+      }
     })
 
     const form = page.locator('form.composer')
@@ -114,7 +121,10 @@ async function main() {
       check(`${width}px Up Arrow from the trigger opens at the last action`, await hasFocus(items.last()))
       await key('Shift+Tab')
       await menu.waitFor({ state: 'detached' })
-      check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
+      // The desktop one-row box shows + before the message box, so Shift+Tab goes on to what comes before the composer.
+      if (width === 1280) check(`${width}px Shift+Tab closes the menu and continues before the leading +`,
+        await page.evaluate(() => !document.querySelector('form.composer').contains(document.activeElement) && document.activeElement !== document.body))
+      else check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
       await key('Tab')
       await key('Space')
       await menu.waitFor()
@@ -126,17 +136,30 @@ async function main() {
     }
 
     // Check the activation separately so it also runs on builds with broken arrow navigation.
-    await openAttachments()
-    await form.locator('input[type=file]').first().evaluate(input => {
-      input.addEventListener('click', event => {
-        event.preventDefault()
-        input.dataset.activated = 'true'
-      }, { once: true })
-    })
-    await menu.getByRole('menuitem', { name: 'Files', exact: true }).press('Enter')
-    await form.locator('input[data-activated=true]').waitFor({ state: 'attached' })
-    await menu.waitFor({ state: 'detached' })
-    check('keyboard activation of Files returns focus to the attachment button', await hasFocus(add))
+    const cdp = await context.newCDPSession(page)
+    for (const [name, width, identity, android] of [
+      ['desktop', 1280, desktopLinux, false],
+      ['desktop-site tablet', 320, tabletDesktopSite, true],
+    ]) {
+      await page.setViewportSize({ width, height: 860 })
+      await cdp.send('Emulation.setUserAgentOverride', identity)
+      await openAttachments()
+      await assertBrowserIdentity(page, identity)
+      await form.locator('input[type=file]').first().evaluate(input => {
+        input.addEventListener('click', event => {
+          event.preventDefault()
+          input.dataset.activated = 'true'
+        }, { once: true })
+      })
+      await menu.getByRole('menuitem', { name: 'Files', exact: true }).press('Enter')
+      await menu.waitFor({ state: 'detached' })
+      const calls = await page.evaluate(() => window.filesPickerCalls)
+      const inputActivated = await form.locator('input[data-activated=true]').count() === 1
+      check(`${name} Files uses ${android ? 'showOpenFilePicker' : 'the file input'}`,
+        calls.length === (android ? 1 : 0) && (!android || calls[0].multiple === true) && inputActivated === !android,
+        JSON.stringify({ calls, inputActivated }))
+      check(`${name} keyboard activation of Files returns focus to the attachment button`, await hasFocus(add))
+    }
     check('the fixture made no rating requests or terminal writes', unexpected.length === 0, unexpected.join(', '))
     check('no page errors', pageErrors.length === 0, pageErrors.join(', '))
   } catch (error) {

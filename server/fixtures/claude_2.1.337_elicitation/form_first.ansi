@@ -1,0 +1,40 @@
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mCall the mcp__probe__ask_form tool once, then report its result in one line.[39m
+
+[49m  [38;5;246mCalled probe [39m
+[38;5;246m  ⎿  [1m16[0m[38;5;246m skills available[39m
+
+[38;5;231m●[39m The form was declined: the user did not answer [38;5;153mmcp__probe__ask_form[39m, so it returned [38;5;153m{"action": "decline"}[39m.
+
+[38;5;246m✻[39m [38;5;246mBrewed for 6s · done 2:40 PM
+
+[48;5;237m❯ [38;5;231mCall the mcp__probe__ask_form tool once, then report its result in one line.[39m
+
+[49m  [38;5;246mCalled probe [39m
+
+[38;5;231m●[39m The form was cancelled: [38;5;153mmcp__probe__ask_form[39m returned [38;5;153m{"action": "cancel", "content": {}}[39m, with no answer given.
+
+[38;5;246m✻[39m [38;5;246mBrewed for 4s · done 2:40 PM
+
+[48;5;237m❯ [38;5;231mCall the mcp__probe__ask_form tool once, then report its result in one line.[39m
+
+[49m  [38;5;246mNo result recorded for [1m1[0m[38;5;246m call [39m
+[38;5;246m  ⎿  probe - ask_form (MCP)[39m
+[38;5;246m  ⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mCall the mcp__probe__ask_form tool once, then report its result in one line.[39m
+
+[38;5;246m[49m [39m Calling probe[38;5;246m · 3s[39m…
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mMCP server “probe” requests your input[0m
+  [38;5;246mProbe: who are you?[39m
+
+  [38;5;153m❯[39m [1m[38;5;153mName[0m[38;5;246m*:[39m      [2mType something…[0m
+  [38;5;153m [39m color[38;5;246m:[39m      [38;5;246mnot set[39m
+  [38;5;153m [39m subscribe[38;5;246m:[39m  [38;5;246mnot set[39m
+
+  [38;5;114m [38;5;246m Accept  [38;5;211m [38;5;246m Decline[39m
+
+  [38;5;246mEsc to cancel · ↑/↓ to navigate · Backspace to unset[39m

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -235,11 +236,14 @@ class ReviewGateLayout:
 
 class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.root = root
         self.log = root / 'gate.log'
         self.rotated = self.log.with_name(self.log.name + '.1')
         self.enterContext(patch.object(server.paths, 'CACHE', root / 'cache'))
+        self.landed_file = server.paths.CACHE / 'review-gate-landed.json'
+        self.enterContext(patch.object(server, 'REVIEW_GATE_LANDED_FILE', self.landed_file))
+        self.enterContext(patch.object(server, 'REVIEW_GATE_LANDED', None))
         self.start = root / 'start'
         self.work = root / 'other worktree'
         self.git('init', '-q', '-b', 'main', str(self.start), cwd=root)
@@ -311,6 +315,30 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             self.git('init', '-q', str(nested))
             self.git('commit', '-qm', 'Replacement nested', '--allow-empty', cwd=nested)
 
+    def tool_line(self, **fields):
+        return (json.dumps({'event': 'landed', 'session': SESSION, 'at': 102, 'count': 1, 'landed': 'missing',
+                            'folder': str(self.work), 'commit': self.git('rev-parse', 'HEAD', cwd=self.work),
+                            'git_dir': self.work_check['git_dir'], **fields}) + '\n').encode()
+
+    def remove_commit_msg_hook(self):
+        (self.start / '.git' / 'hooks' / 'commit-msg').unlink()
+
+    def tool_commit(self, command, at, *, cwd=None):
+        cwd = str(cwd or self.start)
+        data = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': SESSION, 'cwd': cwd,
+                'tool_use_id': f'tool-{at}', 'tool_input': {'command': command}}
+        with (patch.object(server.commit_gate, '_project', return_value=(None, True)),
+              own_time(server.commit_gate, time=lambda: at)):
+            self.assertEqual(server.commit_gate.hook(data), '')
+        subprocess.run(command, shell=True, check=True, cwd=cwd, capture_output=True,
+                       env={**os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+                            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid'})
+        with own_time(server.commit_gate, time=lambda: at + 1):
+            self.assertEqual(server.commit_gate.hook(dict(data, hook_event_name='PostToolUse')), '')
+        row = json.loads(self.log.read_bytes().splitlines()[-1])
+        self.assertEqual((row['event'], row['id'], row['count']), ('landed', data['tool_use_id'], 1))
+        return row
+
     def rotation_marker(self, at, **fields):
         return (json.dumps({'at': at, 'event': 'rotated', **fields}) + '\n').encode()
 
@@ -320,6 +348,146 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'session_id': HELPER_SESSION, 'lineage': lineage}))
         return path
+
+    def test_tool_commits_bind_review_to_the_worktree_root_and_back_to_start(self):
+        self.remove_commit_msg_hook()
+        subdir = self.work / 'subdir'
+        subdir.mkdir()
+        self.git('config', 'commit.gpgsign', 'false')
+        work = shlex.quote(str(self.work))
+        for at, (prefix, cwd, folder) in enumerate((
+                (f'cd {work} && git', self.start, self.work),
+                (f'git -C {work}', self.start, self.work),
+                ('git', subdir, self.work),
+                ('git', self.start, self.start),
+        ), start=101):
+            with self.subTest(prefix=prefix, cwd=cwd):
+                row = self.tool_commit(f'{prefix} commit --allow-empty -qm "Work {at}"', at, cwd=cwd)
+                head = self.git('rev-parse', 'HEAD', cwd=folder)
+                identity = self.work_check['git_dir'] if folder == self.work else self.start_check['git_dir']
+                self.assertEqual((row['folder'], row['git_dir'], row['commit']), (str(folder), identity, head))
+                with patch.object(server.commit_gate, 'record_landed') as record_landed:
+                    self.assertEqual(server._review_target(self.entry)[0], str(folder))
+                    self.assertEqual(server.review_folder(self.entry), str(folder))
+                    self.assertEqual(server.review_commit(self.entry), head)
+                    record_landed.assert_not_called()
+
+    def test_hooked_repo_writes_no_binding_and_commit_msg_rows_still_decide(self):
+        # B688 review 1: the landed row must not change a result in a repository where the hook writes rows.
+        self.git('config', 'commit.gpgsign', 'false')
+        work = shlex.quote(str(self.work))
+        # --no-verify keeps the hook from running, so the call is not deferred to it and writes a landed row.
+        row = self.tool_commit(f'cd {work} && git commit --no-verify --allow-empty -qm Hooked', 102)
+        self.assertTrue(server.commit_gate.hook_writes_rows(str(self.work)))
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
+        self.log.write_bytes(self.line() + (json.dumps(row) + '\n').encode())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.git('worktree', 'remove', '--force', str(self.work))
+        self.assert_unconfirmed_target()
+
+    def test_landed_row_has_no_binding_when_git_cannot_tell_about_the_hook(self):
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
+            row = self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Unknown', 102)
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_command_that_turns_its_folder_into_a_worktree_writes_no_binding(self):
+        # B688 review 1: PreToolUse saw the folder inside the main checkout; the commit landed in a new worktree.
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Real', 101)
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        inner = self.start / 'wt' / 'x'
+        inner.mkdir(parents=True)
+        row = self.tool_commit(f'cd {shlex.quote(str(inner))} && git worktree add -q . -b feat && '
+                               'git commit --allow-empty -qm Inner', 103)
+        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_newest_eligible_row_wins_across_both_hook_kinds(self):
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'core.hooksPath', os.devnull, cwd=self.work)
+        self.log.write_bytes(self.line(**self.start_check) + self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        with self.log.open('ab') as stream:
+            stream.write(self.line(at=103, **self.start_check))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_tool_row_binds_without_a_git_call(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        with patch.object(server.commit_gate, '_git') as git, patch.object(server.review_scope, 'head', return_value='x'):
+            self.assertEqual(server.review_folder(self.entry), str(self.work))
+            git.assert_not_called()
+
+    def test_tool_row_holds_when_the_worktree_is_replaced(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        # Keep the old Git directory so its inode cannot be reused by the replacement.
+        self.git('worktree', 'move', str(self.work), str(self.work.parent / 'moved'))
+        self.git('worktree', 'add', '-qb', 'replacement', str(self.work), 'work')
+        self.assert_unconfirmed_target()
+
+    def test_tool_row_falls_back_when_the_worktree_is_removed(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.git('worktree', 'remove', str(self.work))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_tool_row_missing_then_replaced_keeps_its_git_directory_identity(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line())
+        self.git('worktree', 'move', str(self.work), str(self.work.parent / 'moved'))
+
+        def replace_then_find_folder(_):
+            self.git('worktree', 'add', '-qb', 'replacement', str(self.work), 'work')
+            return str(self.work)
+
+        with patch.object(server, 'agent_folder', side_effect=replace_then_find_folder):
+            self.assertIsNone(server.review_scope_of(self.entry))
+
+    def test_old_and_malformed_tool_rows_are_ignored(self):
+        self.remove_commit_msg_hook()
+        old = b'{"event":"landed","count":1,"landed":"verified","at":102,"session":"' + SESSION.encode() + b'"}\n'
+        for fields in ({'count': True}, {'count': 0}, {'count': 1.0}, {'landed': 'no-commit'},
+                       {'folder': 'relative'}, {'folder': str(self.work) + '\0'}, {'commit': 'not a hash'},
+                       {'commit': 1}, {'git_dir': {'path': 'gitdir'}}, {'session': 'not a UUID'}, {'at': float('inf')},
+                       {'at': 0}, {'at': '102'}, {'event': 'check', 'via': 'landed'}):
+            with self.subTest(fields=fields):
+                self.log.write_bytes(old + self.tool_line(**fields))
+                self.assertEqual(server.review_gate_records()[0], {})
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_tool_row_respects_threshold_and_rotation_horizon(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line(at=99) + self.tool_line(at=100))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150) + self.tool_line(at=149))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        with self.rotated.open('ab') as stream:
+            stream.write(self.tool_line(at=150))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_shared_tool_row_binds_to_the_same_claude_session(self):
+        self.remove_commit_msg_hook()
+        self.log.write_bytes(self.tool_line(shared=True))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.assertEqual(server.review_folder({**self.entry, 'agent': 'codex'}), str(self.start))
+
+    def test_tool_row_binds_to_the_helpers_owner_at_landing_time(self):
+        self.remove_commit_msg_hook()
+        self.entry['agent'] = 'codex'
+        self.helper_state({'at': 101, 'chain': [[43, '2345'], [42, '1234']]},
+                          {'at': 103, 'chain': [[43, '2345'], [99, '1234']]})
+        self.log.write_bytes(self.tool_line(session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.log.write_bytes(self.tool_line(at=104, session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
 
     def test_claude_review_binds_to_codex_helper_worktree(self):
         self.helper_state({'at': 100, 'chain': [[43, '2345'], [42, '1234']]})
@@ -419,6 +587,73 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.assertEqual(server.review_folder(entry), str(self.work))
         self.assertEqual(server.review_folder({**entry, 'review_after': 101}), str(self.start))
 
+    def test_confirmed_landing_survives_restart_and_reflog_rewrite(self):
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        self.assertEqual(server._review_target(self.entry)[0], str(self.work))
+        self.assertEqual(json.loads(self.landed_file.read_bytes()), {row['cache_key'].hex(): True})
+        self.assertEqual(self.landed_file.stat().st_mode & 0o777, 0o600)
+
+        self.git('reflog', 'expire', '--expire=never', '--all', cwd=self.work)
+        live = server.commit_gate._head_reflog_position(self.work)
+        self.assertNotEqual(live['ino'], row['reflog']['ino'])
+        self.assertIsNone(server.commit_gate.record_landed(row))
+
+        before = self.landed_file.stat()
+        with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+              patch.object(server.commit_gate, 'record_landed', wraps=server.commit_gate.record_landed) as prove):
+            self.assertEqual(server._review_target(self.entry)[0], str(self.work))
+            prove.assert_not_called()
+        after = self.landed_file.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_invalid_landing_cache_loads_empty_once_without_rewriting(self):
+        self.landed_file.parent.mkdir(exist_ok=True)
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        for contents in (b'{broken', b'[]', b'\xff', b' ' * (server.REVIEW_GATE_LANDED_BYTES + 1)):
+            with self.subTest(contents=contents[:10]):
+                self.landed_file.write_bytes(contents)
+                with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+                      patch.object(server.commit_gate, 'record_landed', return_value=None) as prove):
+                    self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+                    self.assertEqual(server.REVIEW_GATE_LANDED, {})
+                    self.assertEqual(self.landed_file.read_bytes(), contents)
+                    self.landed_file.write_text(json.dumps({row['cache_key'].hex(): True}))
+                    self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+                    self.assertEqual(prove.call_count, 2)
+
+    def test_landing_cache_loads_only_true_sha256_keys_and_ignores_unreadable_files(self):
+        self.landed_file.parent.mkdir(exist_ok=True)
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.mkdir()
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.rmdir()
+        os.mkfifo(self.landed_file)
+        self.assertEqual(server._read_review_gate_landed(), {})
+        self.landed_file.unlink()
+        self.landed_file.write_text(json.dumps({'a' * 64: True, 'b' * 64: False, 'c' * 64: 1,
+                                               'g' * 64: True, 'd' * 63: True}))
+        self.assertEqual(server._read_review_gate_landed(), {bytes.fromhex('a' * 64): True})
+        with patch('builtins.open', side_effect=PermissionError):
+            self.assertEqual(server._read_review_gate_landed(), {})
+
+    def test_landing_cache_evicts_the_oldest_key_and_keeps_confirmation_when_replace_fails(self):
+        self.log.write_bytes(self.line())
+        row, = server.review_gate_records()[0]['claude', SESSION]
+        keys = [hashlib.sha256(bytes([i])).digest() for i in range(4)]
+        with (patch.object(server, 'REVIEW_GATE_LANDED_MAX', 2),
+              patch.object(server.commit_gate, 'record_landed', return_value=True)):
+            for key in keys[:-1]:
+                self.assertIs(server._review_gate_landed(dict(row, cache_key=key), deadline=float('inf')), True)
+            original = self.landed_file.read_bytes()
+            with patch.object(server.os, 'replace', side_effect=PermissionError):
+                self.assertIs(server._review_gate_landed(dict(row, cache_key=keys[-1]), deadline=float('inf')), True)
+        self.assertEqual(list(server.REVIEW_GATE_LANDED), keys[-2:])
+        self.assertEqual(list(json.loads(original)), [key.hex() for key in keys[1:-1]])
+        self.assertEqual(self.landed_file.read_bytes(), original)
+        self.assertEqual(list(self.landed_file.parent.glob(self.landed_file.name + '.*')), [])
+
     def test_aborted_amend_binds_only_after_it_lands(self):
         self.log.write_bytes(self.line(**self.start_check)
                              + self.line(at=102, **self.gate_fields(self.work, 'Amended work')))
@@ -483,9 +718,11 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
             self.assert_unconfirmed_target()
             git.assert_not_called()
-        with patch.object(server, 'REVIEW_GATE_LANDED', {}):
+        with (patch.object(server, 'REVIEW_GATE_LANDED', None),
+              patch.object(server.commit_gate, 'record_landed', wraps=server.commit_gate.record_landed) as prove):
             self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
             self.assert_unconfirmed_target()
+            prove.assert_not_called()
 
     def test_scope_rejects_replacement_during_first_read(self):
         read = review_scope.fingerprint
@@ -2491,6 +2728,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                             self.assertIsInstance(found, review_links.ScopeUnconfirmed)
                             # The marker names the gate row, so a later attempt is told apart from this one.
                             self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
+                            self.assertEqual(found.folder, str(pending))
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 
@@ -2665,7 +2903,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.assertEqual(server.review_folder(self.entry), str(self.work))
 
     def test_log_gap_falls_back_in_a_repository_without_the_hook(self):
-        # B553 review: a commit there writes no row, so a hold could never end.
+        # A commit there can leave no row, so a hold may never end.
         self.log.write_bytes(self.rotation_marker(200))
         self.rotated.write_bytes(self.rotation_marker(150))
         self.assert_unconfirmed_target(reason='log')
@@ -2699,6 +2937,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             self.assert_unconfirmed_target(reason='log')
             target, git_dir = server._review_target(self.entry)
             self.assertEqual((target.attempt, git_dir), ('log:inf', None))
+            self.assertIsNone(target.folder)
 
     def test_missing_current_with_rotated_log_holds_review(self):
         self.rotated.write_bytes(self.rotation_marker(99) + self.line())
@@ -2724,21 +2963,18 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
 
     def test_whole_log_is_cached_until_metadata_changes(self):
         self.log.write_bytes(self.line() + b'x' * 2_000_000 + b'\n' + self.line(at=100, **self.start_check))
-        with patch('server.open', wraps=open, create=True) as opened, self.log.open('rb') as stream, \
-                patch.object(stream, 'read', wraps=stream.read) as read:
-            opened.return_value = stream
+        with patch.object(server, '_read_review_gate_log', wraps=server._read_review_gate_log) as read:
             self.assertEqual(server.review_folder(self.entry), str(self.work))
             self.assertEqual(server.review_folder(self.entry), str(self.work))
-            opened.assert_called_once()
-            read.assert_called_once_with()
+            read.assert_called_once_with(self.log)
         info = self.log.stat()
         self.log.write_bytes(self.log.read_bytes().replace(self.line(), self.line(session='x' * len(SESSION))))
         self.assertEqual(self.log.stat().st_size, info.st_size)
         os.utime(self.log, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
-        with patch('server.open', wraps=open, create=True) as opened:
+        with patch.object(server, '_read_review_gate_log', wraps=server._read_review_gate_log) as read:
             self.assertEqual(server.review_folder(self.entry), str(self.start))
             self.assertEqual(server.review_folder(self.entry), str(self.start))
-            opened.assert_called_once()
+            read.assert_called_once_with(self.log)
 
     def test_resumed_or_unknown_sessions_do_not_inherit_a_commit_folder(self):
         self.log.write_bytes(self.line(at=99) + self.line(at=100))

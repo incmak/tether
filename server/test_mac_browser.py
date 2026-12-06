@@ -22,7 +22,8 @@ import signed_access as signed
 from test_browser import FakeHandler
 from test_browser_cdp import Capture
 from test_browser_device import playwright_modules
-from test_signed_access import SignedChrome, wait_for, open_grant_socket, assert_grant_close, assert_ended_http
+from test_signed_access import (SignedChrome, allow_test_grant, assert_ended_http, assert_grant_close,
+                                lock_available_to_other_thread, open_grant_socket, wait_for)
 
 ORIGIN = 'chrome-extension://' + 'a' * 32
 
@@ -474,6 +475,7 @@ class RealContextTests(GrantHarness, unittest.TestCase):
         version = self.broker.browser.version
         conn.call('Runtime.evaluate', {'expression': 'history.pushState({}, "", location.href)'}, session)
         wait_for(lambda: self.broker.browser.version > version)
+        self.broker.browser.refresh(tab)
         self.assertTrue(self.broker.browser.nav_state(tab.target)['back'])
         conn.call('Runtime.evaluate', {'expression': 'document.title = "Updated title"'}, session)
 
@@ -670,7 +672,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
         self.assertEqual((result['browser'], result['tab']), ('chrome', 'T7'))
         grant, = routed.state()['grants']
         self.assertTrue(grant['auto'])
-        self.assertEqual(routed.ask('Same task', '%12', browser='mac', verified=True), result)
+        self.assertEqual(routed.ask('Same task', '%12', browser='mac', verified=True), {**result, 'reused': True})
         for requested in ('server', 'auto'):
             with self.subTest(requested=requested):
                 conflict = routed.ask('Same task', '%12', browser=requested, verified=True)
@@ -693,7 +695,8 @@ class GrantTests(GrantHarness, unittest.TestCase):
         self.assertEqual(result['browser'], 'server')
         for requested in ('auto', 'server'):
             with self.subTest(requested=requested):
-                self.assertEqual(routed.ask('Same task', '%12', browser=requested, verified=True), result)
+                self.assertEqual(routed.ask('Same task', '%12', browser=requested, verified=True),
+                                 {**result, 'reused': True})
         grant, = routed.state()['grants']
         self.assertEqual((grant['browser'], grant['auto']), ('server', True))
         self.assertFalse(any(message['type'] == 'grant' for message in self.transport.sent))
@@ -786,6 +789,184 @@ class GrantTests(GrantHarness, unittest.TestCase):
         self.assertFalse(self.access.pending)
         self.access.notifier.assert_not_called()
 
+    def test_blocked_chrome_open_does_not_block_other_host_or_panel(self):
+        notified = threading.Event()
+        routed = self.standing_access(Mock(side_effect=lambda *args, **kwargs: notified.set()))
+        opening, finish_open = threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=3) as workers):
+            chrome = workers.submit(routed.ask, 'Chrome task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                server = workers.submit(routed.ask, 'Server task', '%13', browser='server', verified=True)
+                self.assertEqual(server.result(timeout=2)['browser'], 'server')
+
+                third = workers.submit(routed.ask, 'Third task', '%14', browser='server', verified=True)
+                self.assertEqual(third.result(timeout=2), {
+                    'ok': False, 'reason': 'busy', 'error': 'End a grant first (the limit is 2).'})
+
+                conflict = workers.submit(routed.ask, 'Same chat', '%12', browser='server', verified=True)
+                self.assertEqual(conflict.result(timeout=2), {
+                    'ok': False, 'reason': 'failed',
+                    'error': 'This chat has a live grant in Your Chrome. '
+                             'Use that browser, or ask Mak to end the grant first.'})
+
+                panel = workers.submit(routed.state).result(timeout=2)
+                self.assertEqual([row['browser'] for row in panel['grants']], ['server'])
+                chrome_panel = workers.submit(routed.mac.browser.state).result(timeout=2)
+                self.assertEqual(chrome_panel['tabs'], [])
+                routed.server.end(panel['grants'][0]['id'], 'expired')
+
+                with patch.object(routed.server, 'auto', return_value=False):
+                    phone = workers.submit(routed.ask, 'Phone task', '%15', browser='server', verified=True)
+                    self.assertTrue(notified.wait(2))
+                    row, = routed.state()['requests']
+                    approval = workers.submit(routed.allow, row['id'])
+                    self.assertEqual(approval.result(timeout=2)['grants'][0]['browser'], 'server')
+                    self.assertEqual(phone.result(timeout=2)['browser'], 'server')
+            finally:
+                finish_open.set()
+            self.assertEqual(chrome.result(timeout=2)['browser'], 'chrome')
+        self.assertEqual({row['browser'] for row in routed.state()['grants']}, {'server', 'chrome'})
+
+    def test_chrome_disconnect_during_auto_open_fails_with_its_cause(self):
+        routed = self.standing_access()
+        opening, finish_open = threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=1) as workers):
+            ask = workers.submit(routed.ask, 'Chrome task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                self.device.close()  # disconnect answers the in-flight slot before the open returns
+            finally:
+                finish_open.set()
+            self.assertEqual(ask.result(timeout=5), {
+                'ok': False, 'reason': 'failed', 'error': 'Your Chrome disconnected. Ask again.'})
+        self.assertFalse(routed.state()['grants'])
+
+    def test_chrome_timeout_during_auto_open_fails_with_its_cause(self):
+        routed = self.standing_access()
+        request = self.device.request
+        # Chrome never answers the grant. A zero wait takes the real timeout path (close, then raise) with no clock.
+        with (patch.object(self.transport, 'message', side_effect=self.transport.sent.append),
+              patch.object(self.device, 'request', side_effect=lambda message, timeout: request(message, 0))):
+            self.assertEqual(routed.ask('Chrome task', '%12', browser='chrome', verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'Chrome command timed out. Ask again.'})
+        self.assertTrue(self.device.closed)
+        self.assertFalse(routed.state()['grants'])
+
+    def test_same_chat_waits_for_inflight_chrome_grant(self):
+        routed = self.standing_access()
+        opening, finish_open, following = threading.Event(), threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(routed.ask, 'First task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                slot, = self.access.pending.values()
+                event = slot['event']
+                wait = event.wait
+
+                def wait_for_grant(*args):
+                    following.set()
+                    return wait(*args)
+
+                with patch.object(event, 'wait', side_effect=wait_for_grant):
+                    second = workers.submit(routed.ask, 'Same chat', '%12', browser='chrome', verified=True)
+                    self.assertTrue(following.wait(2))
+                    self.assertFalse(second.done())
+            finally:
+                finish_open.set()
+            grant, same_grant = first.result(timeout=2), second.result(timeout=2)
+        self.assertTrue(grant['ok'])
+        self.assertEqual(same_grant, grant)
+        self.assertIsNot(same_grant, grant)
+        self.assertEqual([message['type'] for message in self.transport.sent].count('grant'), 1)
+        self.assertEqual(list(routed.mac.browser.tabs), [grant['tab']])
+
+    def test_same_chat_wait_stops_at_the_deadline_and_the_first_open_still_grants(self):
+        routed = self.standing_access()
+        opening, finish_open = threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(routed.ask, 'First task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                slot, = self.access.pending.values()
+                deadlines = []
+
+                def deadline_passed(timeout=None):
+                    deadlines.append(timeout)
+                    return False  # The deadline passed with no answer; no clock runs.
+
+                with patch.object(slot['event'], 'wait', side_effect=deadline_passed):
+                    self.assertEqual(routed.ask('Same chat', '%12', browser='chrome', verified=True),
+                                     {'ok': False, 'reason': 'timeout'})
+                self.assertEqual(len(deadlines), 1)
+                self.assertLessEqual(deadlines[0], self.access.request_seconds)
+            finally:
+                finish_open.set()
+            grant = first.result(timeout=2)
+        self.assertTrue(grant['ok'])
+        self.assertEqual([message['type'] for message in self.transport.sent].count('grant'), 1)
+        self.assertEqual([row['id'] for row in routed.state()['grants']], [slot['row']['id']])
+
+    def test_published_chrome_grant_counts_once_during_refresh(self):
+        routed = self.standing_access()
+        refreshing, finish_refresh = threading.Event(), threading.Event()
+
+        def pause_refresh(tab):
+            refreshing.set()
+            self.assertTrue(finish_refresh.wait(10))
+
+        with (patch.object(routed.mac.browser, 'refresh', side_effect=pause_refresh),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            chrome = workers.submit(routed.ask, 'Chrome task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(refreshing.wait(2))
+                grant, = routed.state()['grants']
+                self.assertEqual(grant['browser'], 'chrome')
+                server = workers.submit(routed.ask, 'Server task', '%13', browser='server', verified=True)
+                result = server.result(timeout=2)
+                self.assertTrue(result['ok'], result.get('error'))
+                self.assertEqual(result['browser'], 'server')
+            finally:
+                finish_refresh.set()
+            self.assertTrue(chrome.result(timeout=2)['ok'])
+        self.assertEqual(len(routed.state()['grants']), 2)
+
     def test_extension_user_stop_holds_the_same_process_on_both_browsers(self):
         notified = threading.Event()
         notifier = Mock(side_effect=lambda *args, **kwargs: notified.set())
@@ -834,7 +1015,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
     def test_ask_signed_body_alias_emits_chrome_through_grant_and_end(self):
         from urllib.request import Request, urlopen
         with tempfile.TemporaryDirectory() as folder:
-            proxy = cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), pane_finder=lambda *a: '%12')
+            proxy = cdp.Proxy(config_path=Path(folder) / 'config.json', env_runner=Mock(), caller_check=Mock())
             proxy.signed_access = mac.RoutedAccess(signed.Access(Mock()), self.access)
             proxy.start()
             self.addCleanup(proxy.stop)
@@ -842,7 +1023,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
             for ident in ('mac', 'chrome'):
                 results = []
                 def request():
-                    body = json.dumps({'text': 'Requested task', 'browser': ident}).encode()
+                    body = json.dumps({'text': 'Requested task', 'pane': '%12', 'browser': ident}).encode()
                     with urlopen(Request(url, data=body), timeout=5) as response:
                         results.append(json.load(response))
                 thread = threading.Thread(target=request)
@@ -1145,6 +1326,121 @@ class GrantTests(GrantHarness, unittest.TestCase):
         thread.join(timeout=1)
         self.assertIs(self.access.grants[ident].device, self.device)
         self.assertFalse(transport.sent)
+
+    def test_panel_poll_does_not_send_relay_commands_during_chunked_agent_reply(self):
+        grant = allow_test_grant(self.access)
+        client, capture = self.client(grant)
+        client.handle({'id': 1, 'method': 'Target.attachToTarget',
+                       'params': {'targetId': grant.row['tab'], 'flatten': True}})
+        session = capture.reply(1)['result']['sessionId']
+        the_browser = self.broker.browser
+        target = grant.row['tab']
+        handler = FakeHandler(f'{browser_api.PREFIX}tabs?browser=chrome&tab={target}')
+        first_chunk = threading.Event()
+        held_chunks = []
+        send = self.transport.message
+        result = {'result': {'type': 'number', 'value': 42}}
+
+        def respond(message):
+            if message.get('method') != 'Runtime.evaluate':
+                return send(message)
+            self.transport.sent.append(message)
+            ident = message['id']
+            data = json.dumps(dict(type='result', id=ident, epoch=self.device.epoch, result=result))
+            self.device.handle(chunk(self.device, ident, 0, 2, data[:10]))
+            held_chunks.append(chunk(self.device, ident, 1, 2, data[10:]))
+            first_chunk.set()
+
+        with (patch.object(self.transport, 'message', side_effect=respond), patch.object(mac, 'BROKER', self.broker),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            command = workers.submit(client.handle, {'id': 2, 'method': 'Runtime.evaluate', 'sessionId': session})
+            try:
+                self.assertTrue(first_chunk.wait(1))
+                before = len(self.transport.sent)
+                state = workers.submit(the_browser.state).result(timeout=1)
+                self.assertEqual(state['grants'], [grant.row])
+                self.assertTrue(self.device.busy())
+                workers.submit(browser_api.get, handler).result(timeout=1)
+                status, body = handler.replies[0]
+                self.assertEqual(status, 200)
+                self.assertEqual(body['nav'], {'back': False, 'forward': False})
+                self.assertEqual(len(self.transport.sent), before)
+                self.assertFalse(self.device.closed)
+                self.assertFalse(command.done())
+            finally:
+                if held_chunks:
+                    self.device.handle(held_chunks[0])
+            command.result(timeout=1)
+        self.assertEqual(capture.reply(2)['result'], result)
+        self.assertFalse(self.device.busy())
+
+    def test_panel_command_timeout_preserves_grant_and_device(self):
+        grant = allow_test_grant(self.access)
+        the_browser = self.broker.browser
+        tab = the_browser.tab(grant.row['tab'])
+        with patch.object(self.transport, 'message') as send:
+            with self.assertRaisesRegex(browser.BrowserError, r'^Chrome command timed out\. Ask again\.$'):
+                the_browser.conn.call('Page.getNavigationHistory', session=tab.session, timeout=0, panel=True)
+            ident = send.call_args.args[0]['id']
+        self.assertNotIn(ident, self.device.waiters)
+        self.device.handle(chunk(self.device, ident, 1, 2, '}'))
+        self.device.handle(dict(type='result', id=ident, epoch=self.device.epoch, result={}))
+        self.assertFalse(self.device.busy())
+        self.assertIs(self.broker.connected(), self.device)
+        self.assertTrue(self.access.valid(grant))
+        self.assertEqual(the_browser.conn.call('Page.getNavigationHistory', session=tab.session), {})
+
+    def test_page_commands_keep_control_refusal_and_only_lock_for_emulation(self):
+        grant = allow_test_grant(self.access)
+        client, capture = self.client(grant)
+        the_browser = self.broker.browser
+        target = grant.row['tab']
+        client.handle({'id': 1, 'method': 'Target.attachToTarget', 'params': {'targetId': target, 'flatten': True}})
+        session = capture.reply(1)['result']['sessionId']
+        tab = the_browser.tab(target)
+        evaluate = {'id': 2, 'method': 'Runtime.evaluate', 'sessionId': session}
+        tab.controller = 'user'
+        with patch.object(client.conn, 'call') as call:
+            client.handle(evaluate)
+            self.assertEqual(capture.reply(2)['error'],
+                             {'code': -32000, 'message': 'The user controls this tab. Give back control first.'})
+            call.assert_not_called()
+        tab.controller = 'agent'
+
+        def call_with_lock_check(method, params, real):
+            self.assertEqual(real, client.real_sessions[session])
+            self.assertEqual(lock_available_to_other_thread(the_browser.lock), not method.startswith('Emulation.'))
+            return {}
+
+        params = {'enabled': True}
+        with patch.object(client.conn, 'call', side_effect=call_with_lock_check):
+            client.handle(dict(evaluate, id=3))
+            client.handle(dict(evaluate, id=4, method='Emulation.setTouchEmulationEnabled', params=params))
+        self.assertEqual(capture.reply(3)['result'], {})
+        self.assertEqual(capture.reply(4)['result'], {})
+        self.assertEqual(grant.emulation[target]['touch'], ('Emulation.setTouchEmulationEnabled', params))
+
+    def test_refresh_caches_navigation_state_without_a_second_relay_read(self):
+        grant = allow_test_grant(self.access)
+        the_browser = self.broker.browser
+        tab = the_browser.tab(grant.row['tab'])
+        # Same URL/title as the current tab. History alone can change on pushState.
+        entries = [{'id': ident, 'url': tab.url, 'title': tab.title} for ident in range(3)]
+
+        def respond(message):
+            reply = dict(type='result', id=message['id'], epoch=self.device.epoch,
+                         result={'currentIndex': 1, 'entries': entries})
+            self.device.handle(reply)
+
+        version = the_browser.version
+        with patch.object(self.transport, 'message', side_effect=respond) as send:
+            the_browser.refresh(tab)
+            self.assertEqual(tab.nav, {'back': True, 'forward': True})
+            self.assertEqual(the_browser.nav_state(tab.target), tab.nav)
+            with self.assertRaisesRegex(browser.BrowserError, r'^That tab is closed\.$'):
+                the_browser.nav_state('unknown')
+            self.assertEqual([call.args[0]['method'] for call in send.call_args_list], ['Page.getNavigationHistory'])
+        self.assertGreater(the_browser.version, version)
 
     def test_end_during_inflight_command_wakes_waiter_without_disconnect(self):
         grant = self.grant()

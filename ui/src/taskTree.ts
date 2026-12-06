@@ -16,6 +16,7 @@ export function taskState(pane: Pane, children: Pane[] = []) {
   if (pane.done) return 'done'
   if (pane.state === 'Working') return 'working'
   if (pane.state === 'Stopped') return 'stopped'
+  if (pane.sleeping) return 'asleep'
   return 'idle'
 }
 
@@ -25,7 +26,7 @@ export function doneByLabel(pane: Pane) {
   return pane.done_by === 'agent' ? 'Done by agent' : pane.done_by === 'user' ? 'Done by you' : 'Done: backlog item done'
 }
 
-export const taskStateLabel = { needs: 'needs you', working: 'working', done: 'done', idle: 'idle', stopped: 'stopped' }
+export const taskStateLabel = { needs: 'needs you', working: 'working', done: 'done', idle: 'idle', stopped: 'stopped', asleep: 'asleep' }
 export const taskRole = (pane: Pane) => pane.task_role ?? 'Helper'
 export const isTaskAdvisor = (pane: Pane) => pane.role === 'advisor' || pane.task_role === 'Advisor' || pane.task_role === 'Second advisor'
 export const taskIdentity = (pane: Pane) => JSON.stringify([pane.id, pane.thread])

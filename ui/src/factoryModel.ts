@@ -17,6 +17,7 @@ import type { Pane } from './api'
 import type { Item, Row } from './backlogItems'
 import { tabOfSource } from './backlogItems'
 import { needsYou } from './paneState'
+import { isAsleep } from './sleep'
 import { dayParts, fmtDate, fmtDay, fmtTime, zonedTime, zonedTimeLatest } from './zone'
 
 export const PHASES = ['inbox', 'spec', 'build', 'review', 'verify', 'deploy', 'done'] as const
@@ -35,7 +36,7 @@ export interface FactoryData { now: number; tools: Record<string, FactoryTool[]>
 
 export type Role = 'main' | 'worker' | 'reviewer' | 'advisor'
 /** working: the agent runs a turn. prompt: a permission, question or plan on screen waits for Mak. waits: the turn ended with a question for Mak. idle: nothing. */
-export type AgentState = 'working' | 'prompt' | 'waits' | 'idle'
+export type AgentState = 'working' | 'prompt' | 'waits' | 'idle' | 'asleep'
 export interface Agent { pane: Pane; name: string; role: Role; state: AgentState; step: string; tools: FactoryTool[]; last: number; sweep: SweepLine[] }
 export interface Task {
   id: string
@@ -136,12 +137,13 @@ export function itemTabs(panes: Pane[], rows: Row[]): Map<string, ItemTab[]> {
 }
 
 export function agentState(pane: Pane): AgentState {
+  if (isAsleep(pane)) return 'asleep'  // B577: its agent ended to free memory; Wake starts it again
   if (needsYou(pane.state)) return 'prompt'
   if (pane.state === 'Working') return 'working'
   if (pane.ask && !pane.ask.later && !(pane.ask.snoozed_until && pane.ask.snoozed_until * 1000 > Date.now())) return 'waits'
   return 'idle'
 }
-export const STATE_NAMES: Record<AgentState, string> = { working: 'Working', prompt: 'Waits for you', waits: 'Waits for you', idle: 'Idle' }
+export const STATE_NAMES: Record<AgentState, string> = { working: 'Working', prompt: 'Waits for you', waits: 'Waits for you', idle: 'Idle', asleep: 'Asleep' }
 
 const toolText = (tool: FactoryTool) => `${tool.name} ${tool.title}`
 /** The step a tab is on now, in words: its latest tool call. */
@@ -355,14 +357,17 @@ export function buildFloor({ panes, rows, data, groupName, now, zone }: Input): 
     const { agents: linked, ref, reasons } = links
     const own = linked[0]
     promote(linked)
-    const busy = linked.some(entry => entry.state !== 'idle')
+    const busy = linked.some(entry => entry.state !== 'idle' && entry.state !== 'asleep')
     const last = Math.max(...linked.map(entry => entry.last))
     let phase: Phase
     let why: string
     if (!busy) {
       if (now - last > DAY || !last) { parked += 1; continue }
       phase = 'done'
-      why = linked.length === 1 ? `tab idle; its last turn ended ${clock(last)}; no backlog item` : `tabs idle; last activity ${clock(last)}; no backlog item`
+      // B577: name a sleeping tab as asleep, not idle.
+      const asleep = linked.filter(entry => entry.state === 'asleep').length
+      const rest = asleep === 0 ? 'idle' : asleep === linked.length ? 'asleep' : 'idle or asleep'
+      why = linked.length === 1 ? `tab ${rest}; its last turn ended ${clock(last)}; no backlog item` : `tabs ${rest}; last activity ${clock(last)}; no backlog item`
     } else ({ phase, why } = phaseOfLinked(linked))
     tasks.push(finish({ id: pane.id, ref, title: own.name, group: groupName?.(pane) || folderName(pane.dir), phase, why: withLinks(why, reasons), agents: linked, last, deploys: deploysOf(ref), commits: commitsOf(ref) }, now))
   }

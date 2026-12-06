@@ -263,7 +263,7 @@ class WorktreeDiscovery(unittest.TestCase):
         # A reviewer is a helper (quick_tab.py skips it) but keeps no role, so tab_brief.py still names it.
         self.assertEqual([entry.get('helper') for entry in entries], [None, None, None, None, 'reviewer'])
         self.assertEqual(entries[0]['position'], '4.0')
-        self.assertTrue(run.call_args.args[0][-1].endswith('#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'))
+        self.assertIn('#{@zoom_for}\t#{@tether_role}\t#{pane_dead}', run.call_args.args[0][-1])
 
     def test_role_field_marks_the_coordinator_and_its_report_setting(self):
         with tempfile.TemporaryDirectory() as folder:
