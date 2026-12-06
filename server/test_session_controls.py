@@ -226,6 +226,21 @@ class ReviewDraftTests(unittest.TestCase):
         self.assertIs(caught.exception, failure)
         self.assertEqual(str(failure), 'An approval appeared during delivery. ' + terminal.UNSENT_KEPT)
 
+    def test_review_send_reports_kept_or_unchecked_paste_also_when_wrapping_io_errors(self):
+        entry = dict(self.entry, agent='antigravity')
+        for cleanup, note in ((RuntimeError(terminal.UNSENT_KEPT), terminal.UNSENT_KEPT),
+                              (RuntimeError('Antigravity is working.'), terminal.UNSENT_UNCHECKED),
+                              (OSError('tmux gone'), terminal.UNSENT_UNCHECKED)):
+            for failure, shown in ((RuntimeError('failed.'), 'failed.'),
+                                   (OSError('pipe'), 'Could not deliver the review message.')):
+                with self.subTest(cleanup=cleanup, failure=failure):
+                    failure.pasted = self.message
+                    with patch.object(server, 'send_text', side_effect=failure), \
+                            patch.object(server, 'clear_unsent', side_effect=cleanup):
+                        with self.assertRaises(RuntimeError) as caught:
+                            server.review_send(entry, self.message, 'Working')
+                    self.assertEqual(str(caught.exception), f'{shown} {note}')
+
     def test_review_send_pasted_text_is_only_used_for_antigravity(self):
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):

@@ -224,7 +224,7 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
             ('busy_paste_lines_narrow50', lines + 'last line', True),
             ('busy_paste_chars', 'é' * 1489, True),
             ('busy_paste_chars', 'é' * 1488, False),
-            ('busy_capped_draft', capped, True),
+            ('busy_capped_draft', capped, False),  # hidden rows cannot be matched
             ('busy_capped_draft', capped + ' extra', False),
             ('busy_draft', 'After that, reply with the single word banana.', True),
             ('busy_draft', 'After that, reply with the single word banana. More.', False),
@@ -255,6 +255,34 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'still in the Antigravity input box'):
             terminal.clear_unsent(self.entry, 'another line\n' * 19 + 'last line', run, pasted=True)
         self.assert_keys(run)
+
+    def test_clear_with_expect_stops_when_a_later_read_is_not_what_is_left_of_the_draft(self):
+        three = capture('queued_draft', BUSY_FIXTURES)
+        for later in ('busy_draft', 'busy_paste_lines'):
+            with self.subTest(later=later):
+                run = self.pane(three, capture(later, BUSY_FIXTURES))
+                draft = terminal.prompt_draft(self.entry, self.pane(three), busy_ok=True)
+                with self.assertRaises(terminal.DraftChanged):
+                    terminal.clear_draft(self.entry, run, expect=draft)
+                self.assert_keys(run, 'C-e', 'C-u')
+
+    def test_clear_with_expect_follows_a_draft_that_shrinks_from_the_end(self):
+        two = capture('queued_draft', BUSY_FIXTURES)
+        rows = plain(two).splitlines()
+        start, end = terminal.antigravity_input_box(rows, busy_ok=True)
+        rows[start + 1] = ''  # C-u emptied the last row
+        run = self.pane(two, '\n'.join(rows), capture('queued', BUSY_FIXTURES))
+        draft = terminal.prompt_draft(self.entry, self.pane(two), busy_ok=True)
+        terminal.clear_draft(self.entry, run, expect=draft)
+        self.assert_keys(run, 'C-e', 'C-u', 'BSpace')
+
+    def test_submit_error_after_enter_carries_no_pasted_text(self):
+        empty = capture('busy_before_send', BUSY_FIXTURES)
+        failure = terminal.DeliveryUnknown({})
+        with patch.object(terminal, 'antigravity_submit', side_effect=failure), self.assertRaises(
+                terminal.DeliveryUnknown) as caught:
+            terminal.submit(self.entry, 'Keep working.', self.pane(empty, empty))
+        self.assertFalse(hasattr(caught.exception, 'pasted'))
 
     def test_clear_unsent_with_an_empty_box_sends_nothing(self):
         run = self.pane(capture('busy_before_send', BUSY_FIXTURES))

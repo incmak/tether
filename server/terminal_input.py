@@ -3127,11 +3127,13 @@ AGY_PASTE_LINES = re.compile(r'\[Pasted text #\d+ \+(\d+) lines\]')
 AGY_PASTE_CHARS = re.compile(r'\[Pasted text #\d+ (\d+) chars\]')
 AGY_CAPPED_TOP = re.compile(r'↑ \d+ more lines')
 UNSENT_KEPT = 'The unsent text is still in the Antigravity input box. Clear it there, or tap Clear in the chat.'
+UNSENT_UNCHECKED = ('Tether could not check the Antigravity input box after the failed send. '
+                    'Open the terminal: the unsent text may still be there.')
 
 
 def _agy_paste_shown(draft, pasted):
     """True when the Antigravity box shows exactly the paste of `pasted`, in one of agy 1.5.25's three shapes:
-    the text itself, a placeholder with its count (counts read live, B1038), or the tail of a capped composer."""
+    the text itself or a placeholder with its count (counts read live, B1038). A capped composer never matches."""
     rows = [row.strip() for row in draft if row.strip()]
     flat = lambda text: ''.join(text.split())
     if not rows:
@@ -3140,8 +3142,7 @@ def _agy_paste_shown(draft, pasted):
                            or (m := AGY_PASTE_CHARS.fullmatch(rows[0])) and int(m[1]) == len(pasted)):
         return True
     if AGY_CAPPED_TOP.fullmatch(rows[0]):
-        tail = flat(''.join(rows[1:]))
-        return len(tail) >= 30 and flat(pasted).endswith(tail)
+        return False  # the hidden rows cannot be matched to the paste
     return flat(''.join(rows)) == flat(pasted)
 
 
@@ -4001,14 +4002,30 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     if before_clear is not None:
         before_clear()
     keys('C-e')
+    shown = ''.join(''.join(draft).split())
+
+    def cleared():
+        """True when the box is empty. With `expect` on Antigravity, each read must keep only the start of the
+        last one (C-u and BSpace delete from the end); any other text is someone else's, so stop before a key."""
+        nonlocal shown
+        now = prompt_draft(entry, run, busy_ok=busy_ok)
+        if not any(now):
+            return True
+        if expect is not None and busy_ok:
+            text = ''.join(''.join(now).split())
+            if not shown.startswith(text):
+                raise DraftChanged
+            shown = text
+        return False
+
     # Ctrl+U clears to the start of the line; Backspace joins the previous line of a multi-line draft.
     for _ in range(40):
         keys('C-u')
         time.sleep(.05)
-        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
+        if cleared():
             return
         keys('BSpace')
-        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
+        if cleared():
             return
     raise DraftError('Could not clear the draft. Clear it in Termius.')
 
@@ -4197,8 +4214,9 @@ ENTER_POLL = ('claude', 'codex')
 
 
 def _mark_pasted(exc, pasted, message):
-    """Tell the caller which text a failed send left in the input, so its cleanup can match it."""
-    if pasted and not hasattr(exc, 'pasted'):
+    """Tell the caller which text a failed send left in the input, so its cleanup can match it. Only before Enter:
+    after Enter the paste may be gone and a later paste may look the same (B1038)."""
+    if pasted and not isinstance(exc, UnconfirmedDelivery) and not hasattr(exc, 'pasted'):
         exc.pasted = message
     return exc
 
@@ -4289,12 +4307,12 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
                     raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     except (DraftError, UnconfirmedDelivery) as exc:
-        _mark_pasted(exc, pasted, message)
+        _mark_pasted(exc, pasted and not enter_attempted, message)
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         if enter_attempted and entry.get('_review'):
-            raise _mark_pasted(UnconfirmedDelivery('Could not confirm review message delivery.'), pasted, message) from exc
-        _mark_pasted(exc, pasted, message)
+            raise UnconfirmedDelivery('Could not confirm review message delivery.') from exc
+        _mark_pasted(exc, pasted and not enter_attempted, message)
         raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
