@@ -912,6 +912,11 @@ def _mak_request(headers):
     return headers.get('X-Tether-Hook') is None and bool(audit._browser(ua.lower()))
 
 
+def _mak_reply(headers, text):
+    """Mak's own reply from the Tether UI. A slash command or a ! shell line is not a reply to the agent."""
+    return isinstance(text, str) and not text.strip().startswith(('/', '!')) and _mak_request(headers)
+
+
 def _restart_saved_review(entry, headers):
     try:
         review_links.mak_reply(entry['id'], helper_tabs.verified_thread(entry), actor=audit.actor_from_request(headers))
@@ -926,16 +931,15 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
 
     def send_answer(config, text, state):
-        delivery = send_text(config, text, state, held=True, user=True, resume_check=resume_check)
-        if headers is not None and _mak_request(headers):
-            _restart_saved_review(config, headers)
-        return delivery
+        return send_text(config, text, state, held=True, user=True, resume_check=resume_check)
 
     with screen_write(entry, body):
         result = task_tree_answer.answer(body, entry, tree.run, fresh_status, send_answer,
                                          reply_turn=notification_reply_turn)
     if body.get('text') is not None:
         task_user_delivery(entry)
+        if headers is not None and _mak_reply(headers, body['text']):
+            _restart_saved_review(entry, headers)  # the caller still holds SEND_LOCK
     else:
         TASK_SEND_AT[pane] = time.monotonic()
     attention.STORE.clear(pane, entry['thread'])
@@ -2583,11 +2587,11 @@ def friday_draft_runtime():
                                  lock=SEND_LOCK, invalidate=forget_sessions, run=subprocess.run)
 
 
-def submit(message, config=None, *, user=False):
+def submit(message, config=None, *, user=False, on_sent=None):
     config = config or settings()
     resume_check = _prepare_resume_message(message, preload=True)
     with SEND_LOCK:
-        return submit_locked(message, config, user=user, resume_check=resume_check)
+        return submit_locked(message, config, user=user, resume_check=resume_check, on_sent=on_sent)
 
 
 def _require_writable(config):
@@ -2656,8 +2660,9 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
             sleep_state.check_thread_owner(thread, entries, pane=in_process, run=subprocess.run)
 
 
-def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None):
-    """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures."""
+def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None, on_sent=None):
+    """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
+    on_sent: called after the delivery, before the caller releases SEND_LOCK."""
     pane_transition.check(config['id'])
     _require_writable(config)
     if resume_check is None and resume_targets(message)[0]:
@@ -2701,6 +2706,8 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             if config.get('_review'):
                 raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
             raise
+    if on_sent is not None:
+        on_sent()
     return delivery
 
 
@@ -2720,11 +2727,12 @@ def task_user_delivery(entry):
         pass  # The recorded user send still invalidates the mark.
 
 
-def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None):
+def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None, on_sent=None):
     """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
-    exact: deliver an approved text without the composer's normalization or added context."""
+    exact: deliver an approved text without the composer's normalization or added context.
+    on_sent: called after the delivery, while SEND_LOCK is still held."""
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
@@ -2746,7 +2754,8 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             try:
                 before = capture(config)
                 mark = codex_rollout_mark(config.get('transcript'))
-                delivery = submit_locked(message, config, user=user, reply_watch=watch, resume_check=resume_check)
+                delivery = submit_locked(message, config, user=user, reply_watch=watch, resume_check=resume_check,
+                                         on_sent=on_sent)
             except BaseException:
                 terminal_replies.unwatch(config, watch)
                 raise
@@ -2758,10 +2767,11 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             terminal_replies.unwatch(config, watch)  # no recorder will release it
             raise
     elif not held and not exact and resume_check is None:
-        delivery = submit(message, config, user=user)
+        delivery = submit(message, config, user=user, on_sent=on_sent)
     else:
         with nullcontext() if held else SEND_LOCK:
-            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check)
+            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check,
+                                     on_sent=on_sent)
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
@@ -5055,6 +5065,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 resume_check = _prepare_resume_message(message)
                 resume = {'resume_check': resume_check} if resume_check is not None else {}
+                if self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message):
+                    resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                 try:
                     delivery = send_text(config, message, user=True, **resume)
                 except ConversationChanged:
@@ -5065,8 +5077,6 @@ class Handler(BaseHTTPRequestHandler):
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
                     return
-                if self.path == '/mobile/api/message' and not shell_mode and _mak_request(self.headers):
-                    _restart_saved_review(config, self.headers)
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except pane_transition.Conflict as exc:

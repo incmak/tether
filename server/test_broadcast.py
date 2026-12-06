@@ -228,7 +228,7 @@ class EndpointTests(unittest.TestCase):
             return response.status, json.loads(response.read())
 
     def message(self, headers=BROWSER, **fields):
-        body = dict(session='%1', thread=WORKER_THREAD, message='Continue the review.', **fields)
+        body = {'session': '%1', 'thread': WORKER_THREAD, 'message': 'Continue the review.', **fields}
         with patch.object(server.shell_log, 'folder_note', return_value=''):
             return self.post(body, path='/mobile/api/message', headers=headers)
 
@@ -295,6 +295,27 @@ class EndpointTests(unittest.TestCase):
             with self.subTest(headers=headers):
                 self.assertEqual(self.message(headers)[0], 200)
                 self.assert_cap_unchanged(cap)
+
+    def test_command_messages_leave_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        for message in ('/status', ' /cost ', '/pwd here', '!ls'):
+            with self.subTest(message=message):
+                self.assertEqual(self.message(message=message)[0], 200)
+                self.assert_cap_unchanged(cap)
+
+    def test_message_restarts_saved_cap_before_the_send_lock_is_released(self):
+        self.save_cap()
+        held = []
+        reply = server.review_links.mak_reply
+
+        def mak_reply(*args, **kwargs):
+            held.append(server.SEND_LOCK._lock.locked())
+            return reply(*args, **kwargs)
+
+        with patch.object(server.review_links, 'mak_reply', side_effect=mak_reply):
+            self.assertEqual(self.message()[0], 200)
+        self.assertEqual(held, [True])
+        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
 
     def test_failed_message_leaves_saved_cap_unchanged(self):
         cap = self.save_cap()
@@ -396,7 +417,7 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.sent, [('%1', body['text'])] * 2)
         self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
 
-    def test_task_tree_menu_answers_leave_saved_cap_unchanged(self):
+    def test_task_tree_menu_text_answer_restarts_saved_cap_and_a_pick_does_not(self):
         cap = self.save_cap()
         row = {'state': 'Input needed', 'attention': {'reason': 'menu', 'menu_verified': 'fixture',
                'options': [{'id': 1, 'text': 'Yes'}, {'id': 2, 'text': 'Other', 'free': True}]}}
@@ -405,12 +426,15 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'fresh_status', return_value=row), \
                 patch.object(terminal_input, 'menu_choose') as pick:
             digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=None)
-            for answer in ({'choice': 1}, {'text': 'Other answer.'}):
+            for answer in ({'choice': 1}, {'text': '/status'}):
                 with self.subTest(answer=answer):
                     body = dict(pane='%1', thread=WORKER_THREAD, digest=digest, **answer)
                     self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
                     self.assert_cap_unchanged(cap)
-        self.assertEqual(pick.call_count, 2)
+            body = dict(pane='%1', thread=WORKER_THREAD, digest=digest, text='Other answer.')
+            self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
+        self.assertEqual(pick.call_count, 3)
+        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
 
     def test_saved_cap_store_failure_does_not_fail_accepted_send(self):
         cap = self.save_cap()

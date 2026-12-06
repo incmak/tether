@@ -502,19 +502,28 @@ def check_cap(worker, thread):
         _check_cap(_read(), worker, thread)
 
 
+def _restartable(cap, key):
+    return (_is_cap(cap) and _saved(cap) and _cap_key(cap) == key
+            and cap.get('paused') != UPGRADE_PAUSE and _at_cap(cap))
+
+
 def mak_reply(worker, thread, *, actor=None):
-    """Restart saved caps after a browser reply to a verified conversation."""
+    """Restart saved caps after a browser reply to a verified conversation. The caller holds SEND_LOCK."""
     if not thread:
         return 0
     key = (worker, thread)
+    try:  # Most sends have no saved cap: look without waiting for the store lock first.
+        if not any(_restartable(row, key) for row in _read()):
+            return 0
+    except (OSError, ValueError):
+        pass
     with _lock:
         rows = _read()
         if key in _feedback_in_flight or any(_is_link(row) and _cap_key(row) == key for row in rows):
             return 0
         restarted = []
         for cap in rows:
-            if (_is_cap(cap) and _saved(cap) and _cap_key(cap) == key
-                    and cap.get('paused') != UPGRADE_PAUSE and _at_cap(cap)):
+            if _restartable(cap, key):
                 _reset_cap(cap)
                 restarted.append(cap)
         if restarted:
