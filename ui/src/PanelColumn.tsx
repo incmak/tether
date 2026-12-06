@@ -83,6 +83,7 @@ function Handle({ vertical, label, share, style, onMove, onDone, onReset, onStep
 const handleAt = (share: number, j: number, cells: number) => `calc((100% - ${(cells - 1) * GAP}px) * ${share.toFixed(4)} + ${j * GAP + GAP / 2 - 6}px)`
 
 interface ColumnProps {
+  hidden?: boolean
   api: Api
   desk: DesktopLayout
   pane: Pane
@@ -92,7 +93,7 @@ interface ColumnProps {
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
-export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnProps) {
+export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: ColumnProps) {
   const cols = panelCols(desk)
   const [draft, setDraft] = useState<{ width?: number; split?: number; rows?: { c: number; bounds: number[] } } | null>(null)
   const draftRef = useRef(draft)
@@ -138,7 +139,7 @@ export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnPr
   const setRows = (c: number, bounds: number[]) => setPanels(current => ({ cols: panelCols(current).map((col, n) => n === c ? { ...col, rows: bounds } : col) }))
   const menuItem = menu ? cols.flatMap(col => col.items).find(item => item.id === menu.id) : undefined
 
-  return <aside ref={root} className={shown ? 'panel-column expanded' : 'panel-column'} style={shown ? undefined : { flexBasis: `${(width * 100).toFixed(2)}%` }} aria-label="Panels">
+  return <aside ref={root} hidden={hidden || undefined} className={shown ? 'panel-column expanded' : 'panel-column'} style={shown ? undefined : { flexBasis: `${(width * 100).toFixed(2)}%` }} aria-label="Panels">
     {!shown && <Handle vertical label="Resize the panel column" share={width} style={{ left: -2, top: 8, bottom: 8 }}
       onMove={event => { const area = root.current!.parentElement!.getBoundingClientRect(); preview({ width: Math.min(0.75, Math.max(0.2, (area.right - event.clientX) / area.width)) }) }}
       onDone={save} onReset={() => setPanels(() => ({ width: undefined }))} onStep={step => setPanels(current => ({ width: Math.min(0.75, Math.max(0.2, panelWidth(current) - step)) }))} />}

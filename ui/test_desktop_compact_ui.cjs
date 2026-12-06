@@ -510,7 +510,7 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   const workspace = page.locator('.workspace')
   const sidebar = page.locator('aside#desktop-sessions')
   const slots = workspace.locator('.slots > .slot')
-  const showSlots = count => page.waitForFunction(count => document.querySelectorAll('.workspace .slots > .slot').length === count, count)
+  const showSlots = count => page.waitForFunction(count => document.querySelectorAll('.workspace .slots > .slot:not([hidden])').length === count, count)
   await visible(rail)
   await visible(slots.first().locator('.chat-pager > .chat-page').getByText('The build passed.', { exact: true }))
   await visible(sidebar.locator('.sidebar-compact .session-main').first())
@@ -986,6 +986,21 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   await attachMenu.getByRole('menuitem', { name: 'Files', exact: true }).press('Escape')
   await hidden(attachMenu)
   await composerSize(60, 50)
+  // The one row shows + left of the text field, so + also comes first in Tab order (WCAG 2.4.3).
+  // Opening the menu moves + into the open box and back; keyboard focus stays on it.
+  const isFocused = locator => locator.evaluate(element => element === document.activeElement)
+  assert.ok(await form.evaluate(element => !!(element.querySelector('.attach').compareDocumentPosition(element.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING)))
+  await form.locator('.attach').focus()
+  await page.keyboard.press('Enter')
+  await visible(attachMenu)
+  await page.keyboard.press('Escape')
+  await hidden(attachMenu)
+  await composerSize(60, 50)
+  assert.ok(await isFocused(form.locator('.attach')))
+  await page.keyboard.press('Tab')
+  assert.ok(await isFocused(field))
+  await field.blur()
+  await composerSize(60, 50)
   await form.locator('input[type=file]').first().setInputFiles({
     name: 'plan.txt', mimeType: 'text/plain', buffer: Buffer.from('Fixture plan'),
   })
@@ -1143,6 +1158,35 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   assert.equal(await slots.count(), 1)
   assert.deepEqual(errors, [])
   await page.unrouteAll({ behavior: 'wait' })
+})
+
+test('a leading + in each of two slots opens only its own menu', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const context = await browser.newContext({ viewport: { width: 1600, height: 768 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+  t.after(() => context.close())
+  const { page, errors } = await fixture(context, server, { preferences: {
+    agentBubble: false, layout: { desktop: { count: 2, panes: ['%1', '%2'], sidebar: false, inbox: false } },
+  } })
+  const slots = page.locator('.slots.multi > .slot')
+  const forms = [slots.nth(0).locator('form.composer'), slots.nth(1).locator('form.composer')]
+  for (const form of forms) await visible(form.locator('textarea'))
+  // Both one-row boxes put + first. A click on + moves it into the open box; the menu stays open and belongs to that slot.
+  for (const form of forms) assert.ok(await form.evaluate(element => element.firstElementChild && !!(element.querySelector('.attach')
+    .compareDocumentPosition(element.querySelector('textarea')) & Node.DOCUMENT_POSITION_FOLLOWING)))
+  const menus = page.locator('.attach-menu')
+  await forms[0].locator('.attach').click()
+  await visible(menus.first())
+  assert.equal(await slots.nth(0).locator('.attach-menu').count(), 1)
+  await page.keyboard.press('Escape')
+  await hidden(menus.first())
+  await forms[1].locator('.attach').click()
+  await visible(menus.first())
+  assert.equal(await menus.count(), 1)
+  assert.equal(await slots.nth(1).locator('.attach-menu').count(), 1)
+  assert.deepEqual(errors, [])
 })
 
 test('slot, tab and stack drags keep their own actions', async t => {
@@ -1341,7 +1385,7 @@ test('desktop Sessions mouse actions drag tabs, sessions and past chats, reorder
   await options.getByRole('button', { name: 'Save', exact: true }).click()
   await hidden(options)
   await visible(stack('Build').getByRole('button', { name: /^Confirm the release,/ }))
-  assert.deepEqual(actions.at(-1), { endpoint: 'pane-name', pane: '%3', name: 'Confirm the release' })
+  assert.deepEqual(actions.at(-1), { endpoint: 'pane-name', pane: '%3', name: 'Confirm the release', thread: 'fixture-3' })  // the rename binds to the tab's chat (52415f30)
 
   const bar = page.getByRole('toolbar', { name: 'Selected tabs' })
   await row('%1').click({ modifiers: ['ControlOrMeta'] })

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { errorText } from './api'
+import { errorText, normalizeBridge } from './api'
 import { useBackStep, type StepOptions } from './backNav'
 
 type Delta = { base?: unknown; version?: unknown; set?: Record<string, unknown>; unset?: unknown; messages?: { drop?: unknown; keep?: unknown; tail?: unknown } }
@@ -60,7 +60,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
       stream = new EventSource(`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`)
       stream.onmessage = event => {
         try {
-          const result = JSON.parse(event.data) as T
+          const result = normalizeBridge(JSON.parse(event.data) as T)
           active.current?.abort()  // an older poll must not overwrite a pushed update
           received = Date.now(); shown.current = result; setData(result); setError(''); setLoading(false)
         } catch { received = 0 }
@@ -89,6 +89,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
           return
         }
         active.current?.abort()  // an older poll must not overwrite a pushed update
+        next = normalizeBridge(next)
         received = Date.now(); shown.current = next; setData(next); setError(''); setLoading(false)
       })
       stream.addEventListener('idle', () => { if (received) received = Date.now() })

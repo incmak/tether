@@ -55,7 +55,7 @@ class FridayNotesTests(unittest.TestCase):
         first = self.hold('  Urgent \t Call  Spec ', ['Keep Q1.'], chat='Spec Chat')
         self.assertEqual(first, {
             'id': 'T1', 'title': 'Urgent Call Spec', 'chat': 'Spec Chat',
-            'notes': [{'text': 'Keep Q1.', 'at': NOW}], 'state': 'open',
+            'notes': [{'id': 'N1', 'text': 'Keep Q1.', 'at': NOW}], 'state': 'open',
             'created': NOW, 'updated': NOW, 'sent_at': None, 'sent_to': None, 'draft': None,
         })
         self.hold('URGENT-call spec', ['Keep Q2.'], now=NOW + 1)
@@ -64,8 +64,49 @@ class FridayNotesTests(unittest.TestCase):
         self.assertEqual((saved['id'], saved['chat'], saved['created'], saved['updated']),
                          ('T1', 'New Chat', NOW, NOW + 3))
         self.assertEqual([note['text'] for note in saved['notes']], [f'Keep Q{i}.' for i in range(1, 5)])
+        self.assertEqual([note['id'] for note in saved['notes']], ['N1', 'N2', 'N3', 'N4'])
+        self.assertNotIn('note_next', saved)
         for title, expected in (('Specifier', 'T2'), ('Straße changes', 'T3'), ('STRASSE changes', 'T3')):
             self.assertEqual(self.hold(title)['id'], expected)
+
+    def test_legacy_twins_get_stable_ids_on_read_and_save_on_write(self):
+        legacy = [{'text': 'Twin', 'at': NOW}] * 2
+        self.folder.mkdir()
+        opened = dict(id='T1', title='Legacy', chat='', notes=legacy, state='open',
+                      created=NOW, updated=NOW, sent_at=None, sent_to=None, draft=None)
+        sent = dict(opened, id='T2', title='Previously sent', state='sent', sent_at=NOW, sent_to='Elsewhere')
+        original = json.dumps({'topics': [opened, sent]}).encode()
+        self.path.write_bytes(original)
+
+        numbered = [dict(note, id=f'N{number}') for number, note in enumerate(legacy, 1)]
+        visible = {'topics': [dict(opened, notes=numbered), dict(sent, notes=numbered)]}
+        self.assertEqual(notes.listing(NOW), visible)
+        self.assertEqual(notes.listing(NOW), visible)
+        expired = NOW + notes.SENT_AGE + 1
+        self.assertEqual(notes.listing(expired), {'topics': visible['topics'][:1]})
+        self.assertEqual(notes.listing(expired, scope='stored'), visible)
+        self.assertEqual(self.path.read_bytes(), original)
+
+        self.hold('New topic')
+        stored = json.loads(self.path.read_bytes())['topics']
+        for topic in stored[:2]:
+            self.assertEqual(topic['notes'], numbered)
+            self.assertEqual(topic['note_next'], 3)
+
+    def test_load_repairs_note_ids_from_saved_counter_or_highest_kept_id(self):
+        public = self.hold('Server', ['Keep', 'Duplicate', 'Malformed', 'Also keep'])
+        data = json.loads(self.path.read_bytes())
+        saved, = data['topics']
+        for note, identifier in zip(saved['notes'], ['N2', 'N2', 'N01', 'N7']):
+            note['id'] = identifier
+        for counter, start in [(12, 12), (4, 8), (True, 8), ('20', 8), (0, 8)]:
+            with self.subTest(counter=counter):
+                saved['note_next'] = counter
+                self.path.write_text(json.dumps(data))
+                visible, = notes.listing(NOW)['topics']
+                self.assertEqual(visible['id'], public['id'])
+                self.assertEqual(visible['notes'], [dict(note, id=identifier) for note, identifier in zip(
+                    public['notes'], ['N2', f'N{start}', f'N{start + 1}', 'N7'])])
 
     def test_hold_and_find_keep_distinct_title_characters(self):
         cases = (
@@ -442,7 +483,7 @@ class FridayNotesTests(unittest.TestCase):
             self.assertEqual(exc.exception.status, 400)
         self.assertEqual(notes.drop('server', 2, now=NOW + 1), {'dropped': 'note', 'topic': 'Server', 'left': 1})
         saved, = notes.listing()['topics']
-        self.assertEqual(saved['notes'], [{'text': 'First', 'at': NOW}])
+        self.assertEqual(saved['notes'], [{'id': 'N1', 'text': 'First', 'at': NOW}])
         self.assertEqual(saved['updated'], NOW + 1)
         self.assertEqual(notes.drop('server', 1, now=NOW + 2), {'dropped': 'note', 'topic': 'Server', 'left': 0})
         self.assertEqual(notes.pinned(), [])
@@ -507,7 +548,55 @@ class FridayNotesTests(unittest.TestCase):
         self.assertEqual(notes.drop(None, 2, now=NOW + 1, topic_id=topic['id'], text='Second'),
                          {'dropped': 'note', 'topic': 'Server', 'left': 1})
         saved, = notes.listing(NOW + 1)['topics']
-        self.assertEqual(saved['notes'], [{'text': 'First', 'at': NOW}])
+        self.assertEqual(saved['notes'], [{'id': 'N1', 'text': 'First', 'at': NOW}])
+
+    def test_drop_by_note_id_removes_the_exact_twin_despite_a_stale_number(self):
+        for title, texts, expected in [('Pair', ['Twin'] * 2, ['N1']),
+                                       ('Trio', ['Twin'] * 3, ['N1', 'N3'])]:
+            with self.subTest(title=title):
+                topic = self.hold(title, texts)
+                self.assertEqual(notes.drop(None, 1, NOW + 1, topic_id=topic['id'], note_id='N2', text='Twin'),
+                                 {'dropped': 'note', 'topic': title, 'left': len(expected)})
+                saved = next(item for item in notes.listing(NOW + 1)['topics'] if item['id'] == topic['id'])
+                self.assertEqual([note['id'] for note in saved['notes']], expected)
+                self.assertEqual(saved['updated'], NOW + 1)
+
+    def test_drop_by_note_id_refuses_stale_id_or_text_and_removes_the_empty_topic(self):
+        topic = self.hold('Server', ['Only note'])
+        before = self.path.read_bytes()
+        for identifier, text in [('N2', 'Only note'), ('N1', 'Old text')]:
+            with self.subTest(identifier=identifier, text=text):
+                with self.assertRaisesRegex(notes.NotesError, 'Those notes changed') as exc:
+                    notes.drop(None, now=NOW, topic_id=topic['id'], note_id=identifier, text=text)
+                self.assertEqual(exc.exception.status, 409)
+                self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(notes.drop(None, now=NOW, topic_id=topic['id'], note_id='N1'),
+                         {'dropped': 'note', 'topic': 'Server', 'left': 0})
+        self.assertEqual(notes.listing(NOW), {'topics': []})
+        fresh = self.hold('Server')
+        self.assertEqual((fresh['id'], fresh['notes'][0]['id']), ('T2', 'N1'))
+
+    def test_drop_tail_then_hold_uses_saved_next_number(self):
+        topic = self.hold('Server', ['First', 'Tail'])
+        notes.drop(None, now=NOW, topic_id=topic['id'], note_id='N2')
+        saved, = json.loads(self.path.read_bytes())['topics']
+        self.assertEqual(saved['note_next'], 3)
+        updated = self.hold('Server', ['New tail', 'Another note'])
+        self.assertEqual(updated['id'], topic['id'])
+        self.assertEqual([note['id'] for note in updated['notes']], ['N1', 'N3', 'N4'])
+
+    def test_hold_at_note_id_limit_refuses_an_overflowing_batch_without_a_partial_append(self):
+        self.hold('Server')
+        data = json.loads(self.path.read_bytes())
+        data['topics'][0]['note_next'] = notes.MAX_NOTE_ID
+        self.path.write_text(json.dumps(data))
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(notes.NotesError, 'out of note numbers') as exc:
+            self.hold('Server', ['Last id', 'No id available'])
+        self.assertEqual(exc.exception.status, 409)
+        self.assertEqual(self.path.read_bytes(), before)
+        saved = self.hold('Server', ['Last id'])
+        self.assertEqual(saved['notes'][-1]['id'], 'N999999999')
 
     def test_sent_retention_order_and_pruning_on_next_save(self):
         self.hold('Old open', now=NOW - 365 * 86400)
@@ -539,6 +628,16 @@ class FridayNotesTests(unittest.TestCase):
                     self.assertEqual(exc.exception.status, 503)
                     self.assertEqual(self.path.read_bytes(), corrupt)
 
+    def test_invalid_raw_topic_stays_byte_exact_during_note_numbering(self):
+        good = self.hold('Valid')
+        del good['notes'][0]['id']
+        invalid = b'{"id":"T2",\r\n  "title":"keep \\u00e9", "notes" : false}'
+        self.path.write_bytes(b'{"topics":[' + invalid + b',' + json.dumps(good).encode() + b']}')
+        self.hold('Fresh')
+        saved = self.path.read_bytes()
+        self.assertIn(invalid, saved)
+        self.assertEqual(json.loads(saved)['topics'][1]['notes'][0]['id'], 'N1')
+
     def test_load_hides_malformed_records_and_keeps_valid_neighbors(self):
         good = self.hold('Valid')
         data = {'version': 1, 'next': 1, 'topics': [None, {}, good, {**good, 'id': 'T8', 'notes': 5},
@@ -546,7 +645,9 @@ class FridayNotesTests(unittest.TestCase):
         self.path.write_text(json.dumps(data))
         self.assertEqual(notes.listing(), {'topics': [good]})
         self.assertEqual(self.hold('Fresh')['id'], 'T11')
-        self.assertEqual(json.loads(self.path.read_text())['topics'][:5], data['topics'][:5])
+        expected = data['topics'][:5]
+        expected[2] = dict(good, note_next=2)
+        self.assertEqual(json.loads(self.path.read_text())['topics'][:5], expected)
         self.path.write_text('{"topics": true}')
         self.assertEqual(notes.listing(), {'topics': []})
 
@@ -627,10 +728,11 @@ class FridayNotesTests(unittest.TestCase):
         data['topics'][0]['draft'] = draft()
         self.path.write_text(json.dumps(data))
         self.assertEqual(notes.drop(None, 1, now=NOW, topic_id=topic['id'])['left'], 1)
-        for note in (None, 1):
-            with self.subTest(note=note), self.assertRaisesRegex(notes.NotesError, 'Close the draft chat first.') as exc:
-                notes.drop(None, note, now=NOW, topic_id=topic['id'])
-            self.assertEqual(exc.exception.status, 409)
+        for target in ({}, {'note': 1}, {'note_id': 'N2'}):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(notes.NotesError, 'Close the draft chat first.') as exc:
+                    notes.drop(None, now=NOW, topic_id=topic['id'], **target)
+                self.assertEqual(exc.exception.status, 409)
         data = json.loads(self.path.read_text())
         data['topics'][0]['draft']['state'] = 'closed'
         self.path.write_text(json.dumps(data))
@@ -714,8 +816,13 @@ class FridayNotesTests(unittest.TestCase):
                          (200, {'dropped': 'note', 'topic': 'Urgent Call Spec', 'left': 0}))
         status, again = request('POST', '/hold', batch)
         self.assertEqual((status, again['id']), (200, 'T2'))  # The emptied topic T1 is gone.
-        exact = {'id': 'T2', 'note': 1, 'text': batch['notes'][0]}
+        exact = {'id': 'T2', 'note': 1, 'note_id': 'N1', 'text': batch['notes'][0]}
         before = self.path.read_bytes()
+        for identifier in (None, 1, True, ['N1'], '1', 'N0', 'N01', 'N1000000000', 'N1\n'):
+            with self.subTest(note_id=identifier):
+                self.assertEqual(request('POST', '/drop', {**exact, 'note_id': identifier}),
+                                 (400, {'error': 'Use a note id.'}))
+                self.assertEqual(self.path.read_bytes(), before)
         for body in ({**exact, 'id': 1}, {**exact, 'text': ['Keep my answer.']},
                      {**exact, 'id': None, 'topic': batch['topic']}, {**exact, 'text': None},
                      {'id': 'T2', 'count': '1'}, {'id': 'T2', 'count': True}, {'id': 'T2', 'count': None},

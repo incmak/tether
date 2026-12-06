@@ -1,5 +1,7 @@
+import type { Sleeping } from './sleep'
 import { fmtDate, fmtTime, sameDay } from './zone'
 import type { StackColor } from './groups'
+import type { QueueEntry } from './queueMatch'
 
 export type Agent = 'claude' | 'codex' | 'antigravity' | 'shell'
 /** Omit browser for the existing test browser. Approved signed tabs use mode: 'agent'. */
@@ -74,6 +76,7 @@ export interface BrowserTabs extends BrowserSelection {
 export type BrowserStreamTabs = Omit<BrowserTabs, 'browsers'>
 export interface BrowserFrame extends BrowserSelection { seq: number; width: number; height: number; top: number; jpeg: string }
 export interface Pane {
+  holdEpoch?: string
   id: string
   tmux_session: string
   label: string
@@ -104,6 +107,7 @@ export interface Pane {
   reviewers_paused?: string[]  // the panes that review each finished turn of this one (server/review_links.py)
   reviewers_held?: string[]  // linked reviewers whose new review requests wait for resume (B591)
   review_grant?: { rounds: number; limit: number; token: string; thread: string | null }
+  review_stalls?: ReviewStall[]  // reviews of this tab that Tether could not read; the card survives a lost push (B1051)
   parent?: string  // the tab that started this one, from @tether_helper (server/helper_tabs.py)
   opened_by?: { pane: string; name: string | null; live: boolean }  // the tab that ran `start` for this one (B400)
   owner?: string  // the live tab that owns this tab's work; the tab nests under it (B400)
@@ -119,6 +123,8 @@ export interface Pane {
   moved_by?: 'user'
   escalated?: boolean  // its owner sent a paused review to you (agent_tab_cli.py escalate)
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)
+  sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
+  keep_awake?: boolean  // the user said never to put this tab to sleep
 }
 /** A session cron job. every: the schedule in words; next: the next run in Unix seconds, approximate (Claude Code adds jitter). */
 export interface PaneCron { id: string; label: string; every: string; next?: number }
@@ -279,6 +285,7 @@ export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined)
   return messages === data.messages ? data : { ...data, messages }
 }
 export interface ChatData {
+  holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
   version?: string
   login_result?: { phase: 'done' | 'failed' | 'unknown'; message: string }
@@ -303,21 +310,146 @@ export interface ChatData {
   footer?: Footer
   usage?: { billing?: 'Gemini API key' }
   scheduled?: Record<string, ScheduledRun>
-  // Claude only, while it works: prompts waiting in its input queue, from any sender (this browser, Friday, another device, the terminal).
-  queued?: { id?: number; text: string; time: string | null }[]
+  // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
+  queued?: QueueEntry[]
+  sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
 export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
-export interface Approval { id: string | null; text: string; actionable: boolean; options?: Choice[] }
+export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
+export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
+  agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : undefined
+export interface Approval extends ScreenBinding { id: string | null; text_id?: string; text: string; actionable: boolean; options?: Choice[] }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
-export interface AskBridgeQuestion { question: string; header: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
-// expires: unix seconds, the current deadline. Each ask-engage call moves it to now + idle (capped by the server).
-export interface AskBridge { id: string; nonce: string; questions: AskBridgeQuestion[]; expires: number; idle?: number }
-/** null hands the question back to the native terminal. A retry must reuse the exact request. */
-export interface AskAnswerRequest { session: string; id: string; nonce: string; answers: Record<string, string | string[]> | null; requestId: string }
+export interface AskBridgeQuestion { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
+interface AskBridgeBase {
+  id: string; nonce: string; waiting?: number; agent?: { type: string | null } | null; tool?: string
+  choices: { id: string; label: string; tone: 'primary' | 'default' | 'danger' }[]
+}
+export type AskBridge = AskBridgeBase & (
+  | { kind: 'ask'; questions: AskBridgeQuestion[] }
+  | { kind: 'plan'; plan: string }
+  | { kind: 'permission'; detail: {
+      title: string; description?: string; command?: string; path?: string; preview?: string; truncated?: boolean
+      flags?: { text: string; tone?: 'danger' }[]
+    } }
+)
+export interface AskAnswer { choice: string; answers?: Record<string, string | string[]>; message?: string }
+export const ASK_NO_LONGER_WAITING = 'This request is no longer waiting.'
+export const BRIDGE_UPDATE_TEXT = 'Tether is updating. Wait a minute, then reload this page to answer.'
+
+// server/ask_bridge.answer_input keys answers by question text and checks multi-select labels as a set.
+// The server never sends a card without questions or with repeated question text or option labels.
+function answerableQuestions(questions: { question: string, options: { label: string }[] }[]) {
+  const unique = (values: string[]) => new Set(values).size === values.length
+  return questions.length > 0 && unique(questions.map(question => question.question))
+    && questions.every(question => unique(question.options.map(option => option.label)))
+}
+
+function validateAskBridge(attention: unknown): AskBridge | 'mismatch' | undefined {
+  if (!isObject(attention) || !('askBridge' in attention)) return undefined
+  const ask = attention.askBridge
+  const optionalStrings = (item: Record<string, unknown>, keys: string[]) =>
+    keys.every(key => item[key] === undefined || typeof item[key] === 'string')
+  if (!isObject(ask) || !hasStrings(ask, ['id', 'nonce']) || !optionalStrings(ask, ['tool'])
+      || (ask.waiting !== undefined && !Number.isFinite(ask.waiting))
+      || (ask.agent != null && (!isObject(ask.agent) || (ask.agent.type !== null && typeof ask.agent.type !== 'string')))
+      || !Array.isArray(ask.choices) || !ask.choices.every(choice => isObject(choice)
+        && hasStrings(choice, ['id', 'label'])
+        && (choice.tone === 'primary' || choice.tone === 'default' || choice.tone === 'danger'))) return 'mismatch'
+  switch (ask.kind) {
+    case 'ask':
+      if (!Array.isArray(ask.questions) || !ask.questions.every(question => isObject(question)
+        && typeof question.question === 'string' && optionalStrings(question, ['header'])
+        && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
+        && Array.isArray(question.options) && question.options.every(option => isObject(option)
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))
+        || !answerableQuestions(ask.questions as { question: string, options: { label: string }[] }[])) return 'mismatch'
+      break
+    case 'plan':
+      if (typeof ask.plan !== 'string') return 'mismatch'
+      break
+    case 'permission': {
+      const { detail } = ask
+      if (!isObject(detail) || typeof detail.title !== 'string'
+          || !optionalStrings(detail, ['description', 'command', 'path', 'preview'])
+          || (detail.truncated !== undefined && typeof detail.truncated !== 'boolean')
+          || (detail.flags !== undefined && (!Array.isArray(detail.flags)
+            || !detail.flags.every(flag => isObject(flag) && typeof flag.text === 'string'
+              && (flag.tone === undefined || flag.tone === 'danger'))))) return 'mismatch'
+      break
+    }
+    default: return 'mismatch'
+  }
+  return ask as unknown as AskBridge
+}
+
+export function normalizeBridge<T>(status: T): T {
+  if (!isObject(status) || validateAskBridge(status.attention) !== 'mismatch') return status
+  const id = isObject(status.attention) && typeof status.attention.id === 'string' ? status.attention.id : ''
+  return { ...status, approval: null, plan: null,
+    attention: { id, reason: 'prompt', text: BRIDGE_UPDATE_TEXT, bridgeMismatch: true } }
+}
+
+export function normalizeSessionBridges<T>(listing: T): T {
+  if (!isObject(listing) || !Array.isArray(listing.sessions)) return listing
+  const panes = listing.sessions
+  const sessions = panes.map(normalizeBridge)
+  return sessions.some((pane, index) => pane !== panes[index]) ? { ...listing, sessions } : listing
+}
+
+/** The only reader of the raw field. A payload that arrived without normalizeBridge and has a wrong shape reads as absent. */
+export function bridgeOf(attention: Attention | null | undefined) {
+  const ask = validateAskBridge(attention)
+  return ask === 'mismatch' ? undefined : ask
+}
+
+export function bridgePromptText(ask: AskBridge) {
+  if (ask.kind === 'ask') return 'Claude has questions for you.'
+  if (ask.kind === 'plan') return 'Claude has a plan for you to review.'
+  return `Claude needs your permission: ${ask.detail.title}.`
+}
+
+export function bridgeReplyNotice(ask: AskBridge, answer: AskAnswer) {
+  if (ask.kind === 'permission' && !ask.agent && answer.choice === 'deny') return 'Deny sent. Tell Claude what to do instead.'
+  if (ask.kind === 'plan' && answer.choice === 'revise') return 'Sent. Tell Claude what to change in the plan.'
+  return ''
+}
+
+export interface BridgeNotice {
+  id: string; nonce: string; thread: string | null; text: string
+}
+
+export function bridgeNoticeMatches(notice: BridgeNotice, data: ChatData) {
+  if (notice.thread !== (data.thread ?? null)) return false
+  const ask = bridgeOf(data.attention)
+  return ask ? ask.id === notice.id && ask.nonce === notice.nonce
+    : !data.approval && !data.plan && !data.attention
+}
+
+export function latestHoldEpoch(status?: string, footer?: string) {
+  if (!status || !footer) return status ?? footer
+  const [statusBoot, statusCount] = status.split(':')
+  const [footerBoot, footerCount] = footer.split(':')
+  // A boot token has no ordering. Use the conversation status if the server restarted between reads.
+  return statusBoot === footerBoot && Number(footerCount) > Number(statusCount) ? footer : status
+}
+
+export async function postAskAnswer(api: Api, session: string, thread: string | null, ask: AskBridge, answer: AskAnswer,
+  requestId: string = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`) {
+  const body: AskAnswerRequest = { session, thread, id: ask.id, nonce: ask.nonce, requestId, ...answer }
+  const result = await api<AskAnswerResult>('ask-answer', body)
+  if (result?.status !== (answer.choice === 'handoff' ? 'handoff' : 'submitted')) throw new Error('Could not send the answer.')
+  return result
+}
+
+export function askAnswerError(failure: unknown) {
+  return failure instanceof ApiError && failure.status === 409 && !failure.hold ? ASK_NO_LONGER_WAITING : errorText(failure)
+}
+interface AskAnswerRequest extends AskAnswer { session: string; thread: string | null; id: string; nonce: string; requestId: string }
 export interface AskAnswerResult { status: 'submitted' | 'handoff' }
 /** ask: Claude's open question from the transcript, when the pane is too short to show all of it. */
 export interface PickerItem { text: string; selected: boolean }
@@ -355,10 +487,11 @@ export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: strin
   sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean; loading: boolean } | null
   details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[] } | null
   back: boolean; message: string | null }
-export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog' | 'command-center'; permissions?: PermissionsDialog; dialog?: ClaudeDialog; center?: CommandCenter;
+export interface Attention extends ScreenBinding { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog' | 'command-center'; permissions?: PermissionsDialog; dialog?: ClaudeDialog; center?: CommandCenter;
   /** reason 'command-center' without center: the reader refused this layout ('blocked': a 🔒 card, a lock or a provider error). message names the Codex version. */
   unread?: { kind: 'list' | 'blocked'; message: string };
   menu_verified?: false | string;
+  bridgeMismatch?: true;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */
   pending?: boolean; markdown?: boolean; fork?: boolean;
   promptId?: string; revision?: string; requiresResponse?: boolean; body?: string; hints?: string[]; actions?: PromptAction[]; title?: string; subtitle?: string; items?: PickerItem[]; more_above?: number; more_below?: number; hint?: string; question?: string; options?: Choice[]; choice?: ChoiceState; ask?: { id: string; questions: AskQuestion[] }; askBridge?: AskBridge; ask_current?: AskCurrent; login?: { url: string; code: boolean; user_code?: string; message?: string } }
@@ -381,6 +514,8 @@ export interface FoundrySpend {
   bill: { state: 'ok'; usd: number; currency: string; checked: number } | { state: 'not-set-up' } | { state: 'error'; hint: string }
 }
 export interface CodexProvider { provider: 'plan' | 'foundry'; profile: string; model: string | null; ready: boolean; hint: string | null; everywhere?: boolean }
+/** A stalled review (server/review_links.py stalled()): the reviewer pane, the review id and its latest reply's preview. */
+export interface ReviewStall { reviewer: string; id: string; preview: string }
 export interface AntigravityProvider { provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null }
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
@@ -404,13 +539,15 @@ export class ApiError extends Error {
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
   readonly code?: string
+  readonly hold: boolean  // the Claude pane reservation or its epoch refused a write
   deliveryUnknown?: AntigravityDelivery | null
-  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null) {
+  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false) {
     super(message)
     this.status = status
     this.draft = draft
     this.approval = approval
     this.code = code
+    this.hold = status === 409 && hold
     this.deliveryUnknown = deliveryUnknown
   }
 }
@@ -458,7 +595,10 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   if (init.method !== 'GET') announceUndo(response, data, path)
   if (!response.ok) throw new ApiError(response.status, data?.error || failed,
     data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
-    path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
+    path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true)
+  const endpoint = path.split('?', 1)[0]
+  if (endpoint === 'chat' || endpoint === 'prompt-action') return normalizeBridge(data) as T
+  if (endpoint === 'sessions') return normalizeSessionBridges(data) as T
   return data as T
 }
 
@@ -509,8 +649,8 @@ export async function requestIfChanged<T>(path: string, last: { tag?: string; da
   })
   if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`)
   last.tag = response.headers.get('ETag') ?? undefined
-  last.data = data as T
-  return data as T
+  last.data = (path === 'sessions' ? normalizeSessionBridges(data) : data) as T
+  return last.data
 }
 /** tmux session names: spaces are fine; tmux turns . and : into _, so they are refused. Same rule as the server. */
 export const SESSION_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,62}[A-Za-z0-9_-])?$/
@@ -618,6 +758,11 @@ export function errorText(error: unknown) {
   console.error('Tether app error:', error)
   return `Something went wrong in Tether.${error instanceof Error && error.message ? ` (${error.name}: ${error.message})` : ''}`
 }
+
+export function prefixedErrorText(error: unknown, prefix: string) {
+  const text = errorText(error)
+  return error instanceof ApiError && error.hold ? text : prefix + text
+}
 export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }
 
@@ -626,7 +771,7 @@ export interface FooterTask { id: string; type?: string; status?: string; descri
 export const usageLabel = (label: string) => ({ '5h': '5-hour', '168h': 'Weekly', '7d': 'Weekly' })[label] ?? label
 export const creditsLabel = (credits?: Footer['credits']) => credits?.unlimited ? 'Unlimited' : credits?.balance != null ? String(credits.balance) : ''
 // The strip under Claude's input box: its suggested next prompt, notices, mode, status line and background agents.
-export interface Footer { observed?: boolean; suggestion?: string; notices?: string[]; effort?: string; tier?: string; mode?: string; status?: string; agents?: FooterAgent[]; update?: string
+export interface Footer { holdEpoch?: string; observed?: boolean; suggestion?: string; notices?: string[]; effort?: string; tier?: string; mode?: string; status?: string; agents?: FooterAgent[]; update?: string
   model?: string; advisor?: { model: string; name: string; source: 'tether' | 'claude'; problems: { code: string; text: string }[] } | null; context?: { percent: number; tokens?: number | null; limit?: number | null }; windows?: UsageWindow[]
   credits?: { balance?: string | number | null; unlimited?: boolean; has_credits?: boolean }
   goal?: string; goal_status?: string; tasks?: string[]; task_details?: FooterTask[]; ide?: string; crons?: FooterCron[]
@@ -635,12 +780,12 @@ export interface Footer { observed?: boolean; suggestion?: string; notices?: str
   denied?: { text: string; reason: string } | null
   // The last auto mode block of this turn, from the PermissionDenied hook.
   blocked?: { tool: string; description: string; command: string; reason: string; at: number } | null
-  heads_up?: { text: string; state?: 'offer' | 'explained' | 'making' | 'ready' | 'failed'; detail?: string[]; url?: string | null; more?: number; full?: string; note?: string; options: { key: string; label: string }[] } | null }
+  heads_up?: (ScreenBinding & { text: string; state?: 'offer' | 'explained' | 'making' | 'ready' | 'failed'; detail?: string[]; url?: string | null; more?: number; full?: string; note?: string; options: { key: string; label: string }[] }) | null }
 // Goals for Claude and Codex, plus Claude's background shells and monitors.
 export const goalStatusLabel = (status: string) => ({ active: 'Active', paused: 'Paused', blocked: 'Blocked', usage_limited: 'Usage limit reached', budget_limited: 'Budget limit reached', complete: 'Complete' })[status] ?? status
 export interface LiveGoal { condition: string; met: boolean; status?: string; token_budget?: number | null; tokens_used?: number; time_used_seconds?: number; reason?: string; set_at?: number | null; checked_at?: number | null }
 export interface LiveTask { id: string; kind: 'shell' | 'monitor'; title: string; command: string; started: number | null; output: string | null; state: 'running' | 'ended' }
-export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[] }
+export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[]; thread?: string | null; holdEpoch?: string }
 export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean }[]; efforts: string[]; current_effort: string | null }
 
 /** One pane's outcome of a broadcast (server/broadcast.py). sent_busy: the agent was working and took the typed text;

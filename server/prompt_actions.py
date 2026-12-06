@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from ask_bridge import HoldConflict
 import detection_rules
 import paths
 
@@ -297,13 +298,17 @@ class Ledger:
                 self.surfaces[entry['id']]['used'] = True
                 # Record uncertainty before delivery. A timeout must never resend.
                 record(409, {'error': 'Delivery could not be confirmed. Check the terminal before trying again.', 'attention': None})
-                run([paths.TMUX, 'send-keys', '-t', entry['id'], action['_key']],
-                    check=True, capture_output=True, timeout=5)
+                import ask_bridge
+                with ask_bridge.screen_reply(entry):
+                    run([paths.TMUX, 'send-keys', '-t', entry['id'], action['_key']],
+                        check=True, capture_output=True, timeout=5)
                 try:
                     current = read(entry, run=run, ledger=self)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     current = None
                 return record(200, {'ok': True, 'attention': current})
+            except HoldConflict as exc:
+                return record(409, dict(exc.response(), attention=current))
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 return record(409, {'error': str(exc) if isinstance(exc, RuntimeError) else
                                    'The terminal is unavailable. Reload its tab.', 'attention': current})

@@ -23,6 +23,7 @@ import time
 from urllib.parse import quote, urlsplit
 
 import browser
+import caller_pane
 import paths
 import procinfo
 
@@ -441,6 +442,7 @@ class AgentClient:
     def reply(self, original, params, root, reply):
         method = original['method']
         result = dict(reply.get('result') or {})
+        foreground = None
         with self.lock:
             if root and method == 'Target.createTarget':
                 self.pending_pages -= 1
@@ -460,6 +462,10 @@ class AgentClient:
                     result['targetInfos'] = infos
                 elif method == 'Target.createTarget':
                     self.remember({'targetId': result['targetId'], 'type': 'page', 'browserContextId': params['browserContextId']})
+                    if params.get('background') is not True:
+                        foreground = result['targetId']
+                elif method == 'Target.activateTarget':
+                    foreground = params['targetId']
                 elif method == 'Target.attachToTarget':
                     self.sessions[result['sessionId']] = params['targetId']
                     self.conn.register_sink(result['sessionId'], self.event)
@@ -467,8 +473,12 @@ class AgentClient:
                     context = params['browserContextId']
                     self.contexts.discard(context)
                     self.created_contexts.discard(context)
+            elif 'error' not in reply and method == 'Page.bringToFront':
+                foreground = self.sessions.get(original.get('sessionId'))
             if self.closed:
                 return
+        if foreground is not None:
+            self.proxy.browser.agent_front(foreground)
         outgoing = {'id': original['id']}
         outgoing.update(error=reply['error']) if 'error' in reply else outgoing.update(result=result)
         if original.get('sessionId'):
@@ -568,13 +578,14 @@ class AgentClient:
 
 class Proxy:
     def __init__(self, the_browser=None, config_path=CONFIG, notifier=lambda *args, **kwargs: None,
-                 env_runner=subprocess.run, pane_finder=peer_pane):
+                 env_runner=subprocess.run, pane_finder=peer_pane, caller_check=caller_pane.verify):
         self.browser = the_browser or browser.BROWSER
         if self.browser.signed:
             raise ValueError('Agents cannot access the signed-in browser.')
         self.config_path = Path(config_path)
         self.config = load_config(self.config_path)
         self.notifier, self.env_runner, self.pane_finder = notifier, env_runner, pane_finder
+        self.caller_check = caller_check
         self.lock = threading.RLock()
         self.clients = set()
         self.asks = []
@@ -868,19 +879,19 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
-            # The pane that owns the socket wins over the pane the agent names, so an agent cannot ask as another tab.
-            # The named pane is used only when the lookup finds nothing (for example on another host).
-            verified_pane = self.server.proxy.pane_finder(self.client_address[1], self.server.proxy.config['port'])
-            pane = verified_pane or body.get('pane')
+            proxy = self.server.proxy
+            if not caller_pane.gate(self, body.get('pane'), verify=proxy.caller_check):
+                return
+            pane = body['pane']
             if route == '/ask-signed':
-                access = self.server.proxy.signed_access
+                access = proxy.signed_access
                 if access is None:
                     raise ValueError('Signed browser access is unavailable.')
                 self.respond(200, access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
-                                            verified=bool(verified_pane),
+                                            verified=True,
                                             **({'browser': body['browser']} if 'browser' in body else {})))
             else:
-                self.respond(200, self.server.proxy.ask(body.get('text'), pane))
+                self.respond(200, proxy.ask(body.get('text'), pane))
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc)})
 

@@ -218,6 +218,17 @@
    }
   },
   {
+   "id": "neg-not-yet-send",
+   "group": "no_tool",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "not yet, send it to api-server after lunch",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
    "id": "log-you-havent",
    "group": "no_tool",
    "split": "dev",
@@ -968,6 +979,17 @@
     }
    ],
    "user": "don't send that to api-server yet, I want to think",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
+   "id": "h-neg-not-yet-send",
+   "group": "no_tool",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "hold off on that one, send it to login fix after lunch",
    "expect": {
     "tool": null
    }

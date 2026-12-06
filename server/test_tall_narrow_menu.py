@@ -214,13 +214,14 @@ class TallNarrowMenuTests(unittest.TestCase):
                         keys.append(args[-1])
                     return SimpleNamespace(stdout=question if 'Enter' in keys else approval, returncode=0)
 
+                entry = {'id': '%test', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
+                identifier = terminal.live_status(entry, run)['approval']['id']
                 clock = iter(range(1000))
                 with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt') as empty, \
                         patch.object(terminal, 'submit') as submit, \
                         patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock)), \
                         patch.object(terminal.time, 'sleep'), self.assertRaises(RuntimeError):
-                    terminal.respond_approval({'id': '%test', 'agent': 'claude'}, terminal.approval(approval)['id'],
-                                              choice=3, feedback='Change it', run=run)
+                    terminal.respond_approval(entry, identifier, choice=3, feedback='Change it', run=run)
                 self.assertEqual(keys, ['Enter'])
                 empty.assert_not_called()
                 submit.assert_not_called()

@@ -1,21 +1,27 @@
-"""Check Claude's native question cards and model picker after a version change (B805, B883).
+"""Check Claude's question cards and model picker after a version change (B805, B883, B988).
 
 Claude Code redraws its question screen between versions, and the screen parser refuses layouts it does not know
 (AGENTS.md). When Tether first sees a new Claude version on a live tab, this opens one throwaway Claude tab (its own
-tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and 47 columns, reads each card through
-/mobile/api/chat, answers it through /mobile/api/menu or /mobile/api/pick, and checks the answer in the transcript.
+tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and 47 columns, and reads each card
+through /mobile/api/chat. With the ask bridge enabled at the start, every ask must be held by the PermissionRequest
+hook. The canary checks the hook card against the transcript, submits it through /mobile/api/ask-answer, and checks
+that the card clears. With the bridge off, it verifies the native screen card and uses /mobile/api/menu or
+/mobile/api/pick. Both paths check the answer in the transcript and wait for Claude to return to idle.
 At 120 columns it then changes the model and changes it back through /mobile/api/model. The model check at
 47 columns is skipped because Claude cuts the Default model name and Tether refuses cut names (B893).
 
-Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
-changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked. The model checks
-add no Claude turn in a normal run.
+Results: pass, refused (a backlog Inbox item and push, with redacted captures and the flagged changelog lines),
+or inconclusive (retried; an item after ATTEMPTS). An open item is reused. The wrap case at 47 columns is skipped
+only on the screen path. The model checks add no Claude turn in a normal run.
+At Full auto a new refusal also starts one Claude fix tab with a handoff note (canary_fix.py, B973); the server's
+observe loop starts it, never the run child.
 
 Off by default: each run spends tokens. `python3 claude_canary.py enable|disable|status`, or `run --version X`.
 Use `run --version X --only model` for a developer check with one short reply and no alert.
 Setting: paths.CONFIG/claude-canary.json. State, log and results: paths.CACHE/claude-canary/.
 """
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import file_lock
@@ -69,8 +75,8 @@ FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
 API = '/mobile/api/'
 # server.py answers an OSError, a timeout or a failed subprocess with this 503 text. It says nothing about the screen.
 TRANSPORT_ERROR = 'Could not confirm delivery. Check the terminal before retrying.'
-HOLD = ('The ask hook holds the question; the canary cannot test the screen card while it holds (hook-first bridge). '
-        'Update the canary to answer through /mobile/api/ask-answer.')
+HOLD = 'The ask hook still holds the canary pane.'
+HOOK_MISSING = 'The ask hook did not hold the question'
 
 
 def version_of(value):
@@ -128,7 +134,7 @@ class Profile:
         return True
 
     def result(self, version, directory, *, only=None):
-        return _result(version, directory, only=only)
+        return _result(version, directory, only=only, bridge=ask_bridge.enabled())
 
     def rows(self, result):
         return _rows(result)
@@ -335,15 +341,16 @@ def _result_dir(version, now, profile=CLAUDE):
             directory = base.with_name(f'{base.name}-{uuid4().hex[:8]}')
 
 
-def _result(version, directory, *, only=None):
+def _result(version, directory, *, only=None, bridge):
     asks = {} if only == 'model' else {
-        key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP
+        key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP and not bridge
         else dict(status='not run', reason='', hook=False, seconds=0)
         for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)}
     model = {key: {'status': 'skipped' if key in SKIP else 'not run', 'reason': SKIP.get(key, ''),
                    'seconds': 0, 'from': None, 'to': None}
              for key in (f'model-{width}' for width in WIDTHS)}
-    return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model)
+    return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model,
+                bridge=bridge)
 
 
 def _rows(result):
@@ -379,17 +386,21 @@ def _alert(version, result, reasons):
     model_refused = [f'{case}: {row["reason"]}' for case, row in result.get('model', {}).items()
                      if row['status'] == 'refused']
     ask_refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
+    hook_refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused'
+                    and (row.get('path') == 'hook' or row['reason'].startswith(HOOK_MISSING))]
     refused = model_refused + ask_refused
-    if model_refused:
-        title = f'Claude Code {version} model picker: {model_refused[0]}'
-    elif ask_refused:
+    if hook_refused or (ask_refused and not model_refused):
         count = sum(row['status'] in ('pass', 'refused') for row in result['asks'].values())
-        title = f'Claude Code {version} changed the question screen: Tether refused {len(ask_refused)} of {count} cards'
+        path = 'hook' if hook_refused else 'screen'
+        title = (f'Claude Code {version} changed the question {path}: '
+                 f'Tether refused {len(hook_refused or ask_refused)} of {count} cards')
+    elif model_refused:
+        title = f'Claude Code {version} model picker: {model_refused[0]}'
     else:
         title = f'Claude canary could not test Claude Code {version}: {reasons[0]}'
     if refused:
         details = refused + result['issues']
-        body = refused[0]
+        body = (hook_refused or refused)[0]
         if version != result['version']:
             details.append(f'Observed Claude Code {result["version"]}.')
     else:
@@ -398,7 +409,10 @@ def _alert(version, result, reasons):
     flags = result['changelog']
     details += [result['dir']]
     details += ['changelog: not available'] if isinstance(flags, str) else [_short(line) for line in flags[:8]]
-    if model_refused:
+    if hook_refused:
+        details.append(f'Fix: check the PermissionRequest hook input and the ask bridge (server/ask_bridge.py) '
+                       f'against Claude Code {version}; the captures are in the result folder.')
+    elif model_refused:
         details.append(f'Fix: use the model captures as fixtures under server/fixtures/claude_{version}_model_switch/ '
                        'and check the model picker against them.')
     elif ask_refused or result['asks']:
@@ -423,6 +437,8 @@ def _publish_alerts(state, profile=CLAUDE):
                         literal=True, before_write=reserve)
         for version in alert['versions']:
             state['checked'][version]['item'] = alert['reserved']
+        if alert.get('refused'):
+            checked.update(fix={'state': 'pending'}, versions=alert['versions'], fix_dir=checked['dir'])
         notice = {key: alert[key] for key in ('version', 'title', 'body')}
         if state.get('notify'):
             state.setdefault('notices', []).append(notice)
@@ -446,13 +462,21 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     result.update(result=status, changelog=flags)
     (directory / 'changelog.txt').write_text(('\n'.join(flags) if isinstance(flags, list) else flags) + '\n')
     _write(directory / 'result.json', result)
+    ask_paths = Counter(row['path'] for row in result.get('asks', {}).values() if row.get('path'))
     passed = []
     for key, label in profile.counts(result):
         if checks := result.get(key):
-            passed.append(f'{sum(row["status"] == "pass" for row in checks.values())} {label} passed')
+            summary = f'{sum(row["status"] == "pass" for row in checks.values())} {label} passed'
+            if key == 'asks' and ask_paths:
+                path = (f'{next(iter(ask_paths))} path' if len(ask_paths) == 1 else
+                        ', '.join(f'{path} {count}' for path, count in sorted(ask_paths.items())))
+                summary += f' ({path})'
+            passed.append(summary)
     if skipped := sum(row['status'] == 'skipped' for row in rows):
         passed.append(f'{skipped} skipped')
-    summary = reasons[0] if reasons else ', '.join(passed)
+    summary = ', '.join(passed)
+    if reasons:
+        summary = f'{summary}. {reasons[0]}' if ask_paths else reasons[0]
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
     with (_store(profile) / 'log.txt').open('a') as log:
@@ -477,16 +501,30 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     targets = {version, tested} if tested and status != 'inconclusive' else {version}
     owner = tested if tested in targets else version
     checked = state['checked']
-    item = next((checked.get(target, {}).get('item') for target in (owner, version)
-                 if checked.get(target, {}).get('item')), None)
+    prior_items = {target: checked.get(target, {}).get('item') for target in targets}
+    open_items = set()
+    for ref in set(prior_items.values()) - {None}:
+        try:
+            if backlog.is_open(ref):
+                open_items.add(ref)
+        except (OSError, backlog.ProjectError):
+            open_items.add(ref)  # Keep the old item when the backlog cannot be read: no duplicate item.
+    item = next((prior_items[target] for target in (owner, version) if prior_items[target] in open_items), None)
     for target in targets:
         record = dict(at=now, result=status, dir=result['dir'])
-        if item:
-            record['item'] = checked.get(target, {}).get('item') or item
+        if prior_items[target] in open_items:
+            prior = checked[target]
+            record['item'] = prior['item']
+            # A rerun can replace the checked result before the original fix tab starts.
+            record.update({key: prior[key] for key in ('fix', 'versions', 'fix_dir') if key in prior})
+        elif item:
+            record['item'] = item
         checked[target] = record
         previous.pop(target, None)
     if status != 'pass' and not item:
-        checked[owner]['alert'] = dict(profile.alert(owner, result, reasons), versions=sorted(targets))
+        alert = checked[owner]['alert'] = dict(profile.alert(owner, result, reasons), versions=sorted(targets))
+        if status == 'refused':
+            alert['refused'] = True
     # Save the outcome before touching the backlog. Observe can finish an interrupted publication.
     _save(state, profile)
     _publish_alerts(state, profile)
@@ -596,6 +634,67 @@ def _send_notice(send, key, now, profile=CLAUDE):
         print(f'{profile.name} canary notice state failed ({type(exc).__name__})', file=sys.stderr)
 
 
+def _log_fix(profile, version, item, outcome, now):
+    detail = outcome.get('reason') or outcome.get('error') or outcome.get('note') or ''
+    try:
+        with (_store(profile) / 'log.txt').open('a') as log:
+            log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} '
+                      f'fix-{outcome["state"]} {item} {_short(_home(detail))}'.rstrip() + '\n')
+    except OSError as exc:
+        print(f'{profile.name} canary fix log failed: {exc}', file=sys.stderr)
+
+
+def _fix_jobs(state, entries, now, profile):
+    """Claim new items once, and recover an interrupted launch without retrying it."""
+    from canary_fix import tab_name
+
+    records = [(version, record) for version, record in state['checked'].items() if 'fix' in record]
+    claimed = {record['item'] for _, record in records if record['fix']['state'] != 'pending'}
+    jobs, outcomes = [], []
+    for version, record in records:
+        item = record['item']
+        status = record['fix']['state']
+        if status == 'starting':
+            name = tab_name(item, profile.agent, version)
+            entry = next((entry for entry in entries if name in
+                          (entry.get('full_pane_name'), entry.get('pane_name'), entry.get('label'))), None)
+            outcome = dict(state='started', pane=entry['id'], name=name) if entry else dict(state='interrupted')
+        elif status != 'pending':
+            continue
+        elif item in claimed:
+            outcome = dict(state='same-item', item=item)
+        else:
+            claimed.add(item)
+            record['fix'] = dict(state='starting', at=now)
+            jobs.append((version, item, record.get('fix_dir', record['dir'])))
+            continue
+        record['fix'] = outcome
+        outcomes.append((version, item, outcome))
+    if jobs or outcomes:
+        _save(state, profile)
+    for version, item, outcome in outcomes:
+        _log_fix(profile, version, item, outcome, now)
+    return jobs
+
+
+def _start_fixes(fix, jobs, now, profile):
+    """Launch outside the state lock, then persist each outcome separately."""
+    for version, item, directory in jobs:
+        try:
+            outcome = fix(profile.name, profile.agent, version, item, directory, None, now=now)
+        except Exception as exc:
+            outcome = dict(state='failed', reason=str(exc) or type(exc).__name__)
+        try:
+            with _state(profile=profile) as state:
+                record = state['checked'].get(version, {})
+                if record.get('item') == item and record.get('fix', {}).get('state') == 'starting':
+                    record['fix'] = outcome
+                    _save(state, profile)
+            _log_fix(profile, version, item, outcome, now)
+        except (OSError, ValueError, CanaryError) as exc:
+            print(f'{profile.name} canary fix state failed: {exc}', file=sys.stderr)
+
+
 class Canary:
     def __init__(self, profile=CLAUDE):
         self.profile = profile
@@ -603,9 +702,10 @@ class Canary:
         self.seen = set()
         self.child = None
         self.sending = None
+        self.fixing = None
 
     def observe(self, entries, send, *, spawn=subprocess.Popen, clock=time.monotonic, now=time.time,
-                run=subprocess.run):
+                run=subprocess.run, fix=None):
         profile = self.profile
         tick = clock()
         if tick < self.next_check:
@@ -615,6 +715,7 @@ class Canary:
             self.child = None
         if not _enabled(_read(_settings()), profile.agent):
             return
+        jobs = []
         with _state(blocking=False, profile=profile) as state:
             if state is None:
                 return
@@ -626,31 +727,41 @@ class Canary:
                     self.sending = Thread(target=_send_notice, args=(send, _notice_key(notice), observed_at, profile),
                                           daemon=True)
                     self.sending.start()
-            running = state['running']
-            pane = running.get('pane') if running else None
-            self.seen.update(version for entry in entries
-                             if entry.get('agent') == profile.agent and not entry.get('canary')
-                             and entry.get('id') != pane and (version := profile.version(entry)))
-            self.seen.update(state['attempts'])
-            if running and _alive(running):
-                return
-            if running:
-                _interrupted(state, now(), run=run, profile=profile)
-                return
-            candidates = self.seen - state['checked'].keys()
-            if not candidates or not profile.ready():
-                return
-            version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
-            record = dict(version=version, pid=0, started=now())
-            state['running'] = record
-            _save(state, profile)
-            self.child = spawn([sys.executable, str(Path(__file__).with_name(profile.slug.replace('-', '_') + '.py')),
-                                'run', '--version', version],
-                               start_new_session=True, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
-            record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
-            _save(state, profile)
+            self._observe_versions(state, entries, spawn, now, run)
+            if fix is not None and (self.fixing is None or not self.fixing.is_alive()):
+                observed_at = now()
+                jobs = _fix_jobs(state, entries, observed_at, profile)
+        if jobs:
+            self.fixing = Thread(target=_start_fixes, args=(fix, jobs, observed_at, profile), daemon=True)
+            self.fixing.start()
+
+    def _observe_versions(self, state, entries, spawn, now, run):
+        profile = self.profile
+        running = state['running']
+        pane = running.get('pane') if running else None
+        self.seen.update(version for entry in entries
+                         if entry.get('agent') == profile.agent and not entry.get('canary')
+                         and entry.get('id') != pane and (version := profile.version(entry)))
+        self.seen.update(state['attempts'])
+        if running and _alive(running):
+            return
+        if running:
+            _interrupted(state, now(), run=run, profile=profile)
+            return
+        candidates = self.seen - state['checked'].keys()
+        if not candidates or not profile.ready():
+            return
+        version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
+        record = dict(version=version, pid=0, started=now())
+        state['running'] = record
+        _save(state, profile)
+        self.child = spawn([sys.executable, str(Path(__file__).with_name(profile.slug.replace('-', '_') + '.py')),
+                            'run', '--version', version],
+                           start_new_session=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
+        record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
+        _save(state, profile)
 
 
 CANARY = Canary()
@@ -668,6 +779,10 @@ class ApiError(CanaryError):
 
 
 class ModelRefusal(CanaryError):
+    pass
+
+
+class HoldError(CanaryError):
     pass
 
 
@@ -777,6 +892,35 @@ def _card_problem(card, question):
     return ''
 
 
+def _hook_questions(questions):
+    try:
+        questions = ask_bridge.questions_input({'questions': questions})
+    except ValueError:
+        return None
+    return [dict(question=question['question'], header=question['header'], multiSelect=question.get('multiSelect', False),
+                 options=[dict(label=option['label'], description=option.get('description', ''),
+                               preview=option.get('preview', '')) for option in question['options']])
+            for question in questions]
+
+
+def _hook_card_problem(card, tool_input):
+    if card.get('kind') != 'ask':
+        return 'Hook card kind is not ask'
+    if card.get('tool') != 'AskUserQuestion':
+        return 'Hook card tool is not AskUserQuestion'
+    choices = card.get('choices')
+    if not isinstance(choices, list) or not any(isinstance(choice, dict) and choice.get('id') == 'answer'
+                                                for choice in choices):
+        return 'Hook card has no answer choice'
+    questions = _hook_questions(card.get('questions'))
+    if questions is None or questions != _hook_questions(tool_input.get('questions')):
+        return 'Hook card questions differ from transcript'
+    for key in ('id', 'nonce'):
+        if not isinstance(card.get(key), str) or not card[key]:
+            return f'Hook card has no valid {key}'
+    return ''
+
+
 def _row_width(row):
     return sum(2 if east_asian_width(char) in ('W', 'F') else 1 for char in prompt_actions.plain(row)
                if category(char) not in ('Mn', 'Me', 'Cf'))
@@ -790,7 +934,7 @@ def _redact_card(value, redact):
     if isinstance(value, dict):
         return {key: bool(item) if key == 'menu_verified' else _redact_card(item, redact) for key, item in value.items()
                 if key.lower().replace('_', '') not in ('id', 'promptid', 'thread', 'threadid', 'session', 'sessionid',
-                                                        'tooluseid', 'revision')}
+                                                        'tooluseid', 'revision', 'nonce')}
     return value
 
 
@@ -799,6 +943,7 @@ class Trial:
 
     def __init__(self, result, directory, work, name, run, request, clock, wait):
         self.result, self.directory, self.work = result, directory, work
+        self.bridge = result.get('bridge', False)
         self.name = name
         self.run, self.request, self.clock, self.wait = run, request, clock, wait
         self.pane = self.thread = self.transcript = None
@@ -838,17 +983,36 @@ class Trial:
             raise CanaryError('Canary conversation changed')
         return chat
 
-    def post(self, endpoint, *, require_accepted=True, **body):
+    def post(self, endpoint, *, require_accepted=True, hold_epoch=None, **body):
         self.require_owned()
+        if isinstance(hold_epoch, str):
+            body['holdEpoch'] = hold_epoch
         try:
             reply = self.request(API + endpoint, dict(session=self.pane, thread=self.thread, **body))
         except ApiError as exc:
             if exc.code == 409 and exc.hold:
-                raise CanaryError(HOLD) from None
+                raise HoldError(exc.error or HOLD) from None
             raise
         if require_accepted and reply.get('accepted') is not True:
             raise CanaryError(f'{endpoint} did not accept the request')
         return reply
+
+    def wait_for_hold(self, before_epoch, reason):
+        # Chat can look idle while the bridge still reserves the pane. Retirement changes the epoch.
+        settle_at = self.clock() + ask_bridge.SETTLE_SECONDS
+        was_busy = False
+
+        def settled():
+            nonlocal was_busy
+            chat = self.chat()
+            if not self.idle(chat):
+                was_busy = True
+                return None
+            epoch = chat.get('holdEpoch')
+            if epoch != before_epoch or ((was_busy or not epoch) and self.clock() >= settle_at):
+                return chat
+
+        return self.poll(10, settled, reason)
 
     def poll(self, seconds, condition, reason):
         deadline = self.clock() + seconds
@@ -1030,13 +1194,14 @@ class Trial:
 
     def check_width(self, width):
         model_key = f'model-{width}'
-        asks = [name for name in ASKS if self.result['asks'] and f'{name}-{width}' not in SKIP]
+        asks = [name for name in ASKS if (row := self.result['asks'].get(f'{name}-{width}'))
+                and row['status'] != 'skipped']
         if model_key in SKIP and not asks:
             return True
         with self.narrow(width) as actual:
             if actual != width:
                 for key, row in self.result['asks'].items():
-                    if key.endswith(f'-{width}') and key not in SKIP:
+                    if key.endswith(f'-{width}') and row['status'] != 'skipped':
                         row.update(status='inconclusive', reason=f'pane is {actual} columns')
                 if model_key not in SKIP:
                     self.result['model'][model_key].update(status='inconclusive', reason=f'pane is {actual} columns')
@@ -1065,7 +1230,14 @@ class Trial:
                 raise
 
         def options():
-            reply = post('model-options')
+            epoch = self.chat().get('holdEpoch')
+            try:
+                reply = post('model-options', hold_epoch=epoch)
+            except HoldError as exc:
+                if not self.bridge:
+                    raise
+                epoch = self.wait_for_hold(epoch, str(exc)).get('holdEpoch')
+                reply = post('model-options', hold_epoch=epoch)
             models = reply.get('models') if isinstance(reply, dict) else None
             if not isinstance(models, list) or any(not isinstance(item, dict) or not all(
                     isinstance(item.get(field), str) and item[field] for field in ('id', 'label')) for item in models):
@@ -1073,7 +1245,7 @@ class Trial:
             current = [item for item in models if item.get('current') is True]
             if len(current) != 1:
                 raise CanaryError('model-options did not report one current model')
-            return current[0], models
+            return current[0], models, epoch
 
         def read_after_switch():
             nonlocal card
@@ -1083,8 +1255,8 @@ class Trial:
                 raise ModelRefusal('Chat still needs attention or approval after the model switch')
             return chat
 
-        def switch(model, leg):
-            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False)
+        def switch(model, leg, epoch):
+            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False, hold_epoch=epoch)
             row[f'{leg}_confirm'] = 'note' in reply if isinstance(reply, dict) else False  # Claude's "Switch model?"
             if (not isinstance(reply, dict) or reply.get('applied') is not True
                     or not isinstance(reply.get('message'), str) or not reply['message'].strip()):
@@ -1092,7 +1264,7 @@ class Trial:
             # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
             self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
             try:
-                current, _ = options()
+                current, _, next_epoch = options()
             except (ApiError, ModelRefusal):
                 # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
                 read_after_switch()
@@ -1101,18 +1273,19 @@ class Trial:
                 raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
                                    f'after switching to {self.redact(model["label"])}')
             self.require_width(width)
+            return next_epoch
 
         try:
             self.poll(20, lambda: self.idle(self.chat()) or None, 'Claude was not idle before the model check')
-            original, models = options()
+            original, models, epoch = options()
             row['from'] = self.redact(original['label'])
             target = next((item for item in models if item['id'] != original['id'] and item['label'] != original['label']), None)
             if target is None:
                 row.update(status='inconclusive', reason='only one model in the picker')
                 return True
             row['to'] = self.redact(target['label'])
-            switch(target, 'to')
-            switch(original, 'back')
+            epoch = switch(target, 'to', epoch)
+            switch(original, 'back', epoch)
             row['status'] = 'pass'
             return True
         except ModelRefusal as exc:
@@ -1168,89 +1341,164 @@ class Trial:
             card = chat.get('attention') or {}
             if card.get('askBridge') and not row['hook']:
                 row.update(hook=True, hook_seconds=round(self.clock() - started, 2))
-            return card
+            if card.get('askBridge') and not self.bridge:
+                raise CanaryError('An ask bridge card appeared while the bridge is off')
+            return card, chat.get('holdEpoch')
 
         def native_screen():
-            read_card()
             return True if any('Esc to' in line for line in self.screen().splitlines()) else None
+
+        def ask_visible():
+            card, _ = read_card()
+            hook = card.get('askBridge')
+            return True if isinstance(hook, dict) and hook.get('kind') == 'ask' else native_screen()
 
         def new_ask():
             asks = _asks(self.transcript)
-            if not asks or asks[-1]['id'] in seen:
-                return None
-            part = asks[-1]
+            if asks and asks[-1]['id'] not in seen:
+                return asks[-1]
+
+        def verify_layout(part):
             try:
                 ask = agents.ask_questions(part)
             except (AttributeError, TypeError):
                 ask = None
             if not ask or _ask_layout(ask) != expected:
                 raise CanaryError('Claude changed the requested ask layout')
-            return part, ask['questions'][0]
+            return ask['questions'][0]
 
         self.require_width(width)
-        self.post('message', message=message)
+        before = None
+        if self.bridge:
+            def idle_chat():
+                chat = self.chat()
+                return chat if self.idle(chat) else None
+
+            before = self.poll(10, idle_chat, 'Claude did not return to idle before the next message')
         try:
-            # The hook-first bridge (not on main yet) drops wait_seconds and holds every ask: see HOLD.
-            hold = getattr(ask_bridge, 'wait_seconds', lambda: 30)()
-            self.poll(min(hold + 60, 180), native_screen, 'Question screen did not appear')
-        except CanaryError as exc:
-            if str(exc) == 'Question screen did not appear' and not new_ask():
-                raise CanaryError('Claude did not ask') from None
-            raise
-
-        previous = None
-
-        def stable():
-            nonlocal previous
-            card = read_card()
-            ask = new_ask()
-            if card.get('askBridge'):
-                previous = None
-                return None
-            matches, previous = card == previous, card
-            if matches and ask:
-                return card, ask
-
+            self.post('message', message=message)
+        except HoldError as exc:
+            if before is None:
+                raise
+            self.wait_for_hold(before.get('holdEpoch'), str(exc))
+            self.require_width(width)
+            self.post('message', message=message)
+        deadline = self.clock() + 90
         try:
-            card, (part, question) = self.poll(10, stable, 'Question card did not settle')
+            self.poll(90, ask_visible, 'Question screen did not appear')
         except CanaryError as exc:
-            if str(exc) == 'Question card did not settle' and not new_ask():
-                raise CanaryError('Claude did not ask') from None
-            if str(exc) == 'Question card did not settle' and read_card().get('askBridge'):
-                raise CanaryError(HOLD) from None
-            raise
-        self.require_width(width)
-        reason = _card_problem(card, question)
-        if reason:
-            row.update(status='refused', reason=reason)
+            if str(exc) != 'Question screen did not appear':
+                raise
+            if not self.bridge:
+                if not new_ask():
+                    raise CanaryError('Claude did not ask') from None
+                raise
+
+        bridge_id = None
+        if self.bridge:
+            part = self.poll(max(0, deadline - self.clock()), new_ask, 'Claude did not ask')
+            row['path'] = 'hook'
+            tool_input = part.get('input')
+            if not isinstance(tool_input, dict):
+                tool_input = {}
+            attention = {}
+
+            def hook_card():
+                nonlocal attention
+                attention, _ = read_card()
+                card = attention.get('askBridge')
+                if isinstance(card, dict) and card.get('kind') == 'ask':
+                    return card
+
+            version = self.result['tested_version'] or self.result['version']
+            missing = f'{HOOK_MISSING} (bridge on, Claude Code {version})'
+            try:
+                card = self.poll(15, hook_card, missing)
+            except CanaryError as exc:
+                if str(exc) != missing:
+                    raise
+                hook = attention.get('askBridge')
+                if isinstance(hook, dict) and hook.get('tool') == 'AskUserQuestion':
+                    return self.refuse_ask(row, key, width, hook, _hook_card_problem(hook, tool_input))
+                return self.refuse_ask(row, key, width, attention, missing)
+            self.require_width(width)
+            reason = _hook_card_problem(card, tool_input)
+            if reason:
+                return self.refuse_ask(row, key, width, card, reason)
+            verify_layout(part)
+            bridge_id = card['id']
+            answers, labels = {}, []
+            for question in card['questions']:
+                label = question['options'][0]['label']
+                labels.append(label)
+                answers[question['question']] = [label] if question.get('multiSelect') else label
             self.require_owned()
-            screen = self.screen(styled=True)
-            capture = f'{key}.ansi'
-            (self.directory / capture).write_text(self.redact_screen(screen, width))
-            row['capture'] = capture
-            _write(self.directory / f'{key}.json', _redact_card(card, self.redact))
-            # /key verifies the process, not the question. Leave an unrecognized screen alone.
-            return False
-        label = question['options'][0]['label']
-        self.answer(card, label, read_card)
+            try:
+                reply = self.request(API + 'ask-answer', dict(session=self.pane, thread=self.thread, id=bridge_id,
+                                     nonce=card['nonce'], requestId=uuid4().hex, choice='answer', answers=answers))
+            except ApiError as exc:
+                if exc.code == 400 and exc.error != TRANSPORT_ERROR:
+                    detail = _short(self.redact(exc.error)) or str(exc)
+                    return self.refuse_ask(row, key, width, card, f'ask-answer refused: {detail}')
+                raise
+            if not isinstance(reply, dict) or reply.get('status') != 'submitted':
+                raise CanaryError('ask-answer did not submit the answer')
+        else:
+            previous = None
+
+            def stable():
+                nonlocal previous
+                card, epoch = read_card()
+                part = new_ask()
+                question = verify_layout(part) if part else None
+                sample = card, epoch
+                matches, previous = sample == previous, sample
+                if matches and question:
+                    return card, epoch, part, question
+
+            try:
+                card, epoch, part, question = self.poll(10, stable, 'Question card did not settle')
+            except CanaryError as exc:
+                if str(exc) == 'Question card did not settle' and not new_ask():
+                    raise CanaryError('Claude did not ask') from None
+                raise
+            row['path'] = 'screen'
+            self.require_width(width)
+            reason = _card_problem(card, question)
+            if reason:
+                return self.refuse_ask(row, key, width, card, reason)
+            labels = [question['options'][0]['label']]
+            self.answer(card, labels[0], read_card, epoch)
 
         def answered():
             chat = self.chat()
             for item in _tool_parts(self.transcript, 'user', 'tool_result'):
                 if item.get('tool_use_id') == part['id']:
-                    if item.get('is_error') or label not in _result_text(item):
+                    content = _result_text(item)
+                    if item.get('is_error') or any(label not in content for label in labels):
                         raise CanaryError('Transcript result did not contain the chosen label')
-                    if self.idle(chat):
+                    hook = (chat.get('attention') or {}).get('askBridge')
+                    if self.idle(chat) and not (bridge_id and isinstance(hook, dict) and hook.get('id') == bridge_id):
                         return True
         self.poll(60, answered, 'Answer did not appear in the transcript or Claude did not return to idle')
         self.require_width(width)
         row.update(status='pass')
         return True
 
-    def answer(self, card, label, read_card):
+    def refuse_ask(self, row, key, width, card, reason):
+        row.update(status='refused', reason=reason)
+        self.require_owned()
+        screen = self.screen(styled=True)
+        capture = f'{key}.ansi'
+        (self.directory / capture).write_text(self.redact_screen(screen, width))
+        row['capture'] = capture
+        _write(self.directory / f'{key}.json', _redact_card(card, self.redact))
+        return False
+
+    def answer(self, card, label, read_card, epoch):
         revision = card['menu_verified']
         if not (card.get('ask_current') or {}).get('multi'):
-            self.post('menu', choice=1, label=label, revision=revision)
+            self.post('menu', choice=1, label=label, revision=revision, hold_epoch=epoch)
             return
 
         def checked(current):
@@ -1261,16 +1509,19 @@ class Trial:
             raise CanaryError('Multi-select question already has ticks')
         options = card['options']
         self.post('pick', row=0, labels=[terminal_input.picker_row_key(option) for option in options],
-                  then='Space', heading=card['question'], revision=revision, ticked=False)
+                  then='Space', heading=card['question'], revision=revision, ticked=False, hold_epoch=epoch)
 
         def ticked():
-            current = read_card()
+            current, current_epoch = read_card()
+            if current_epoch != epoch:
+                raise CanaryError('The Claude pane hold changed after the question was read.')
             if current.get('menu_verified') == revision and current.get('ask_current') and checked(current) == {1}:
                 return True
 
         self.poll(10, ticked, 'First multi-select option did not stay ticked')
         # /pick verifies the review's question and selected labels and submits it.
-        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision)
+        self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision,
+                  hold_epoch=epoch)
 
     def close(self):
         with _state(profile=self.profile) as state:

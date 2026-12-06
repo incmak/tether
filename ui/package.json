@@ -36,6 +36,8 @@
     "docx-preview": "^0.4.1",
     "kokoro-js": "1.2.1",
     "lucide-react": "^1.66.0",
+    "micromark": "4.0.3",
+    "micromark-extension-gfm-footnote": "2.1.0",
     "pdfjs-dist": "6.4.299",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

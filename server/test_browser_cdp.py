@@ -17,7 +17,11 @@ from unittest.mock import Mock, patch
 import browser
 import browser_api
 import browser_cdp as cdp
+import caller_pane
+import mac_browser
+import signed_access
 from test_browser import FakeChrome, FakeHandler
+from test_browser_container import FakeContainer
 
 
 class Chrome(FakeChrome):
@@ -149,16 +153,20 @@ class FramingTests(unittest.TestCase):
     def test_reader_replies_and_sink_registration_do_not_wait_on_writer_lock(self):
         connection = object.__new__(browser.Connection)
         connection.lock = threading.Lock()
-        connection.waiting = {7: Mock()}
+        connection.pending_lock = threading.Lock()
+        callback, detached = Mock(), Mock()
+        connection.waiting = {7: callback, 8: detached}
+        connection.pending_sessions = {7: 'child', 8: 'child'}
         connection.sinks = {}
         connection.on_event = Mock()
-        callback = connection.waiting[7]
         with connection.lock:
             connection._dispatch(b'{"id":7,"result":{}}')
             connection.register_sink('child', Mock())
             connection._dispatch(b'{"method":"Runtime.ready","sessionId":"child"}')
+            connection._dispatch(b'{"method":"Target.detachedFromTarget","params":{"sessionId":"child"}}')
             connection.unregister_sink('child')
         callback.assert_called_once_with({'id': 7, 'result': {}})
+        detached.assert_called_once_with({'id': 8, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
 
 
 class TransportTests(unittest.TestCase):
@@ -316,6 +324,10 @@ class ProxyTests(unittest.TestCase):
         self.client = self.connect('%12')
         self.ident = 0
 
+    def test_default_caller_check_is_the_pane_verifier(self):
+        # Production builds the proxy without caller_check; the browser ask gate depends on this default (B678).
+        self.assertIs(self.proxy.caller_check, caller_pane.verify)
+
     def tearDown(self):
         for client in list(self.proxy.clients):
             client.cleanup()
@@ -372,6 +384,53 @@ class ProxyTests(unittest.TestCase):
             self.assertIn('error', self.request(method, {'targetId': 'T0'}))
         self.assertEqual(self.request('Target.getTargetInfo')['result']['targetInfo']['type'], 'browser')
         self.assertIn('error', self.request('Target.disposeBrowserContext', {'browserContextId': 'foreign'}))
+
+    def test_foreground_replies_and_popups_report_cover_without_blocking_the_reader(self):
+        front = self.browser.front
+        adopt = self.browser.adopt_agent
+        adopted = threading.Event()
+
+        def signal_adopt(info, client):
+            adopt(info, client)
+            adopted.set()
+
+        with (patch.object(self.browser, 'container', FakeContainer(self.fake)),
+              patch.object(self.browser, 'adopt_agent', side_effect=signal_adopt)):
+            # Both the CDP reply and foreground hook must return before the adoption worker can take Browser.lock.
+            with self.browser.lock:
+                version = self.browser.popup_version
+                first = self.request('Target.createTarget')['result']['targetId']
+                self.assertIsNone(self.browser.state()['cover'])
+            self.assertTrue(adopted.wait(2))
+            self.assertEqual(self.browser.state()['cover'], first)
+            self.assertGreater(self.browser.popup_version, version)
+
+            adopted.clear()
+            second = self.request('Target.createTarget', {'background': True})['result']['targetId']
+            self.assertTrue(adopted.wait(2))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            session = self.request('Target.attachToTarget', {'targetId': first, 'flatten': True})['result']['sessionId']
+            with self.browser.lock:
+                self.assertIn('result', self.request('Target.activateTarget', {'targetId': second}))
+            self.assertEqual(self.browser.state()['cover'], second)
+            self.assertIn('result', self.request('Page.bringToFront', session=session))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            def reject(message):
+                self.fake.emit({'id': message['id'], 'error': {'code': -32000, 'message': 'Refused'}})
+
+            with patch.object(self.fake, 'reply', side_effect=reject):
+                self.assertIn('error', self.request('Target.activateTarget', {'targetId': second}))
+                self.assertIn('error', self.request('Target.createTarget'))
+            self.assertEqual(self.browser.state()['cover'], first)
+
+            adopted.clear()
+            popup = {'targetId': 'popup', 'type': 'page', 'openerId': first, 'browserContextId': self.client.default}
+            self.fake.emit({'method': 'Target.targetCreated', 'params': {'targetInfo': popup}})
+            self.assertTrue(adopted.wait(2))
+            state = self.browser.state()
+            self.assertEqual((state['front'], state['cover']), (front, 'popup'))
         self.assertIn('error', self.request('Target.createTarget', {'browserContextId': 'foreign'}))
 
     def test_foreign_attachment_is_resumed_detached_and_not_forwarded(self):
@@ -765,51 +824,91 @@ class HTTPTests(unittest.TestCase):
         handler.do_GET()
         handler.respond.assert_called_once_with(503, {'ok': False, 'reason': 'disabled'})
 
-    def test_ask_infers_pane_and_checks_body(self):
-        proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, pane_finder=Mock(return_value='%12'),
-                                ask=Mock(return_value={'id': 'a'}))
-        handler = self.handler('/ask/secret', proxy=proxy)
+    def ask_proxy(self, caller_check):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        proxy = cdp.Proxy(SimpleNamespace(signed=False, product=None), folder / 'config.json',
+                          notifier=Mock(), pane_finder=Mock(), caller_check=caller_check)
+        proxy.config.update(port=47123, token='secret')
+        proxy.signed_access = Mock()
+        return proxy
+
+    def ask_handler(self, route, proxy, body):
+        handler = self.handler('/' + route + '/secret', proxy=proxy)
         handler.connection = Mock()
         handler.client_address = ('127.0.0.1', 55001)
-        body = json.dumps({'text': 'Click sign in.'}).encode()
-        handler.headers['Content-Length'] = str(len(body))
-        handler.rfile = io.BytesIO(body)
-        handler.do_POST()
-        proxy.pane_finder.assert_called_once_with(55001, 47123)
-        proxy.ask.assert_called_once_with('Click sign in.', '%12')
-        handler.respond.assert_called_once_with(200, {'id': 'a'})
+        data = json.dumps(body).encode()
+        handler.headers['Content-Length'] = str(len(data))
+        handler.rfile = io.BytesIO(data)
+        return handler
 
-    def test_ask_uses_the_socket_pane_over_the_named_pane(self):
-        for found, expected in (('%12', '%12'), (None, '%99')):
-            proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, pane_finder=Mock(return_value=found),
-                                    ask=Mock(return_value={'id': 'a'}))
-            handler = self.handler('/ask/secret', proxy=proxy)
-            handler.connection = Mock()
-            handler.client_address = ('127.0.0.1', 55001)
-            body = json.dumps({'text': 'Click sign in.', 'pane': '%99'}).encode()
-            handler.headers['Content-Length'] = str(len(body))
-            handler.rfile = io.BytesIO(body)
-            handler.do_POST()
-            proxy.ask.assert_called_once_with('Click sign in.', expected)
-
-    def test_signed_ask_verifies_only_the_socket_pane(self):
-        access = Mock()
-        access.ask.return_value = {'ok': True}
-        proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, pane_finder=Mock(), signed_access=access)
-        for found in ('%12', None):
-            with self.subTest(found=found):
-                proxy.pane_finder.return_value = found
-                handler = self.handler('/ask-signed/secret', proxy=proxy)
-                handler.connection = Mock()
-                handler.client_address = ('127.0.0.1', 55001)
-                body = json.dumps({'text': 'Read the account', 'pane': '%13', 'verified': True,
-                                   'browser': 'server'}).encode()
-                handler.headers['Content-Length'] = str(len(body))
-                handler.rfile = io.BytesIO(body)
+    def test_ask_and_signed_ask_use_the_verified_claim(self):
+        check = Mock()
+        proxy = self.ask_proxy(check)
+        proxy.signed_access.ask.return_value = {'ok': True}
+        for route in ('ask', 'ask-signed'):
+            with self.subTest(route=route), patch.object(proxy, 'ask', wraps=proxy.ask) as ask:
+                check.reset_mock()
+                handler = self.ask_handler(route, proxy, {'text': 'Read the account', 'pane': '%12',
+                                                          'browser': 'server', 'verified': False})
                 handler.do_POST()
-                access.ask.assert_called_with('Read the account', found or '%13', 15, None,
-                                              browser='server', verified=bool(found))
-                handler.respond.assert_called_once_with(200, {'ok': True})
+                check.assert_called_once_with(handler, '%12')
+                if route == 'ask':
+                    ask.assert_called_once_with('Read the account', '%12')
+                    handler.respond.assert_called_once_with(200, {'id': proxy.asks[0]['id']})
+                    proxy.signed_access.ask.assert_not_called()
+                else:
+                    ask.assert_not_called()
+                    proxy.signed_access.ask.assert_called_once_with('Read the account', '%12', 15, None,
+                                                                   browser='server', verified=True)
+                    handler.respond.assert_called_once_with(200, {'ok': True})
+        proxy.pane_finder.assert_not_called()
+
+    def test_ask_refusals_preserve_pending_asks_and_never_call_either_ask(self):
+        def verify(handler, claimed):
+            if handler.socket_pane == 'unknown':
+                raise caller_pane.Unknown
+            if claimed is None or claimed != handler.socket_pane:
+                raise caller_pane.Mismatch
+
+        check = Mock(side_effect=verify)
+        proxy = self.ask_proxy(check)
+        proxy.ask('Pending ask', '%99')
+        pending = list(proxy.asks)
+        mismatch = caller_pane.MISMATCH_MESSAGE.format(claimed='%99')
+        for route in ('ask', 'ask-signed'):
+            for socket_pane, claim, status, error in (
+                    ('%12', {'pane': '%99'}, 403, mismatch),
+                    (None, {'pane': '%99'}, 403, mismatch),
+                    ('unknown', {'pane': '%99'}, 503, caller_pane.UNKNOWN_MESSAGE),
+                    ('%12', {}, 403, caller_pane.NO_PANE_MESSAGE)):
+                with self.subTest(route=route, socket_pane=socket_pane, claim=claim), \
+                        patch.object(proxy, 'ask', wraps=proxy.ask) as ask:
+                    check.reset_mock()
+                    handler = self.ask_handler(route, proxy, {'text': 'Read the account', **claim})
+                    handler.socket_pane = socket_pane
+                    handler.do_POST()
+                    check.assert_called_once_with(handler, claim.get('pane'))
+                    handler.respond.assert_called_once_with(status, {'error': error})
+                    ask.assert_not_called()
+                    proxy.signed_access.ask.assert_not_called()
+                    self.assertEqual(proxy.asks, pending)
+        proxy.pane_finder.assert_not_called()
+
+    def test_ask_checks_the_claim_before_validating_empty_text(self):
+        check = Mock()
+        proxy = self.ask_proxy(check)
+        proxy.signed_access = mac_browser.RoutedAccess(signed_access.Access(), mac_browser.MacAccess(mac_browser.Broker()))
+        for route in ('ask', 'ask-signed'):
+            with self.subTest(route=route):
+                for failure, status, error in (
+                        (caller_pane.Unknown, 503, caller_pane.UNKNOWN_MESSAGE),
+                        (None, 400, 'Ask text must contain 1 to 300 characters.')):
+                    check.reset_mock()
+                    check.side_effect = failure
+                    handler = self.ask_handler(route, proxy, {'text': '', 'pane': '%12'})
+                    handler.do_POST()
+                    check.assert_called_once_with(handler, '%12')
+                    handler.respond.assert_called_once_with(status, {'error': error})
 
     def test_signed_policy_is_not_an_agent_proxy_route(self):
         handler = self.handler('/signed/secret/policy')

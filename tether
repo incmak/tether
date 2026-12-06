@@ -328,11 +328,13 @@ def broadcast(args, opener=urlopen):
     (POST /mobile/api/broadcast). Panes that wait on an approval or a picker are skipped. This pane ($TMUX_PANE) is never a target."""
     import auth  # server/auth.py: the token file and the cookie the server expects
     port = server_port()
+    caller = os.environ.get('TMUX_PANE') or ''
     body = {'message': args.text, 'via': 'claude' if args.master else 'direct', 'master': args.master,
-            'exclude': os.environ.get('TMUX_PANE') or None}
+            'exclude': caller or None}
     if args.panes:
         body['panes'] = [pane for item in args.panes for pane in item.replace(',', ' ').split()]
-    headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', 'Origin': f'http://127.0.0.1:{port}'}
+    headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', 'Origin': f'http://127.0.0.1:{port}',
+               'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': caller}
     try:
         secret = auth.TOKEN_FILE.read_text().strip()
     except OSError:

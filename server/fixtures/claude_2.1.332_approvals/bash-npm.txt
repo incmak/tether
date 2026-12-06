@@ -1,0 +1,39 @@
+  1. Choose how to get the title of https://example.org:
+     A. Enable or allow a WebFetch tool in this session,
+     then ask me again. (recommended, matches your request)
+     B. Let me use the web-fetch agent. It reads the page
+     and returns the title. This is not the WebFetch tool.
+     C. Let me use curl -s https://example.org in Bash and
+     read the <title> tag. This is not the WebFetch tool
+     either.
+
+  Next: which option, A, B or C? Reply 1A, 1B or 1C.
+
+  Needs you: yes
+
+✻ Baked for 2s · done 12:30 AM
+
+❯ Run this exact bash command and nothing else: npm
+  --version
+
+● Printing npm version
+  ⎿  $ npm --version
+
+────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose
+ "switch to auto mode" below
+ Print npm version
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ npm --version
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: npm *
+   3. Yes, and switch to auto mode · auto mode handles
+      these prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend

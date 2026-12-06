@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import groups
 import groups_api
+import sleep_state
 import undo
 import undo_store
 from test_groups import Handler as GroupHandler
@@ -32,7 +34,7 @@ class StackTmux(FakeTmux):
         self.stacks = [{'id': BUGS, 'name': 'Tether bugs', 'project': ''},
                        {'id': TREE, 'name': 'Task tree', 'project': ''}]
         for entry in entries:
-            self.rows[entry['id']]['@group'] = entry['group']
+            self.rows[entry['id']].update({'@group': entry['group'], 'pane_pid': '100', 'pane_dead': '0'})
 
     def __call__(self, command, **kwargs):
         if command[-1] == '#{session_id}\t#{session_name}\t#{@groups}':
@@ -59,15 +61,25 @@ class StackCloseTests(unittest.TestCase):
         self.enterContext(patch('helper_close.auto_resume.forget_pane'))
         self.enterContext(patch('helper_close.review_links.close'))
         self.enterContext(patch('audit.record'))
+        self.enterContext(patch.object(sleep_state, 'process_argv', return_value=()))
 
     def post(self, route, group, *entries):
         handler = Handler(groups_api.PREFIX + route, {'session': '$1', 'group': group,
-                          **({'panes': [{'pane': item['id'], 'thread': item['thread'],
+                          **({'panes': [{'pane': item['id'], 'thread': sleep_state.identity(item)[1],
                                          'bucket': item.get('bucket', 'idle')} for item in entries]}
                              if route == 'close' else {})})
         groups_api.post(handler, self.run, sessions=lambda: self.entries,
                         status=lambda entry: {'state': entry.get('state', 'Idle')})
         return handler.status, handler.body
+
+    def test_close_stack_with_a_sleeping_member_in_the_idle_bucket(self):
+        self.root.update(agent='shell', sleeping={'agent': 'codex', 'thread': self.root['thread']},
+                         thread=None, state='Sleeping')
+        with patch.object(undo, 'capture_safe', return_value=None):
+            status, _ = self.post('close', BUGS, self.root)
+        self.assertEqual(status, 200)
+        self.assertIn(['kill-pane', '-t', self.root['id']], self.run.writes)
+        self.assertNotIn(self.root['id'], self.run.rows)
 
     def check_first_kill_error(self, outcome):
         first = self.review['id']
@@ -76,9 +88,10 @@ class StackCloseTests(unittest.TestCase):
         def failed_kill(command, **kwargs):
             if command[1] == 'list-panes' and outcome == 'unknown' and attempt:
                 raise subprocess.TimeoutExpired(command, 5)
-            if command[1] != 'kill-pane':
+            if command[1] != 'if-shell' or not command[4].startswith("'kill-pane' "):
                 return self.run(command, **kwargs)
-            attempt.append(command[-1])
+            kill = shlex.split(command[4].partition(' ; ')[0])
+            attempt.append(kill[-1])
             staged.extend(undo_store.entries())
             if outcome == 'open':
                 raise subprocess.CalledProcessError(1, command)

@@ -1,0 +1,40 @@
+  /review[2m - review any changes and find issues[0m
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply with the single word READY.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mREADY
+
+[2m  Worked for 3s • 12:53
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mRun[39m [38;5;255mthe[39m [38;5;255mshell[39m [38;5;255mcommand[39m [38;5;255msleep[39m [38;5;255m300,[39m [38;5;255mthen[39m [38;5;255mreply[39m [38;5;255mwith[39m [38;5;255mthe[39m [38;5;255msingle[39m [38;5;255mword[39m [38;5;255mSLEPT.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mI’ll run [38;2;166;227;161msleep 300[39m and wait for it to finish.
+
+• [2mWorking[0m [2m(38s • [0;1mesc[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close[0m
+
+[2m• [0mQueued follow-up inputs
+[2m  ↳ [3msay hi[0m
+    [1mshift+←[0;2m edit last queued message[0m
+
+
+[1m›[0m word000 alpha beta gamma word001 alpha beta gamma word002 alpha beta gamma word003 alpha beta gamma word004 alpha
+  beta gamma word005 alpha beta gamma word006 alpha beta gamma word007 alpha beta gamma word008 alpha beta gamma
+  word009 alpha beta gamma word010 alpha beta gamma word011 alpha beta gamma word012 alpha beta gamma word013 alpha
+  beta gamma word014 alpha beta gamma word015 alpha beta gamma word016 alpha beta gamma word017 alpha beta gamma
+  word018 alpha beta gamma word019 alpha beta gamma word020 alpha beta gamma word021 alpha beta gamma word022 alpha
+  beta gamma word023 alpha beta gamma word024 alpha beta gamma word025 alpha beta gamma word026 alpha beta gamma
+  word027 alpha beta gamma word028 alpha beta gamma word029 alpha beta gamma word030 alpha beta gamma word031 alpha
+  beta gamma word032 alpha beta gamma word033 alpha beta gamma word034 alpha beta gamma word035 alpha beta gamma
+  word036 alpha beta gamma word037 alpha beta gamma word038 alpha beta gamma word039 alpha beta gamma word040 alpha
+  beta gamma word041 alpha beta gamma word042 alpha beta gamma word043 alpha beta gamma word044 alpha beta gamma
+  word045 alpha beta gamma word046 alpha beta gamma word047 alpha beta gamma word048 alpha beta gamma word049 alpha
+  beta gamma word050 alpha beta gamma word051 alpha beta gamma word052 alpha beta gamma word053 alpha beta gamma
+  word054 alpha beta gamma word055 alpha beta gamma word056 alpha beta gamma word057 alpha beta gamma word058 alpha
+  beta gamma word059 alpha beta gamma
+
+  [38;5;223mGPT-6.2-Sol low fast[39m · [38;5;151m/tmp/b637[39m · [38;5;183mgranular[39m · [38;5;216mContext 4% used[39m · [38;5;175mweekly 96% left[39m
+  [1mtab[0m to queue message

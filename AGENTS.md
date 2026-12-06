@@ -2,6 +2,39 @@
 
 Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for desktop, tablet, and phone.
 
+## Test pause (Mak, 2026-12-05, until 2026-12-26)
+
+Mak: "do the manual testing definitely, live validate UI and functionality. But don't run long test cases again
+and again if they are slowing you down." Until 2026-12-26, or until Mak ends it earlier, this section overrides
+the rules below where they differ.
+
+1. Live validation is required. Check every fix live on a throwaway tab or in the test browser, and exercise the
+   real behavior end to end. Where the UI changes, check it at 320 px and 1280 px. Report what you checked.
+2. Long test runs: do not rerun the full suite again and again. Run focused tests while you work. Run the full
+   server suite at most once per change, before the push. You can still write a focused test for changed behavior.
+3. Reviews: follow the review rounds in "Cost rules" below.
+4. Stamp commits and deploys with what you checked, for example
+   `Verified: live(2.1.337 throwaway tab: switch to Default and back at 120 and 60) tests(focused 40 ok)`.
+
+## Cost rules (Mak, 2026-12-06)
+
+Mak approved these rules to cut agent usage. They stay after the test pause ends.
+
+1. Review rounds: one round for a normal fix. A risky fix gets at most 3 rounds: it presses keys in terminals, or it
+   touches login, security or deploy. Put findings after the last round in the backlog; they do not block.
+   After the last round, end the review with `agent_tab_cli.py stop`.
+2. Models: Opus is the worker and the Claude reviewer, at high effort. Never use xhigh or max effort. Use Fable only
+   when Mak asks for it or for a critical review. Use Sonnet only for small side jobs: lookups, test probes, small UI
+   nits.
+3. One backlog item per tab. Close the tab when its item is done. Start the next item in a new tab.
+4. Backlog picking: run `agent_backlog_cli.py next`. Its first word says what to do:
+   - `priority`: take one of the listed items first. Mak marked them.
+   - `pick`: fewer than 5 other agent tabs work in this tmux session. Take the listed item you judge most valuable,
+     not simply the oldest.
+   - `hold`: do not start a new backlog tab.
+   - `none`: no open item is left. Stop.
+   Run `agent_backlog_cli.py priority B12` (or `--off`) only when Mak asks.
+
 ## Layout and checks
 
 - `server/`: Python standard-library server, agent adapters, fixtures, and tests.
@@ -31,6 +64,8 @@ Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for
 - Input checks live in `terminal_input.py`, `terminal_replies.py`, `model_picker.py`, and `shortcuts.py`, under `server/`.
 - For agent parser changes, inspect record types and check behavior across all three agents.
 - Tests use fixtures and isolated or mocked processes. Use mocks for UI writes; they control real terminals.
+- A test or a one-off live probe that starts a real agent in tmux uses `private_tmux` from `server/test_tmux_isolation.py`.
+  A raw `tmux -S ... kill-server` leaves the Codex app-server daemon running: it leaves the pane's process tree (B632).
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
 
 ## Flaky tests

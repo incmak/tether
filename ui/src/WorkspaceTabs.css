@@ -101,7 +101,7 @@
   width: 16px;
   height: 16px;
 }
-.workspace-tab-icon > :is(.task-dot, .task-check) {
+.workspace-tab-icon > :is(.task-dot, .task-check, .task-asleep) {
   position: absolute;
   inset-inline-end: -2px;
   bottom: -2px;
@@ -109,6 +109,14 @@
   height: 7px;
   background-color: var(--tab-icon-fill);
   box-shadow: 0 0 0 1px var(--tab-icon-fill);
+}
+/* A sleeping tab (B577): the moon needs a little more room than a dot to stay readable. */
+.workspace-tab-icon > .task-asleep {
+  inset-inline-end: -3px;
+  bottom: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
 }
 .workspace-tab-icon > .task-dot.working { background: var(--accent-ink); }
 .workspace-tab-icon > .task-dot.needs { background: var(--attention); }

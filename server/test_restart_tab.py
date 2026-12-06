@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 import paths
 import restart_tab
 import server
+import sleep_state
 import terminal_input
 from test_tmux_isolation import private_tmux
 
@@ -29,6 +30,7 @@ ANTIGRAVITY_RULE = '─' * 32
 
 class RestartTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(sleep_state, '_resume_reservations', {}))
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         transcript = self.folder / 'chat.jsonl'
         transcript.touch()
@@ -80,7 +82,9 @@ class RestartTests(unittest.TestCase):
         return reply['token']
 
     def tmux(self, argv, **kwargs):
-        if argv[1] == 'capture-pane':
+        if argv[1] == 'list-panes':
+            output = '%7\t1234\t0\t\n'
+        elif argv[1] == 'capture-pane':
             output = self.screen
         elif argv[1] == 'display-message':
             fmt = argv[-1]
@@ -112,7 +116,7 @@ class RestartTests(unittest.TestCase):
 
     def writes(self):
         return [call.args[0] for call in self.events.run.call_args_list
-                if call.args[0][1] not in ('capture-pane', 'display-message')]
+                if call.args[0][1] not in ('capture-pane', 'display-message', 'list-panes')]
 
     def assert_refused(self, message, status=409, body=REQUEST):
         with self.assertRaises(restart_tab.Refused) as raised:
@@ -130,7 +134,7 @@ class RestartTests(unittest.TestCase):
     def test_missing_pane(self):
         self.events.sessions.return_value = [dict(self.entry, id='%8')]
         self.assert_refused('That tab has closed.', 404)
-        self.assertEqual([item[0] for item in self.events.mock_calls], ['forget', 'sessions'])
+        self.assertEqual([item[0] for item in self.events.mock_calls], ['forget', 'sessions', 'run'])
 
     def test_unsupported_agent_and_stale_or_pending_thread(self):
         for fields, message in [({'agent': 'antigravity'}, 'Only Claude and Codex tabs can restart.'),
@@ -138,7 +142,7 @@ class RestartTests(unittest.TestCase):
                                 ({'pending_conversation': True}, 'That tab now holds another chat. Reload and try again.')]:
             with self.subTest(fields=fields), patch.dict(self.entry, fields):
                 self.assert_refused(message)
-        self.events.run.assert_not_called()
+        self.assertEqual([item.args[0][1] for item in self.events.run.call_args_list], ['list-panes'] * 3)
 
     def test_already_current_project(self):
         self.project_mark = '$3\t111111111111:0\t111111111111\tSame project\n'
@@ -433,6 +437,9 @@ class RestartTests(unittest.TestCase):
         self.events.audit.assert_called_once_with(
             'tab.restart', 'Restarted tab Review without a full background-work check', pane='%7')
         self.events.reset_mock()
+        # The restart reserves the chat until the resumed agent shows (sleep_state). Free it, so the second call
+        # reaches the token check, as it does once the resumed Codex appears.
+        sleep_state._resume_reservations.clear()
         self.assertNotEqual(self.offer(body, changed=True), body['confirmed'])
 
     def test_confirmation_cannot_be_used_for_another_restart_identity(self):
@@ -607,7 +614,7 @@ class RestartTests(unittest.TestCase):
             (True, 'Tether cannot verify the Antigravity input box, so it did not restart the tab. '
              'Open the tab to check. An Antigravity update may have changed its screen.'),
             (False, 'Cannot verify the Antigravity input box on screen. Open the pane in Terminals to see what it shows. '
-             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'),
+             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.'),
         ]
         for screen in ['>\n', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE[:-1]}\n']:
             self.screen = screen
@@ -652,9 +659,9 @@ class RestartTests(unittest.TestCase):
     def test_codex_uses_saved_profile_or_current_default(self):
         for saved, agent_command, profile in [({'profile': 'foundry'}, 'node', 'foundry'),
                                               ({'profile': None}, 'codex', None), (None, 'codex', 'foundry')]:
-            with self.subTest(saved=saved):
+            with self.subTest(saved=saved), patch.object(sleep_state, '_resume_reservations', {}):
                 self.events.reset_mock()
-                self.entry['agent'] = 'codex'
+                self.entry.update(agent='codex', codex_binding='open')
                 self.screen = (FIXTURES / 'codex_0.170.0_restart' / 'idle.ansi').read_text()
                 self.probes = ['sh', agent_command]
                 self.events.cwd.side_effect = FileNotFoundError
@@ -714,7 +721,8 @@ class RestartRouteTests(unittest.TestCase):
 
     def test_route_reports_validation_and_refusals(self):
         self.assertEqual(self.post(self.headers, dict(REQUEST, thread='wrong')), (400, {'error': 'Choose a valid chat id.'}))
-        with patch.object(server, 'discover', return_value=[]) as discover:
+        with patch.object(server, 'discover', return_value=[]) as discover, \
+                patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
             for invalid in (REPLY, dict(REQUEST, project=None), dict(REQUEST, session=3),
                             dict(REQUEST, project='x' * 201), dict(REQUEST, session='x' * 201),
                             dict(REQUEST, project='not-a-project')):
@@ -804,6 +812,7 @@ class RestartRouteTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')
 class RealTmuxRestartTests(unittest.TestCase):
     def test_respawn_replaces_the_old_command_and_keeps_the_last_pane(self):
+        self.enterContext(patch.object(sleep_state, '_resume_reservations', {}))
         tmux = private_tmux(self, 'trestart-')
         folder = Path(tmux.folder) / 'new folder-#{pane_id};'
         folder.mkdir()
@@ -822,7 +831,7 @@ class RealTmuxRestartTests(unittest.TestCase):
         entry = {'id': pane, 'thread': THREAD, 'tmux_session': session, 'agent': 'claude',
                  'transcript': str(transcript), 'owner_pid': 123, 'pane_name': 'Review'}
 
-        def started(run, pane, commands, sleep, *, timeout=10):
+        def started(run, pane, commands, sleep, **_options):
             if commands == ('sh',):
                 return True  # The mock tests exercise startup polling with an injected clock.
             tmux.run([paths.TMUX, 'wait-for', 'restart-ready'], check=True, capture_output=True, timeout=5)

@@ -2,8 +2,8 @@ import { Loading } from './Skeleton'
 import { showTerminal } from './terminalView'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
-import { ApiError, chatMessages, errorText } from './api'
-import type { Api, Approval, AskBridge, Attention, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer, screenKeysFor } from './api'
+import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
 import { ChoiceDock } from './Dock'
 import { usePolling } from './hooks'
 import { agentNames, agoSeconds, paneTitle } from './Sidebar'
@@ -23,17 +23,31 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [sendError, setSendError] = useState('')
+  const [replyNotice, setReplyNotice] = useState<BridgeNotice | null>(null)
   const writing = useRef(false)
   const input = useRef<HTMLTextAreaElement>(null)
+  const focusedNotice = useRef<typeof replyNotice>(null)
   const focusOnOpen = useRef(focus)
   const title = paneTitle(pane)
   const agent = agentNames[pane.agent]
   const approval = (data?.approval as Approval | null) ?? null
   const attention = data?.attention ?? null
+  const bridge = bridgeOf(attention)
+  const screenCard = bridge ? null : approval ?? attention
+  const screenKeys = screenKeysFor(data?.agent ?? pane.agent, screenCard)
+  const notice = replyNotice && data && bridgeNoticeMatches(replyNotice, data) ? replyNotice : null
+  if (replyNotice && data && !notice) setReplyNotice(null)
+  const plan = bridge ? undefined : data?.plan
   const menuRevision = attention?.menu_verified || undefined
-  const ownAnswer = !approval && attention?.reason === 'menu' && attention.menu_verified !== false && !attention.ask_current?.multi ? attention.options?.find(option => option.free) : undefined
-  const reply = !!data && !data.plan && ((!approval && !attention) || !!ownAnswer)
+  const ownAnswer = !bridge && !approval && attention?.reason === 'menu' && attention.menu_verified !== false && !attention.ask_current?.multi ? attention.options?.find(option => option.free) : undefined
+  const reply = !!data && !plan && ((!approval && !attention) || !!ownAnswer || !!(bridge && notice))
   const disabled = busy || pane.writable === false || data?.writable === false
+  useLayoutEffect(() => {
+    if (!disabled && notice && focusedNotice.current !== replyNotice && input.current) {
+      focusedNotice.current = replyNotice
+      input.current.focus({ preventScroll: true })
+    }
+  }, [disabled, notice, replyNotice])
 
   useEffect(() => {
     if (!data || error || !focusOnOpen.current) return
@@ -50,16 +64,16 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   }, [text, reply, error])
 
   async function write(path: string, body: object, answered: boolean) {
-    if (!data || data.plan || error || disabled || writing.current) return false
+    if (!data || plan || error || disabled || writing.current) return false
     writing.current = true
     setBusy(true); setSendError('')
     try {
-      await api(path, { session: pane.id, thread: data.thread ?? null, ...body })
+      await api(path, { session: pane.id, thread: data.thread ?? null, ...(path !== 'message' && { holdEpoch: data.holdEpoch }), ...body })
       onSuccess(answered)
       return true
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 409) {
-        setSendError('The chat changed. Check it, then try again.')
+        setSendError(failure.hold || (screenKeys !== undefined && path === 'key') ? errorText(failure) : 'The chat changed. Check it, then try again.')
         await refresh()
       } else setSendError(errorText(failure))
       return false
@@ -70,7 +84,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
     if (!data || disabled || writing.current) return null
     writing.current = true
     setBusy(true)
-    try { await api('dialog', { session: pane.id, thread: data.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, ...action }); return null }
+    try { await api('dialog', { session: pane.id, thread: data.thread ?? null, title: attention.dialog?.title, mode: attention.dialog?.mode, holdEpoch: data.holdEpoch, screenPrompt: attention.screenPrompt, ...action }); return null }
     catch (failure) { return errorText(failure) }
     finally { writing.current = false; setBusy(false); await refresh() }
   }
@@ -79,25 +93,25 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
     writing.current = true
     setBusy(true)
     try {
-      await api('prompt-action', { session: pane.id, thread: data.thread ?? null, promptId: attention.promptId, expectedRevision: attention.revision, actionId: action.id, requestId: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` })
+      await api('prompt-action', { session: pane.id, thread: data.thread ?? null, holdEpoch: data.holdEpoch, promptId: attention.promptId, expectedRevision: attention.revision, actionId: action.id, requestId: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` })
       return null
     } catch (failure) { return errorText(failure) }
     finally { writing.current = false; setBusy(false); await refresh() }
   }
-  // A bridged Claude question: the answers go to the waiting hook as data. null gives the question back to the terminal.
-  // The phone person is using the form: keep the question here (the server extends the deadline). Returns the new deadline.
-  async function askEngage(ask: AskBridge) {
-    try { return (await api<{ expires: number }>('ask-engage', { session: pane.id, id: ask.id, nonce: ask.nonce })).expires } catch { return null }
-  }
-  async function askAnswer(ask: AskBridge, answers: Record<string, string | string[]> | null) {
-    if (!data || disabled || writing.current) return null
+  async function askAnswer(ask: AskBridge, answer: AskAnswer) {
+    if (!data || disabled || writing.current) return 'This request is busy or read-only.'
+    const thread = data.thread ?? null
     writing.current = true
     setBusy(true)
     try {
-      await api('ask-answer', { session: pane.id, id: ask.id, nonce: ask.nonce, answers, requestId: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` })
+      await postAskAnswer(api, pane.id, thread, ask, answer)
+      const text = bridgeReplyNotice(ask, answer)
+      await refresh()
+      setReplyNotice(text ? { thread, id: ask.id, nonce: ask.nonce, text } : null)
       return null
-    } catch (failure) { return errorText(failure) }
-    finally { writing.current = false; setBusy(false); await refresh() }
+    } catch (failure) {
+      return askAnswerError(failure)
+    } finally { writing.current = false; setBusy(false) }
   }
   async function choose(kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) {
     if (kind === 'approval' && approval?.id) await write('approval', { approval: approval.id, choice: option.id, feedback }, true)
@@ -105,6 +119,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   }
   const send = () => {
     if (!text.trim()) return
+    setReplyNotice(null)
     if (ownAnswer) void write('menu', { choice: ownAnswer.id, answer: text, revision: menuRevision }, true)
     else void write('message', { message: text }, false)
   }
@@ -117,18 +132,19 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   return <div id={id} className="side-pin-quick" aria-busy={busy}>
     <fieldset className="side-pin-quick-controls" disabled={disabled}>
       {error ? <p role="alert">{error}</p> : !data ? <Loading />
-        : data.plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
-        : <>
-          {(approval || attention) && <ChoiceDock key={approval?.id ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={data.plan} agent={agent} disabled={disabled}
-            onChoose={choose} onKey={key => { void write('key', { key }, true) }} onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onAskEngage={askEngage} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
-          {reply && <form className="side-pin-reply-field" onSubmit={event => { event.preventDefault(); send() }}>
+        : plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
+        : (approval || attention) && <ChoiceDock key={bridge ? `bridge:${pane.id}` : approval?.text_id ?? approval?.id ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={plan} agent={agent} disabled={disabled}
+            onChoose={choose} screenKeys={screenKeys} onKey={key => write('key', { key, screenPrompt: screenCard?.screenPrompt }, true)}
+            onPermissionsTab={tab => write('key', { key: 'Right', permissionsTab: tab, screenPrompt: attention?.screenPrompt }, false)}
+            onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
+      {notice && <p role="status">{notice.text}</p>}
+      {!error && reply && <form className="side-pin-reply-field" onSubmit={event => { event.preventDefault(); send() }}>
             <textarea ref={input} rows={1} maxLength={4000} placeholder={`Message ${title}`} aria-label={`Message ${title}`} value={text} disabled={disabled}
               onChange={event => setText(event.target.value)} onKeyDown={event => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); send() }
               }} />
-            <button type="submit" className="side-pin-send" aria-label="Send" disabled={disabled || !text.trim()}><ArrowUp size={16} /></button>
+            <button type="submit" className="side-pin-send" aria-label="Send" disabled={disabled || !!plan || !text.trim()}><ArrowUp size={16} /></button>
           </form>}
-        </>}
       <footer className="side-pin-quick-foot"><span>{data && !approval && !attention ? context : ''}</span><button type="button" disabled={disabled} onClick={onOpen}>Open chat</button></footer>
     </fieldset>
     {data?.login_result && <p role={data.login_result.phase === 'failed' ? 'alert' : 'status'}>{data.login_result.message}</p>}

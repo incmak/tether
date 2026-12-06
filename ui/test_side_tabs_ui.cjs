@@ -71,7 +71,7 @@ async function openPage(page, origin, side) {
   if (await page.evaluate(() => matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)').matches)) {
     await page.locator('.slots.multi > .slot').nth(1).waitFor()
     await page.keyboard.press('Alt+z')
-    await page.locator('.slots.single > .slot').waitFor()
+    await page.locator('.slots.single > .slot:not([hidden])').waitFor()
   }
 }
 

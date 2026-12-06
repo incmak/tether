@@ -1,0 +1,39 @@
+ ▝▝   ▝▝   ~/probe/proj
+
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+  ⎿  16 skills available
+
+● The form was declined: the user did not answer mcp__probe__ask_form, so it returned {"action": "decline"}.
+
+✻ Brewed for 6s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel", "content": {}}, with no answer given.
+
+✻ Brewed for 4s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  No result recorded for 1 call
+  ⎿  probe - ask_form (MCP)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel"}.
+
+
+✻ Brewed for 2s · done 2:40 PM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

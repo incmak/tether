@@ -1,0 +1,1 @@
+{"mcpServers":{"creative_production_mcp":{"command":"node","args":["./mcp/server.bundle.mjs"],"cwd":"."}}}

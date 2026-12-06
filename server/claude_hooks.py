@@ -1,9 +1,13 @@
 """Quiet, fail-open agent hook capture and read-only live state."""
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
+import shutil
 import sys
 import time
 
@@ -23,10 +27,86 @@ LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
 LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
 PROC = Path('/proc')
+RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
+TURN_EVENTS = ('Stop', 'StopFailure', 'UserPromptSubmit', 'SessionEnd', 'SessionStart')
+REQUIRED_COMPLETION_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'Stop', 'UserPromptSubmit', 'SessionEnd')
+_completion_cache = (None, None)
+
+
+def completion_hooks_configured(settings, script):
+    """Cache the parsed settings. Check the script and interpreter on every call."""
+    global _completion_cache
+    try:
+        with settings.open(encoding='utf-8') as stream:
+            stamp = os.fstat(stream.fileno())
+            key = (settings, script, stamp.st_mtime_ns, stamp.st_size)
+            cached_key, data = _completion_cache
+            if cached_key == key:
+                return _has_completion_hooks(data, script)
+            try:
+                data = json.load(stream)
+            except (ValueError, RecursionError):
+                data = None
+            after = os.fstat(stream.fileno())
+            if (after.st_mtime_ns, after.st_size) != (stamp.st_mtime_ns, stamp.st_size):
+                return False
+    except OSError:
+        return False
+    _completion_cache = (key, data)
+    return _has_completion_hooks(data, script)
+
+
+def _has_completion_hooks(data, script):
+    hooks = data.get('hooks') if isinstance(data, dict) else None
+    if not isinstance(hooks, dict) or data.get('disableAllHooks', False) is not False:
+        return False
+
+    def matches(handler):
+        if (not isinstance(handler, dict) or handler.get('type') != 'command'
+                or not isinstance(handler.get('command'), str) or 'if' in handler or handler.get('once')):
+            return False
+        try:
+            words = shlex.split(handler['command'])
+            if len(words) == 3 and words[0] == '/usr/bin/env' and executable(words[0]):
+                words = words[1:]
+            if (len(words) != 2 or not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(words[0]).name)
+                    or not executable(words[0])):
+                return False
+            command_script = Path(words[1])
+            # Managed installs use a current symlink, while Python may report the release path.
+            return (command_script.is_absolute() and command_script.resolve() == script.resolve()
+                    and command_script.is_file() and os.access(command_script, os.R_OK))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    for event in REQUIRED_COMPLETION_EVENTS:
+        groups = hooks.get(event)
+        if not isinstance(groups, list) or not any(
+            isinstance(group, dict) and group.get('matcher', '') in ('', '*')
+            and isinstance(group.get('hooks'), list) and any(matches(handler) for handler in group['hooks'])
+            for group in groups
+        ):
+            return False
+    return True
+
+
+def executable(command):
+    if os.path.isabs(command):
+        return os.path.isfile(command) and os.access(command, os.X_OK)
+    if '/' in command:
+        return False
+    resolved = shutil.which(command)
+    return bool(resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK))
 
 
 def valid_session(session):
     return isinstance(session, str) and re.fullmatch(r'[a-zA-Z0-9-]+', session)
+
+
+def read_state(thread):
+    """Read the hook record for a validated session ID."""
+    import paths
+    return json.loads((paths.CACHE / 'hooks' / (thread + '.json')).read_text())
 
 
 def valid_process_identity(pid, started):
@@ -99,6 +179,54 @@ def short(value):
     return ' '.join(value.split())[:160] if isinstance(value, str) else ''
 
 
+def canonical_input(tool_input):
+    return json.dumps(tool_input, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def is_timestamp(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def update_prompt_resolution(state, data, event, agent, now):
+    if event in TURN_EVENTS and agent is None:
+        state['turn_at'] = max(now, state.get('turn_at', 0))
+    tool, tool_input = data.get('tool_name'), data.get('tool_input')
+    if (event in RESOLVING_EVENTS and isinstance(tool, str) and isinstance(tool_input, dict)
+            and (agent is None or isinstance(agent, str))):
+        digest = hashlib.sha256(canonical_input(tool_input)).hexdigest()
+        resolved = state.get('resolved', []) + [dict(tool=tool, digest=digest, agent=agent, at=now)]
+        state['resolved'] = sorted(resolved, key=lambda item: item['at'])[-32:]
+
+
+def prompt_resolution(entry):
+    """Read evidence of Claude hook activity and completed requests."""
+    session = entry.get('thread')
+    missing = (), float('-inf'), None
+    if entry.get('agent') != 'claude' or entry.get('ambiguous') or not valid_session(session):
+        return missing
+    import paths
+
+    try:
+        state = json.loads((paths.CACHE / 'hooks' / (session + '.json')).read_text())
+        if state.get('session_id') != session or state.get('agent', 'claude') != 'claude':
+            return missing
+        resolved = [item for item in state.get('resolved', []) if isinstance(item, dict)
+                    and isinstance(item.get('tool'), str) and isinstance(item.get('digest'), str)
+                    and re.fullmatch('[a-f0-9]{64}', item['digest'])
+                    and 'agent' in item and (item['agent'] is None or isinstance(item['agent'], str))
+                    and is_timestamp(item.get('at'))]
+        turn = state.get('turn_at')
+        seen_at = state.get('seen_at')
+        if state.get('ended', False) is not False or not is_timestamp(seen_at):
+            seen_at = None
+        return resolved, turn if is_timestamp(turn) else float('-inf'), seen_at
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return missing
+
+
 def update_tasks(state, data, now):
     """Parent-scoped snapshots replace provisional Bash starts, including []."""
     if now < max(state.get('tasks_at', 0), state.get('reported_at', 0)):
@@ -154,6 +282,12 @@ def task_labels(tasks):
 
 def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
+    if event == 'PermissionRequest':
+        state['permission_nonce'] = secrets.token_hex(16)
+    if state.get('agent', 'claude') == 'claude':
+        seen = state.get('seen_at')
+        state['seen_at'] = max(now, seen) if is_timestamp(seen) else now
+        update_prompt_resolution(state, data, event, agent, now)
     update_tasks(state, data, now)
     # Subagent tool context must not replace the main session's mode or effort.
     if not agent:
@@ -177,9 +311,11 @@ def update(state, data, now):
         return
     if now < state.get('reported_at', 0):
         return
-    agents = state.setdefault('agents', {})
+    compact = event == 'SessionStart' and data.get('source') == 'compact'
+    if not compact:
+        state.setdefault('agents', {})
     if event == 'SubagentStart' and isinstance(agent, str):
-        agents[agent] = {'name': short(data.get('agent_type')) or agent, 'started': now}
+        state['agents'][agent] = {'name': short(data.get('agent_type')) or agent, 'started': now}
     elif agent:
         return  # subagent completions must not end the parent's turn
     else:
@@ -210,9 +346,10 @@ def update(state, data, now):
                                  'text': short(tool.get('description')) or short(tool.get('command')), 'at': now}
             state['approval_tool_use_id'] = short(data.get('tool_use_id')) or next(reversed(state.get('tools', {})), '')
     if event == 'SessionStart':
-        state.update(ended=False, busy=False, waiting=False, tools={}, agents={})
-        # Compaction keeps the same process: its background shells and cron jobs go on, so keep them until the next Stop.
-        if data.get('source') != 'compact':
+        # Compaction continues the current turn and keeps its background tasks.
+        state['ended'] = False
+        if not compact:
+            state.update(busy=False, waiting=False, tools={}, agents={})
             for key in ('background_tasks', 'session_crons', 'tasks_at'):
                 state.pop(key, None)
     elif event == 'SessionEnd':
@@ -272,15 +409,17 @@ def capture(data, now=None, agent='claude'):
     target = folder / (session + '.json')
     # Atomic rename protects readers; a short lock also protects concurrent writers.
     with contextlib.ExitStack() as stack:
-        deadline = time.monotonic() + .1
+        # Give permission requests up to 0.5 s for the writer lock. Claude's hook timeout is 1 s.
+        deadline = time.monotonic() + (.5 if data['hook_event_name'] == 'PermissionRequest' else .1)
         while True:
             try:
                 stack.enter_context(file_lock.exclusive(folder / (session + '.lock'), blocking=False))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return
-                time.sleep(.005)
+                time.sleep(min(.005, remaining))
         try:
             state = json.loads(target.read_text())
         except (OSError, ValueError):
@@ -368,10 +507,9 @@ def codex_live(entry, now=None, *, parse_screen=None):
     if entry.get('ambiguous') or not valid_session(entry.get('thread')):
         return None
     import math
-    import paths
     now = time.time() if now is None else now
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (entry['thread'] + '.json')).read_text())
+        state = read_state(entry['thread'])
         reported = state['reported_at']
         if (state['session_id'] != entry['thread'] or state.get('agent') != 'codex' or state.get('ended')
                 or not math.isfinite(reported) or now < reported):
@@ -469,11 +607,10 @@ def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
     bridge_waiting = ask_bridge.enabled() and ask_bridge.pending.attention(config)
     if bridge_waiting:
         result = dict(result, spinner=None, running=None)
-    import paths
     metrics = metrics or {}
     now = time.time() if now is None else now
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
+        state = read_state(config['thread'])
         reported = state['reported_at']
         age = now - reported
         if state['session_id'] != config['thread'] or state.get('ended') or age < 0:
@@ -557,7 +694,7 @@ def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
         return with_effort(result, metrics)
 
 
-def crons(config, now=None):
+def crons(config, now=None, *, strict=False):
     """The session's cron jobs for the tab list, from the last Stop hook; [] when unknown or ended."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return []
@@ -568,7 +705,11 @@ def crons(config, now=None):
         if state.get('session_id') != config['thread'] or state.get('ended'):
             return []
         return session_crons.summary(state.get('session_crons'), time.time() if now is None else now)
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError, TypeError, AttributeError):
+        if strict:
+            raise
         return []
 
 

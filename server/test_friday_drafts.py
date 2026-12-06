@@ -122,7 +122,10 @@ class DraftTests(unittest.TestCase):
             else:
                 self.fail(f'Unexpected format {fmt}')
         elif action == 'list-panes':
-            output = ''.join(pane + '\n' for pane in self.panes)
+            if command[-1] == '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}':
+                output = ''.join(f"{pane}\t{entry['pane_pid']}\t0\t\n" for pane, entry in self.panes.items())
+            else:
+                output = ''.join(pane + '\n' for pane in self.panes)
         elif action == 'load-buffer':
             self.launch_buffer = kwargs['input'].decode()
             output = ''
@@ -698,11 +701,13 @@ class DraftTests(unittest.TestCase):
         self.assertNotIn('role', entry)
         self.assertFalse(server.auto_resume._eligible(entry))
         self.assertTrue(server.auto_resume._eligible(dict(entry, friday_draft=False)))
-        with self.assertRaisesRegex(restart_tab.Refused, 'Ask Friday to make the prompt again.') as error:
+        self.panes['%12'] = entry
+        with patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)), \
+                self.assertRaisesRegex(restart_tab.Refused, 'Ask Friday to make the prompt again.') as error:
             restart_tab.restart(dict(pane='%12', thread=THREAD, session='Friday chats', project=''),
                                 sessions=lambda: [entry], forget_sessions=Mock(), run=self.run)
         self.assertEqual(error.exception.status, 409)
-        self.run.assert_not_called()
+        self.assertEqual([command[0] for command in self.commands], ['list-panes'])
 
     def test_send_delivers_stored_text_exactly_and_marks_topic_sent_once(self):
         text = '/research\n\n  Keep each line.\n\n'

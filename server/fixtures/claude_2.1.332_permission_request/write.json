@@ -1,0 +1,24 @@
+{
+  "session_id": "d92a8a18-7d7d-400d-a392-51840de4bba0",
+  "transcript_path": "/srv/project/.claude/projects/project/d92a8a18-7d7d-400d-a392-51840de4bba0.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "37cdcc40-2635-4297-9a41-b392cc3e13db",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/srv/project/note.txt",
+    "content": "hello"
+  },
+  "permission_suggestions": [
+    {
+      "type": "setMode",
+      "mode": "acceptEdits",
+      "destination": "session"
+    }
+  ]
+}

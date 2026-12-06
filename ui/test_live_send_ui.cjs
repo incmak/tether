@@ -46,6 +46,8 @@ const pane = {
 const archive = { ...pane, id: '%42', pane_name: 'Docs Later Archive', thread: 'archive-thread' }
 const twin = { ...archive, pane_name: 'Docs Later' }
 const antigravity = { ...pane, id: '%43', pane_name: 'Gravity', agent: 'antigravity', thread: 'gravity-thread' }
+const claude = { ...pane, id: '%44', pane_name: 'Claude tab', agent: 'claude', thread: 'claude-thread', holdEpoch: 'fixture:3' }
+const holdError = 'Claude is applying the answer. Wait a moment, then try again.'
 const send = { chat: 'Docs Later', pane: '%41', thread: 'bound-thread', prompt: 'Check the docs.' }
 const changed = { error: 'Docs Later changed after I read it back. Nothing was sent.' }
 const unbound = { error: 'This send has no confirmed chat. Nothing was sent.' }
@@ -72,6 +74,10 @@ async function exercise(browser, code, width) {
         case '/mobile/api/chat': return route.fulfill({ json: { thread: 'thread-from-chat-read', messages: [] } })
         case '/mobile/api/projects/backlog': return route.fulfill({ json: { text: '- [ ] Review docs #B12' } })
         case '/mobile/api/message':
+          if (request.postDataJSON().session === claude.id) {
+            return route.fulfill({ status: 409, json: { hold: true, error: holdError } })
+          }
+          return route.fulfill({ json: { ok: true } })
         case '/mobile/api/projects/backlog-start':
           assert.equal(request.method(), 'POST')
           return route.fulfill({ json: { ok: true } })
@@ -118,7 +124,20 @@ async function exercise(browser, code, width) {
     assert.deepEqual(await call('backlog_send', { ...backlog, chat: 'Gravity', pane: '%43', thread: 'gravity-thread' }),
       { error: 'No Claude or Codex chat called Gravity.' })
     assert.deepEqual(writes, [], 'A bound Antigravity pane receives no backlog write')
-    console.log(`Live send binding passed 9 cases at ${width}px`)
+
+    await update([pane, claude])
+    const claudeBinding = { chat: claude.pane_name, pane: claude.id, thread: claude.thread }
+    for (const [tool, args] of [['send_to_chat', send], ['backlog_send', backlog]]) {
+      assert.deepEqual(await call(tool, { ...args, ...claudeBinding }), { error: holdError })
+      const [write] = writes
+      assert.equal(writes.length, 1, 'A refused send cannot start the backlog item')
+      assert.equal(write.path, '/mobile/api/message')
+      assert.equal(write.body.session, claude.id)
+      assert.equal(write.body.thread, claude.thread)
+      assert.equal(write.body.holdEpoch, claude.holdEpoch)
+      writes.length = 0
+    }
+    console.log(`Live send binding passed 11 cases at ${width}px`)
   } finally {
     await context.close()
   }

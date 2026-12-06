@@ -16,7 +16,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import shutil
 import stat
 import subprocess
@@ -51,6 +50,10 @@ class ProjectError(Exception):
         self.status = status
 
 
+class _InvalidSettingsJournal(Exception):
+    pass
+
+
 def invalid(message):
     return ProjectError(400, message)
 
@@ -67,8 +70,8 @@ def bundle(pid):
 
 # ---- the session option ----
 
-def session_project(session_id, run=subprocess.run):
-    """The @project id of a tmux session ($N). A session without one gets a new id."""
+def session_project(session_id, run=subprocess.run, *, create=True):
+    """The @project id of a tmux session ($N). Assign one when missing if create is true."""
     if not isinstance(session_id, str) or not re.fullmatch(r'\$[0-9]+', session_id):
         raise invalid('Choose a session.')
     shown = run([paths.TMUX, 'display-message', '-p', '-t', session_id + ':', '#{session_id}\t#{session_name}\t#{@project}'],
@@ -78,6 +81,8 @@ def session_project(session_id, run=subprocess.run):
         raise ProjectError(404, 'That session is gone. Refresh the list and try again.')
     pid = fields[2]
     if not ID.fullmatch(pid):
+        if not create:
+            return None, fields[1]
         pid = secrets.token_hex(6)
         set_ = run([paths.TMUX, 'set-option', '-t', session_id, '@project', pid], capture_output=True, text=True, timeout=5)
         if set_.returncode:
@@ -179,39 +184,109 @@ def _clear_settings_journal(folder):
     (folder / SETTINGS_NEXT).unlink(missing_ok=True)
 
 
+def _read_settings_journal(folder):
+    journal = folder / SETTINGS_JOURNAL
+    try:
+        # Some special files cannot be opened even with O_NONBLOCK.
+        if not stat.S_ISREG(journal.lstat().st_mode):
+            raise _InvalidSettingsJournal('Journal is not a regular file')
+        fd = os.open(journal, files.READ_FLAGS)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise _InvalidSettingsJournal('Journal is not a regular file') from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _InvalidSettingsJournal('Journal is not a regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            raw = source.read(4097)
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        raise _InvalidSettingsJournal('Project settings journal is too large')
+    try:
+        change = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidSettingsJournal('Invalid project settings journal') from exc
+    if not isinstance(change, dict):
+        raise _InvalidSettingsJournal('Invalid project settings journal')
+    return change
+
+
+def _quarantine_settings_journal(folder, reason):
+    quarantine = folder / '.settings-quarantine'
+    quarantine.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(quarantine.lstat().st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, 'Invalid settings quarantine directory', quarantine)
+    entry = quarantine / str(time.time_ns())
+    entry.mkdir(mode=0o700)
+    moved = []
+    try:
+        # Keep the journal available for a retry until the scratch files have moved.
+        for name in (SETTINGS_PREVIOUS, SETTINGS_NEXT, SETTINGS_JOURNAL):
+            if _file_id(folder / name) is not None:
+                os.replace(folder / name, entry / name)
+                moved.append(name)
+    except OSError:
+        for name in reversed(moved):
+            with suppress(OSError):
+                os.replace(entry / name, folder / name)
+        with suppress(OSError):
+            entry.rmdir()
+        raise
+
+    print(f'tether: project {folder.name}: quarantined an unreadable settings recovery record '
+          f'({reason}) in {entry}', file=sys.stderr)
+    with suppress(OSError):
+        entries = sorted((path for path in quarantine.iterdir()
+                          if path.name.isdecimal() and not path.is_symlink() and path.is_dir()),
+                         key=lambda path: int(path.name), reverse=True)
+        for old in entries[3:]:
+            shutil.rmtree(old, ignore_errors=True)
+
+
 def _recover_settings(folder, revision, *, writing):
     """Resolve an interrupted side-file update using project.json as the commit record."""
     try:
-        with os.fdopen(os.open(folder / SETTINGS_JOURNAL, files.READ_FLAGS), 'rb') as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise OSError('Invalid project settings journal')
-            change = json.loads(source.read(4096))
-    except FileNotFoundError:
-        return
-    except (ValueError, UnicodeError) as exc:
-        raise OSError('Invalid project settings journal') from exc
-    if not isinstance(change, dict) or not isinstance(change.get('path'), str):
-        raise OSError('Invalid project settings journal')
-    parts = Path(change['path']).parts
-    if parts not in (('INSTRUCTIONS.md',), ('links.json',)) and not (
-        len(parts) == 2 and parts[0] == 'files' and parts[1] != '..'
-    ):
-        raise OSError('Invalid project settings journal path')
-    base = change.get('revision')
-    if not isinstance(base, int) or revision not in (base, base + 1) or not {'previous', 'next'} <= change.keys():
-        raise OSError('Invalid project settings journal revision')
+        change = _read_settings_journal(folder)
+        if change is None:
+            return
+        path = change.get('path')
+        try:
+            valid_path = isinstance(path, str) and b'\0' not in os.fsencode(path)
+        except UnicodeError:
+            valid_path = False
+        if not valid_path:
+            raise _InvalidSettingsJournal('Invalid project settings journal path')
+        parts = Path(path).parts
+        if parts not in (('INSTRUCTIONS.md',), ('links.json',)) and not (
+            len(parts) == 2 and parts[0] == 'files' and parts[1] != '..'
+        ):
+            raise _InvalidSettingsJournal('Invalid project settings journal path')
+        base = change.get('revision')
+        if not isinstance(base, int) or revision not in (base, base + 1) or not {'previous', 'next'} <= change.keys():
+            raise _InvalidSettingsJournal('Invalid project settings journal revision')
 
-    target = folder.joinpath(*parts)
-    if revision == base and _file_id(target) == change['next']:
-        # Only undo this transaction's publication. If it never landed or a different
-        # file now occupies the name, leave that file alone.
-        if change['previous'] is None:
-            target.unlink(missing_ok=True)
-        else:
-            previous = folder / SETTINGS_PREVIOUS
-            if _file_id(previous) != change['previous']:
-                raise OSError('Missing project settings backup')
-            os.replace(previous, target)
+        target = folder.joinpath(*parts)
+        if revision == base and _file_id(target) == change['next']:
+            # Only undo this transaction's publication. If it never landed or a different
+            # file now occupies the name, leave that file alone.
+            if change['previous'] is None:
+                target.unlink(missing_ok=True)
+            else:
+                previous = folder / SETTINGS_PREVIOUS
+                if _file_id(previous) != change['previous']:
+                    raise _InvalidSettingsJournal('Missing project settings backup')
+                os.replace(previous, target)
+    except _InvalidSettingsJournal as exc:
+        try:
+            _quarantine_settings_journal(folder, str(exc))
+        except OSError:
+            if writing:
+                raise
+        return
     try:
         _clear_settings_journal(folder)
     except OSError:
@@ -278,7 +353,7 @@ def _save_settings_file(pid, updated, target, body, *, create=False):
                 out.write(body)
         change = {'revision': updated['revision'] - 1, 'path': str(target.relative_to(folder)),
                   'previous': before, 'next': _file_id(staged)}
-        _write(folder / SETTINGS_JOURNAL, json.dumps(change) + '\n')
+        _write(folder / SETTINGS_JOURNAL, json.dumps(change) + '\n', durable=True)
         if _file_id(target) != before:
             raise ProjectError(409, 'The project file changed. Reload it and try again.')
         if body is None:
@@ -719,17 +794,18 @@ def _render(pid, settings, home, group=None, backlog_project=None):
         content.extend(group_parts)
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
-    fixed.append('\n## Naming tabs\nIn replies, write the visible name of a tab in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
+    tab_cli = paths.agent_cli('agent_tab_cli.py')
+    fixed.append('\n## Naming tabs\nWrite a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, '
+                 'not from memory, a title or a pane id. If none prints, describe the tab.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
-                 'Re-arm it when it expires. Use CronCreate for scheduled work only. Never use it to poll.\n')
-    cli = Path(__file__).resolve().with_name('agent_tab_cli.py')
-    fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for searches, research and side work. '
-                 'Give worker tabs a full spec for separate tasks. Use `--worktree` for code, then `wait`. '
+                 'Re-arm it when it expires. Use CronCreate for scheduled work only, never to poll.\n')
+    fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for search, research and side work. '
+                 'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
-                 f'Start tabs, sessions and reviewers with `{sys.executable} {cli} start ...` instead of tmux. '
+                 f'Start tabs, sessions and reviewers with `{tab_cli} start ...` instead of tmux. '
                  '`--review-it`: review each new tab turn. `--reviews-me`: let the new tab review you. '
                  '`--agent claude|codex`, `--name NAME`, `--cwd DIR`, `--worktree BRANCH` (new branch and folder), `--context`, '
                  '`--owner self|%N` (default: this tab; self: separate task), '
@@ -739,40 +815,43 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  '`escalate --pane %N` sends a helper tab\'s paused review to Mak. '
                  '`link --worker %N --reviewer %N` makes one open tab review another. '
                  'Start your review reply with APPROVED when nothing is wrong. '
-                 '`send --pane %N "text"` (`-` = stdin) steers a tab you started. '
-                 '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
-                 'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-                 'Save worker and review results in notes/ (work, outcome, findings), '
-                 'then run `close --pane %N`. Busy tabs stay open. '
-                 'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
-                 "When this tab's task is finished and verified and your reply ends Needs you: no, run "
-                 '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
-                 'Helper and reviewer tabs skip this. '
-                 'To coordinate tabs: `agent_coordinator_cli.py claim` (same folder).\n')
-    backlog = f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}'
+                 '`send --pane %N "text"` (`-` = stdin) steers your helper. '
+                 'Only Tether sends review requests to a reviewer tab. '
+                 '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
+                 'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
+                 'Save work and findings in notes/. `close --pane %N` closes idle, crashed or verified first-run tabs; '
+                 '`dismiss --pane %N` picks Back in Codex app sign-in. '
+                 'When asked, run `close --self` (0 schedules close after your reply). '
+                 'After verified work, if your reply ends Needs you: no, run `done --self`. '
+                 'A new user prompt reopens the tab. Helpers and reviewers skip Done. '
+                 f'Coordinate tabs: `{paths.agent_cli("agent_coordinator_cli.py")} claim`.\n')
+    backlog = paths.agent_cli('agent_backlog_cli.py')
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
                  'Commands: `list`, `add "title" --detail "why"`, `detail B12 "text"`, `start B12`, `done B12 "result"`, `move B12 PROJECT`. '
                  '`--project NAME` files elsewhere. `list`: the inbox and this project\'s open items. `show B12`: its details.\n'
                  '- Add an item, without asking, for real work outside your task over about 5 minutes. No style nits or steps of your task.\n'
                  '- Work on an item when the user asks, or when your autonomy level tells you to work the backlog. '
                  'Run `start` first. When finished, run `done` with the commit, PR, or outcome.\n'
-                 '- An item that is not the task this tab was started for goes to a new tab, at every autonomy level, also mid-work. '
+                 '- An item that is not this tab\'s task goes to a new tab, at every autonomy level, also mid-work. '
+                 'First `hand B12`; if refused, pick another. '
                  'Write a handoff note in the work-notes folder (goal, state, decisions, evidence, files, open PRs and branches, what not to redo). '
-                 'Run `agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`; TASK gives the note path and says to run `start B12` first. '
-                 'Then leave the item and report the new tab name. Hand off one item, then stop.\n')
-    reminder = shlex.join((sys.executable, str(Path(__file__).resolve().with_name('agent_reminder_cli.py'))))
+                 f'Run `{tab_cli} start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"` '
+                 'as its own command, not after `cd` or `;`. '
+                 'TASK gives the note path and says to run `start B12` first. '
+                 'Report the new tab name. Hand off one item, then stop.\n')
+    reminder = paths.agent_cli('agent_reminder_cli.py')
     tools = ('\n## Tether tools\n'
-             'Use Tether tools first. Use outside apps (Outlook, Microsoft To Do, calendar events, cron or CronCreate) '
+             'Use outside apps (Outlook, Microsoft To Do, calendars, cron or CronCreate) '
              'only if the user names them.\n'
-             f'- Reminders ("remind me", "set a reminder", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
-             '- Times like `in 2h`, `tomorrow 10:00`, and `10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
-             '- `tether tools` lists every Tether agent command with its full path and purpose.\n')
+             f'- Reminders ("remind me", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
+             '- Times like `in 2h` and `tomorrow 10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
+             '- `tether tools` lists each Tether agent command: full path and purpose.\n')
     waiting = []
     if backlog_project is not None:
         import backlog as backlog_store  # backlog imports this module
         items, count = backlog_store.summary(backlog_project)
         if items:
-            shown = ''.join(f'- {item[:100]}\n' for item in items)
+            shown = ''.join(f'- {item}\n' for item in items)  # backlog.summary bounds each line
             more = f'{count - len(items)} more: run `list`.\n' if count > len(items) else ''
             waiting.append(((3, 0), f'\n### Open backlog items ({count})\n{shown}{more}'))
     project_notes = _note_parts(pid, 'Project')
@@ -835,22 +914,35 @@ def marks(run=subprocess.run, home=None):
     if shown.returncode:
         return {}
     out, revisions = {}, {}
+    failed = set()
     for line in shown.stdout.splitlines():
         fields = line.split('\t', 5)
         if len(fields) not in (4, 6) or not ID.fullmatch(fields[1]):
             continue
         session_id, pid, pane, started = fields[:4]
+        if session_id in failed:
+            continue
         label, raw = fields[4:] if len(fields) == 6 else ('', '')
         if session_id not in out:
-            data, instructions_text, pinned = _settings_snapshot(pid, home)
+            try:  # One project's unreadable folder must not hide the marks of every other session (B741).
+                data, instructions_text, pinned = _settings_snapshot(pid, home)
+                context = bool(instructions_text.strip() or pinned or notes(pid))
+            except (OSError, ProjectError):
+                failed.add(session_id)
+                continue
             out[session_id] = {'project': pid, 'revision': data['revision'], 'stale': [], 'moved': [],
-                               'context': bool(instructions_text.strip() or pinned or notes(pid))}
+                               'context': context}
         mark = out[session_id]
         expected = f'{pid}:{mark["revision"]}'
         gpid = next((g['project'] for g in groups.parse(raw) if g['id'] == label), '') if label else ''
         if gpid:
             if gpid not in revisions:
-                revisions[gpid] = meta(gpid)['revision']
+                try:
+                    revisions[gpid] = meta(gpid)['revision']
+                except (OSError, ProjectError):
+                    revisions[gpid] = None  # An unreadable stack leaves this pane unmarked, not every session.
+            if revisions[gpid] is None:
+                continue
             expected += f'+{gpid}:{revisions[gpid]}'
         if started and started != expected:
             mark['stale'].append(pane)

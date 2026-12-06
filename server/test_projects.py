@@ -3,6 +3,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -94,7 +95,6 @@ class ProjectTests(unittest.TestCase):
         code = str(Path(projects.__file__).resolve().parent.parent)
         real = text.replace(str(paths.TETHER), '/srv/user/.tether')
         real = real.replace(code, '/srv/user/apps/tether')
-        real = real.replace(sys.executable, '/usr/bin/python3')  # CI's interpreter path is about 36 characters longer
         self.assertLess(len(real), projects.BUDGET_MAX // 2)  # Keep the built-in guidance below half of the prompt cap.
         self.assertIn('use Monitor', text)
         self.assertLess(text.index('## Claims of absence'), text.index('## Watchers'))
@@ -104,6 +104,8 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## Naming tabs'))
+        self.assertIn('Write a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, not '
+                      'from memory, a title or a pane id. If none prints, describe the tab.', text)
         self.assertLess(text.index('## Naming tabs'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Notes'), text.index('## Tab icon'))
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
@@ -116,23 +118,24 @@ class ProjectTests(unittest.TestCase):
                        '`escalate --pane %N` sends a helper tab\'s paused review to Mak.',
                        '`link --worker %N --reviewer %N` makes one open tab review another.', 'Start your review reply with APPROVED when nothing is wrong.',
                        'send --pane %N "text"', 'wait --pane %N [--timeout SECONDS]',
-                       'max 600', '3 timeout (still working)', '4 gone', '5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost).'):
+                       'max 600', '3 timeout (working)', '4 gone', '5 needs_input (with prompt)',
+                       '6 no_turn (60 s, delivery uncertain).'):
             self.assertIn(option, text)
         self.assertIn(
-            'instead of tmux. `--review-it`: review each new tab turn. '
+            'instead of tmux. '
+            '`--review-it`: review each new tab turn. '
             '`--reviews-me`: let the new tab review you. ', text)
         self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
         self.assertIn(
             'Start your review reply with APPROVED when nothing is wrong. '
-            '`send --pane %N "text"` (`-` = stdin) steers a tab you started. '
-            '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
-            'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-            'Save worker and review results in notes/ (work, outcome, findings), '
-            'then run `close --pane %N`. Busy tabs stay open.', text)
-        self.assertIn('Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
-                      "When this tab's task is finished and verified and your reply ends Needs you: no, run "
-                      '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
-                      'Helper and reviewer tabs skip this.', text)
+            '`send --pane %N "text"` (`-` = stdin) steers your helper. '
+            'Only Tether sends review requests to a reviewer tab. '
+            '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
+            'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
+            'Save work and findings in notes/.', text)
+        self.assertIn('When asked, run `close --self` (0 schedules close after your reply). '
+                      'After verified work, if your reply ends Needs you: no, run `done --self`. '
+                      'A new user prompt reopens the tab. Helpers and reviewers skip Done.', text)
         self.assertFalse(projects.has_context(PID, self.home))
         state = projects.state(PID, self.home)
         self.assertEqual((state['chars'], state['fixed_chars'], state['revision']), (0, len(text), 0))
@@ -151,15 +154,51 @@ class ProjectTests(unittest.TestCase):
                     backlog_section.splitlines(),
                 )
                 handoff = next(line for line in backlog_section.splitlines()
-                               if line.startswith('- An item that is not the task this tab was started for goes to a new tab'))
-                for part in ('at every autonomy level, also mid-work', 'handoff note in the work-notes folder',
-                             'what not to redo', '`agent_tab_cli.py start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"`',
-                             'run `start B12` first', 'report the new tab name', 'Hand off one item, then stop.'):
+                               if line.startswith("- An item that is not this tab's task goes to a new tab"))
+                for part in ('at every autonomy level, also mid-work', 'First `hand B12`; if refused, pick another.', 'handoff note in the work-notes folder',
+                             'what not to redo',
+                             'run `start B12` first', 'Report the new tab name',
+                             'Hand off one item, then stop.'):
                     self.assertIn(part, handoff)
+
+    def test_tab_commands_hold_the_absolute_cli_path(self):
+        # B959: Mak's allow rule matches only the absolute path run as its own command.
+        server = Path(projects.__file__).resolve().parent
+        tab_cli = f'/usr/bin/python3 {server}/agent_tab_cli.py'
+        coordinator_cli = f'/usr/bin/python3 {server}/agent_coordinator_cli.py'
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                text = projects.render(PID, agent, home=self.home)
+                tabs = text.split('\n## New tabs and reviewers\n', 1)[1].split('\n## Backlog\n', 1)[0]
+                backlog_section = text.split('\n## Backlog\n', 1)[1].split('\n## Tether tools\n', 1)[0]
+                handoff = next(line for line in backlog_section.splitlines() if 'goes to a new tab' in line)
+                self.assertIn(f'Run `{tab_cli} start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"` '
+                              'as its own command, not after `cd` or `;`.', handoff)
+                # The user's allow rule: `/usr/bin/python3 <server>/agent_tab_cli.py start *`, not python3.12.
+                self.assertRegex(handoff, '`' + re.escape(f'/usr/bin/python3 {server}/agent_tab_cli.py start ') + '[^`]*`')
+                self.assertIn(f'`{tab_cli} start ...` instead of tmux.', tabs)
+                self.assertIn('`close --pane %N` closes idle, crashed or verified first-run tabs; '
+                              '`dismiss --pane %N` picks Back in Codex app sign-in.', tabs)
+                self.assertIn(f'Coordinate tabs: `{coordinator_cli} claim`.', tabs)
+                # No backticked command may start with a bare script name.
+                self.assertEqual(re.findall(r'`agent_[a-z_]+_cli\.py', text), [])
+
+    def test_agent_python_names_the_system_interpreter_when_it_is_the_same_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = Path(folder, 'python3.12')
+            real.write_text('')
+            link = Path(folder, 'python3')
+            link.symlink_to(real)
+            other = Path(folder, 'other-python')
+            other.write_text('')
+            # B959: sys.executable is the link target; the allow rule matches only the link name.
+            self.assertEqual(paths._agent_python(str(real), str(link)), str(link))
+            self.assertEqual(paths._agent_python(str(other), str(link)), str(other))
+            self.assertEqual(paths._agent_python(str(real), str(Path(folder, 'missing'))), str(real))
 
     def test_tether_tools_guidance_is_separate_from_backlog(self):
         reminder_cli = Path(projects.__file__).resolve().with_name('agent_reminder_cli.py')
-        command = shlex.join((sys.executable, str(reminder_cli)))
+        command = shlex.join(('/usr/bin/python3', str(reminder_cli)))
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):
                 text = projects.render(PID, agent, home=self.home)
@@ -375,6 +414,16 @@ class ProjectTests(unittest.TestCase):
         # No heading, or no room for it: the marker alone still says that text was cut.
         self.assertEqual(projects._fit([((4, 0), 'plain\n' + 'body\n' * 100)], 150), [note])
         self.assertEqual(projects._fit([((4, 0), '\n### Project notes\n' + 'body\n' * 100)], len(note) + 5), [note])
+
+    def test_start_text_keeps_the_doing_marker_of_a_long_title(self):
+        import backlog
+        title = 'Long backlog title ' * 5 + 'end'  # 98 characters
+        backlog.add(title, project='tether')
+        backlog.hand('B1', 'claude · tmux $9 · pane %4 · chat first', '%4', 'first')
+        text = projects.render(PID, home=self.home, backlog_project='tether')
+        shown = next(line for line in text.splitlines() if line.startswith('- B1 '))
+        self.assertTrue(shown.endswith(' [doing: claude · pane %4]'), shown)
+        self.assertIn(title[:95], shown)
 
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):

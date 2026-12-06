@@ -130,10 +130,26 @@ Do not expose it directly to the internet.
 Use a private network such as Tailscale, or an HTTPS reverse proxy with its own sign-in.
 For proxy authentication, set `MOBILE_TMUX_AUTH=proxy` and retain the loopback bind.
 See the [nginx proxy example](server/deploy/examples/nginx-auth-proxy.conf).
+Add the proxy's host name to `MOBILE_TMUX_ALLOWED_HOSTS`, for example `MOBILE_TMUX_ALLOWED_HOSTS=tether.example.com`.
+
+Tether answers only a request whose `Host` header it knows. This stops DNS rebinding: a web page cannot point its own
+name at `127.0.0.1` and reach Tether. Tether knows `localhost`, any IP address, this machine's Tailscale name, the
+`MOBILE_TMUX_HOST` name and the names in `MOBILE_TMUX_ALLOWED_HOSTS`. It refuses other names with 403.
+Tether reads its Tailscale name from `tailscale status`. On macOS it also tries `/usr/local/bin/tailscale` and the
+App Store app's bundled CLI. If Tether cannot run the CLI, add the Serve name to `MOBILE_TMUX_ALLOWED_HOSTS`.
 
 For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the network.
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
 On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the browser supports it.
+
+### Tailscale Serve sign-in
+
+In token mode, Tether accepts an allowed Tailscale login on loopback only after it verifies the client socket UID.
+On Linux, Tether trusts UID 0 and its own UID, and you can add UIDs with `MOBILE_TMUX_TAILSCALE_UIDS` as a comma-separated list.
+Requests that start on this machine need the token. Serve sets `X-Forwarded-For` to this machine's Tailscale IP for those requests.
+A proxy, tunnel or port forward that runs as root, as Tether's UID or as a listed UID gets the same trust if it passes client headers to loopback.
+Examples include ngrok, cloudflared and an `ssh -L` forward. Set `MOBILE_TMUX_TAILSCALE=0` in that setup.
+On macOS, Tether can verify only its own UID, so use the token once if you use the Standalone Tailscale app.
 
 ## Signing in and security
 
@@ -326,9 +342,10 @@ Observe until you approve Enforce again. At the push, the server will need to ho
 must come after the grant and be at most 24 hours old. Tether will check the worker branch, its head commit, the
 clean worktree and the current approval again before the push.
 
-Tether reads the push URL from the repository's local config. It uses a private bare scratch repository for Git
-object commands. Trial merges use empty-tree Git attributes. Network commands still use your global credential
-helpers. Enforce will skip the worker repository's pre-push hook because agents can write to its folder.
+Tether reads the push URL from the repository's local config. Enforce pushes only to a network remote. A private
+bare scratch repository holds its own copies of the Git objects. Trial merges use empty-tree Git attributes.
+Network commands use your global credential helpers. Enforce skips the worker repository's pre-push hook because
+agents can write to its folder.
 
 `docs/auto-merge.json` names the areas. Tether reads it from the main branch, never from the worker branch:
 
@@ -390,6 +407,15 @@ On a screen it does not recognize, Tether does not show Working.
 Restart the agent after a hook change. Codex needs no hook.
 Without hooks, chat still works, but some usage reports are unavailable.
 
+### Claude prompt bridge
+
+Use `--ask-bridge` to answer Claude Code questions, tool permissions, and plan approvals from Tether.
+The prompt also stays open in the terminal. The first answer wins.
+The hook can wait for up to 12 hours. If Tether is unavailable or the wait ends, use the terminal or the screen-based card.
+The bridge checks that the Claude user settings have Tether’s completion hooks and that the session sent an event within the last 15 minutes.
+Use `--hooks` to install those hooks if they are missing. The installer keeps the bridge entry with `--ask-bridge` even if the saved `hooks` option is off.
+The old `--ask-bridge-wait` flag is accepted and ignored.
+
 ## Configuration
 
 1. Review changes with `python3 install.py --plan --port 7800 --host 127.0.0.1 --auth token`.
@@ -402,7 +428,7 @@ Saved choices live in `~/.config/tether/install.json`. Runs without options reus
 Each switch accepts a `--no-` form. `--build-ui` forces a build; the default builds missing or stale `ui/dist`.
 Voice uses `~/.local/share/tether/whisper-venv`; push and images share that environment or use `~/.local/share/tether/server-venv`.
 `--images` installs Pillow there, to make small WebP copies of backdrop photos. Without it, Tether uses ffmpeg when it is installed, or keeps the original file.
-Uninstall removes only Tether's Claude live state hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
+Uninstall removes Tether's Claude live state and prompt bridge hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
 The installer prints the optional `loginctl enable-linger $USER` command for services that must survive logout.
 It does not run this command; admin permission may be needed.
 
@@ -414,6 +440,7 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 | `MOBILE_TMUX_HOST` | `127.0.0.1` | Listen address. |
 | `MOBILE_TMUX_PORT` | `7683` | Listen port. |
 | `MOBILE_TMUX_AUTH` | `token` | `token` or `proxy`. |
+| `MOBILE_TMUX_ALLOWED_HOSTS` | None | Comma-separated host names that Tether answers, besides `localhost`, IP addresses and the Tailscale name. Add your proxy's or LAN name here. |
 | `MOBILE_TMUX_TRUST_FORWARDED` | Off | Set to `1` only behind a local proxy that replaces `X-Forwarded-For`. Rate limits then use the forwarded client address. |
 | `MOBILE_TMUX_TTYD_PORT` | `7682` | Optional interactive terminal port. |
 | `MOBILE_TMUX_DEV_PREVIEW_PORTS` | `7700-7709` | Ports that forward dev servers for previews. `off` turns previews off. |
@@ -481,6 +508,9 @@ UDP must be open between the browser and the host. The HTTP proxy carries signal
 ## Host resources
 
 Enable `--resources` in the installer, or set `TETHER_RESOURCES=1` for manual startup.
+When the Tether user can run `incus`, opening a guest in Resources runs one read-only `incus exec` in that guest, as root, to show each process's owner and folder.
+On Linux with cgroup v2, also set `TETHER_RESOURCE_ACTIONS=1` to stop processes, change guest memory limits, and reclaim file cache from groups near their limits. The UI asks for confirmation before each action. Guest actions require the Tether user to belong to `incus-admin`.
+
 Settings → System shows host CPU, memory, disk, and cgroup v2 groups. It refreshes every five seconds while visible.
 CPU starts with the second sample; group CPU shows cores used and the share of its limit or host cores.
 Missing cgroup files do not stop the host summary.

@@ -18,11 +18,13 @@ import type { GroupState, Place } from './groups'
 import type { StackTabs } from './PaneTabs'
 import type { HeldDrag } from './useWorkspaceHold'
 import { setStackOpen, useOpenStacks } from './stackOpen'
+import { isAsleep } from './sleep'
 
 // The stack row remounts with each tab, like the tab strip: keep its scroll place for each session.
 const rowScroll = new Map<string, number>()
 
-const closeBucket = (pane: Pane) => (pane.state === 'Idle' || pane.agent === 'shell') && !pane.ask && !pane.escalated
+// The server sees a sleeper as its placeholder shell, so it is idle for Close (B577).
+const closeBucket = (pane: Pane) => (pane.state === 'Idle' || pane.agent === 'shell' || isAsleep(pane)) && !pane.ask && !pane.escalated
   ? 'idle' : 'working'
 
 /** What the group row needs from the app, beyond what a chat already has. */
