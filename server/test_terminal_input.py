@@ -90,6 +90,23 @@ class AntigravityStopTests(unittest.TestCase):
                     self.tmux.capture.return_value = '\n'.join(changed)
                     self.refuses(self.ENTRY, self.UNKNOWN)
 
+    def test_stop_refuses_unverified_queue_footer(self):
+        # Review 2: the queue hint counts only whole, and only above a queue row. AGY_FOOTER alone reads a changed hint
+        # as right-column text.
+        hint = '  Press up to edit queued messages'
+        for name in ('queued.ansi', 'queued_narrow50.ansi'):
+            rows = terminal.ANSI_SGR.sub('', (self.BUSY / name).read_text()).splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith(hint))
+            queue = next(i for i, row in enumerate(rows) if terminal.AGY_QUEUED_LAST.match(row.rstrip()))
+            changes = {'no queue row': rows[:queue] + rows[queue + 1:],
+                       'changed hint': rows[:footer] + [hint + ' disabled'] + rows[footer + 1:],
+                       'busy hint over a queue row': rows[:footer] + ['esc to cancel'] + rows[footer + 1:]}
+            for label, changed in changes.items():
+                with self.subTest(fixture=name, change=label):
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
+
     def test_stale_busy_hook_does_not_override_idle_screen(self):
         self.screen(self.WORKING / 'idle_after_escape_draft.ansi')
         with patch.object(antigravity, 'current_report', return_value={'agent_state': 'working'}):

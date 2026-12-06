@@ -3121,6 +3121,10 @@ AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
+# B911: the same footer as AGY_FOOTER (agy 1.5.25), with the hint captured as its own field.
+AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER)
+                             + r')?(?: {2,}\S.*)?')
 
 
 def _antigravity_composer(rows):
@@ -3184,9 +3188,16 @@ def antigravity_stop_state(plain_screen):
     rows = [row.rstrip() for row in plain_screen.splitlines()]
     if not (box := _antigravity_composer(rows)):
         return None
-    working = _antigravity_working_above(rows, box[0])
-    busy_footer = box[2].startswith((AGY_BUSY_HINT, '  ' + QUEUE_HINT))
-    if working == busy_footer:
+    start, _, footer = box
+    # AGY_FOOTER also reads a changed hint as right-column text, so take the hint only as its own whole field.
+    hint = AGY_STOP_FOOTER.fullmatch(footer)
+    hint = hint[1] if hint else None
+    # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
+    queued = start >= 2 and AGY_QUEUED_LAST.match(rows[start - 2]) is not None
+    if queued != (hint == AGY_QUEUE_FOOTER):
+        return None
+    working = _antigravity_working_above(rows, start)
+    if working == (hint in (AGY_BUSY_HINT, AGY_QUEUE_FOOTER)):
         return working
     return None
 
