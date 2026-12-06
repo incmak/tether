@@ -443,8 +443,9 @@ async function main() {
       await redone.getByRole('button', { name: 'Undo', exact: true }).click()
       const restart = undone.getByRole('button', { name: 'Restart', exact: true })
       // Cannot verify (server/restart_tab.py): the server asks first and restarts only with the token of a yes.
+      // Only doubts that cannot hide recorded work get a confirm (codex_tasks.py allowlist); exact server texts.
       const reasons = ['Codex can run temporary side chats and reviewer threads that leave no history.',
-        'A Codex subagent history has a record that is still being written. Try again.']
+        'Codex history shows an open turn. Tether cannot verify that it ended.']
       const moved = { pane: '%2', thread, project: undoOffer.project, session: 'alpha' }
       restartAnswers = [{ json: { status: 'confirm', reasons, token: 'tok-1' } }]
       await restart.press('Enter')
@@ -476,7 +477,7 @@ async function main() {
       check(`${width}px: Tab reaches Restart anyway with a visible focus ring`, ring)
       await page.screenshot({ path: path.join(SHOTS, `undo-restart-anyway-${width}.png`) })
       // The tab changed after the yes: the server asks again with new reasons, and the dialog says so.
-      const later = ['A Codex subagent may still work: its history has no end for its last turn.']
+      const later = ['Codex history shows an open turn. Tether cannot verify that it ended.']
       restartAnswers = [{ json: { status: 'confirm', reasons: later, token: 'tok-2', changed: true } }]
       await page.keyboard.press('Enter')
       await dialog.locator('#restart-confirm-changed').waitFor({ state: 'visible' })

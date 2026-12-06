@@ -98,7 +98,7 @@ class CodexTasksTests(unittest.TestCase):
 
         work = self.check(edits=edits)
         self.assertEqual(work['terminals'], [{'pid': 3472384, 'command': 'codex-linux-san'}])
-        self.assertEqual(sum('background processes' in reason for reason in work['uncertain']), 1)
+        self.assertEqual(sum('background processes' in reason for reason in work['blocked']), 1)
 
     def test_owner_read_errors_are_unchecked(self):
         def edits(owner):
@@ -157,7 +157,7 @@ class CodexTasksTests(unittest.TestCase):
         self.daemon_holds_root = False
         work = self.check('after_stop', edits=self.daemon_rows)
         self.assertEqual(work['terminals'], [{'pid': 104, 'command': 'sleep'}])
-        self.assertRegex(' '.join(work['uncertain']), 'could not find the Codex history writer')
+        self.assertRegex(' '.join(work['blocked']), 'could not find the Codex history writer')
 
     def test_daemon_with_a_root_writer_and_no_visible_work_cannot_clear(self):
         self.owner_holds_root = False
@@ -169,21 +169,44 @@ class CodexTasksTests(unittest.TestCase):
 
         work = self.check('after_stop', edits=edits)
         self.assertEqual(work['terminals'], [])
-        self.assertRegex(' '.join(work['uncertain']), 'app-server')
+        self.assertEqual(work['uncertain'], ['Tether cannot verify work in the Codex app-server from its terminal processes.'])
+        self.assertEqual(work['blocked'], [])
+
+    def test_verified_daemon_still_checks_recorded_root_and_child_cells(self):
+        self.owner_holds_root = False
+
+        def rollout(thread):
+            def record(kind, **payload):
+                return (json.dumps(dict(type=kind, timestamp='2026-12-05T07:00:00Z', payload=payload)) + '\n').encode()
+
+            return b''.join((record('session_meta', id=thread),
+                             record('event_msg', type='task_started', turn_id='turn'),
+                             record('response_item', type='custom_tool_call', name='exec', call_id='exec'),
+                             record('response_item', type='custom_tool_call_output', call_id='exec',
+                                    output='Script running with cell ID 1'),
+                             record('event_msg', type='task_complete', turn_id='turn')))
+
+        self.open_fd = procinfo.open_fd_file
+        self.open_fd.side_effect = lambda *_: BytesIO(rollout(THREAD))
+        path = self.db.execute("SELECT rollout_path FROM threads WHERE id='child'").fetchone()[0]
+        Path(path).write_bytes(rollout('child'))
+        work = self.check('after_stop', edits=self.daemon_rows)
+        self.assertCountEqual([cell['thread'] for cell in work['cells']], [THREAD, 'child'])
+        self.assertEqual(work['blocked'], [])
 
     def test_daemon_fallback_refuses_a_read_only_root_descriptor(self):
         self.owner_holds_root = False
         with patch.object(procinfo, 'fd_flags', return_value=0):
             work = self.check('after_stop', edits=self.daemon_rows)
         self.assertEqual(work['terminals'], [{'pid': 104, 'command': 'sleep'}])
-        self.assertRegex(' '.join(work['uncertain']), 'could not find the Codex history writer')
+        self.assertRegex(' '.join(work['blocked']), 'could not find the Codex history writer')
 
     def test_daemon_client_without_spawn_edges_checks_root_thread_only(self):
         self.owner_holds_root = False
         self.db.execute('DROP TABLE thread_spawn_edges')
         work = self.check('after_stop', edits=self.daemon_rows)
         self.assertEqual(work['terminals'], [{'pid': 102, 'command': 'sleep'}, {'pid': 104, 'command': 'sleep'}])
-        self.assertRegex(' '.join(work['uncertain']), 'could not read the Codex subagent index')
+        self.assertRegex(' '.join(work['blocked']), 'could not read the Codex subagent index')
 
     def test_daemon_root_without_environment_keeps_readable_descendants(self):
         def edits(owner):
@@ -350,7 +373,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.index_child(self.subagent, self.child)
         self.close_child(self.subagent)
         del self.paths['80']
-        self.assert_uncertain('open.*subagent turn')
+        self.assert_blocked('open.*subagent turn')
 
     def test_successful_close_retires_finished_grandchild_cell_with_no_writer(self):
         self.wait_cell('Script completed')
@@ -389,6 +412,26 @@ class EmbeddedWorkTests(unittest.TestCase):
                                                           arguments=json.dumps({'target': target})))
                 self.assertEqual(self.check()['cells'], [{'thread': self.subagent, 'name': 'Archimedes', 'cell': '1'}])
 
+    def test_cross_rollout_order_doubt_keeps_cell_busy(self):
+        self.wait_cell('Script completed')
+        self.yield_child_cell()
+        self.index_child(self.subagent, self.child)
+        del self.paths['80']
+        sibling = '01a22294-1111-7222-8333-123456789abd'
+        path = self.folder / 'rollout-sibling.jsonl'
+        meta = self.records(self.child)[0]
+        self.write(path, [dict(meta, payload={'id': sibling, 'subagent_history_start_ordinal': 1})])
+        self.index_child(sibling, path)
+        self.append(path, 'event_msg', dict(type='task_started', turn_id='followup'))
+        self.append(path, 'response_item', dict(type='function_call', namespace='agents', name='followup_task',
+                                              call_id='followup', arguments=json.dumps({'target': self.subagent})))
+        self.append(path, 'event_msg', dict(type='task_complete', turn_id='followup'))
+        self.close_child(self.subagent)
+        work = self.check()
+        self.assertEqual(work['cells'], [{'thread': self.subagent, 'name': 'Archimedes', 'cell': '1'}])
+        self.assertEqual(work['uncertain'], ['Tether could not verify the order of Codex subagent work.', self.untracked])
+        self.assertEqual(work['blocked'], [])
+
     def test_other_tool_results_cannot_be_code_mode_results(self):
         for index, (args, output) in enumerate((
             ({'namespace': 'dynamic', 'name': 'report'}, 'Script completed'),
@@ -420,7 +463,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.append(self.root, 'event_msg', dict(type='task_started', turn_id='orphan-turn'))
         self.append(self.root, 'response_item', dict(type='function_call_output', call_id='missing', output='Done'))
         self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='orphan-turn'))
-        self.assert_uncertain('without a matching call')
+        self.assert_blocked('without a matching call')
 
     def test_idle_root_without_inhibitor_cannot_clear_untracked_threads(self):
         self.load_after_capture()
@@ -439,7 +482,7 @@ class EmbeddedWorkTests(unittest.TestCase):
 
     def test_read_only_root_fd_without_daemon_refuses(self):
         (self.fdinfo / '67').write_text('flags:\t0\n')
-        self.assert_uncertain('could not find the root history writer')
+        self.assert_blocked('could not find the root history writer')
 
     def test_owner_with_child_writer_cannot_use_an_unrelated_daemon(self):
         self.rows[99] = dict(ppid=1, state='S', comm='codex', tags={}, sid=99, start_ticks=76825000,
@@ -449,7 +492,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         (self.fdinfo / '67').write_text('flags:\t0\n')
         flags = procinfo.fd_flags
         with patch.object(procinfo, 'fd_flags', side_effect=lambda pid, fd: 1 if pid == 99 else flags(pid, fd)):
-            self.assert_uncertain('root history writer')
+            self.assert_blocked('root history writer')
 
     def test_indexed_child_without_a_row_or_path_refuses(self):
         del self.paths['80']
@@ -472,7 +515,7 @@ class EmbeddedWorkTests(unittest.TestCase):
                            [(self.thread, 'intermediate'), ('intermediate', self.subagent)])
             db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", ('intermediate', str(intermediate)))
             db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (self.subagent, str(self.child)))
-        self.assert_uncertain('open subagent turn without a writer')
+        self.assert_blocked('open subagent turn without a writer')
         self.child.unlink()
         self.assert_blocked('indexed Codex subagent history file is missing')
 
@@ -513,7 +556,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.write(self.child, records)
         self.assertEqual(self.check()['subagents'], [{'thread': self.subagent, 'name': None}])
         self.append(self.child, 'event_msg', {'type': 'task_complete', 'turn_id': 'another-turn'})
-        self.assert_uncertain('outside a known turn')
+        self.assert_blocked('outside a known turn')
 
     def test_inherited_open_start_alone_is_clear_and_boundary_is_inclusive(self):
         records = self.records(self.child)
@@ -564,9 +607,11 @@ class EmbeddedWorkTests(unittest.TestCase):
                 if parse_error:
                     self.assertEqual(self.check()['cells'][0]['cell'], '1')
                 else:
-                    self.assert_uncertain('Code Mode wait output')
+                    self.assert_blocked('Code Mode wait output')
                 self.wait_cell('Script failed')
-                self.assertEqual(self.check()['cells'], [])
+                work = self.check()
+                self.assertEqual(work['cells'], [])
+                self.assertEqual(bool(work['blocked']), not parse_error)
 
     def test_unrelated_waits_and_abort_do_not_collect(self):
         self.wait_cell('Script completed', cell='2')
@@ -602,7 +647,7 @@ class EmbeddedWorkTests(unittest.TestCase):
                     self.assertFalse(work['cells'])
                     self.assertFalse(work['subagents'])
                     self.append(self.child, 'event_msg', dict(type='task_started', turn_id='new-turn'))
-                    self.assert_uncertain('open subagent turn')
+                    self.assert_blocked('open subagent turn')
 
     def test_legacy_fork_with_copied_cell_refuses_attribution(self):
         self.load_after_capture()
@@ -611,7 +656,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         meta = self.records(self.child)[0]
         del meta['payload']['subagent_history_start_ordinal']
         self.write(self.child, [meta, *records[1:]])
-        self.assert_uncertain('legacy Codex subagent')
+        self.assert_blocked('legacy Codex subagent')
 
     def test_yield_without_a_recognised_host_stays_pending(self):
         self.rows[self.host]['argv'] = ['unknown-host']
@@ -637,7 +682,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         last_start = next(r for r in reversed(records) if r['payload'].get('type') == 'task_started')
         last_start['payload']['type'] = 'new_turn_start'
         self.write(self.root, records)
-        self.assert_uncertain('outside a known turn.*0\\.172\\.0')
+        self.assert_blocked('outside a known turn.*0\\.172\\.0')
 
     def test_renamed_child_start_without_a_response_refuses(self):
         initial = self.records(self.child)
@@ -648,7 +693,7 @@ class EmbeddedWorkTests(unittest.TestCase):
                 else:
                     self.write(self.child, initial)
                 self.append(self.child, 'event_msg', dict(type='renamed_start', turn_id='new-turn'))
-                self.assert_uncertain('outside a known turn')
+                self.assert_blocked('outside a known turn')
 
     def test_late_command_completion_requires_its_known_finished_turn(self):
         turn = next(r['payload']['turn_id'] for r in reversed(self.records(self.root))
@@ -661,7 +706,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         })
         self.assertEqual(self.check()['cells'][0]['cell'], '1')
         self.append(self.root, 'event_msg', event | {'turn_id': 'unknown'})
-        self.assert_uncertain('outside a known turn')
+        self.assert_blocked('outside a known turn')
 
     def test_review_completion_matches_the_review_even_with_a_delegate_turn(self):
         self.load_after_capture()
@@ -684,7 +729,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             with self.subTest(header=header):
                 output['payload']['output'] = header
                 self.write(self.root, records)
-                self.assert_uncertain('without a matching call')
+                self.assert_blocked('without a matching call')
 
     def test_only_known_context_fragments_can_appear_between_turns(self):
         records = self.records(self.root)
@@ -699,7 +744,7 @@ class EmbeddedWorkTests(unittest.TestCase):
                                                         'content_item_kinds': ['user.goal.omitted']}))
         self.assertEqual(self.check()['cells'][0]['cell'], '1')
         self.append(self.root, 'response_item', dict(reminder, role='user'))
-        self.assert_uncertain('outside a known turn')
+        self.assert_blocked('outside a known turn')
 
     def test_open_root_turn_refuses_with_or_without_a_code_mode_host(self):
         self.wait_cell('Script completed')
@@ -717,7 +762,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             with self.subTest(output=invalid_output):
                 output['output'] = invalid_output
                 self.write(self.root, records)
-                self.assert_uncertain('Code Mode output.*0\\.172\\.0')
+                self.assert_blocked('Code Mode output.*0\\.172\\.0')
 
     def test_partial_tail_and_initial_metadata_refuse(self):
         self.load_after_capture()
@@ -787,19 +832,20 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='later-turn'))
         work = self.check()
         self.assertEqual(work['cells'], [{'thread': self.thread, 'name': None, 'cell': '2'}])
-        self.assertEqual(work['uncertain'], [
-            'Tether cannot verify whether an interrupted Code Mode exec started a cell.', self.untracked,
+        self.assertEqual(work['uncertain'], [self.untracked])
+        self.assertEqual(work['blocked'], [
+            'Tether cannot verify whether an interrupted Code Mode exec started a cell.',
         ])
 
     def test_complete_relevant_record_with_bad_shape_refuses(self):
         self.append(self.child, 'event_msg', {'type': 'task_complete', 'turn_id': []})
-        self.assert_uncertain('unreadable or invalid record')
+        self.assert_blocked('unreadable or invalid record')
 
     def test_malformed_complete_envelope_refuses(self):
         with self.root.open('ab') as stream:
             stream.write(b'{"timestamp":"2026-12-05T07:16:40.000Z","type":"event_msg",'
                          b'"payload":{"type":"token_count",invalid}}\n')
-        self.assert_uncertain('unreadable or invalid record')
+        self.assert_blocked('unreadable or invalid record')
 
     def test_read_only_rollout_is_ignored_and_unreadable_flags_refuse(self):
         (self.fdinfo / '80').write_text('flags:\t02102000\n')
@@ -837,7 +883,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             with self.subTest(error=error):
                 self.env.side_effect = lambda pid: self.environ(pid) if pid != 99 else self.raise_error(error)
                 if error is PermissionError:
-                    self.assert_uncertain('background processes')
+                    self.assert_blocked('background processes')
                 else:
                     self.assertEqual(self.check()['hooks'], [])
 

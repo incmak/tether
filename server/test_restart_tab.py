@@ -304,6 +304,75 @@ class RestartTests(unittest.TestCase):
         work = self.assert_recorded_cell_refuses('grandchild', blocked=True)
         self.assertIn('indexed Codex subagent history file is missing', ' '.join(work['blocked']))
 
+    def assert_history_refused(self, reason):
+        work = self.work(self.entry)
+        identity = (REQUEST['pane'], THREAD, PROJECT, REQUEST['session'])
+        token = restart_tab._confirm_token(identity, work['uncertain'], '0-000000000000')
+        with patch.object(restart_tab, '_USED_CONFIRMS', {}):
+            self.assertTrue(restart_tab._consume_confirm(token, identity, work['uncertain']))
+        message = f'Tether could not read all Codex history for this tab: {reason} (Codex 0.172.0)'
+        with patch.object(restart_tab, '_consume_confirm', wraps=restart_tab._consume_confirm) as consume:
+            self.assert_refused(message)
+            self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+            consume.assert_not_called()
+        self.assertIn(reason, work['blocked'])
+        self.assertNotIn(reason, work['uncertain'])
+
+    def test_index_errors_block_restart_when_the_index_has_an_uncollected_child_cell(self):
+        child = self.record('session_meta', id='child') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, child))
+        for module, source, reason in (
+            (restart_tab.codex_tasks.agents, 'codex_database', 'Tether could not read the Codex index. Try again.'),
+            (restart_tab.codex_tasks, '_thread_tree', 'Tether could not read the Codex subagent index. Try again.'),
+        ):
+            with self.subTest(source=source), patch.object(
+                module, source, side_effect=sqlite3.OperationalError('injected index read error'),
+            ):
+                self.assert_history_refused(reason)
+
+    def test_invalid_exec_record_blocks_restart_even_if_the_cell_is_hidden(self):
+        root = self.recorded_work()
+        meta = root.read_bytes()
+        turn = self.yielding_turn()
+        for line, field, value in ((2, 'timestamp', 'invalid'), (1, 'payload', None)):
+            with self.subTest(field=field):
+                records = [json.loads(raw) for raw in turn.splitlines()]
+                records[line][field] = value
+                root.write_bytes(meta + b''.join(json.dumps(record).encode() + b'\n' for record in records))
+                self.assert_history_refused('Codex history has an unreadable or invalid record. Codex 0.172.0 '
+                                            'may have changed its format. Open the Codex tab to check its work.')
+
+    def test_new_scan_reason_defaults_to_blocked(self):
+        self.recorded_work()
+        reason = 'Tether could not check a newly recorded kind of work.'
+
+        def terminal_work(_roots, _table, reasons):
+            reasons.append(reason)
+            return []
+
+        with patch.object(restart_tab.codex_tasks, '_terminal_work', side_effect=terminal_work):
+            self.assert_history_refused(reason)
+
+    def test_allowlisted_reasons_can_be_confirmed(self):
+        root = self.recorded_work()
+        root_turn = 'Codex history shows an open turn. Tether cannot verify that it ended.'
+        order = 'Tether could not verify the order of Codex subagent work.'
+        untracked = 'Codex can run temporary side chats and reviewer threads that leave no history.'
+        with root.open('ab') as stream:
+            stream.write(self.record('event_msg', type='task_started', turn_id='root'))
+
+        def retired_cells(_histories, _parents, _held, _root, reasons):
+            # Inject only the reason here. A real order conflict retains a cell and takes the busy path.
+            reasons.append(order)
+            return set()
+
+        with patch.object(restart_tab.codex_tasks, '_retired_cells', side_effect=retired_cells):
+            reply = self.restart()
+            self.assertEqual(reply['status'], 'confirm')
+            self.assertCountEqual(reply['reasons'], [untracked, root_turn, order])
+            self.assertEqual(self.writes(), [])
+            self.assertTrue(self.restart(dict(REQUEST, confirmed=reply['token']))['started'])
+
     def test_complete_bad_record_preserves_later_cells(self):
         root = self.recorded_work()
         meta = root.read_bytes()
@@ -319,18 +388,16 @@ class RestartTests(unittest.TestCase):
         ):
             with self.subTest(reason=reason):
                 root.write_bytes(meta + records)
-                work = self.assert_recorded_cell_refuses(THREAD)
-                self.assertIn(reason, ' '.join(work['uncertain']))
+                work = self.assert_recorded_cell_refuses(THREAD, blocked=True)
+                self.assertIn(reason, ' '.join(work['blocked']))
 
-    def test_unknown_record_with_no_cell_still_offers_confirmation(self):
+    def test_unknown_record_blocks_even_with_no_cell(self):
         root = self.recorded_work()
         with root.open('ab') as stream:
             stream.write(self.record('new_record') + self.record('response_item', type='new_item'))
-        reply = self.restart()
-        self.assertEqual(reply['status'], 'confirm')
-        self.assertRegex(' '.join(reply['reasons']), 'unrecognised record type.*outside a known turn')
-        self.assertEqual(self.writes(), [])
-        self.assertTrue(self.restart(dict(REQUEST, confirmed=reply['token']))['started'])
+        self.assert_history_refused('Codex history has an unrecognised record type. Codex 0.172.0 '
+                                    'may have changed its format. Open the Codex tab to check its work.')
+        self.assertRegex(' '.join(self.work(self.entry)['blocked']), 'unrecognised record type.*outside a known turn')
 
     def test_partial_tail_blocks_restart_even_with_a_token(self):
         root = self.recorded_work()
