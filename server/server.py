@@ -40,6 +40,7 @@ import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import UnconfirmedDelivery
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -2570,7 +2571,12 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
         TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
-        continuations.sent(config, marker)
+        try:
+            continuations.sent(config, marker)
+        except OSError as exc:
+            if config.get('_review'):
+                raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
+            raise
     return delivery
 
 

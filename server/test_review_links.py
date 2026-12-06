@@ -437,6 +437,200 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe()
         self.assert_stall_notice(request_id, resent=True)
 
+    def test_stall_notice_saves_its_prompt_and_feedback_before_terminal_write(self):
+        self.bind()
+        self.worker['agent'] = 'antigravity'
+        request_id = self.stall_review()
+        write = review_links._write
+        before_send = []
+        self.send.side_effect = lambda *args: before_send.extend(self.links())
+
+        def fail_after_send(*args, **kwargs):
+            if before_send:
+                raise OSError('Store write failed after the notice reached the worker.')
+            return write(*args, **kwargs)
+
+        with patch.object(review_links, '_write', side_effect=fail_after_send):
+            self.observe()
+        self.assert_stall_notice(request_id, resent=True)
+        link, = before_send
+        self.assertEqual(link['stall_notice_sent'], request_id)
+        feedback = link['feedback_turn']
+        self.assertEqual(feedback['phase'], 'pending')
+        self.assertIn(['review-stall', feedback['sent_at']], link['review_prompts'])
+
+        self.send.reset_mock(side_effect=True)
+        self.turn_source = lambda entry: ('unknown', None, None)
+        with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+            self.request_review()
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertNotIn('review_prompts', link)
+        self.assertNotIn('feedback_turn', link)
+        self.assertFalse(link['seen_working'])
+
+    def test_refused_stall_notice_rolls_back_only_its_own_prompt_and_feedback(self):
+        for refusal in (False, DraftError('Keep the draft.'), RuntimeError('Pane too small.')):
+            with self.subTest(refusal=refusal):
+                self.add()
+                self.bind()
+                self.send.reset_mock(side_effect=True, return_value=True)
+                self.turn_source = None
+                request_id = self.stall_review()
+                rows = self.rows()
+                older = ['review-correction', review_links.time.time() - 1]
+                prior_feedback = {'sent_at': older[1], 'phase': 'pending'}
+                rows[1].update(review_prompts=[older], feedback_turn=prior_feedback)
+                self.file.write_text(json.dumps(rows))
+                self.turn_source = lambda entry: ('background', None, None)
+                before_send = []
+
+                def reject(*args):
+                    before_send.extend(self.links())
+                    if refusal is False:
+                        return False
+                    raise refusal
+
+                self.send.side_effect = reject
+                self.observe()
+                link, = before_send
+                marker = ['review-stall', link['feedback_turn']['sent_at']]
+                self.assertIn(marker, link['review_prompts'])
+                self.assertEqual(link['stall_notice_sent'], request_id)
+                link, = self.links()
+                self.assertNotIn('stall_notice_sent', link)
+                self.assertEqual(link['stall_notice'], request_id)
+                self.assertEqual(link['review_prompts'], [older])
+                self.assertEqual(link['feedback_turn'], prior_feedback)
+
+    def test_refused_stall_notice_rolls_back_its_marker_after_the_card_resumes(self):
+        self.bind()
+        request_id = self.stall_review()
+
+        def refuse(*args):
+            review_links.resume_stalled('%13', '%12', request_id, 'resend')
+            return False
+
+        self.send.side_effect = refuse
+        self.observe()
+        link, = self.links()
+        self.assertEqual(link['resend_from'], request_id)
+        self.assertNotIn('stall_notice_sent', link)
+        self.assertNotIn('review_prompts', link)
+        self.assertNotIn('feedback_turn', link)
+
+    def test_unknown_delivery_does_not_repeat_stall_notice_or_resend(self):
+        for notice, guarded in product((False, True), repeat=2):
+            with self.subTest(notice=notice, guarded=guarded):
+                self.add()
+                self.bind()
+                self.send.reset_mock(side_effect=True)
+                self.alert.reset_mock()
+                self.worker['agent'] = 'antigravity' if notice else 'codex'
+                self.reviewer['agent'] = 'claude' if notice else 'antigravity'
+                self.request_send = None
+                if notice:
+                    request_id = self.stall_review()
+                else:
+                    self.request_review()
+                    for _ in range(30):
+                        self.observe()
+                    self.send.reset_mock()
+                    request_id = 'b2c3d4e5'
+
+                def guarded_send(*args, ready):
+                    return self.send(*args) if ready() else False
+
+                self.request_send = guarded_send if guarded else None
+                self.send.side_effect = (terminal_input.DeliveryUnknown({'after': 1}) if guarded
+                                         else terminal_input.UnconfirmedDelivery('Read after Enter failed.'))
+                with patch.object(review_links.secrets, 'token_hex', return_value=request_id):
+                    self.observe()
+                self.send.reset_mock(side_effect=True)
+                with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+                    self.observe()
+                self.send.assert_not_called()
+                link, = self.links()
+                if notice:
+                    self.assertEqual(link['stall_notice_sent'], request_id)
+                    self.assertIn(['review-stall', link['feedback_turn']['sent_at']], link['review_prompts'])
+                else:
+                    self.assertTrue(link['awaiting'])
+                    self.assertEqual(link['request_id'], request_id)
+                    self.assertEqual(link['stall_resent'], request_id)
+                    for _ in range(29):
+                        self.observe()
+                    self.assert_raised_stall(request_id, 'I fixed it.')
+
+    def test_stall_notice_waits_at_most_sixty_ticks_for_pending_work_across_restart(self):
+        for held, clipped in ((False, False), (True, True)):
+            with self.subTest(held=held, clipped=clipped):
+                self.add()
+                self.alert.reset_mock()
+                self.send.reset_mock()
+                self.states.update({'%13': 'Idle', '%12': 'Idle'})
+                self.turn_source = None
+                self.bind()
+                request_id = self.stall_review()
+                if held:
+                    review_links.hold('%13', '%12')
+                self.bind(self.NEXT)
+                self.turn_source = Mock(return_value=('user', None, None))
+                self.observe(**{'%13': 'Working', '%12': 'Input needed'})
+                self.observe(**{'%13': 'Idle'})
+                for _ in range(28):
+                    self.observe()
+                self.send.assert_not_called()
+                self.assertEqual(self.links()[0]['stall_notice_ticks'], 30)
+                with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+                    for _ in range(30):
+                        self.observe()
+                    self.send.assert_not_called()
+                    self.assertEqual(self.links()[0]['stall_notice_ticks'], 60)
+                    self.observe(**{'%13': 'Working'})
+                    self.send.assert_not_called()
+                    self.observe(**{'%13': 'Idle'})
+                self.assert_stall_notice(request_id, resent=True)
+
+                self.send.reset_mock()
+                self.observe(**{'%13': 'Working'})
+                self.turn_source.return_value = ('unknown' if clipped else 'review-stall', None, None)
+                self.observe(**{'%13': 'Idle'})
+                self.send.assert_not_called()
+                link, = self.links()
+                self.assertTrue(link['seen_working'])
+                self.assertEqual(bool(link.get('held_work')), held)
+                self.assertNotIn('feedback_turn', link)
+                if held:
+                    review_links.resume('%13', '%12')
+                self.observe(**{'%12': 'Idle'})
+                self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+                self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+                self.assertNotIn('stall_notice', self.links()[0])
+                self.turn_source = None
+
+    def test_stall_notice_answer_preserves_queued_resend_and_pending_work(self):
+        self.bind()
+        request_id = self.stall_review()
+        self.observe()
+        self.assert_stall_notice(request_id, resent=True)
+        # The card can queue a resend before the notice answer ends.
+        review_links.resume_stalled('%13', '%12', request_id, 'resend')
+        rows = self.rows()
+        rows[0].update(seen_working=True, held_work=True)
+        self.file.write_text(json.dumps(rows))
+        self.send.reset_mock()
+        self.turn_source = lambda entry: ('review-stall', None, None)
+        self.observe(**{'%12': 'Input needed'})
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertTrue(link['seen_working'])
+        self.assertTrue(link['held_work'])
+        self.assertEqual(link['resend_from'], request_id)
+        self.observe(**{'%12': 'Idle'})
+        self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+        self.assertIn(f'read your reply to review id {request_id}', self.send.call_args.args[1])
+
     def test_stall_alert_retries_after_restart_before_sending_notice(self):
         self.alert.side_effect = [RuntimeError('Push service unavailable.'), False]
         self.reply.return_value = '  The stalled\nreply.  '
@@ -679,6 +873,51 @@ class ReviewLinksTests(unittest.TestCase):
                     self.assert_raised_stall(resend_id, 'I fixed it.')
                     self.observe()
                     self.assert_stall_notice(resend_id, resent=True)
+
+    def test_resend_recovery_matches_normal_delivery_for_each_request_kind(self):
+        request_id = 'b2c3d4e5'
+        for kind in ('automatic', 'UI', 'new work'):
+            with self.subTest(kind=kind):
+                self.add()
+                self.bind()
+                if kind == 'UI':
+                    old_id = self.stall_review()
+                    review_links.resume_stalled('%13', '%12', old_id, 'resend')
+                    expected_resend = old_id
+                else:
+                    self.request_review()
+                    for _ in range(30):
+                        self.observe()
+                    expected_resend = request_id if kind == 'automatic' else None
+                if kind == 'new work':
+                    self.bind(self.NEXT)
+                    self.observe(**{'%13': 'Working'})
+                    self.states['%13'] = 'Idle'
+                queued = self.file.read_bytes()
+                self.send.reset_mock()
+                with patch.object(review_links.secrets, 'token_hex', return_value=request_id):
+                    self.observe()
+                self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+                expected, = (row for row in self.rows() if row.get('reviewer') == '%12')
+                self.assertEqual(expected.get('stall_resent'), expected_resend)
+
+                self.file.write_bytes(queued)
+                self.send.reset_mock()
+                write = review_links._write
+
+                def fail_after_send(*args, **kwargs):
+                    if self.send.called:
+                        raise OSError('Store write failed after the request reached the reviewer.')
+                    return write(*args, **kwargs)
+
+                with patch.object(review_links, '_last_sent', {}), \
+                        patch.object(review_links, '_write', side_effect=fail_after_send), \
+                        patch.object(review_links.secrets, 'token_hex', return_value=request_id):
+                    self.observe()
+                self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+                with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+                    recovered, = (row for row in review_links._read() if row.get('reviewer') == '%12')
+                self.assertEqual(recovered, expected)
 
     def test_background_turn_keeps_resend_note_and_does_not_count_as_empty(self):
         for source in ('background', 'unknown-background'):
@@ -11146,6 +11385,21 @@ class ReviewLinksTests(unittest.TestCase):
 
 
 class ServerWatcherTests(unittest.TestCase):
+    def test_review_send_reports_unknown_delivery_if_the_continuation_save_fails_after_submit(self):
+        entry = {'id': '%12', 'agent': 'codex', 'writable': True}
+        with (patch.object(server, 'agent_folder', return_value='/work'),
+              patch.object(server.shell_log, 'folder_note', return_value=''),
+              patch.object(server.pane_transition, 'check'),
+              patch.object(server.continuations, 'prepare', return_value=('Review request', 'marker')),
+              patch.object(server.continuations, 'stage'),
+              patch.object(server.continuations, 'sent', side_effect=OSError('Store write failed.')),
+              patch.object(server, 'terminal_submit', return_value='submitted') as submit,
+              patch.object(server, 'clear_unsent')):
+            with self.assertRaises(RuntimeError) as error:
+                server.review_send(entry, 'Review request', 'Idle', ready=lambda: True)
+        submit.assert_called_once()
+        self.assertIsInstance(error.exception, terminal_input.UnconfirmedDelivery)
+
     def test_review_request_checks_hold_under_the_send_lock(self):
         entry = {'id': '%12', 'agent': 'codex', 'writable': True}
         lock = server.send_timing.SendLock()
