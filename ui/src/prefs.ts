@@ -11,9 +11,10 @@ import { canFormat, pickZone, setTetherZone } from './zone'
 // Sessions are keyed by their tmux id ("$6"), so a rename keeps pins and order.
 export type WaitOrder = 'oldest' | 'newest'
 export type TabFit = 'squeeze' | 'scroll'
-export type RecentMode = 'dropdown' | 'strip'
-/** Choosing a mode acts at once: Strip shows the strip, Dropdown hides it (B1099). */
-export const recentModeChoice = (recentMode: RecentMode) => ({ recentMode, recentStrip: recentMode === 'strip' })
+export type RecentMode = 'dropdown' | 'strip' | 'inline'
+export const RECENT_MODES: [RecentMode, string][] = [[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ], [ 'inline', 'Tab row' ]]
+/** Choosing a mode acts at once: Strip and Tab row show the recent tabs, Dropdown hides them (B1099, B1107). */
+export const recentModeChoice = (recentMode: RecentMode) => ({ recentMode, recentStrip: recentMode !== 'dropdown' })
 export interface Prefs {
   autoResume: boolean
   activity: boolean  // keep activity time on this server (ActivityTime.tsx, server/activity_time.py); off until turned on
@@ -134,7 +135,8 @@ function load(): Prefs {
     }
   } catch { /* storage blocked */ }
   // Devices that already showed the strip keep it through the upgrade.
-  const recentMode = saved.recentMode === 'strip' || (saved.recentMode !== 'dropdown' && prefs.recentStrip === true) ? 'strip' : 'dropdown'
+  const recentMode: RecentMode = saved.recentMode === 'inline' ? 'inline'
+    : saved.recentMode === 'strip' || (saved.recentMode !== 'dropdown' && prefs.recentStrip === true) ? 'strip' : 'dropdown'
   return { ...prefs, drafts: keptDrafts(prefs.drafts), recentTabs: Array.isArray(prefs.recentTabs) ? prefs.recentTabs : [],
     tabFit: prefs.tabFit === 'scroll' ? 'scroll' : DEFAULTS.tabFit, recentMode }
 }

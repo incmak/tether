@@ -216,3 +216,63 @@
 .recent-pick-remove:focus-visible { opacity: 1; }
 .recent-picker button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .recent-search-empty { margin: 4px 8px 8px; color: var(--muted); font-size: 13px; }
+
+/* Tab row mode (B1107): the recent tabs follow the workspace tabs and +, behind a dashed divider. The session's tabs
+   keep the room first: the group gives up its room first (flex-shrink), down to a floor of one chip, so it
+   never vanishes when the session has many tabs. It takes at most 40% of the row and scrolls sideways inside. */
+.workspace-tabs > .recent-inline {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  flex: 0 10000 auto;
+  min-width: min(118px, 25%);
+  max-width: 40%;
+}
+.workspace-tabs > .recent-inline[data-cramped="true"] { visibility: hidden; }
+.recent-inline-divider {
+  flex: none;
+  align-self: center;
+  height: 60%;
+  margin-inline: 6px;
+  border-inline-start: 1px dashed color-mix(in srgb, var(--muted) 70%, transparent);
+}
+.recent-tabs[data-inline] {
+  align-self: stretch;
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 2px;
+  padding: 0 2px;
+  overscroll-behavior-x: contain;
+}
+.recent-tabs[data-inline] .recent-chip {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 96px;
+  max-width: 180px;
+  height: 28px;
+  border-radius: 6px;
+}
+.recent-tabs[data-inline] .recent-open {
+  flex: 1 1 auto;
+  padding-inline: 8px;
+  font-size: 12.5px;
+  color: inherit;
+  cursor: default;
+}
+.recent-tabs[data-inline] .recent-remove {
+  position: absolute;
+  inset-inline-end: 2px;
+  top: 2px;
+  background: var(--hover);
+  pointer-events: none;
+}
+.recent-tabs[data-inline] .recent-chip:is(:hover, :focus-within) .recent-remove { opacity: 1; pointer-events: auto; }
+@media (hover: none) {
+  .recent-tabs[data-inline] .recent-chip:not(:focus-within) .recent-remove { opacity: 0; pointer-events: none; }
+}
+.tablet-shell .workspace-tabs:has(> .recent-inline) > .pane-tabs { flex: 0 1 auto; }
+.tablet-shell .recent-tabs[data-inline] .recent-chip { height: 34px; }
+.tablet-shell .recent-tabs[data-inline] .recent-remove { top: 5px; }
+@media (forced-colors: active) {
+  .recent-inline-divider { border-color: GrayText; }
+}

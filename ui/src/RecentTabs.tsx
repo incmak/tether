@@ -17,11 +17,32 @@ interface RecentTabsProps {
   onOpen: (pane: Pane) => void
   onRemove: (id: string) => void
   fit?: TabFit
+  /** Tab row mode (B1107): one-line chips after the workspace tabs, behind a dashed divider. */
+  inline?: boolean
+}
+
+/** Where focus goes when no chip is left: the strip's hide button, or the Recent tabs chevron of the tab row. */
+const fallbackFocus = (from: Element | null | undefined) => (from?.closest('.recent-tabs-row, .workspace-tabs') ?? document.querySelector('.workspace-tabs'))
+  ?.querySelector<HTMLButtonElement>(':scope > .recent-toggle, :scope > .recent-picker-toggle')
+
+/** The inline group needs room for at least one chip; with less, it hides itself (the dropdown still lists the tabs). */
+function watchRoom(group: HTMLElement | null) {
+  if (!group) return
+  const check = () => {
+    const chip = group.querySelector<HTMLElement>('.recent-chip')
+    const toolbar = group.querySelector<HTMLElement>('.recent-tabs')
+    const cramped = !!chip && !!toolbar && toolbar.clientWidth < parseFloat(getComputedStyle(chip).minWidth || '0')
+    if (cramped !== (group.dataset.cramped === 'true')) group.dataset.cramped = String(cramped)
+  }
+  const resize = new ResizeObserver(check)
+  resize.observe(group)
+  check()
+  return () => resize.disconnect()
 }
 
 const scrollToChip = (button?: HTMLButtonElement) => button?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 
-export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }: RecentTabsProps) {
+export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, inline }: RecentTabsProps) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
   const strip = useRef<HTMLDivElement>(null)
   const [lastFocused, setLastFocused] = useState<string>()
@@ -44,7 +65,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
     before.current = { ids: now, lost: undefined }
     if (!lost || now.includes(lost) || buttons.current.get(lost)?.isConnected) return
     const next = now[Math.min(old.indexOf(lost), now.length - 1)]
-    const target = next ? buttons.current.get(next) : strip.current?.closest('.recent-tabs-row')?.querySelector<HTMLButtonElement>('.recent-toggle')
+    const target = next ? buttons.current.get(next) : fallbackFocus(strip.current)
     target?.focus()
   })
 
@@ -59,7 +80,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
       case 'Delete':
       case 'Backspace':
         if (panes.length > 1) focus(index < panes.length - 1 ? index + 1 : index - 1)
-        else event.currentTarget.closest('.recent-tabs-row')?.querySelector<HTMLButtonElement>('.recent-toggle')?.focus()
+        else fallbackFocus(event.currentTarget)?.focus()
         onRemove(panes[index].id)
         break
       default: return
@@ -67,16 +88,15 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
     event.preventDefault()
   }
 
-  return <div className="recent-tabs" id="recent-tabs" data-tab-fit={fit} role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>
-    <span className="recent-label" aria-hidden="true">Recent</span>
+  const chips = <>
     {panes.map((pane, index) => {
       const title = paneTitle(pane)
       const owner = sessions.find(item => item.id === pane.tmux_session)
       const session = owner?.name ?? sessionName(pane)
-      const state = fit ? taskState(pane, taskChildren(pane, owner?.panes ?? [])) : undefined
+      const state = fit || inline ? taskState(pane, taskChildren(pane, owner?.panes ?? [])) : undefined
       const content = <>
         <button type="button" className="recent-open" aria-current={pane.id === current ? 'true' : undefined} aria-keyshortcuts="Delete"
-          aria-label={fit ? `${title}, ${session}` : undefined} aria-description={state ? taskStateLabel[state] : undefined}
+          aria-label={fit || inline ? `${title}, ${session}` : undefined} aria-description={state ? taskStateLabel[state] : undefined}
           title={`${title} · ${session}`} tabIndex={pane.id === tabStop ? 0 : -1}
           ref={node => {
             if (!node) return
@@ -89,7 +109,8 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
           }}
           onFocus={event => { setLastFocused(pane.id); scrollToChip(event.currentTarget) }}
           onKeyDown={event => onKeyDown(event, index)} onClick={() => onOpen(pane)}>
-          {state ? <WorkspaceTabContent><WorkspaceTabIcon pane={pane} state={state} />
+          {inline && state ? <><WorkspaceTabIcon pane={pane} state={state} /><span className="recent-name">{title}</span></>
+            : state ? <WorkspaceTabContent><WorkspaceTabIcon pane={pane} state={state} />
             <span className="recent-tab-label"><span className="recent-name pane-tab-name">{title}</span><small>{session}</small></span>
           </WorkspaceTabContent> : <><AgentIcon agent={pane.agent} icon={pane.pane_icon} size={14} /><span className="recent-name">{title}</span></>}
         </button>
@@ -99,6 +120,14 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
       return fit ? <WorkspaceTabCell key={pane.id} current={pane.id === current}>{content}</WorkspaceTabCell>
         : <div className="recent-chip" key={pane.id} data-on={pane.id === current || undefined}>{content}</div>
     })}
+  </>
+  if (inline) return panes.length ? <div className="recent-inline" ref={watchRoom} onContextMenu={event => event.stopPropagation()}>
+    <span className="recent-inline-divider" aria-hidden="true" />
+    <div className="recent-tabs" data-inline="" role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>{chips}</div>
+  </div> : null
+  return <div className="recent-tabs" id="recent-tabs" data-tab-fit={fit} role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>
+    <span className="recent-label" aria-hidden="true">Recent</span>
+    {chips}
     {!panes.length && <p className="recent-empty">No recent tabs</p>}
   </div>
 }

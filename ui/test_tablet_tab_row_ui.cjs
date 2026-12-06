@@ -226,6 +226,32 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
   }
 })
 
+test('the tablet shows recent chips at once in Tab row mode and opens them by touch', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { context, page, errors } = await fixture(browser)
+  t.after(() => context.close())
+  const row = rowOf(page)
+  const recent = row.getByRole('button', { name: 'Recent tabs', exact: true })
+  const modeMenu = page.getByRole('dialog', { name: 'Recent tabs mode' })
+  await recent.click({ button: 'right' })
+  await modeMenu.getByRole('menuitemradio', { name: 'Tab row', exact: true }).tap()
+  const toolbar = row.locator('.recent-inline').getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  await show(toolbar)
+  assert.equal(await page.locator('.recent-tabs-row').count(), 0)
+  const chip = toolbar.locator('.recent-chip').filter({ hasText: 'Draft the weekly plan' })
+  const openChip = chip.getByRole('button', { name: 'Draft the weekly plan, Planning', exact: true })
+  const remove = chip.getByRole('button', { name: 'Remove Draft the weekly plan from recent tabs' })
+  assert.equal((await chip.boundingBox()).height, 34)
+  assert.equal(await remove.evaluate(node => getComputedStyle(node).opacity), '0')
+  await openChip.focus()
+  assert.equal(await remove.evaluate(node => getComputedStyle(node).opacity), '1')
+  await shot(page, 'recent-tab-row-tablet')
+  await openChip.tap()
+  await show(page.locator('.chat-panel[data-pane="%201"]'))
+  assert.deepEqual(errors, [])
+})
+
 test('portrait sessions cover the chat and keep the wide tablet preference', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
