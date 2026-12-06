@@ -3184,7 +3184,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   '/mobile/api/message', friday_notes.TARGET_PATH)):
             self.respond(403, {'error': 'Friday access refused.'})
             return True
-        if auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0]):
+        if auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self):
             return False
         if self.command == 'GET' and not self.path.startswith('/mobile/api/'):
             self.send_response(302)
@@ -3486,7 +3486,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.proxy_terminal()
             return
         if path == '/mobile/login':
-            if auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0]):
+            if auth.tailscale_signed_in(self):
                 self.send_response(302)  # already signed in by Tailscale: skip the token page
                 self.send_header('Location', '/chat/')
                 self.send_header('Content-Length', '0')
@@ -5256,8 +5256,7 @@ def checked_actor(handler):
     actor = audit.actor_from_request(headers)
     if 'pane' not in actor:
         return actor
-    if not (auth.signed_in(headers.get('Cookie'))
-            or auth.tailscale_signed_in(headers.get('Tailscale-User-Login'), handler.client_address[0])):
+    if not (auth.signed_in(headers.get('Cookie')) or auth.tailscale_signed_in(handler)):
         return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
     return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
 
@@ -5266,8 +5265,7 @@ class OfficeOriginHandler(Handler):
     """Only proxy the editor; never serve Tether pages or APIs on this origin."""
 
     def do_GET(self):
-        if not (auth.signed_in(self.headers.get('Cookie'))
-                or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0])):
+        if not (auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self)):
             self.respond(401, {'error': 'Sign in required.'})
             return
         self.proxy_office()
@@ -5288,8 +5286,7 @@ class BrowserLiveOriginHandler(Handler):
         if not self.path.startswith(browser_container.LIVE_PREFIX):
             self.respond(404, {'error': 'Not found'})
             return
-        if not (auth.signed_in(self.headers.get('Cookie'))
-                or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0])):
+        if not (auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self)):
             self.respond(401, {'error': 'Sign in required.'})
             return
         self.proxy_browser_live(self.panel_browser.container)

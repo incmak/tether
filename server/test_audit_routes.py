@@ -13,6 +13,7 @@ import audit
 import backlog
 import caller_pane
 import paths
+import procinfo
 import server
 import share_api
 import terminal_input
@@ -116,6 +117,7 @@ class AuditRouteTests(unittest.TestCase):
         with (patch.object(server.auth, 'MODE', 'token'), patch.object(server.auth, 'TAILSCALE', True),
               patch.object(server.auth, 'session_value', return_value='credential'),
               patch.object(server.auth, 'tailscale_users', return_value={'user@example.test'}),
+              patch.object(procinfo, 'tcp_peer_uid', return_value=0),
               patch.object(audit, '_tab_name', return_value=(None, None)), patch.object(share_api, 'get_store'),
               patch.object(share_api, 'answer', side_effect=share_reply)):
             for method, path, route, accepted in (
@@ -135,6 +137,10 @@ class AuditRouteTests(unittest.TestCase):
                         handler.headers.update(sign_in)
                         if name != 'no claim':
                             handler.headers.update({'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%12'})
+                        if name == 'Tailscale':
+                            handler.connection = Mock()
+                            handler.connection.getpeername.return_value = handler.client_address
+                            handler.connection.getsockname.return_value = ('127.0.0.1', 5678)
                         if name == 'remote':
                             handler.client_address = ('192.0.2.10', 1234)
                             handler.connection = Mock()

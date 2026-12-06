@@ -4,8 +4,10 @@ Anyone who reaches this server can type into your agents and run shell commands,
 - `token` (default): one access token, created on first run and kept in the config folder; signing in sets a cookie.
 - `proxy`: a reverse proxy in front already signs people in (nginx auth_request, Tailscale serve, Cloudflare Access, ...).
   The server then only accepts connections from this machine, so nothing can reach it around the proxy.
-In token mode, Tailscale Serve also signs you in: Serve adds a verified Tailscale-User-Login header (and strips any copy a
-client sends), so a request from your own Tailscale login needs no token. Set MOBILE_TMUX_TAILSCALE=0 to turn this off.
+In token mode, Tether accepts an allowed Tailscale-User-Login only from a loopback connection with a verified client
+socket owner. Linux trusts UID 0, Tether's UID and any UIDs in MOBILE_TMUX_TAILSCALE_UIDS. macOS can verify only
+Tether's own UID. UID 0 proves only that a root process on this machine owns the socket. A root reverse proxy can
+forge the header by forwarding a client's copy to loopback. Set MOBILE_TMUX_TAILSCALE=0 in that setup.
 """
 import hashlib
 import hmac
@@ -21,6 +23,7 @@ import time
 from collections import OrderedDict
 
 import paths
+import procinfo
 
 MODE = os.environ.get('MOBILE_TMUX_AUTH', 'token')
 COOKIE = 'mobile_tmux_session'
@@ -49,12 +52,26 @@ def is_loopback(host):
         return host == 'localhost'
 
 
+def _tailscale_extra_uids():
+    value = os.environ.get('MOBILE_TMUX_TAILSCALE_UIDS', '')
+    if not value:
+        return set()
+    parts = [part.strip() for part in value.split(',')]
+    if any(re.fullmatch(r'[0-9]+', part) is None for part in parts):
+        raise ValueError('Expected comma-separated non-negative UIDs.')
+    return {int(part) for part in parts}
+
+
 def check_startup(host):
     """Refuse a setup that would leave the server open."""
     if MODE not in ('token', 'proxy'):
         raise SystemExit('MOBILE_TMUX_AUTH must be "token" or "proxy".')
     if MODE == 'proxy' and not is_loopback(host):
         raise SystemExit('MOBILE_TMUX_AUTH=proxy trusts whatever reaches the server, so MOBILE_TMUX_HOST must be a loopback address.')
+    try:
+        _tailscale_extra_uids()
+    except ValueError:
+        raise SystemExit('MOBILE_TMUX_TAILSCALE_UIDS must contain comma-separated non-negative integers.') from None
 
 
 def token():
@@ -91,9 +108,28 @@ def tailscale_users():
     return set(_owner)
 
 
-def tailscale_signed_in(login, peer):
-    """True for a request that Tailscale Serve (on this machine) made for an allowed login. Serve strips forged copies of the header."""
-    return bool(MODE == 'token' and TAILSCALE and login and is_loopback(peer) and login.strip().lower() in tailscale_users())
+def tailscale_signed_in(handler):
+    """In token mode with Tailscale sign-in enabled, require an allowed login, loopback and a trusted socket UID.
+
+    Linux trusts root, Tether's UID and configured UIDs. macOS requires proof of Tether's UID. UID 0 proves only
+    that a root process on this machine owns the socket. If a root proxy forwards client copies of the header,
+    set MOBILE_TMUX_TAILSCALE=0.
+    """
+    try:
+        if MODE != 'token' or not TAILSCALE:
+            return False
+        login = handler.headers.get('Tailscale-User-Login')
+        if not login or login.strip().lower() not in tailscale_users():
+            return False
+        if not procinfo.unmapped_ip(ipaddress.ip_address(handler.client_address[0])).is_loopback:
+            return False
+        if not hasattr(handler, '_tailscale_peer_uid'):
+            handler._tailscale_peer_uid = None  # Cache lookup failures as well as verified UIDs.
+            connection = handler.connection
+            handler._tailscale_peer_uid = procinfo.tcp_peer_uid(connection.getpeername(), connection.getsockname())
+        return handler._tailscale_peer_uid in {0, os.getuid(), *_tailscale_extra_uids()}
+    except Exception:
+        return False  # Failure to verify the header leaves the token sign-in available.
 
 
 def session_value(secret=None):

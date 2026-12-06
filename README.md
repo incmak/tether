@@ -135,6 +135,13 @@ For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the netwo
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
 On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the browser supports it.
 
+### Tailscale Serve sign-in
+
+In token mode, Tether accepts an allowed Tailscale login on loopback only after it verifies the client socket UID.
+On Linux, Tether trusts UID 0 and its own UID, and you can add UIDs with `MOBILE_TMUX_TAILSCALE_UIDS` as a comma-separated list.
+If a root reverse proxy forwards client headers to loopback, set `MOBILE_TMUX_TAILSCALE=0`.
+On macOS, Tether can verify only its own UID, so use the token once if you use the Standalone Tailscale app.
+
 ## Signing in and security
 
 | Mode | Setting | Behavior |
