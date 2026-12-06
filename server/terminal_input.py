@@ -4028,15 +4028,17 @@ AGY_MENU_HINT = '  ↑/↓ Navigate · enter Select'
 AGY_MENU_LEGEND = AGY_MENU_HINT + ' · tab Complete'
 AGY_MENU_ROW = re.compile(r'(> |  )(/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
 AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
+# The footer under the menu: the hint, then optionally agy's status column as the 1.5.25 captures show it
+# ("accept-edits · " mode, model · effort, " · 1 task(s) · /tasks"). Other text there refuses.
+AGY_MENU_FOOTER = re.compile(re.escape(AGY_BUSY_HINT) + r'(?: {2,}(?:[a-z]+(?:-[a-z]+)* · )?[A-Z][^·]*?'
+                             r' · (?:minimal|low|medium|high|xhigh|max)(?: · \d+ task\(s\) · /tasks)?)?')
 
 
 def _antigravity_slash_menu(rows, end):
     """The highlighted command names (the name and its aliases) of the slash menu below the composer's bottom rule
     at rows[end], or None when the rows below are not exactly that menu."""
     below = [row for row in rows[end + 1:] if row]  # agy draws a blank row above the legend
-    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not below[-1].startswith(AGY_BUSY_HINT):
-        return None
-    if not AGY_FOOTER.fullmatch(below[-1]):
+    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not AGY_MENU_FOOTER.fullmatch(below[-1]):
         return None
     names = None
     for row in below[:-2]:
@@ -4053,31 +4055,23 @@ def _antigravity_slash_menu(rows, end):
 
 
 def _antigravity_draft_layout(rows, message, width):
-    """B878: compare the composer rows with the message as agy 1.5.25 lays it out: 'match', 'differs' or 'ambiguous'.
-    agy wraps greedily at a space when the next word does not fit in `width` columns and breaks a word only on a full
-    row. A pasted line break shows as a row break too. So a break that a wrap would also make, or any break after a
-    full row, cannot tell a newline, a space and a split word apart: 'ambiguous'."""
-    text = message.rstrip()
-    position = 0
-    for index, row in enumerate(rows):
-        if not row or not text.startswith(row, position):
+    """B878: compare the composer rows with the message: 'match', 'differs' or 'ambiguous'. agy 1.5.25 wraps a line
+    that does not fit in `width` columns, and a wrapped row looks the same as a pasted line break (live: the same
+    /goal with a space or a newline at the wrap gave identical rows). So each line of the message must sit on one
+    row, and each line break must come where a wrap would not: else the screen cannot prove the text, 'ambiguous'."""
+    lines = message.rstrip().split('\n')
+    if len(rows) < len(lines):
+        return 'differs'
+    for index, (row, line) in enumerate(zip(rows, lines)):
+        if len(line) > width or index < len(rows) - 1 and len(row) >= width:
+            return 'ambiguous'  # this line wraps, or a full row could have a hidden space or line break after it
+        if row != line:
             return 'differs'
-        position += len(row)
-        if index == len(rows) - 1:
-            break
-        rest = text[position:]
-        if len(row) >= width:
-            return 'ambiguous'
-        if rest[:1] not in ('\n', ' ') or rest[1:2].isspace():
-            return 'differs'  # a word broken before the row is full, or more than one space at the break
-        word = rest[1:].split(maxsplit=1)
-        wraps = len(row) + 1 + len(word[0] if word else '') > width
-        if rest[0] == ' ' and not wraps:
-            return 'differs'  # the next word fits, so a space here would not wrap
-        if rest[0] == '\n' and wraps:
-            return 'ambiguous'
-        position += 1
-    return 'match' if position == len(text) else 'differs'
+        if index + 1 < len(lines):
+            following = lines[index + 1].split(maxsplit=1)
+            if len(row) + 1 + len(following[0] if following else '') > width:
+                return 'ambiguous'  # a space here would wrap to the same rows
+    return 'match' if len(rows) == len(lines) else 'differs'
 
 
 def _antigravity_choice_list(rows, command):
@@ -4111,16 +4105,15 @@ def _antigravity_command_ready(entry, run, message):
                              'row instead of your text, so Tether did not press Enter. Choose in the tab.')
         return 'hidden'
     start, end = box
-    draft = [row for row in _prompt_draft_rows(entry, styled, lines, start, end)]
-    while draft and not draft[-1]:
-        draft.pop()
-    if not draft:
+    draft = _prompt_draft_rows(entry, styled, lines, start, end)
+    if not any(draft):
         return 'empty'
     # The content column of agy 1.5.25 is 3 narrower than the rule above the composer (47 at 50 columns).
     layout = _antigravity_draft_layout(draft, message, len(rows[start - 1]) - 3)
     if layout == 'ambiguous':
-        raise DraftError('Antigravity wraps this command so that Tether cannot tell a line break from a space or a '
-                         'long word on screen, so it did not press Enter. Send it from the tab, or widen the pane.')
+        raise DraftError('This command is too long for Tether to check on screen: Antigravity wraps it, and a '
+                         'wrapped row looks the same as a line break. Tether did not press Enter. Send it from the '
+                         'tab, or make it shorter.')
     if layout != 'match':
         raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
     if _antigravity_composer(rows) is None:
@@ -4136,20 +4129,24 @@ def _antigravity_command_ready(entry, run, message):
 
 
 def _antigravity_wait_ready(entry, run, message, budget):
-    """Read until the command shows (a loaded host can draw the paste late). No read starts after the deadline,
-    and the last read decides."""
+    """Read until the command shows (a loaded host can draw the paste late). The first read always runs; no later
+    capture starts after the deadline, and the last read decides."""
     deadline = time.monotonic() + budget
+    outcome = None
     while True:
         verify(entry, run)
+        if outcome is not None and time.monotonic() > deadline:
+            break  # verify took the time left: decide on the last read
         try:
-            ready = _antigravity_command_ready(entry, run, message)
-        except DraftError:
-            if time.monotonic() >= deadline:
-                raise
-        else:
-            if ready == 'ours' or time.monotonic() >= deadline:
-                return ready
-        time.sleep(min(.05, deadline - time.monotonic()))
+            outcome = _antigravity_command_ready(entry, run, message)
+        except DraftError as exc:
+            outcome = exc
+        if outcome == 'ours' or time.monotonic() >= deadline:
+            break
+        time.sleep(max(0., min(.05, deadline - time.monotonic())))
+    if isinstance(outcome, DraftError):
+        raise outcome
+    return outcome
 
 
 # B878: how long the first Enter on an Antigravity slash command waits for the paste to show after the pause.
