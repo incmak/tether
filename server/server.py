@@ -2623,7 +2623,8 @@ def submit(message, config=None, *, user=False, on_sent=None):
     config = config or settings()
     resume_check = _prepare_resume_message(message, preload=True)
     with SEND_LOCK:
-        return submit_locked(message, config, user=user, resume_check=resume_check, on_sent=on_sent)
+        return submit_locked(message, config, user=user, resume_check=resume_check,
+                             **({'on_sent': on_sent} if on_sent is not None else {}))
 
 
 def _require_writable(config):
@@ -2768,6 +2769,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
+    sent = {'on_sent': on_sent} if on_sent is not None else {}
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
@@ -2787,7 +2789,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
                 before = capture(config)
                 mark = codex_rollout_mark(config.get('transcript'))
                 delivery = submit_locked(message, config, user=user, reply_watch=watch, resume_check=resume_check,
-                                         on_sent=on_sent)
+                                         **sent)
             except BaseException:
                 terminal_replies.unwatch(config, watch)
                 raise
@@ -2799,11 +2801,10 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             terminal_replies.unwatch(config, watch)  # no recorder will release it
             raise
     elif not held and not exact and resume_check is None:
-        delivery = submit(message, config, user=user, on_sent=on_sent)
+        delivery = submit(message, config, user=user, **sent)
     else:
         with nullcontext() if held else SEND_LOCK:
-            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check,
-                                     on_sent=on_sent)
+            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check, **sent)
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
