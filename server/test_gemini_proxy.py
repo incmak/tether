@@ -197,6 +197,8 @@ class GeminiProxyTest(unittest.TestCase):
                 error = json.load(response)['error']
                 self.assertEqual(error['code'], response.status)
                 self.assertTrue(error['message'])
+                if response.status == 404:  # agy shows this text: it must name what refused the feature
+                    self.assertIn('local Gemini proxy allows only streamGenerateContent', error['message'])
                 self.assertTrue(error['status'])
                 self.factory.assert_not_called()
 

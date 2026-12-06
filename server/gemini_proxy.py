@@ -18,6 +18,8 @@ import time
 
 
 UPSTREAM_HOST = 'generativelanguage.googleapis.com'
+REFUSED_SHAPE = ('Tether\'s local Gemini proxy allows only streamGenerateContent requests (B1001). '
+                 'Report the Antigravity feature that failed.')
 TARGET = re.compile(r'/v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]{0,127}:streamGenerateContent\?alt=sse')
 MAX_BODY = 32 * 1024 * 1024
 MAX_ERROR_BODY = 1024 * 1024
@@ -68,7 +70,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         _, _, target_and_version = self.requestline.partition(' ')
         target, _, _ = target_and_version.partition(' ')
         if not TARGET.fullmatch(target):
-            return self.reject(404, 'Unsupported Gemini request.', 'NOT_FOUND')
+            return self.reject(404, REFUSED_SHAPE, 'NOT_FOUND')
 
         lengths = self.headers.get_all('Content-Length', [])
         if ('Transfer-Encoding' in self.headers or len(lengths) != 1
