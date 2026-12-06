@@ -398,6 +398,57 @@ class ApprovalIdentityTests(unittest.TestCase):
                         terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
                     self.assertEqual(self.keys, [])
 
+    def test_antigravity_approve_needs_the_captured_chooser_layout(self):
+        # B967 review 3: Approve targets "Yes, run command" only in the captured agy 1.5.25 chooser, row for row.
+        def label_last(screen):  # the reviewer's case: rows swapped, the label last with a dropped line after it
+            screen = screen.replace('1. Yes, run command', '1. No, cancel X').replace('4. No, cancel', '4. Yes, run command')
+            return screen.replace('1. No, cancel X', '1. No, cancel').replace(
+                '4. Yes, run command\n', '4. Yes, run command\n\n  and push the branch to origin\n', 1)
+        changes = {
+            'label last, dropped line after it': label_last,
+            'unknown row after the label': lambda screen: screen.replace(
+                '1. Yes, run command\n', '1. Yes, run command\n  2. Yes, and run the next one too\n', 1).replace(
+                '  2. Yes, and always', '  3. Yes, and always', 1).replace('  3. Yes, and always allow for', '  4. Yes, and always allow for', 1
+                ).replace('4. No, cancel', '5. No, cancel'),
+            'unknown line under the label': lambda screen: screen.replace(
+                '1. Yes, run command\n', '1. Yes, run command\n     (and later commands)\n', 1),
+            'unknown row after the last row': lambda screen: screen.replace('4. No, cancel\n', '4. No, cancel\n  5. Yes, always\n', 1),
+            'unknown line before the footer': lambda screen: screen.replace(
+                '4. No, cancel\n\n', '4. No, cancel\n\n  Also runs: git push\n', 1),
+            'rows 2 and 3 swapped': lambda screen: re.sub(
+                r'(  2\. )(.*?)(  3\. )(.*?)(  4\. )', lambda m: m[1] + m[4].replace("allow for", "allow for", 1) + m[3] + m[2] + m[5],
+                screen, count=1, flags=re.S),
+            'unknown reject row': lambda screen: screen.replace('4. No, cancel', '4. No, cancel and retry'),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    changed = change(self.screen)
+                    self.assertNotEqual(changed, self.screen)
+                    self.screen = changed
+                    card = self.status()['approval']
+                    if card is None:  # no chooser Tether knows: nothing to approve
+                        self.assertIsNone(terminal.antigravity_approval(plain(self.screen)))
+                        identifier = 'shown-before-the-change'
+                    else:
+                        self.assertIsNone(card['answers']['approve'])
+                        self.assertIsNone(push.quick_approval(card))
+                        identifier = card['id']
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                        terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
+                    self.assertEqual(self.keys, [])
+
+    def test_antigravity_approve_accepts_the_cursor_on_any_captured_row(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            for row in (2, 3, 4):
+                with self.subTest(path=path, row=row):
+                    self.use_antigravity_command(path)
+                    self.screen = self.screen.replace('> 1. ', '  1. ', 1).replace(f'  {row}. ', f'> {row}. ', 1)
+                    card = self.status()['approval']
+                    self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+
     def test_antigravity_one_time_label_is_refused_on_claude_and_codex(self):
         # B967 review 1: "Yes, run command" is Antigravity's label only. Elsewhere approve presses no key.
         for agent in ('claude', 'codex'):

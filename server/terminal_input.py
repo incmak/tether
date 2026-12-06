@@ -582,6 +582,29 @@ def joined_lines(lines):
 
 
 AGY_COMMAND_QUESTION = 'Run this command?'
+AGY_COMMAND_ROWS = (re.compile(r'Yes, run command'),
+                    re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
+                    re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
+                    re.compile(r'No, cancel'))
+AGY_COMMAND_FOOTER = (re.compile(r'  ↑/↓ Navigate · tab Amend · ctrl\+g\b'), re.compile(r'esc to cancel\b'))
+
+
+def _agy_command_chooser(lines, start, question_end, choices, options):
+    """The Antigravity CLI 1.5.25 "Run this command?" chooser exactly as captured (fixtures/antigravity_1.5.25_approval):
+    the one-line question, then four rows in their order, each starting "> N. " or "  N. ". Row 1 and row 4 take one line;
+    rows 2 and 3 may wrap. A blank line, the two footer lines and only blank lines follow. Anything else is unknown, so
+    the one-time label behind it never gets an Approve target."""
+    if (lines[start].strip() != AGY_COMMAND_QUESTION or question_end != start + 1 or len(options) != len(AGY_COMMAND_ROWS)
+            or choices[0][0] != start + 1 or choices[1][0] != start + 2):
+        return False
+    rows = [pattern.fullmatch(option['text']) for pattern, option in zip(AGY_COMMAND_ROWS, options)]
+    if not all(rows) or rows[1][1] != rows[2][1]:
+        return False
+    if not all(re.match(rf'(?:> |  ){number}\. \S', lines[choice[0]]) for number, choice in enumerate(choices, 1)):
+        return False
+    tail = lines[choices[-1][0] + 1:]
+    return (len(tail) >= 3 and not tail[0].strip() and AGY_COMMAND_FOOTER[0].match(tail[1]) is not None
+            and AGY_COMMAND_FOOTER[1].match(tail[2]) is not None and not any(line.strip() for line in tail[3:]))
 
 
 def approval(screen, claude=False, *, show_unknown=False, agent=None):
@@ -693,10 +716,9 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    # Antigravity's "Yes, run command" counts only in its own command chooser, read whole: the question line, then the
-    # rows at once, with no row left out between choices (B967 review 2).
-    agy_command = (agent == 'antigravity' and not claude and not gap and question == AGY_COMMAND_QUESTION
-                   and question_end == start + 1 and choices[0][0] == question_end)
+    # Antigravity's "Yes, run command" counts only in its own command chooser, matched row for row (B967 review 3).
+    agy_command = (agent == 'antigravity' and not claude and not gap
+                   and _agy_command_chooser(lines, start, question_end, choices, options))
     once = one_time_index((option['text'] for option in options), agy_command=agy_command)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
