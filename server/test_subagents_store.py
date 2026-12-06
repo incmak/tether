@@ -1,0 +1,332 @@
+"""Exercise the subagents disk cache with temporary transcripts and stores."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import closing
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import threading
+import unittest
+from unittest.mock import Mock, patch
+import zlib
+
+import server
+import subagents
+import subagents_store as store
+import test_subagents as fixtures
+
+
+class SubagentStoreTests(unittest.TestCase):
+    stamp = fixtures.ProcessTasksTests.stamp
+    record = fixtures.ProcessTasksTests.record
+    write = fixtures.ProcessTasksTests.write
+    notification = fixtures.ProcessTasksTests.notification
+    task_start = fixtures.ProcessTasksTests.task_start
+    output = fixtures.ProcessTasksTests.output
+    shell_completion = fixtures.ProcessTasksTests.shell_completion
+
+    def setUp(self):
+        fixtures.ProcessTasksTests.setUp(self)
+        self.first.unlink()
+        self.db_path = self.root / 'index.sqlite3'
+        self.enterContext(patch.object(subagents, '_store', None))
+        self.addCleanup(self.close_store)
+        self.enterContext(patch.object(subagents.procinfo, 'fd_targets', return_value=[(3, str(self.tasks))]))
+        self.enterContext(patch.object(subagents.task_process, 'holds', return_value=None))
+
+    def close_store(self):
+        if subagents._store is not None:
+            subagents._store.close()
+            subagents._store = None
+
+    def enable(self):
+        subagents.enable_store(self.db_path)
+        self.assertIsNotNone(subagents._store)
+        self.assertTrue(subagents.flush())
+
+    def restart(self):
+        self.close_store()
+        subagents._cache.clear()
+        self.enable()
+
+    def sql(self, query, args=()):
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            return db.execute(query, args).fetchall()
+
+    def append(self, *records):
+        with self.main.open('a') as stream:
+            for record in records:
+                stream.write(json.dumps(record) + '\n')
+
+    def large_transcript(self):
+        self.append({'type': 'custom-title', 'customTitle': 'Saved title'},
+                    *self.task_start('shell01'))
+        self.output('shell01')
+        padding = json.dumps({'type': 'system', 'ignored': 'x' * 1024}) + '\n'
+        with self.main.open('a') as stream:
+            stream.write(padding * (store.PERSIST_STEP // 1024))
+
+    def route(self):
+        request = Mock()
+        request.makefile.return_value = BytesIO(b'GET /mobile/api/subagents?session=%2512 HTTP/1.0\r\n\r\n')
+        with patch.object(server, 'choose', return_value=self.config), \
+                patch.object(server.auth, 'signed_in', return_value=True), patch.object(server.Handler, 'log_message'):
+            server.Handler(request, ('127.0.0.1', 0), None)
+        wire = b''.join(write.args[0] for write in request.sendall.call_args_list)
+        headers, _, body = wire.partition(b'\r\n\r\n')
+        self.assertTrue(headers.startswith(b'HTTP/1.0 200 '), wire)
+        return json.loads(body)
+
+    def cache_main(self):
+        return subagents._cached(self.main, subagents._main, incremental=True,
+                                 span=subagents._main_span, persist='main')[0]
+
+    def test_codecs_round_trip_fixture_scans(self):
+        self.append(self.record('assistant', 'with usage', model='claude', usage={'input_tokens': 12}),
+                    self.record('user', self.notification('shell01', 'failed')),
+                    self.shell_completion('shell01', as_user=True),
+                    self.record('user', f'see {self.tasks}/shell01.output'),
+                    {'type': 'custom-title', 'customTitle': 'Fixture title'})
+        with self.main.open('ab') as stream:
+            for fixture in (fixtures.CLAUDE_332_TASK_RECORDS / 'task-stop.jsonl',
+                            fixtures.CLAUDE_332_TASK_RECORDS / 'user-stop-shell.jsonl',
+                            fixtures.CLAUDE_337_TASK_RECORDS / 'x-in-tasks.jsonl'):
+                stream.write(fixture.read_bytes())
+        tasks = subagents._task_scan(self.main, root=str(self.tmp))
+        main = subagents._main(self.main)
+        for field in ('starts', 'calls', 'stop_calls', 'shell_stops', 'notifications', 'completion_notices', 'refs'):
+            self.assertTrue(tasks[field], field)
+        self.assertEqual((main['model'], main['context'], main['title']), ('claude', 12, 'Fixture title'))
+        self.assertIn('shell02', main['_notifications'])
+        for kind, result in (('main', main), ('tasks', tasks)):
+            self.assertEqual(store.decode(kind, store.encode(kind, result)), result)
+            payload = json.loads(zlib.decompress(store.encode(kind, result)))
+            payload['context' if kind == 'main' else 'refs'] = True
+            with self.assertRaises(ValueError):
+                store.decode(kind, zlib.compress(json.dumps(payload).encode()))
+
+    def test_restart_resumes_both_route_scans_at_saved_offset(self):
+        self.large_transcript()
+        self.enable()
+        offset = self.main.stat().st_size
+        notice = (json.dumps(self.shell_completion('shell01')) + '\n').encode()
+        with self.main.open('ab') as stream:
+            stream.write(notice[:30])
+        self.assertEqual(self.route()['tasks'][0]['state'], 'running')
+        self.assertTrue(subagents.flush())
+        self.assertCountEqual(self.sql('SELECT key, offset, size FROM scans'), [
+            (f'main\0\0{self.main}', offset, offset + 30),
+            (f'tasks\0{self.tmp}\0{self.main}', offset, offset + 30),
+        ])
+        self.restart()
+        with self.main.open('ab') as stream:
+            stream.write(notice[30:])
+        self.append(self.record('assistant', 'new usage', model='new-model', usage={'output_tokens': 27}))
+        opens = []
+        original = Path.open
+
+        def open_path(path, *args, **kwargs):
+            stream = original(path, *args, **kwargs)
+            if path != self.main:
+                return stream
+            wrapped = Mock(wraps=stream)
+            wrapped.__enter__ = Mock(return_value=wrapped)
+            wrapped.__exit__ = Mock(side_effect=stream.__exit__)
+            opens.append(wrapped)
+            return wrapped
+
+        with patch.object(Path, 'open', open_path):
+            resumed = self.route()
+        self.assertEqual(len(opens), 2)
+        for stream in opens:
+            self.assertEqual(stream.seek.call_args.args, (offset,))
+        self.assertEqual(resumed['main'], {'model': 'new-model', 'context': 27, 'title': 'Saved title'})
+        self.assertEqual(resumed['tasks'][0]['state'], 'finished')
+        self.assertTrue(subagents.flush())
+        self.close_store()
+        subagents._cache.clear()
+        self.assertEqual(resumed, self.route())
+
+    def test_unchanged_scan_skips_transcript_read_and_touches_used(self):
+        self.large_transcript()
+        self.enable()
+        before = self.route()
+        self.assertTrue(subagents.flush())
+        used = store.time.time() - 100
+        self.sql('UPDATE scans SET used = ?', (used,))
+        self.restart()
+        original = Path.open
+
+        def open_path(path, *args, **kwargs):
+            self.assertNotEqual(path, self.main, 'Should use the saved transcript scans')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', open_path):
+            self.assertEqual(self.route(), before)
+        self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('SELECT count(*) FROM scans WHERE used > ?', (used,)), [(2,)])
+
+    def test_cold_replaced_and_shrunken_transcripts_rescan(self):
+        for changed in ('inode', 'size'):
+            with self.subTest(changed=changed):
+                self.large_transcript()
+                self.restart()
+                self.route()
+                self.assertTrue(subagents.flush())
+                old = self.main.stat()
+                replacement = '{"type":"agent-name","agentName":"Replacement"}\n'
+                if changed == 'inode':
+                    other = self.main.with_suffix('.new')
+                    other.write_text(replacement + '\n' * (old.st_size + 1))
+                    other.replace(self.main)
+                    self.assertNotEqual(old.st_ino, self.main.stat().st_ino)
+                else:
+                    self.main.write_text(replacement)
+                    self.assertEqual(old.st_ino, self.main.stat().st_ino)
+                    self.assertLess(self.main.stat().st_size, old.st_size)
+                self.restart()
+                with (patch.object(subagents, '_main_span', wraps=subagents._main_span) as main_span,
+                      patch.object(subagents, '_task_span', wraps=subagents._task_span) as task_span):
+                    result = subagents.listing(self.config, strict=True)
+                self.assertEqual(result['main']['title'], 'Replacement')
+                self.assertEqual(result['tasks'], [])
+                for span in (main_span, task_span):
+                    span.assert_called_once_with(self.main, None, self.main.stat().st_size)
+
+    def test_same_size_rewrite_replaces_the_saved_index(self):
+        self.large_transcript()
+        self.enable()
+        self.route()
+        self.assertTrue(subagents.flush())
+        old = self.main.stat()
+        self.main.write_bytes(self.main.read_bytes().replace(b'Saved title', b'Newer title'))
+        os.utime(self.main, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(self.main.stat().st_size, old.st_size)
+        self.assertEqual(self.route()['main']['title'], 'Newer title')
+        self.assertTrue(subagents.flush())
+        self.restart()
+        self.append(self.record('assistant', 'appended', model='new-model', usage={}))
+        self.assertEqual(self.route()['main']['title'], 'Newer title')
+
+    def test_strict_listing_survives_bad_rows_and_unreadable_database(self):
+        self.large_transcript()
+        self.enable()
+        expected = subagents.listing(self.config, strict=True)
+        self.assertTrue(subagents.flush())
+        offset = self.main.stat().st_size
+        wrong_shape = zlib.compress(json.dumps(
+            dict(model=None, context='bad', title=None, _notifications={}, _offset=offset)).encode())
+        for update, params in (('data = ?', (b'bad zlib data',)), ('data = ?', (wrong_shape,)),
+                               ('version = ?', ('old-format',)), ('offset = size + 1', ())):
+            with self.subTest(update=update, params=params):
+                self.sql('UPDATE scans SET ' + update, params)
+                subagents._cache.clear()
+                with (patch.object(subagents, '_main', wraps=subagents._main) as main,
+                      patch.object(subagents, '_task_scan', wraps=subagents._task_scan) as scan):
+                    self.assertEqual(subagents.listing(self.config, strict=True), expected)
+                main.assert_called_once_with(self.main, None)
+                scan.assert_called_once_with(self.main, None, root=str(self.tmp))
+                self.assertTrue(subagents.flush())
+        self.sql('DROP TABLE scans')
+        subagents._cache.clear()
+        self.assertEqual(subagents.listing(self.config, strict=True), expected)
+        self.assertTrue(subagents.flush())
+        subagents.enable_store(self.root)  # SQLite cannot open a directory as a database.
+        self.assertIsNone(subagents._store)
+        subagents._cache.clear()
+        self.assertEqual(subagents.listing(self.config, strict=True), expected)
+
+    def test_default_is_memory_only_and_small_files_are_not_saved(self):
+        self.large_transcript()
+        self.assertIsNone(subagents._store)
+        with patch.object(subagents.paths, 'SUBAGENTS_INDEX', self.db_path):
+            self.route()
+        self.assertFalse(self.db_path.exists())
+        self.enable()
+        subagents._cache.clear()
+        self.main.write_bytes(b'\n' * (store.PERSIST_STEP - 1))
+        self.route()
+        self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('SELECT key FROM scans'), [])
+
+    def test_offset_threshold_and_private_wal_files(self):
+        self.large_transcript()
+        self.enable()
+        offset = self.cache_main()['_offset']
+        self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('PRAGMA journal_mode'), [('wal',)])
+        for suffix in ('', '-wal', '-shm'):
+            mode = Path(str(self.db_path) + suffix).stat().st_mode
+            self.assertEqual(stat.S_IMODE(mode), 0o600)
+        for added, expected in ((store.PERSIST_STEP - 1, offset), (1, offset + store.PERSIST_STEP)):
+            with self.main.open('ab') as stream:
+                stream.write(b' ' * (added - 1) + b'\n')
+            self.cache_main()
+            self.assertTrue(subagents.flush())
+            self.assertEqual(self.sql('SELECT offset FROM scans'), [(expected,)])
+
+    def test_writer_coalesces_pending_values_by_key(self):
+        self.large_transcript()
+        self.enable()
+        entered, release = threading.Event(), threading.Event()
+        offsets = []
+        original = store.encode
+
+        def encode(kind, value):
+            offsets.append(value['_offset'])
+            if len(offsets) == 1:
+                entered.set()
+                release.wait(timeout=5)
+            return original(kind, value)
+
+        first = self.main.stat().st_size
+        with patch.object(store, 'encode', encode):
+            try:
+                self.cache_main()
+                self.assertTrue(entered.wait(timeout=5))
+                for _ in range(2):
+                    with self.main.open('ab') as stream:
+                        stream.write(b' ' * (store.PERSIST_STEP - 1) + b'\n')
+                    self.cache_main()
+            finally:
+                release.set()
+                self.assertTrue(subagents.flush())
+        self.assertEqual(offsets, [first, first + 2 * store.PERSIST_STEP])
+        self.assertEqual(self.sql('SELECT offset FROM scans'), [(offsets[-1],)])
+
+    def test_prune_removes_missing_old_and_obsolete_rows_then_lru(self):
+        self.large_transcript()
+        self.enable()
+        self.cache_main()
+        self.assertTrue(subagents.flush())
+        key = f'main\0\0{self.main}'
+        now = store.time.time()
+        self.sql('UPDATE scans SET used = ?', (now,))
+        for name, version, used in (('obsolete', 'other-version', now),
+                                    ('old', subagents._STORE_VERSION, now - store.MAX_AGE - 1),
+                                    ('missing', subagents._STORE_VERSION, now),
+                                    ('least-recent', subagents._STORE_VERSION, now - 1)):
+            path = self.root / f'{name}.jsonl'
+            if name != 'missing':
+                path.touch()
+            self.sql('INSERT INTO scans SELECT ?, ?, dev, ino, mtime_ns, size, offset, ?, data '
+                     'FROM scans WHERE key = ?', (f'main\0\0{path}', version, used, key))
+        (length,), = self.sql('SELECT length(data) FROM scans WHERE key = ?', (key,))
+        with patch.object(store, 'MAX_BYTES', length):
+            self.restart()
+        self.assertEqual(self.sql('SELECT key FROM scans'), [(key,)])
+
+    def test_prune_runs_after_write_batch(self):
+        self.large_transcript()
+        self.enable()
+        with patch.object(store, 'PRUNE_WRITES', 2):
+            self.cache_main()
+            self.assertTrue(subagents.flush())
+            other = self.main.with_suffix('.moved')
+            self.main.rename(other)
+            subagents._cached(other, subagents._main, incremental=True, span=subagents._main_span,
+                              persist='main')
+            self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('SELECT key FROM scans'), [(f'main\0\0{other}',)])

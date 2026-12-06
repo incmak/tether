@@ -45,6 +45,7 @@ def _find_tmux():
 
 HOME = Path(os.environ.get('MOBILE_TMUX_HOME') or Path.home())
 CACHE = Path(os.environ.get('MOBILE_TMUX_CACHE') or HOME / '.cache/mobile-tmux')
+SUBAGENTS_INDEX = Path(os.environ.get('TETHER_SUBAGENTS_INDEX') or CACHE / 'subagents-index.sqlite3')
 PARSERS = Path(os.environ.get('TETHER_PARSERS') or CACHE / 'parsers')
 TETHER = Path(os.environ.get('TETHER_HOME') or HOME / '.tether')  # session projects (projects.py)
 SHARE = Path(os.environ.get('TETHER_SHARE') or TETHER / 'share')

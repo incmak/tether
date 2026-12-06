@@ -5258,6 +5258,7 @@ if __name__ == '__main__':
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()
+    subagents.enable_store(paths.SUBAGENTS_INDEX)
     injected_prompts.initialize()
     audit.prune()
     import share_api
