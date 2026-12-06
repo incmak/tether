@@ -10771,6 +10771,35 @@ class ReviewLinksTests(unittest.TestCase):
         ])
         self.list_worktrees.assert_not_called()
 
+    def test_user_turn_retries_named_sibling_after_refused_send(self):
+        live = self.named_sibling()
+        self.send.side_effect = [False, True]
+
+        self.request_review()
+
+        self.send.assert_called_once()
+        binding = f"Commit under review: {live['commit']} in {live['folder']}"
+        self.assertIn(binding, self.send.call_args.args[1])
+        self.assertFalse(self.links()[0].get('awaiting'))
+        self.send.reset_mock()
+
+        self.observe()
+
+        self.assert_named_sibling_requested(live)
+        self.assertTrue(self.links()[0]['awaiting'])
+
+    def test_user_turn_waits_when_named_sibling_changes_git_directory_before_send(self):
+        live = self.named_sibling()
+        folder = live['folder']
+        key = commit_gate.git_dir_key(live['git_dir'])
+        replacement = (key[0], key[1], key[2] + 1)
+        with patch.object(commit_gate, 'live_git_dir_key', side_effect=[key, replacement]) as live_key:
+            self.request_review()
+
+        self.assert_named_request_waiting()
+        self.assertEqual(self.links()[0]['scope_attempt'], 'gate row')
+        self.assertEqual(live_key.call_args_list, [call(folder), call(folder)])
+
     def test_between_ticks_user_turn_names_sibling_when_gate_cannot_confirm(self):
         self.bind()
         self.request_review()
@@ -10798,14 +10827,18 @@ class ReviewLinksTests(unittest.TestCase):
         self.scope.return_value = dict(commit=self.HASH, dirty=False, folder=self.worker['cwd'])
         self.request_review()
         self.assert_named_sibling_requested(live)
-        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
 
     def test_user_turn_finds_named_sibling_when_gate_has_no_folder(self):
         live = self.named_sibling()
         self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
         self.request_review()
         self.assert_named_sibling_requested(live)
-        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+        self.assertEqual(self.scope.call_args_list, [
+            call(self.worker),
+            call(dict(self.worker, review_folder=live['folder'], review_git_dir=live['git_dir'])),
+        ])
 
     def test_worktree_fallback_counts_distinct_folders(self):
         live = self.named_sibling()
@@ -10832,7 +10865,8 @@ class ReviewLinksTests(unittest.TestCase):
                 self.request_review()
 
                 self.send.assert_not_called()
-                self.assertNotIn(call(dict(self.worker, review_folder=live['folder'])), self.scope.call_args_list)
+                self.assertFalse(any(read.args[0].get('review_folder') == live['folder']
+                                     for read in self.scope.call_args_list))
                 self.assertIn('scope_since', self.links()[0])
 
     def test_unreadable_review_finds_named_sibling_for_both_reviewers(self):
@@ -10843,7 +10877,64 @@ class ReviewLinksTests(unittest.TestCase):
         self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
         self.request_review()
         self.assert_named_sibling_requested(live, reviewers=('%12', '%21'))
-        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def assert_named_request_waiting(self):
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertIn('scope_since', link)
+        self.assertNotIn('review_commit', link)
+        self.assertFalse(link.get('awaiting'))
+
+    def test_worktree_fallback_refuses_a_scope_at_another_named_head(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        other_head = 'a2f1' * 10
+        self.reply.return_value = f'Sibling was at {self.NEXT}. It is now at {other_head}.'
+        live['commit'] = other_head
+
+        self.request_review()
+
+        self.assert_named_request_waiting()
+
+    def test_worktree_fallback_refuses_a_scope_from_another_git_directory(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        folder = live['folder']
+        replacement = {**live['git_dir'], 'ino': 4}
+
+        def scope(entry):
+            if entry.get('review_folder') != folder:
+                return self.scope.return_value
+            self.git_dirs[folder] = replacement
+            return dict(live, git_dir=replacement)
+
+        self.scope.side_effect = scope
+        self.request_review()
+
+        self.assert_named_request_waiting()
+
+    def test_worktree_fallback_refuses_when_the_second_listing_changes_selection(self):
+        rows = self.file.read_bytes()
+        other_head = 'a2f1' * 10
+        for case in ('another worktree', 'another named HEAD'):
+            with self.subTest(case=case):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.list_worktrees.reset_mock()
+                live = self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                self.reply.return_value = f'Named {self.NEXT} and {other_head}.'
+                if case == 'another worktree':
+                    again = [*self.worktrees, ('/work/other', other_head)]
+                else:
+                    again = [(self.worker['cwd'], self.HASH), (live['folder'], other_head)]
+                self.list_worktrees.side_effect = [self.worktrees, again]
+
+                self.request_review()
+
+                self.assert_named_request_waiting()
+                self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
 
     def assert_named_scope_waits_then_pauses(self):
         _, _, finished = self.turn_source(self.worker)
@@ -10886,9 +10977,9 @@ class ReviewLinksTests(unittest.TestCase):
                 else:
                     self.repos[live['folder']] = {**self.REPO, 'ino': 78}
                 self.assert_named_scope_waits_then_pauses()
-                self.list_worktrees.assert_called_once_with(self.REPO['path'])
-                self.assertIn(call(dict(self.worker, review_folder=live['folder'])),
-                              self.scope.call_args_list)
+                self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+                self.assertIn(call(dict(self.worker, review_folder=live['folder'],
+                                        review_git_dir=self.git_dirs[live['folder']])), self.scope.call_args_list)
 
     def test_listed_named_sibling_must_be_unique(self):
         rows = self.file.read_bytes()
@@ -10902,7 +10993,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.reply.return_value = f'HEAD {self.NEXT}. Also {other_head}.'
                 self.worktrees.append(('/work/other', other_head))
                 self.assert_named_scope_waits_then_pauses()
-                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+                self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
                 self.assertTrue(all('review_folder' not in call.args[0] for call in self.scope.call_args_list))
 
     def test_worktree_listing_unavailable_keeps_scope_wait(self):
@@ -10917,7 +11008,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.worktrees = None
                 self.list_worktrees.side_effect = error or (lambda git_dir: self.worktrees)
                 self.assert_named_scope_waits_then_pauses()
-                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+                self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
 
     def test_dirty_first_candidate_at_named_head_prevents_worktree_listing(self):
         live = self.named_sibling()

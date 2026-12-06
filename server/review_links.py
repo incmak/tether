@@ -2055,9 +2055,10 @@ def _expected_repository(link, worker):
     return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
 
 
-def _named_scope(link, worker, scope, turn_reply, finished_at, target=None):
-    """A completed turn can establish a review target by naming its repository's clean HEAD."""
-    if not _is_time(finished_at) or link.get('scope_retry_seen') == finished_at:
+def _named_scope(link, worker, scope, turn_reply, finished_at, target=None, *, once=True):
+    """A completed turn can establish a review target by naming its repository's clean HEAD. once: a paused review
+    tries each turn once. A request that waits for its scope checks again on each retry, until the wait ends."""
+    if not _is_time(finished_at) or once and link.get('scope_retry_seen') == finished_at:
         return None
     link['scope_retry_seen'] = finished_at
     reply = _call(turn_reply, worker)
@@ -2080,6 +2081,7 @@ def _named_scope(link, worker, scope, turn_reply, finished_at, target=None):
     expected = _expected_repository(link, worker)
     if expected is None:
         return None
+    listed = None
     # A first candidate at the named HEAD must pass verification in its own folder.
     if not names_head(target):
         listed = _call(review_scope.worktrees, expected['path'])
@@ -2090,15 +2092,29 @@ def _named_scope(link, worker, scope, turn_reply, finished_at, target=None):
         if len(folders) != 1 or first_folder in folders:
             return None
         folder, = folders
-        target = _call(scope, _review_entry(worker, folder))
+        listed_head = next(oid for path, oid in listed if path == folder and oid in named)
+        # Bind the scope read to the Git directory at the listed path and to the listed HEAD: a worktree that moves
+        # or changes HEAD after the listing is not the one selected.
+        selected = commit_gate.live_git_dir_key(folder)
+        if selected is None:
+            return None
+        target = _call(scope, _review_entry(worker, folder, dict(zip(('path', 'dev', 'ino'), selected))))
+        if (not isinstance(target, dict) or target.get('commit') != listed_head or target.get('folder') != folder
+                or commit_gate.git_dir_key(target.get('git_dir')) != selected):
+            return None
     if (not names_head(target) or target.get('dirty') is not False or not isinstance(target.get('folder'), str)):
         return None
     repo = review_scope.repo_identity(target['folder'])
     git_dir = commit_gate.git_dir_key(target.get('git_dir'))
-    if (repo is not None and repo == expected and git_dir is not None
+    if not (repo is not None and repo == expected and git_dir is not None
             and commit_gate.live_git_dir_key(target['folder']) == git_dir):
-        return {**target, 'repo': repo}
-    return None
+        return None
+    if first_folder != target['folder'] and listed is not None:
+        # The listing must still select the same worktree at the same HEAD after the scope read.
+        again = _call(review_scope.worktrees, expected['path'])
+        if again is None or {(path, oid) for path, oid in again if oid in named} != {(folder, listed_head)}:
+            return None
+    return {**target, 'repo': repo}
 
 
 def _read_scope_recovery(link, worker, scope, recovery):
@@ -3414,9 +3430,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else:
                     entry = _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir'))
                 target = _call(scope, entry)
+            unconfirmed = None
             if (isinstance(target, ScopeUnconfirmed) and recovery is None and turn_trigger and not probe_only
                     and _is_time(finished_at) and probe_folder is None):
-                target = _named_scope(link, worker, scope, turn_reply, finished_at, target=target) or target
+                found = _named_scope(link, worker, scope, turn_reply, finished_at, target=target, once=False)
+                if found is not None:
+                    unconfirmed, target = target, found
             if isinstance(target, ScopeUnconfirmed):
                 if 'resend_ticks' in link:
                     return link
@@ -3446,6 +3465,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     if commit_gate.live_git_dir_key(target['folder']) != expected:
                         # No delivery intent exists yet. Treat this as an unreadable scope, as for a failed Git read.
                         target = None
+            if target is None and unconfirmed is not None:
+                # The named HEAD stood in for a gate row that Git cannot confirm. A failed recheck keeps that wait.
+                if 'resend_ticks' in link:
+                    return link
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
+                                       attempt=unconfirmed.attempt, reason=unconfirmed.reason)
             if target is None and was_bound:
                 if 'resend_ticks' in link:
                     return link

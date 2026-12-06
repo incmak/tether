@@ -314,16 +314,38 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         ])
         self.assertEqual(review_scope.worktrees(str(bare)), [(str(bare_work), work_head)])
 
+    def test_worktrees_preserves_non_utf8_path_bytes(self):
+        invalid = os.path.join(os.fsencode(self.root), b'wt-\xff')
+        replacement = self.root / 'wt-\N{REPLACEMENT CHARACTER}'
+        try:
+            os.mkdir(invalid)
+        except OSError as error:
+            self.skipTest(f'Filesystem refused the byte path: {error}')
+
+        self.git('worktree', 'add', '-q', '--detach', invalid, self.start_head)
+        self.git('worktree', 'add', '-q', '--detach', str(replacement), self.start_head)
+
+        common = review_scope.repo_identity(str(self.work))['path']
+        found = review_scope.worktrees(common)
+        self.assertCountEqual(
+            [os.fsencode(folder) for folder, head in found if head == self.start_head],
+            [os.fsencode(self.start), invalid, os.fsencode(replacement)],
+        )
+
     def test_worktrees_refuses_failed_or_incomplete_git_output(self):
-        complete = f'worktree /work/main\0HEAD {self.start_head}\0\0'
-        for output in (None, '', complete[:-2], complete[:-1], complete + 'worktree /work/sibling\0',
-                       complete + '\0', complete + 'HEAD bad\0\0',
-                       f'worktree /work/main\0HEAD {self.start_head}\0HEAD {self.start_head}\0\0'):
-            with self.subTest(output=output):
-                with patch.object(review_scope, 'git', return_value=output) as git:
+        args = ('worktree', 'list', '--porcelain', '-z')
+        complete = f'worktree /work/main\0HEAD {self.start_head}\0\0'.encode()
+        duplicate_head = f'worktree /work/main\0HEAD {self.start_head}\0HEAD {self.start_head}\0\0'.encode()
+        incomplete = (b'', complete[:-2], complete[:-1], complete + b'worktree /work/sibling\0',
+                      complete + b'\0', complete + b'HEAD bad\0\0', duplicate_head)
+        results = [None, subprocess.CompletedProcess(args, 1, complete, b''),
+                   subprocess.CompletedProcess(args, 0, complete, b'warning')]
+        results.extend(subprocess.CompletedProcess(args, 0, output, b'') for output in incomplete)
+        for result in results:
+            with self.subTest(result=result):
+                with patch.object(review_scope, 'git_result', return_value=result) as git_result:
                     self.assertIsNone(review_scope.worktrees('/work/main/.git'))
-                    git.assert_called_once_with('/work/main/.git', 'worktree', 'list', '--porcelain', '-z',
-                                                complete=True)
+                    git_result.assert_called_once_with('/work/main/.git', *args)
 
     def line(self, **fields):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,

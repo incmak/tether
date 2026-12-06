@@ -121,8 +121,12 @@ def repo_identity(folder):
 
 def worktrees(git_dir):
     """List the worktrees and their full HEAD hashes from the common Git directory."""
-    output = git(git_dir, 'worktree', 'list', '--porcelain', '-z', complete=True)
-    if output is None or not output.endswith('\0\0'):
+    result = git_result(git_dir, 'worktree', 'list', '--porcelain', '-z')
+    if result is None or result.returncode != 0 or result.stderr:
+        return None
+    # Paths are bytes. os.fsdecode keeps each one distinct and usable as a path; 'replace' could merge two of them.
+    output = os.fsdecode(result.stdout)
+    if not output.endswith('\0\0'):
         return None
     found = []
     for record in output[:-2].split('\0\0'):
