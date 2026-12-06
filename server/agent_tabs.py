@@ -28,6 +28,72 @@ import worktrees
 from terminal_input import UUID, live_status
 
 PATH = '/mobile/api/agent-tab'
+# ECMAScript whitespace used by trim() and \s in the tab linker.
+_LINK_SPACE = ('\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+               '\u2028\u2029\u202f\u205f\u3000\ufeff')
+_TAB_SUFFIX = re.compile(f'[{_LINK_SPACE}]+tab$', re.IGNORECASE | re.ASCII)
+
+
+def _link_length(text):
+    return len(text.encode('utf-16-le', errors='surrogatepass')) // 2
+
+
+def _link_names(entry):
+    return [(entry.get(key) or '').strip(_LINK_SPACE) for key in ('pane_name', 'agent_name')]
+
+
+def _tabs_named(text, entries):
+    wanted = text.lower()
+    return [entry for entry in entries if any(name.lower() == wanted for name in _link_names(entry))]
+
+
+def _link_matches(text, entries):
+    if helper_tabs.PANE.fullmatch(text):
+        return [entry for entry in entries if entry['id'] == text]
+    return _tabs_named(text, entries)
+
+
+def link_target(text, entries, current):
+    """Resolve reply text like tabTarget in ui/src/tabLinks.ts."""
+    exact = text.strip(_LINK_SPACE)
+    if not exact or _link_length(exact) > 80:
+        return None
+    others = [entry for entry in entries if current is None or entry['id'] != current['id']]
+    found = _link_matches(exact, others)
+    if not found:
+        stripped = _TAB_SUFFIX.sub('', exact)
+        if stripped and stripped != exact:
+            found = _link_matches(stripped, others)
+    if len(found) == 1:
+        return found[0]
+    here = [entry for entry in found if current is not None and entry.get('tmux_session') == current.get('tmux_session')]
+    return here[0] if len(here) == 1 else None
+
+
+def _tab_name(pane, caller, entries):
+    if not isinstance(pane, str) or not helper_tabs.PANE.fullmatch(pane):
+        raise ValueError('Choose a pane ID such as %12.')
+    target = next((entry for entry in entries if entry['id'] == pane), None)
+    if target is None:
+        raise ValueError(f'No tab {pane} in Tether.')
+    if pane == caller['id']:
+        return {'pane': pane, 'name': None,
+                'reason': 'this is your own tab; Tether does not link a tab in its own chat'}
+
+    names = [name for name in _link_names(target) if name]
+    for name in names:
+        if link_target(name, entries, caller) is target:
+            return {'pane': pane, 'name': name}
+
+    if not names:
+        reason = 'the tab has no name'
+    elif (length := next((length for length in map(_link_length, names) if length > 80), None)) is not None:
+        reason = f'the name is {length} characters, over 80'
+    else:
+        others = [entry for entry in entries if entry['id'] != caller['id']]
+        count = len(_tabs_named(names[0], others))
+        reason = f'{count} tabs share the name "{names[0]}"'
+    return {'pane': pane, 'name': None, 'reason': reason}
 
 
 def review_pair(body):
@@ -345,14 +411,16 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         undo.record_tab_start(pane, run)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
         return
-    if body.get('action') == 'working':
+    if body.get('action') in ('working', 'name'):
         # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
         if caller is None:
             raise ValueError('That session has ended. Select another tab.')
         handler.keep_sessions = True
-        handler.respond(200, _working_tabs(caller, entries, status))
+        result = (_tab_name(body.get('pane'), caller, entries) if body['action'] == 'name'
+                  else _working_tabs(caller, entries, status))
+        handler.respond(200, result)
         return
     with lock:
         action = body.get('action')
