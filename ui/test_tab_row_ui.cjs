@@ -492,6 +492,224 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   assert.deepEqual(errors, [])
 })
 
+test('Recent tabs show after Add in Tab row mode and remember the mode', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, {
+    viewport: { width: 1280, height: 800 },
+    otherSession: true, prefsOverrides: { recentTabs: ['%201', '%2', '%1', '%3'] },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const toggle = row.locator('.recent-picker-toggle')
+  const group = row.locator('.recent-inline')
+  const divider = group.locator('.recent-inline-divider')
+  const toolbar = group.getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  const modeMenu = page.getByRole('dialog', { name: 'Recent tabs mode' })
+  const mode = label => modeMenu.getByRole('menuitemradio', { name: label, exact: true })
+
+  await toggle.click({ button: 'right' })
+  await mode('Tab row').click()
+  await toolbar.waitFor()
+  assert.equal(await toolbar.getAttribute('data-inline'), '')
+  assert.equal(await page.locator('.recent-tabs-row').count(), 0)
+  assert.equal(await divider.getAttribute('aria-hidden'), 'true')
+  const add = row.locator('.tab-add')
+  assert.equal(await add.evaluate(node => node.nextElementSibling?.matches('.recent-inline')), true)
+  const addBox = await add.boundingBox()
+  assert.ok((await group.boundingBox()).x >= addBox.x + addBox.width, 'the group starts after Add')
+
+  const chip = toolbar.locator('.recent-chip')
+  assert.equal(await chip.count(), 1, 'the row skips recent tabs from the current session')
+  const openChip = chip.getByRole('button', { name: 'Draft the weekly plan, Planning', exact: true })
+  assert.equal(await openChip.getAttribute('title'), 'Draft the weekly plan · Planning')
+  assert.equal(await chip.locator('small').count(), 0)
+  assert.equal(await chip.locator('.workspace-tab-icon').count(), 1)
+  assert.equal(await chip.getByRole('button', { name: 'Remove Draft the weekly plan from recent tabs' }).getAttribute('tabindex'), '-1')
+  const { width, height } = await chip.boundingBox()
+  assert.equal(height, 28)
+  assert.ok(width >= 96 && width <= 180, `chip width ${width} is within 96–180 px`)
+  await openChip.click({ button: 'right' })
+  assert.equal(await page.getByRole('dialog', { name: 'Tab row', exact: true }).count(), 0)
+
+  const picker = page.getByRole('dialog', { name: 'Recent tabs', exact: true })
+  await toggle.click()
+  await picker.getByRole('searchbox', { name: 'Search tabs' }).waitFor()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  await page.keyboard.press('Escape')
+  await picker.waitFor({ state: 'hidden' })
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+
+  const toggleFromLayout = async () => {
+    await page.locator('.app-rail').getByRole('button', { name: /^Layout:/ }).click()
+    await page.getByRole('button', { name: 'Tabs and layout strip', exact: true }).click()
+  }
+  await toggleFromLayout()
+  assert.equal(await group.count(), 0)
+  await toggle.click({ button: 'right' })
+  assert.equal(await mode('Tab row').getAttribute('aria-checked'), 'true')
+  await page.keyboard.press('Escape')
+  await modeMenu.waitFor({ state: 'hidden' })
+  await toggleFromLayout()
+  await toolbar.waitFor()
+
+  await page.reload()
+  await openChip.waitFor()
+  await toggle.click({ button: 'right' })
+  assert.equal(await mode('Tab row').getAttribute('aria-checked'), 'true')
+  await page.keyboard.press('Escape')
+  await modeMenu.waitFor({ state: 'hidden' })
+  await openChip.click()
+  await page.locator('.slot .chat-panel[data-pane="%201"]').waitFor()
+  await toolbar.waitFor()
+  await toggle.click({ button: 'right' })
+  await mode('Dropdown').click()
+  assert.equal(await group.count(), 0)
+  assert.equal(await page.locator('.recent-tabs-row').count(), 0)
+  assert.deepEqual(errors, [])
+})
+
+test('Tab row recent tabs move keyboard focus as chips are navigated and removed', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, {
+    otherSession: true, extraPlanningTabs: ['Review the draft', 'Publish the weekly plan'],
+    prefsOverrides: { recentMode: 'inline', recentStrip: true, recentTabs: ['%201', '%202', '%203'] },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const group = row.locator('.recent-inline')
+  const toolbar = group.getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  const first = toolbar.getByRole('button', { name: 'Draft the weekly plan, Planning', exact: true })
+  const second = toolbar.getByRole('button', { name: 'Review the draft, Planning', exact: true })
+  const last = toolbar.getByRole('button', { name: 'Publish the weekly plan, Planning', exact: true })
+  const focused = locator => locator.evaluate(node => node === document.activeElement)
+  await first.focus()
+  await page.keyboard.press('ArrowRight')
+  assert.ok(await focused(second), 'ArrowRight focuses the next chip')
+  await page.keyboard.press('End')
+  assert.ok(await focused(last), 'End focuses the last chip')
+  await page.keyboard.press('ArrowRight')
+  assert.ok(await focused(first), 'ArrowRight wraps from last to first')
+  await page.keyboard.press('ArrowLeft')
+  assert.ok(await focused(last), 'ArrowLeft wraps from first to last')
+  await page.keyboard.press('Home')
+  assert.ok(await focused(first), 'Home focuses the first chip')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('Delete')
+  assert.equal(await second.count(), 0)
+  assert.ok(await focused(last), 'Delete gives focus to the next chip')
+  await page.keyboard.press('Backspace')
+  assert.equal(await last.count(), 0)
+  assert.ok(await focused(first), 'Backspace on the last chip gives focus to the previous chip')
+  await page.keyboard.press('Delete')
+  assert.equal(await group.count(), 0, 'the empty group and its divider leave the row')
+  assert.ok(await focused(row.locator('.recent-picker-toggle')), 'the chevron gets focus when no chips remain')
+  assert.deepEqual(errors, [])
+})
+
+test('Tab row recent tabs scroll within their share of the row', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const titles = Array.from({ length: 12 }, (_, index) => `Planning task ${index + 1} for the upcoming release review`)
+  const { page, context, errors } = await fixture(browser, {
+    extraPlanningTabs: titles,
+    prefsOverrides: { recentTabs: titles.map((_, index) => `%${202 + index}`) },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const sessionTabs = row.getByRole('tab')
+  const visibleIds = () => sessionTabs.evaluateAll(tabs => tabs.map(tab => tab.dataset.pane))
+  await tab(row, '%1').waitFor()
+  const before = await visibleIds()
+  await row.locator('.recent-picker-toggle').click({ button: 'right' })
+  await page.getByRole('menuitemradio', { name: 'Tab row' }).click()
+  const group = row.locator('.recent-inline')
+  const toolbar = group.getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  await toolbar.waitFor()
+  assert.equal(await toolbar.locator('.recent-chip').count(), titles.length)
+  const widths = await group.evaluate(node => ({
+    group: node.getBoundingClientRect().width,
+    row: node.parentElement.getBoundingClientRect().width,
+    tabs: node.parentElement.querySelector('.pane-tabs').getBoundingClientRect().width,
+    chevron: node.parentElement.querySelector('.recent-picker-toggle').getBoundingClientRect().width,
+    add: node.parentElement.querySelector('.tab-add').getBoundingClientRect().width,
+    padding: parseFloat(getComputedStyle(node.parentElement).paddingInlineStart) + parseFloat(getComputedStyle(node.parentElement).paddingInlineEnd),
+  }))
+  assert.ok(widths.group <= widths.row * 0.4, `group ${widths.group}px exceeds 40% of row ${widths.row}px`)
+  assert.ok(widths.group >= Math.min(118, widths.row * 0.25), `group ${widths.group}px falls below its floor`)
+  assert.ok(await toolbar.evaluate(node => node.scrollWidth > node.clientWidth), 'the toolbar scrolls sideways')
+  assert.deepEqual(await visibleIds(), before, 'the session tabs stay visible')
+  // The session's tabs get all of the row's content box that the group, the chevron and + do not take.
+  assert.ok(widths.tabs >= widths.row - widths.padding - widths.group - widths.chevron - widths.add - 1, JSON.stringify(widths))
+  assert.deepEqual(errors, [])
+})
+
+test('a cramped desktop row gives the space back to session tabs and shows recent tabs again when widened', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const wide = { width: 1280, height: 800 }
+  const { page, context, errors } = await fixture(browser, {
+    viewport: wide, otherSession: true,
+    prefsOverrides: {
+      layout: { desktop: { count: 1, panes: ['%1'], sidebar: true, inbox: true } },
+      panelSizes: { classic: { sessions: 320, inbox: 320 } },
+      tabFit: 'scroll', recentMode: 'inline', recentStrip: true, recentTabs: ['%201', '%1'],
+    },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const group = row.locator('.recent-inline')
+  const chip = group.locator('.recent-chip')
+  await chip.waitFor()
+  for (const width of [900, 1100]) {
+    await t.test(`${width}px viewport`, async t => {
+      await page.setViewportSize({ ...wide, width })
+      await row.locator('.recent-inline[data-cramped="true"]').waitFor({ state: 'attached' })
+      assert.equal(await group.boundingBox(), null)
+      assert.equal(await group.evaluate(node => getComputedStyle(node).display), 'none')
+      t.diagnostic(`cramped row width ${(await row.boundingBox()).width}px`)
+      const gaps = await row.evaluate(node => {
+        const tabs = node.querySelector('.pane-tabs').getBoundingClientRect()
+        const add = node.querySelector('.tab-add').getBoundingClientRect()
+        const right = node.getBoundingClientRect().right - parseFloat(getComputedStyle(node).paddingInlineEnd)
+        return { beforeAdd: add.left - tabs.right, afterAdd: right - add.right }
+      })
+      assert.ok(Math.abs(gaps.beforeAdd) <= 1 && Math.abs(gaps.afterAdd) <= 1, JSON.stringify(gaps))
+      await page.setViewportSize(wide)
+      await chip.waitFor()
+      assert.notEqual(await group.getAttribute('data-cramped'), 'true')
+    })
+  }
+  assert.deepEqual(errors, [])
+})
+
+test('Show recent tabs switches Tab row mode to Strip in a desktop layout without agents', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const custom = { id: 'chat-only', name: 'Chat only', panels: ['chat'], grid: { columns: [{ main: 'chat' }] } }
+  const { page, context, errors } = await fixture(browser, {
+    viewport: { width: 1280, height: 800 }, otherSession: true,
+    prefsOverrides: {
+      look: { layout: 'custom:chat-only', surface: 'flat', backdrop: 'ember', custom },
+      recentMode: 'inline', recentStrip: true, recentTabs: ['%201', '%1'],
+    },
+  })
+  t.after(() => context.close())
+  await page.locator('.app-shell.with-rail[data-layout="custom"] .slot .chat-panel[data-pane="%1"]').waitFor()
+  assert.equal(await page.locator('.workspace-tabs').count(), 0)
+  const strip = page.locator('.recent-tabs-row')
+  assert.equal(await strip.count(), 0)
+
+  await page.keyboard.press('Alt+Space')
+  const menu = page.getByRole('dialog', { name: 'Search', exact: true })
+  await menu.getByRole('combobox').fill('Show recent tabs')
+  await menu.getByRole('option').filter({ has: page.getByText('Show recent tabs', { exact: true }) }).click()
+  await strip.getByRole('button', { name: 'Draft the weekly plan', exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).recentMode), 'strip')
+  assert.deepEqual(errors, [])
+})
+
 test('Recent strip session names are readable on both current and inactive tabs', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())

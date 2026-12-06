@@ -59,7 +59,9 @@ def fingerprints():
                                                    'antigravity_1.5.25_approval',
                                                    # B910's agy 1.5.25 task panel captures: test_agy_working and
                                                    # test_terminal_input check them.
-                                                   'antigravity_1.5.25_tasks'))
+                                                   'antigravity_1.5.25_tasks',
+                                                   # B812's `agy models` stdout, not a pane: test_antigravity_models checks it.
+                                                   'antigravity_1.5.25_models'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':

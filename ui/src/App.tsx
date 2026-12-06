@@ -1212,10 +1212,16 @@ function App() {
   const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
   const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
   const sharedTabs = (desked || tablet) && !!owner && showChatTabs && !home && !files && !phoneFiles && !share
-  const recentOpen = !!shownPaneId && prefs.recentStrip && (!sharedTabs || prefs.recentMode === 'strip')
-  const toggleRecent = () => update(current => sharedTabs
-    ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
-    : { recentStrip: !current.recentStrip })
+  // Tab row mode never shows the Strip: without a tab row (a layout without chats), it shows no recent tabs.
+  const recentOpen = !!shownPaneId && prefs.recentStrip && (sharedTabs ? prefs.recentMode === 'strip' : prefs.recentMode !== 'inline')
+  // Tab row mode (B1107): the recent tabs sit in the workspace tab row, after its + button.
+  const recentInline = !!shownPaneId && prefs.recentStrip && sharedTabs && prefs.recentMode === 'inline'
+  const recentShown = recentOpen || recentInline
+  // Show recent tabs: in Tab row mode it toggles the group; where there is no tab row, it switches to the Strip.
+  const toggleRecent = () => update(current => current.recentMode === 'inline'
+    ? sharedTabs ? { recentStrip: !current.recentStrip } : { recentMode: 'strip', recentStrip: true }
+    : sharedTabs ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
+      : { recentStrip: !current.recentStrip })
   const layoutButton = useRef<HTMLButtonElement>(null)
   const recentButton = useRef<HTMLButtonElement>(null)
   const hideRecent = () => {
@@ -1234,7 +1240,7 @@ function App() {
     ...(view && livePins.length > 1 ? [{ label: 'Next pinned chat', key: '⌥]', run: () => stepPin(1) }, { label: 'Previous pinned chat', key: '⌥[', run: () => stepPin(-1) }] : []),
     { label: 'New session', key: desktopKeys ? '⌥N' : undefined, run: () => setNewSession({}) },
     ...(view ? [sidebarCommand] : []),
-    ...(sharedTabs || (view && !home && !files && !share) ? [{ label: recentOpen ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
+    ...(sharedTabs || (view && !home && !files && !share) ? [{ label: recentShown ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
     // After the menu closes: its own entry goes first, then the step.
     ...(navAvailable.back ? [{ label: 'Back', key: BACK_KEY, run: () => setTimeout(goBack, 0) }] : []),
     ...(navAvailable.forward ? [{ label: 'Forward', key: FORWARD_KEY, run: () => setTimeout(goForward, 0) }] : []),
@@ -1315,7 +1321,10 @@ function App() {
         swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
         onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
-          onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} onHold={onHold} /> : undefined }}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} onHold={onHold} /> : undefined,
+        // Only tabs that the row does not show already: never the current tab, a tab of this session, or a guest.
+        recentInline: recentInline && recentTabs ? shown => <RecentTabs {...recentTabs} inline
+          panes={recentTabs.panes.filter(item => !shown.has(item.id) && !shown.has(taskOf(item, panes).id))} /> : undefined }}
       pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} colors={prefs.colors} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
@@ -1438,7 +1447,7 @@ function App() {
       workspace={view && pane && !home && !files && !share ? {
         pane, zoomed: zoomed && multi, onCount: setCount,
         showSession: owner && owner.panes.length > 1 ? { name: owner.name, onOpen: () => showSession(owner) } : undefined,
-        recent: { open: recentOpen, onToggle: toggleRecent },
+        recent: { open: recentShown, onToggle: toggleRecent },
         onSplit: direction => void split(direction), setPanels, onSideChat: () => void sideChat(),
       } : undefined}
       waiting={waitingCount} now={now} inboxCount={inbox.length + decisionCount}
