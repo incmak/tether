@@ -37,7 +37,13 @@ interface TaskModel { id: string; label: string }
 // antigravity_loading: the server is reading `agy models` for the current sign-in; the list may grow soon.
 type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
-const cachedTaskModels = (): TaskModels | null => { try { return JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null } catch { return null } }
+// The Antigravity list belongs to the server's current sign-in, which may have changed: keep only that agy is there.
+const cachedTaskModels = (): TaskModels | null => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null
+    return saved && { claude: saved.claude, codex: saved.codex, ...(saved.antigravity ? { antigravity: [] } : {}) }
+  } catch { return null }
+}
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
 const lastWorker = (): Worker => { try { const saved = localStorage.getItem('tether.newTask.agent'); return saved === 'codex' || saved === 'antigravity' ? saved : 'claude' } catch { return 'claude' } }
 const finePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches
@@ -141,13 +147,14 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   useEffect(() => {
     const abort = new AbortController()
     let timer = 0
-    // `agy models` is a network call: the server fills its list in the background and says so. Ask again a few times.
+    // `agy models` is a network call: the server fills its list in the background and says so. Ask again until it
+    // is done: 12 × 2.5 s outlasts the server's 20 s limit on agy.
     const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
       try { localStorage.setItem('tether.newTask.models', JSON.stringify(result)) } catch { /* private mode */ }
       if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })
-    load(4)
+    load(12)
     return () => { abort.abort(); window.clearTimeout(timer) }
   }, [api])
   // A new session starts in the default folder from Settings, or in the home folder.

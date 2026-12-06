@@ -25,18 +25,23 @@ _worker = None
 _run = subprocess.run
 
 
-def _key_digest(path):
+def _key_bytes(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as key_file:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        key = key_file.read()
-    return sha256(key).hexdigest()[:16] if key else None
+        return key_file.read() or None
 
 
-def _source():
+_CURRENT = object()
+
+
+def _source(credential=_CURRENT):
+    """(identity, argv, key bytes or None). The Gemini list runs on a private copy of the key bytes that were
+    hashed, so a key file replaced during the run cannot file one key's list under another key."""
     try:
-        credential = antigravity_provider.launch(None)
+        if credential is _CURRENT:
+            credential = antigravity_provider.launch(None)
         binary = antigravity_provider.agy_binary()
         if binary is None:
             return None
@@ -44,16 +49,19 @@ def _source():
         info = resolved.stat()
         executable = sha256(os.fsencode(resolved) + f'\0{info.st_mtime_ns}\0{info.st_size}'.encode()).hexdigest()[:16]
         if credential == antigravity_provider.GEMINI_KEY:
-            key_file = antigravity_provider.KEY_FILE
-            digest = _key_digest(key_file)
+            key = _key_bytes(antigravity_provider.KEY_FILE)
             script = Path(__file__).with_name('agy_gemini.sh')
-            return (f'gemini:{digest}:{executable}', ['sh', str(script), str(key_file), 'models']) if digest else None
+            if not key:
+                return None
+            return f'gemini:{sha256(key).hexdigest()[:16]}:{executable}', ['sh', str(script), None, 'models'], key
+        if credential is not None:
+            return None
         token_file = paths.HOME / '.gemini/antigravity-cli/antigravity-oauth-token'
         token = json.loads(token_file.read_text(encoding='utf-8'))
         email = token.get('id_token_email') if isinstance(token, dict) else None
         if isinstance(email, str) and email.strip():
             digest = sha256(email.encode()).hexdigest()[:16]
-            return f'google:{digest}:{executable}', [str(resolved), 'models']
+            return f'google:{digest}:{executable}', [str(resolved), 'models'], None
     except (OSError, RuntimeError, ValueError):
         pass
     return None
@@ -107,12 +115,29 @@ def _parse(stdout):
     return rows
 
 
-def _refresh(key, argv):
+def _run_models(argv, secret):
+    if secret is None:
+        return _run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME)
+    folder = tempfile.mkdtemp(prefix='agy-models-')  # mode 0700
+    copy = Path(folder) / 'key'
+    try:
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(secret)
+        argv = [str(copy) if part is None else part for part in argv]
+        return _run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME)
+    finally:
+        copy.unlink(missing_ok=True)
+        os.rmdir(folder)
+
+
+def _refresh(key, job):
+    argv, secret = job
     # A queued job can outlive a sign-in change. Check again before publishing its output.
     if identity() != key:
         return None
     try:
-        result = _run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME)
+        result = _run_models(argv, secret)
         rows = _parse(result.stdout) if result.returncode == 0 else []
         if not rows:
             return False
@@ -136,10 +161,10 @@ def _work():
                 _worker = None
                 return
             key = next(iter(_jobs))
-            argv = _jobs[key]
+            job = _jobs[key]
         success = False
         try:
-            success = _refresh(key, argv)
+            success = _refresh(key, job)
         finally:
             with _lock:
                 del _jobs[key]
@@ -147,22 +172,24 @@ def _work():
                     _retry_at[key] = time.monotonic() + _RETRY_SECONDS
 
 
-def models():
-    """Read the current list and schedule a refresh when it is missing or stale."""
+def state(credential=_CURRENT):
+    """(rows, loading) for one sign-in, read once: the current one, or the launch credential given
+    (None = Google sign-in, antigravity_provider.GEMINI_KEY = the key). Schedules a refresh when the list is
+    missing or stale; never runs agy on the caller's thread."""
     global _worker
-    source = _source()
+    source = _source(credential)
     if source is None:
-        return []
-    key, argv = source
+        return [], False
+    key, argv, secret = source
     with _lock:
         cached = _read().get(key)
         if cached and time.time() - cached['at'] < _FRESH_SECONDS:
-            return cached['models']
+            return cached['models'], False
         now = time.monotonic()
         for expired in [item for item, at in _retry_at.items() if at <= now]:
             del _retry_at[expired]
         if key not in _jobs and key not in _retry_at:
-            _jobs[key] = argv
+            _jobs[key] = argv, secret
             if _worker is None:
                 _worker = threading.Thread(target=_work, name='antigravity-models', daemon=True)
                 try:
@@ -171,13 +198,15 @@ def models():
                     _worker = None
                     del _jobs[key]
                     _retry_at[key] = now + _RETRY_SECONDS
-        return cached['models'] if cached else []
+        return (cached['models'], False) if cached else ([], key in _jobs)
+
+
+def models(credential=_CURRENT):
+    return state(credential)[0]
 
 
 def loading():
-    key = identity()
-    with _lock:
-        return key in _jobs and key not in _read()
+    return state()[1]
 
 
 def warm():

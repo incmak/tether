@@ -154,15 +154,25 @@ class AntigravityModelsTests(unittest.TestCase):
         google = catalog.identity()
         provider._write(provider.KEY_FILE, KEY)
         provider.choose('gemini')
-        self.runner.return_value = completed(GEMINI_STDOUT)
+        seen = []
+
+        def run(argv, **options):
+            copy = Path(argv[2])
+            seen.append((argv, options, copy.read_bytes(), oct(copy.stat().st_mode & 0o777), copy))
+            return completed(GEMINI_STDOUT)
+        self.runner.side_effect = run
         self.assertEqual(catalog.models(), [])
         self.join_worker()
         gemini = catalog.identity()
         self.assertTrue(gemini.startswith(f'gemini:{sha256(KEY).hexdigest()[:16]}:'))
         self.assertEqual(catalog.models(), GEMINI_ROWS)
         script = Path(catalog.__file__).with_name('agy_gemini.sh')
-        self.runner.assert_called_once_with(['sh', str(script), str(provider.KEY_FILE), 'models'],
-                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME)
+        (argv, options, copied, mode, copy), = seen
+        self.assertEqual(argv, ['sh', str(script), str(copy), 'models'])
+        self.assertNotEqual(copy, provider.KEY_FILE)
+        self.assertEqual((copied, mode), (KEY, '0o600'))
+        self.assertFalse(copy.exists())
+        self.assertEqual(options, dict(stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME))
         raw = self.file.read_text()
         self.assertEqual(set(json.loads(raw)), {google, gemini})
         self.assertNotIn(KEY.decode(), raw)
@@ -173,6 +183,24 @@ class AntigravityModelsTests(unittest.TestCase):
         self.join_worker()
         provider.choose('google')
         self.assertEqual(catalog.models(), GOOGLE_ROWS)
+
+    def test_key_replaced_during_a_refresh_files_the_list_under_the_key_that_ran(self):
+        provider._write(provider.KEY_FILE, KEY)
+        provider.choose('gemini')
+        used = []
+
+        def run(argv, **options):
+            used.append(Path(argv[2]).read_bytes())
+            provider._write(provider.KEY_FILE, b'other-fake-key-bbbbbbbbbbbb')  # B arrives mid-run, then A returns
+            provider._write(provider.KEY_FILE, KEY)
+            return completed(GEMINI_STDOUT)
+        self.runner.side_effect = run
+        first = catalog.identity()
+        self.assertEqual(catalog.models(), [])
+        self.join_worker()
+        self.assertEqual(used, [KEY])
+        self.assertEqual(set(json.loads(self.file.read_text())), {first})
+        self.assertEqual(catalog.models(), GEMINI_ROWS)
 
     def test_binary_update_invalidates_a_fresh_list(self):
         self.write_cache()
@@ -202,7 +230,7 @@ class AntigravityModelsTests(unittest.TestCase):
         worker = catalog._worker
         previous = catalog.identity()
         self.set_email('another@example.test')
-        self.assertFalse(catalog.loading())
+        self.assertTrue(catalog.loading())  # the new sign-in's list is queued behind the running one
         self.assertEqual(catalog.models(), [])
         self.assertIs(catalog._worker, worker)
         self.assertEqual(self.runner.call_count, 1)

@@ -42,12 +42,10 @@ def task_models(home=None):
     claude += [{'id': row['slug'], 'label': row['name']} for row in model_catalog.claude()['models']]
     models = {'claude': claude, 'codex': codex}
     if antigravity_provider.status()['agy_installed']:
-        models['antigravity'] = antigravity_models.models()
-        if antigravity_models.loading():
+        # One read: the list and the loading flag belong to the same sign-in.
+        models['antigravity'], loading = antigravity_models.state()
+        if loading:
             models['antigravity_loading'] = True
-        elif not models['antigravity']:
-            # The worker can publish the first list between the two reads.
-            models['antigravity'] = antigravity_models.models()
     return models
 
 
@@ -69,6 +67,13 @@ def _check_model(agent, model, models):
             allowed += [slug for slug, _ in CLAUDE_MODELS]
     if not isinstance(model, str) or model not in allowed:
         raise ValueError('Choose a model from the list.')
+
+
+def _check_launch_model(agent, model, credential):
+    """Check the model again against the list of the credential this launch uses: the sign-in can change after
+    validate, and agy -i starts its default model without a word for a model it does not offer."""
+    if agent == 'antigravity' and model is not None and model not in [row['id'] for row in antigravity_models.models(credential)]:
+        raise ValueError('The Antigravity sign-in changed and does not offer this model. Choose a model again.')
 
 
 def _check_effort(agent, model, effort):
@@ -292,6 +297,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
     credential = _launch_credential(agent, entry)
+    _check_launch_model(agent, body.get('model'), credential)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -389,6 +395,7 @@ def launch_in(pane, task, run=subprocess.run):
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
     credential = _launch_credential(agent, None)
+    _check_launch_model(agent, task.get('model'), credential)
     name = task_name(task['message'])
     run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],

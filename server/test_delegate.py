@@ -351,6 +351,23 @@ class TaskModelsTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(run.call_args_list[-2].args[0][1:],
                          ['send-keys', '-t', '%13', '-l', f'agy --model {model} -i "$(cat /prompt.md)"'])
+        # The sign-in changes after validate: the Gemini key has no list, so neither launch path may send the model.
+        provider = delegate.antigravity_provider
+        provider._write(provider.KEY_FILE, b'fake-gemini-key-aaaaaaaaaaaa')
+        provider.choose('gemini')
+        calls = len(run.call_args_list)
+        with patch.object(antigravity_models, '_run', return_value=subprocess.CompletedProcess([], 1, b'')), \
+                patch.object(delegate, 'new_window_after', return_value='%14') as window, \
+                patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
+            with self.assertRaisesRegex(ValueError, 'sign-in changed'):
+                delegate.start(source, request, str(self.root), run=run)
+            window.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'sign-in changed'):
+                delegate.launch_in('%15', {'agent': 'antigravity', 'message': 'Fix it', 'model': model}, run=run)
+            worker = antigravity_models._worker
+            if worker is not None:
+                worker.join(timeout=5)
+        self.assertEqual(len(run.call_args_list), calls)
 
     def test_task_models_returns_loading_while_runner_is_in_background(self):
         self.sign_in_antigravity()
@@ -384,11 +401,14 @@ class TaskModelsTests(unittest.TestCase):
     def test_task_models_sees_a_list_published_before_loading_is_read(self):
         self.status.return_value = {'agy_installed': True}
         rows = [{'id': 'gemini-test', 'label': 'Gemini Test'}]
-        with patch.object(antigravity_models, 'models', side_effect=[[], rows]), \
-                patch.object(antigravity_models, 'loading', return_value=False):
+        with patch.object(antigravity_models, 'state', return_value=(rows, False)) as state:
             listing = delegate.task_models()
+        state.assert_called_once_with()
         self.assertEqual(listing['antigravity'], rows)
         self.assertNotIn('antigravity_loading', listing)
+        with patch.object(antigravity_models, 'state', return_value=([], True)):
+            listing = delegate.task_models()
+        self.assertEqual((listing['antigravity'], listing['antigravity_loading']), ([], True))
 
     def test_cache_filters_hidden_models_sorts_priority_and_falls_back_to_slug(self):
         with tempfile.TemporaryDirectory() as home, \
