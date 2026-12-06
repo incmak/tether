@@ -223,6 +223,11 @@ def _sanitize(row):
         if (not isinstance(alert, dict) or not isinstance(alert.get('id'), str)
                 or alert['id'] != row.get('stalled') or not isinstance(alert.get('preview'), str)):
             row.pop('stall_alert', None)
+    if 'stalled_preview' in row:
+        stalled = row.get('stalled')
+        if (not isinstance(row['stalled_preview'], str) or not isinstance(stalled, str)
+                or not re.fullmatch(r'[0-9a-f]{8}', stalled)):
+            row.pop('stalled_preview')
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
     if ('auto_started' not in row or type(row.get('auto_rounds')) is not int
@@ -860,6 +865,22 @@ def held():
     return _reviewers(held_only=True)
 
 
+def stalled():
+    """Stalled reviews grouped by worker pane, including previews after push delivery."""
+    with _lock:
+        result = {}
+        for link in _read():
+            if not _is_link(link) or not all(re.fullmatch(r'%[0-9]+', link[key]) for key in ('worker', 'reviewer')):
+                continue
+            request_id = link.get('stalled')
+            if not isinstance(request_id, str) or not re.fullmatch(r'[0-9a-f]{8}', request_id):
+                continue
+            preview = link.get('stalled_preview', link.get('stall_alert', {}).get('preview', ''))
+            result.setdefault(link['worker'], []).append({'reviewer': link['reviewer'], 'id': request_id,
+                                                          'preview': preview})
+        return result
+
+
 def _waits_on_mak(cap):
     """The review waits on Mak: an escalation not yet sent, or a pause that only Mak's answer ends.
 
@@ -1211,8 +1232,8 @@ def escalate(worker, sender, sender_thread=None, *, worker_thread=None):
 
 
 def _clear_stall(link):
-    for field in ('stalled', 'stalled_reply', 'stall_alert', 'stall_notice', 'stall_notice_sent', 'stall_notice_ticks',
-                  'stall_notice_at', 'stall_notice_unreadable_ticks'):
+    for field in ('stalled', 'stalled_reply', 'stalled_preview', 'stall_alert', 'stall_notice', 'stall_notice_sent',
+                  'stall_notice_ticks', 'stall_notice_at', 'stall_notice_unreadable_ticks'):
         link.pop(field, None)
 
 
@@ -1234,8 +1255,8 @@ def _raise_stall(link, request_id, reply):
     _clear_stall(link)
     preview = (reply or '').strip().replace('\n', ' ')
     preview = preview[:120] + ('…' if len(preview) > 120 else '')
-    link.update(stalled=request_id, stalled_reply=_digest(reply), stall_notice=request_id, awaiting=False,
-                stall_alert={'id': request_id, 'preview': preview})
+    link.update(stalled=request_id, stalled_reply=_digest(reply), stalled_preview=preview, stall_notice=request_id,
+                awaiting=False, stall_alert={'id': request_id, 'preview': preview})
 
 
 def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, reviewer_entry=None):

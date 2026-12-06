@@ -40,3 +40,12 @@
 .review-grant { justify-self: start; min-height: 44px; }
 .review-message .review-grant { margin-top: 8px; }
 @media (pointer: fine) { .review-grant { min-height: 34px; } }
+
+/* A stalled review (B1051): the latest reply's preview, then the two answers. They wrap under each other when narrow. */
+.review-stalled { display: grid; gap: 8px; }
+.review-stalled p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.review-stalled-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.review-stalled-buttons button { min-height: 44px; }
+.review-message .review-stalled { margin-top: 8px; }
+.review-count.review-alert { color: var(--text); font-weight: 700; }
+@media (pointer: fine) { .review-stalled-buttons button { min-height: 34px; } }

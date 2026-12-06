@@ -1,7 +1,7 @@
 // The review messages that Tether types into a tab (server/review_links.py), parsed for the review card in chat.
 export type Review = {
-  kind: 'request' | 'feedback' | 'approved' | 'stopped' | 'summary' | 'notice' | 'correction' | 'granted'
-  feedback: boolean; tab?: string; agent?: string; name?: string; terms?: TermPart[]; commit?: string
+  kind: 'request' | 'feedback' | 'approved' | 'stopped' | 'summary' | 'notice' | 'correction' | 'granted' | 'stalled'
+  feedback: boolean; id?: string; resent?: boolean; tab?: string; agent?: string; name?: string; terms?: TermPart[]; commit?: string
   reply: string; transcript?: string; last?: boolean; uncommitted?: boolean; rounds?: number
 }
 /** Plain text, or the server's own REVIEW.md command (shown as code). Other text keeps its backticks: it holds paths and checklist rows. */
@@ -78,6 +78,13 @@ const CORRECTION = new RegExp(`^\\[Tether review\\] Correction: the approval abo
   + `(?:${['The review is paused: Mak decides.', 'Tether asked the reviewer to review the current commit.',
     'Wait for the next review.'].map(literal).join('|')})$`)
 
+// The stall notice (server/review_links.py STALL_PROMPT): the reviewer pane, the review id, and whether Tether resent once.
+const STALLED = new RegExp(String.raw`^\[Tether review\] Stalled review: Tether could not read the reply of reviewer (%[0-9]+) to review id ([0-9a-f]{8})`
+  + `(${literal(' after one automatic resend')})?\\. `
+  + literal('The review is not approved: do not push, deploy or merge on it. '
+    + 'Mak has a "Review stalled" card to resend the request or forward the reviewer\'s latest reply. ')
+  + literal('Tell Mak in one line that the review of this tab is stalled, then stop and wait.') + '$')
+
 export function parseReview(text: string): Review | null {
   for (const [shortest, longest] of REQUESTS) {
     const request = shortest.exec(text)
@@ -136,6 +143,11 @@ export function parseReview(text: string): Review | null {
   const correction = CORRECTION.exec(message)
   if (correction && correction[1] !== correction[2]) {
     return { kind: 'correction', feedback: true, commit: correction[1], reply: message.slice('[Tether review] '.length) }
+  }
+  const stalled = STALLED.exec(message)
+  if (stalled) {
+    return { kind: 'stalled', feedback: true, tab: stalled[1], id: stalled[2], resent: !!stalled[3],
+      reply: 'The review is not approved: do not push, deploy or merge on it.' }
   }
   return null
 }

@@ -1267,6 +1267,53 @@ class ReviewLinksTests(unittest.TestCase):
                                               last_reply=self.reply, reviewer_entry=self.reviewer)
         self.assertTrue(updated['awaiting'])
 
+    def test_stalled_listing_keeps_preview_after_push_delivery(self):
+        self.alert.side_effect = RuntimeError('Push service unavailable.')
+        self.reply.return_value = '  First line\n' + 'x' * 120 + '  '
+        request_id = self.stall_review()
+        preview = 'First line ' + 'x' * 109 + '…'
+        expected = {'%13': [{'reviewer': '%12', 'id': request_id, 'preview': preview}]}
+        self.assertIn('stall_alert', self.links()[0])
+        self.assertEqual(review_links.stalled(), expected)
+        self.alert.reset_mock(side_effect=True)
+        self.observe()
+        self.assert_raised_stall(request_id, preview)
+        self.assertNotIn('stall_alert', self.links()[0])
+        self.assertEqual(review_links.stalled(), expected)
+
+    def test_stalled_listing_clears_after_either_resume_action(self):
+        for action in ('resend', 'latest'):
+            with self.subTest(action=action):
+                self.add()
+                request_id = self.stall_review()
+                self.assertEqual(review_links.stalled()['%13'][0]['id'], request_id)
+                updated = review_links.resume_stalled('%13', '%12', request_id, action,
+                                                      last_reply=self.reply, reviewer_entry=self.reviewer)
+                self.assertNotIn('stalled_preview', updated)
+                self.assertEqual(review_links.stalled(), {})
+
+    def test_stalled_listing_reads_legacy_links_with_or_without_pending_push(self):
+        legacy = dict(worker='%13', reviewer='%12', stalled='1234abcd', stalled_reply='digest')
+        pending = dict(legacy, reviewer='%22', stalled='5678abcd',
+                       stall_alert={'id': '5678abcd', 'preview': 'Pending push.'})
+        self.file.write_text(json.dumps([legacy, pending]))
+        self.assertEqual(review_links.stalled(), {'%13': [
+            {'reviewer': '%12', 'id': '1234abcd', 'preview': ''},
+            {'reviewer': '%22', 'id': '5678abcd', 'preview': 'Pending push.'},
+        ]})
+
+    def test_stalled_listing_filters_invalid_panes_and_cleans_invalid_previews(self):
+        link = dict(worker='%13', reviewer='%12', stalled='1234abcd', stalled_preview=['Bad type.'])
+        rows = [link, dict(link, worker='13'), dict(link, reviewer='%12x'),
+                dict(link, reviewer='%21', stalled='BAD', stalled_preview='Invalid id.'),
+                dict(worker='%13', reviewer='%22', stalled_preview='Missing id.')]
+        self.file.write_text(json.dumps(rows))
+        cleaned = (row for row in review_links._read() if 'reviewer' in row)
+        self.assertTrue(all('stalled_preview' not in row for row in cleaned))
+        self.assertEqual(review_links.stalled(), {'%13': [
+            {'reviewer': '%12', 'id': '1234abcd', 'preview': ''},
+        ]})
+
     def test_anchored_reply_on_tick_29_forwards_without_stalling(self):
         self.review_reply = Mock(return_value=None)
         self.request_review()

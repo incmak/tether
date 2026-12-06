@@ -1333,14 +1333,12 @@ def add_restart_target(moved):
 def build_listing():
     entries = sessions()
     rows = session_rows(entries)
+    links = paused = held = stalls = {}
     try:
-        links = review_links.reviewed_by()
-        paused = review_links.paused()
-        held = review_links.held()
+        links, paused, held = review_links.reviewed_by(), review_links.paused(), review_links.held()
+        stalls = review_links.stalled()
     except Exception:  # a review-store read error must not hide the session list
-        links = {}
-        paused = {}
-        held = {}
+        pass
     try:
         grants = review_links.grantable({entry['id']: helper_tabs._thread(entry) for entry in entries})
     except Exception:  # a review-store read error must not hide the session list
@@ -1360,6 +1358,8 @@ def build_listing():
             row['reviewers'] = links[row['id']]
         row['reviewers_paused'] = paused.get(row['id'], [])
         row['reviewers_held'] = held.get(row['id'], [])
+        if row['id'] in stalls:
+            row['review_stalls'] = stalls[row['id']]
         if row['id'] in grants:
             row['review_grant'] = grants[row['id']]
         row.update(helper_fields.get(row['id'], {}))

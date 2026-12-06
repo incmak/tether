@@ -64,6 +64,23 @@ class ListingParentsTests(unittest.TestCase):
             [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}\t#{@tether_done_by}'],
             capture_output=True, text=True, timeout=5)
 
+    def test_stalled_reviews_are_listed_only_on_the_worker(self):
+        self.tmux_rows([])
+        self.review_file.write_text(json.dumps([
+            dict(worker='%1', reviewer='%5', stalled='1234abcd', stalled_preview='Latest reply.'),
+        ]))
+        rows = self.listing()
+        self.assertEqual(rows['%1']['review_stalls'], [
+            {'reviewer': '%5', 'id': '1234abcd', 'preview': 'Latest reply.'},
+        ])
+        for pane in ('%2', '%3', '%4', '%5'):
+            self.assertNotIn('review_stalls', rows[pane])
+        with patch.object(server.review_links, '_read', side_effect=OSError('Unreadable')):
+            rows = self.listing()
+        self.assertEqual(list(rows), ['%1', '%2', '%3', '%4', '%5'])
+        self.assertNotIn('review_stalls', rows['%1'])
+        self.assertEqual(rows['%1']['reviewers'], ['%5'])
+
     def test_saved_review_grant_is_listed_for_current_conversation_only(self):
         self.tmux_rows([])
         thread = self.entries[0]['thread']
