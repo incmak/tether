@@ -1126,14 +1126,6 @@ def _codex_records(stream):
                 yield record, payload
 
 
-def _codex_span(path, previous, size):
-    if previous is not None and size > previous[0][1]:
-        with path.open('rb') as stream:
-            if sha256(stream.readline()).digest() == previous[1]['_header']:
-                return size - previous[1]['_next_offset']
-    return size
-
-
 def _codex_scan(path, previous=None):
     with path.open('rb') as stream:
         header_line = stream.readline()
@@ -1227,7 +1219,7 @@ def _codex_workers(config, *, strict=False, watch=None):
                 path = Path(path).resolve(strict=True)
                 if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
                     continue
-                data, _ = _cached(path, _codex_scan, incremental=True, namespace='codex-worker', span=_codex_span)
+                data, _ = _cached(path, _codex_scan, incremental=True, namespace='codex-worker')
             except (OSError, ValueError, RuntimeError):
                 if strict and status == 'open':
                     raise

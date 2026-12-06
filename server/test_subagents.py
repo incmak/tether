@@ -363,7 +363,7 @@ class SubagentTests(unittest.TestCase):
 
     def start_blocked_big_read(self):
         path = self.root / 'big'
-        path.write_bytes(b'a' * 11)
+        path.write_bytes(b'a' * 11 if subagents.BIG_READ < 11 else b'a' * (subagents.BIG_READ + 1))
         entered, release = threading.Event(), threading.Event()
 
         def reader(path):
@@ -379,10 +379,11 @@ class SubagentTests(unittest.TestCase):
             release.set()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
-            self.assertEqual(results, [(b'a' * 11, path.stat())])
+            self.assertEqual(results, [(path.read_bytes(), path.stat())])
 
         self.addCleanup(finish)
         self.assertTrue(entered.wait(5))
+        self.assertTrue(subagents._big_read.locked())
         return release
 
     def test_cached_small_read_finishes_during_big_read(self):
@@ -429,9 +430,9 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(results, [(b'b' * 12, path.stat())])
 
     def test_cached_small_task_scan_append_finishes_during_big_read(self):
-        self.enterContext(patch.object(subagents, 'BIG_READ', 100))
+        self.enterContext(patch.object(subagents, 'BIG_READ', 300))
         path = self.root / 'growing.jsonl'
-        path.write_bytes(b'{"type":"system","text":"' + b'c' * 200 + b'"}\n')
+        path.write_bytes(b'{"type":"system","text":"' + b'c' * 400 + b'"}\n')
         reader = lambda p, old: subagents._task_scan(p, old, root='/tmp/claude-test')
         first, _ = subagents._cached(path, reader, incremental=True, span=subagents._task_span)
         with path.open('ab') as stream:
@@ -449,9 +450,9 @@ class SubagentTests(unittest.TestCase):
             release.set()
 
     def test_cached_monitor_footer_of_big_file_finishes_during_big_read(self):
-        self.enterContext(patch.object(subagents, 'BIG_READ', 100))
+        self.enterContext(patch.object(subagents, 'BIG_READ', 300))
         path = self.root / 'monitor.output'
-        path.write_bytes(b'x' * 500 + b'\n[exited with code 0]')
+        path.write_bytes(b'x' * 1000 + b'\n[exited with code 0]')
         release = self.start_blocked_big_read()
         results = []
         thread = threading.Thread(target=lambda: results.append(subagents._cached(
@@ -475,10 +476,6 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(subagents._task_span(path, ((0, size), {'_offset': 11}), size), size)
         # _main also reads a tail of up to TAIL_BYTES.
         self.assertEqual(subagents._main_span(path, ((0, size - 1), {'_offset': size - 1}), size), 1 + size)
-        # Codex resumes only while the header line is unchanged; otherwise it rescans the file.
-        header = subagents.sha256(b'h' * 10 + b'\n').digest()
-        self.assertEqual(subagents._codex_span(path, ((0, size - 1), {'_header': header, '_next_offset': size - 1}), size), 1)
-        self.assertEqual(subagents._codex_span(path, ((0, size - 1), {'_header': b'x', '_next_offset': size - 1}), size), size)
         # The shell footer resumes 64 bytes before the old end; the monitor footer reads 200 bytes at most.
         self.assertEqual(subagents._shell_span(path, ((0, size - 1), None), size), 1 + subagents._FOOTER_OVERLAP)
         self.assertEqual(subagents._monitor_span(path, None, size), 200)
