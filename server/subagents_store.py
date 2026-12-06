@@ -1,5 +1,6 @@
 """Disk cache for the two resumable Claude transcript scans."""
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ PERSIST_STEP = 256 * 1024
 MAX_AGE = 14 * 24 * 60 * 60
 MAX_BYTES = 256 * 1024 * 1024
 PRUNE_WRITES = 200
-FORMAT = 1
+FORMAT = 2
+CHECK_BYTES = 4096
 _TASK_FIELDS = {'starts', 'calls', 'stop_calls', 'shell_stops', 'notifications',
                 'completion_notices', 'refs', '_offset'}
 _MAIN_FIELDS = {'model', 'context', 'title', '_notifications', '_offset'}
@@ -112,6 +114,21 @@ def file_stamp(info):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
+def content_check(path, offset):
+    """Hash of the first and the last CHECK_BYTES before offset. A transcript rewritten in place keeps its inode
+    and can grow past the saved size, so the stamps alone cannot show that a saved offset still applies."""
+    digest = sha256(str(offset).encode())
+    with open(path, 'rb') as stream:
+        digest.update(stream.read(min(offset, CHECK_BYTES)))
+        start = max(0, offset - CHECK_BYTES)
+        stream.seek(start)
+        tail = stream.read(offset - start)
+    if len(tail) != offset - start:
+        raise ValueError('Transcript is shorter than the saved offset')
+    digest.update(tail)
+    return digest.digest()
+
+
 class IndexStore:
     def __init__(self, path, version):
         path = Path(path)
@@ -123,13 +140,19 @@ class IndexStore:
             os.close(fd)
         self._db = sqlite3.connect(path, timeout=1, check_same_thread=False)
         try:
+            if self._db.execute('PRAGMA user_version').fetchone()[0] != FORMAT:
+                # Another format: start empty. auto_vacuum takes effect on VACUUM, so prune can shrink the file.
+                self._db.execute('DROP TABLE IF EXISTS scans')
+                self._db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                self._db.execute('VACUUM')
+                self._db.execute(f'PRAGMA user_version={FORMAT}')
             if self._db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
                 raise sqlite3.OperationalError('Could not enable WAL for subagents index')
             self._db.execute("""
                 CREATE TABLE IF NOT EXISTS scans (
                     key TEXT NOT NULL PRIMARY KEY, version TEXT NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL,
                     mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, offset INTEGER NOT NULL,
-                    used REAL NOT NULL, data BLOB NOT NULL
+                    used REAL NOT NULL, data BLOB NOT NULL, content BLOB NOT NULL
                 )
             """)
             self._version = version
@@ -150,17 +173,17 @@ class IndexStore:
         try:
             with self._db_lock:
                 row = self._db.execute(
-                    'SELECT version, dev, ino, mtime_ns, size, offset, data FROM scans WHERE key = ?',
+                    'SELECT version, dev, ino, mtime_ns, size, offset, data, content FROM scans WHERE key = ?',
                     (key,)).fetchone()
             if row is None:
                 return None
-            version, dev, ino, mtime, size, offset, blob = row
+            version, dev, ino, mtime, size, offset, blob, content = row
             if (version != self._version or (dev, ino) != stamp[:2]
                     or any(type(item) is not int for item in (dev, ino, mtime, size, offset))
                     or not 0 <= offset <= size <= stamp[3]):
                 return None
             value = decode(key.split('\0', 1)[0], blob)
-            if value['_offset'] != offset:
+            if value['_offset'] != offset or content_check(key.split('\0', 2)[2], offset) != content:
                 return None
             with self._condition:
                 self._touches.add(key)
@@ -171,16 +194,25 @@ class IndexStore:
             return None
 
     def save(self, key, path, stamp, value, reset):
-        if not PERSIST_STEP <= value['_offset'] <= stamp[3]:
-            return
-        try:
-            if file_stamp(path.stat()) != stamp:
-                return
-        except OSError:
+        """reset: the scan started from byte 0 because the file is new, replaced or rewritten. A saved row for the old
+        contents must then go even when this scan is too small to save."""
+        sample = None
+        if PERSIST_STEP <= value['_offset'] <= stamp[3]:
+            try:
+                content = content_check(path, value['_offset'])
+                if file_stamp(path.stat()) == stamp:
+                    sample = (stamp, value, reset, content)
+            except (OSError, ValueError):
+                pass
+        if sample is None and not reset:
             return
         with self._condition:
             queued = self._pending.get(key)
-            self._pending[key] = (stamp, value, reset or (queued is not None and queued[2]))
+            if sample is None:
+                sample = (None, None, True, None)  # Delete the row.
+            elif queued is not None and queued[2]:
+                sample = (*sample[:2], True, sample[3])
+            self._pending[key] = sample
             self._condition.notify()
 
     def flush(self, timeout=5):
@@ -223,7 +255,12 @@ class IndexStore:
                 # Failed writes leave the last persisted offset available for a retry.
                 pass
 
-    def _write(self, key, stamp, value, reset):
+    def _write(self, key, stamp, value, reset, content):
+        if value is None:
+            with self._db_lock, self._db:
+                self._db.execute('DELETE FROM scans WHERE key = ?', (key,))
+            self._persisted.pop(key, None)
+            return False
         offset = value['_offset']
         saved = self._persisted.get(key)
         if (not reset and saved is not None and saved[:2] == stamp[:2]
@@ -231,8 +268,8 @@ class IndexStore:
             return False
         blob = encode(key.split('\0', 1)[0], value)
         with self._db_lock, self._db:
-            self._db.execute('INSERT OR REPLACE INTO scans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                             (key, self._version, *stamp, offset, time.time(), blob))
+            self._db.execute('INSERT OR REPLACE INTO scans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                             (key, self._version, *stamp, offset, time.time(), blob, content))
         self._persisted[key] = (*stamp[:2], stamp[3], offset)
         return True
 
@@ -267,6 +304,21 @@ class IndexStore:
                     persisted[key] = saved
             with self._db_lock, self._db:
                 self._db.executemany('DELETE FROM scans WHERE key = ?', removed)
+            # Free the pages, then hold the file itself to MAX_BYTES: page and index overhead come on top of rows.
+            while True:
+                with self._db_lock:
+                    self._db.execute('PRAGMA incremental_vacuum').fetchall()
+                    self._db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+                    pages, = self._db.execute('PRAGMA page_count').fetchone()
+                    page, = self._db.execute('PRAGMA page_size').fetchone()
+                    if pages * page <= MAX_BYTES:
+                        break
+                    row = self._db.execute('SELECT key FROM scans ORDER BY used, key LIMIT 1').fetchone()
+                    if row is None:
+                        break
+                    with self._db:
+                        self._db.execute('DELETE FROM scans WHERE key = ?', row)
+                    persisted.pop(row[0], None)
             self._persisted = persisted
         except Exception:
             pass

@@ -210,6 +210,70 @@ class SubagentStoreTests(unittest.TestCase):
         self.append(self.record('assistant', 'appended', model='new-model', usage={}))
         self.assertEqual(self.route()['main']['title'], 'Newer title')
 
+    def rewritten(self, title):
+        """Rewrite the transcript in place (same inode) with a new title and no tasks, larger than before."""
+        old = self.main.stat()
+        padding = json.dumps({'type': 'system', 'ignored': 'y' * 1024}) + '\n'
+        with self.main.open('w') as stream:
+            stream.write(json.dumps({'type': 'custom-title', 'customTitle': title}) + '\n')
+            stream.write(padding * (old.st_size // len(padding) + 2))
+        self.assertEqual(old.st_ino, self.main.stat().st_ino)
+        self.assertGreater(self.main.stat().st_size, old.st_size)
+
+    def test_small_truncation_drops_the_saved_index(self):
+        self.large_transcript()
+        self.enable()
+        self.route()
+        self.assertTrue(subagents.flush())
+        self.assertEqual(len(self.sql('SELECT key FROM scans')), 2)
+        self.main.write_text('{"type":"agent-name","agentName":"Short"}\n')
+        self.assertEqual(self.route()['main']['title'], 'Short')
+        self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('SELECT key FROM scans'), [])
+        self.rewritten('Regrown')
+        self.restart()
+        result = self.route()
+        self.assertEqual(result['main']['title'], 'Regrown')
+        self.assertEqual(result['tasks'], [])
+
+    def test_rewrite_while_closed_fails_the_content_check(self):
+        self.large_transcript()
+        self.enable()
+        self.route()
+        self.assertTrue(subagents.flush())
+        self.close_store()
+        subagents._cache.clear()
+        self.rewritten('Rewritten')
+        self.enable()
+        with (patch.object(subagents, '_main_span', wraps=subagents._main_span) as main_span,
+              patch.object(subagents, '_task_span', wraps=subagents._task_span) as task_span):
+            result = subagents.listing(self.config, strict=True)
+        self.assertEqual(result['main']['title'], 'Rewritten')
+        self.assertEqual(result['tasks'], [])
+        for span in (main_span, task_span):
+            span.assert_called_once_with(self.main, None, self.main.stat().st_size)
+
+    def test_prune_holds_the_database_file_to_the_limit(self):
+        self.large_transcript()
+        self.enable()
+        self.route()
+        self.assertTrue(subagents.flush())
+        key = f'main\0\0{self.main}'
+        for number in range(8):  # 8 large old rows for files that exist: 1.6 MB of pages
+            path = self.root / f'big{number}.jsonl'
+            path.touch()
+            self.sql('INSERT INTO scans SELECT ?, version, dev, ino, mtime_ns, size, offset, used - 1, '
+                     'randomblob(200000), content FROM scans WHERE key = ?', (f'main\0\0{path}', key))
+        self.close_store()
+        self.assertGreater(sum(path.stat().st_size for path in self.root.glob('index.sqlite3*')), 1_000_000)
+        limit = 64 * 1024
+        with patch.object(store, 'MAX_BYTES', limit):
+            self.enable()
+            self.close_store()
+        self.assertLessEqual(sum(path.stat().st_size for path in self.root.glob('index.sqlite3*')), limit)
+        # The big rows go first: they are the least recently used.
+        self.assertEqual(len(self.sql('SELECT key FROM scans')), 2)
+
     def test_strict_listing_survives_bad_rows_and_unreadable_database(self):
         self.large_transcript()
         self.enable()
@@ -311,10 +375,13 @@ class SubagentStoreTests(unittest.TestCase):
             path = self.root / f'{name}.jsonl'
             if name != 'missing':
                 path.touch()
-            self.sql('INSERT INTO scans SELECT ?, ?, dev, ino, mtime_ns, size, offset, ?, data '
+            self.sql('INSERT INTO scans SELECT ?, ?, dev, ino, mtime_ns, size, offset, ?, data, content '
                      'FROM scans WHERE key = ?', (f'main\0\0{path}', version, used, key))
+        self.sql('UPDATE scans SET data = randomblob(65536) WHERE key = ?',
+                 (f'main\0\0{self.root / "least-recent.jsonl"}',))
         (length,), = self.sql('SELECT length(data) FROM scans WHERE key = ?', (key,))
-        with patch.object(store, 'MAX_BYTES', length):
+        # Rows over the limit: least-recent goes. The file with one small row stays under it.
+        with patch.object(store, 'MAX_BYTES', length + 32 * 1024):
             self.restart()
         self.assertEqual(self.sql('SELECT key FROM scans'), [(key,)])
 
