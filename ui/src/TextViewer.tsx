@@ -1,11 +1,12 @@
 import { Loading } from './Skeleton'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FolderOpen, Pencil, X } from 'lucide-react'
 import { useModal } from './hooks'
 import { useHost } from './host'
 import { NetworkError, reach } from './api'
 import { saveText, SaveError, sha256Hex } from './textEdit'
 import type { EditorHandle } from './textEdit'
+import type { RichBlock } from './richSafety'
 import { loadLazyModule } from './staleChunk'
 import './TextEditor.css'
 
@@ -24,9 +25,33 @@ const isMarkdown = (path: string) => /\.(md|markdown)$/i.test(path)
 
 type Loaded = { url: string; text?: string; lines?: string[]; bytes?: Uint8Array; editable?: boolean; error?: string; unreachable?: boolean }
 type EditView = 'rich' | 'source'
+type ViewChoice = { view: EditView; refused: RichBlock[]; checkFailed: boolean }
 /** seed: the text the editor mounts with. mount changes to start the editor again from seed. carried: unsaved edits came from the other view. */
-type Editing = { url: string; view: EditView; seed: string; base: string; mount: number; carried: boolean }
+type Editing = ViewChoice & { url: string; seed: string; base: string; mount: number; carried: boolean }
 type SaveState = { status: 'idle' | 'saving' | 'saved' } | { status: 'error'; message: string } | { status: 'conflict' }
+
+const sourceView: ViewChoice = { view: 'source', refused: [], checkFailed: false }
+const blockLabels: Record<RichBlock, string> = { html: 'raw HTML', frontMatter: 'front matter', footnote: 'footnotes' }
+
+function richRefusalMessage({ refused, checkFailed }: ViewChoice): string | null {
+  if (checkFailed) return 'Rich editing is off: Tether could not check this note. Edit it here in Source.'
+  if (!refused.length) return null
+  const labels = refused.map(block => blockLabels[block])
+  const last = labels.pop()
+  const reasons = labels.length ? `${labels.join(', ')} and ${last}` : last
+  return `Rich editing is off: this note has ${reasons}, which Rich editing would change. Edit it here in Source.`
+}
+
+async function chooseEditView(view: EditView, text: string): Promise<ViewChoice> {
+  if (view === 'source') return sourceView
+  try {
+    const { richBlocks } = await loadLazyModule(import('./richSafety'))
+    const refused = richBlocks(text)
+    return { view: refused.length ? 'source' : 'rich', refused, checkFailed: false }
+  } catch {
+    return { ...sourceView, checkFailed: true }
+  }
+}
 
 async function load(url: string, signal?: AbortSignal): Promise<{ text: string; bytes: Uint8Array; editable: boolean }> {
   const response = await reach(url, { signal, cache: 'no-store' })
@@ -48,10 +73,14 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   const [dirty, setDirty] = useState(false)
   const [save, setSave] = useState<SaveState>({ status: 'idle' })
   const handle = useRef<EditorHandle | null>(null)
+  const editRequest = useRef(0)
   const edit = file && editing?.url === file.url ? editing : null
   const unsaved = !!edit && (dirty || edit.carried)
+  // A check for an old file or editor must not seed a new editor.
+  useLayoutEffect(() => () => { ++editRequest.current }, [file?.url, edit])
   const leave = (then: () => void) => {
     if (unsaved && !confirm('Discard unsaved changes?')) return
+    ++editRequest.current
     setEditing(null); setDirty(false); setSave({ status: 'idle' }); then()
   }
   const guardedClose = () => leave(close)
@@ -92,11 +121,14 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
 
   const startEdit = async () => {
     if (!file || !current?.bytes || current.text === undefined) return
-    const base = await sha256Hex(current.bytes)
+    const request = ++editRequest.current
     // Rich editing writes the Markdown again in its own style. In a repository that makes noisy diffs, so Source comes first there.
-    const view: EditView = markdown && file.repo === false ? 'rich' : 'source'
+    const [base, choice] = await Promise.all([
+      sha256Hex(current.bytes), chooseEditView(markdown && file.repo === false ? 'rich' : 'source', current.text),
+    ])
+    if (request !== editRequest.current) return
     setDirty(false); setSave({ status: 'idle' })
-    setEditing({ url: file.url, view, seed: current.text, base, mount: 0, carried: false })
+    setEditing({ url: file.url, ...choice, seed: current.text, base, mount: 0, carried: false })
   }
   // A file opened to edit starts the editor once it loads.
   const started = useRef<string | null>(null)
@@ -106,15 +138,26 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
     void startEdit()
   })
   useEffect(() => { if (!file) started.current = null }, [file])
-  const switchView = (view: EditView) => {
-    if (!edit || edit.view === view) return
+  const switchView = async (view: EditView) => {
+    if (!edit) return
+    const request = ++editRequest.current
+    if (edit.view === view) return
     // Unchanged text keeps its seed, so a look at Rich and back does not restyle the file.
-    const text = dirty ? handle.current?.text() ?? edit.seed : edit.seed
-    setEditing({ ...edit, view, seed: text, mount: edit.mount + 1, carried: edit.carried || dirty })
+    const editorText = handle.current?.text() ?? edit.seed
+    const text = dirty ? editorText : edit.seed
+    const choice = view === 'rich' ? await chooseEditView(view, text) : sourceView
+    if (request !== editRequest.current) return
+    if (view === 'rich' && (handle.current?.text() ?? edit.seed) !== editorText) return
+    if (choice.view === edit.view) {
+      setEditing({ ...edit, ...choice })
+      return
+    }
+    setEditing({ ...edit, ...choice, seed: text, mount: edit.mount + 1, carried: edit.carried || dirty })
     setDirty(false)
   }
   const store = async (base: string) => {
     if (!file || !edit || !handle.current || save.status === 'saving') return
+    ++editRequest.current
     const text = handle.current.text()
     setSave({ status: 'saving' })
     try {
@@ -140,19 +183,31 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   }
   const loadDisk = async () => {
     if (!file || !edit) return
+    const request = ++editRequest.current
+    const editorText = handle.current?.text()
     try {
       const disk = await load(file.url)
+      if (request !== editRequest.current) return
+      const next = disk.editable ? await Promise.all([
+        sha256Hex(disk.bytes), chooseEditView(edit.view, disk.text),
+      ]) : null
+      if (request !== editRequest.current || handle.current?.text() !== editorText) return
       setState({ url: file.url, text: disk.text, lines: split(disk.text), bytes: disk.bytes, editable: disk.editable })
-      if (!disk.editable) { setEditing(null); setDirty(false); setSave({ status: 'idle' }); return }
-      setEditing({ ...edit, seed: disk.text, base: await sha256Hex(disk.bytes), mount: edit.mount + 1, carried: false })
+      if (next) {
+        const [base, choice] = next
+        setEditing({ ...edit, ...choice, seed: disk.text, base, mount: edit.mount + 1, carried: false })
+      } else setEditing(null)
       setDirty(false); setSave({ status: 'idle' })
-    } catch { setSave({ status: 'error', message: `Cannot reach ${host}. Try again.` }) }
+    } catch {
+      if (request === editRequest.current) setSave({ status: 'error', message: `Cannot reach ${host}. Try again.` })
+    }
   }
   const onDirty = (value: boolean) => { setDirty(value); if (value) setSave(old => old.status === 'saved' ? { status: 'idle' } : old) }
   const onSave = () => { if (edit) void store(edit.base) }
 
   const name = file?.path.split('/').pop() || file?.path
   const saveLabel = save.status === 'saving' ? 'Saving…' : save.status === 'saved' && !unsaved ? 'Saved' : 'Save'
+  const richRefusal = edit && richRefusalMessage(edit)
   return <dialog {...modal} className={`text-viewer${edit ? ' editing' : ''}`} aria-labelledby="text-viewer-title">{file && <>
     <div className="text-viewer-head">
       <div className="text-viewer-title"><h2 id="text-viewer-title">{name}{target && !edit ? <span>:{target}</span> : null}</h2><p title={file.path}><bdi>{file.path}</bdi></p></div>
@@ -174,8 +229,10 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
     {edit && (markdown || save.status === 'error' || save.status === 'conflict') && <div className="text-edit-bar">
       {markdown && <div className="view-switch" role="group" aria-label="Editor">
         {([['rich', 'Rich'], ['source', 'Source']] as const).map(([view, label]) => <button key={view} type="button" aria-pressed={edit.view === view}
-          onClick={() => switchView(view)}>{label}</button>)}
+          aria-disabled={view === 'rich' && richRefusal ? true : undefined}
+          onClick={() => void switchView(view)}>{label}</button>)}
       </div>}
+      {richRefusal && <p className="text-edit-hint" role="status">{richRefusal}</p>}
       {markdown && edit.view === 'rich' && file.repo !== false && save.status !== 'error' && save.status !== 'conflict' && <p className="text-edit-hint">Rich editing can restyle unchanged Markdown.</p>}
       {save.status === 'error' && <p className="text-edit-note" role="alert">{save.message}</p>}
       {save.status === 'conflict' && <div className="text-edit-note" role="alert">

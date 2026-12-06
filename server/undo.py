@@ -31,10 +31,12 @@ import coordinator
 import groups
 import helper_close
 import helper_tabs
+import pane_transition
 import paths
 import prefs_sync
 import projects
 import review_links
+import sleep_state
 import task_tree
 import tmux_merge
 import undo_store
@@ -287,12 +289,16 @@ def capture(pane, run=subprocess.run, entry=None):
     session, session_id, folder, window, index = fields[:5]
     values = fields[5:]
     options = {o: v for o, v in zip(auto_resume.OPTIONS, values) if v}
+    options.pop(sleep_state.OPTION, None)  # Undo reopens the original agent.
     session_options = {o: v for o, v in zip(auto_resume.SESSION_OPTIONS, values[len(auto_resume.OPTIONS):]) if v}
     tab = {'pane': pane, 'session': session, 'session_id': session_id, 'folder': folder, 'options': options,
            'session_options': session_options, 'name': options.get('@chat_name', ''), 'order': [int(window), int(index)],
            'agent': '', 'thread': '', 'profile': None, 'transcript': '', 'server': _server(run)}
     saved = auto_resume.saved_tab(pane)
-    if saved and (entry is None or (saved['thread'] == helper_tabs._thread(entry)
+    if entry and (asleep := entry.get('sleeping')):
+        tab.update(agent=asleep['agent'], thread=asleep['thread'], profile=asleep['profile'],
+                   transcript=asleep['transcript'], folder=asleep['cwd'])
+    elif saved and (entry is None or (saved['thread'] == helper_tabs._thread(entry)
                                      and saved['agent'] == entry.get('agent'))):
         tab.update(agent=saved['agent'], thread=saved['thread'], profile=saved.get('profile'),
                    transcript=saved.get('transcript') or '', folder=saved.get('folder') or folder)
@@ -414,6 +420,7 @@ class CloseInterrupted(RuntimeError):
     def __init__(self, error, members, identifier, label, *, stale=False, without_undo=(), unknown=()):
         super().__init__(error)
         self.status = 409 if stale else 503
+        self.stale = stale
         self.members = members
         self.undo = identifier
         self.label = label
@@ -1226,8 +1233,13 @@ def _reopen_check(tab, env, session_ok=True):
     if tab['agent'] in ('claude', 'codex'):
         if not tab.get('thread'):
             raise Refused(f'Tab {_q(tab["name"] or tab["session"])} had no conversation yet, so there is nothing to resume.')
-        holder = next((entry for entry in env.live() if entry.get('id') != 'saved'
-                       and entry.get('thread') == tab['thread']), None)
+        entries = env.live()
+        try:
+            sleep_state.check_thread_owner(tab['thread'], entries, run=env.run)
+        except pane_transition.Conflict as exc:
+            raise Refused(str(exc)) from exc
+        holder = next((entry for entry in entries if entry.get('id') != 'saved'
+                       and sleep_state.identity(entry) == (tab['agent'], tab['thread'])), None)
         if holder is not None:
             raise Refused(f'That conversation is open in tab {_q(holder.get("pane_name") or holder.get("label"))}.')
         import history  # slow import: only when a reopen is checked
@@ -1284,6 +1296,11 @@ def _reopen(tab, env, after=None):
     """Start the tab again: after the given pane (a session coming back), else in its own session at its old place
     (_target_session), else in a new session with its old name. Returns the new pane."""
     run = env.run
+    if tab['agent'] in ('claude', 'codex'):
+        try:
+            sleep_state.check_thread_owner(tab['thread'], env.fresh(), run=run)
+        except pane_transition.Conflict as exc:
+            raise Refused(str(exc)) from exc
     session_id = None if after else _target_session(tab, run)
     front = False
     if session_id:
@@ -1304,8 +1321,7 @@ def _reopen(tab, env, after=None):
         _unarchive_stack(tab)
         if tab['agent'] in ('claude', 'codex'):
             command = resume_command(tab['thread'], agent=tab['agent'], profile=tab.get('profile'))
-            _tmux(run, 'send-keys', '-t', pane, '-l', command)
-            _tmux(run, 'send-keys', '-t', pane, 'Enter')
+            sleep_state.send_resume(run, pane, tab['thread'], command)
     except Exception:
         _tmux(run, 'kill-pane', '-t', pane)
         raise

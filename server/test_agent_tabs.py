@@ -16,12 +16,55 @@ import agent_tab_cli as cli
 import agent_tabs
 import audit
 import auth
+import auto_resume
 import caller_pane
 import delegate
 import review_links
 import server
+import tab_tidy
+import terminal_input
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
+
+
+class LinkTargetTests(unittest.TestCase):
+    def test_resolves_names_and_ids_without_using_labels_or_the_caller(self):
+        caller = dict(id='%11', tmux_session='$1', pane_name='Caller')
+        target = dict(id='%12', tmux_session='$1', pane_name=' Review ', agent_name='Agent name', label='Claude')
+        other = dict(id='%13', tmux_session='$2', pane_name='%12')
+        entries = [caller, target, other]
+        for name, expected in (('Review', target), (' \ufeffrEVIEW\t', target), ('agent name', target),
+                               ('Caller', None), ('%11', None), ('%12', target), ('Claude', None), (' ', None)):
+            with self.subTest(name=name):
+                self.assertIs(agent_tabs.link_target(name, entries, caller), expected)
+
+    def test_picks_a_single_match_in_the_callers_session(self):
+        caller = dict(id='%11', tmux_session='$1', pane_name='Shared')
+        target = dict(id='%12', tmux_session='$2', pane_name='Shared')
+        other = dict(id='%13', tmux_session='$3', agent_name='shared')
+        entries = [caller, target, other]
+        self.assertIsNone(agent_tabs.link_target('shared', entries, caller))
+        other['tmux_session'] = '$1'
+        self.assertIs(agent_tabs.link_target('shared', entries, caller), other)
+
+    def test_trailing_tab_fallback_requires_no_exact_match(self):
+        caller = dict(id='%11', tmux_session='$1')
+        target = dict(id='%12', tmux_session='$2', pane_name='Review')
+        entries = [caller, target]
+        self.assertIs(agent_tabs.link_target('Review TAB', entries, caller), target)
+        self.assertIs(agent_tabs.link_target('%12 tab', entries, caller), target)
+        exact = dict(id='%13', tmux_session='$3', pane_name='Review tab')
+        entries.append(exact)
+        self.assertIs(agent_tabs.link_target('Review tab', entries, caller), exact)
+        entries.append(dict(id='%14', tmux_session='$4', agent_name='review tab'))
+        self.assertIsNone(agent_tabs.link_target('Review tab', entries, caller))
+
+    def test_length_limit_counts_utf16_code_units(self):
+        caller = dict(id='%11', tmux_session='$1')
+        for name, links in (('x' * 80, True), ('x' * 81, False), ('📌' * 40, True), ('📌' * 41, False)):
+            with self.subTest(name=name):
+                target = dict(id='%12', tmux_session='$1', agent_name=name)
+                self.assertIs(agent_tabs.link_target(name, [caller, target], caller), target if links else None)
 
 
 class AgentTabsTests(unittest.TestCase):
@@ -214,7 +257,8 @@ class AgentTabsTests(unittest.TestCase):
 
     def test_every_action_checks_the_caller_before_effects(self):
         requests = [dict(action=action) for action in
-                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list')]
+                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list',
+                     'working', 'name')]
         requests.append(dict(action='start', worktree='feature/other'))
         with contextlib.ExitStack() as stack:
             effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
@@ -333,19 +377,20 @@ class AgentTabsTests(unittest.TestCase):
                     self.assertEqual(start.call_args.kwargs['owner']['owner_pane'], '%12')
                     self.assertEqual(start.call_args.kwargs['owner']['home_pane'], '%13')
         self.entries.append(dict(id='%15', agent='claude', registry='/fake/15.json', thread=THREAD, writable=True))
+        self.mock_close_probes()
         with patch.object(agent_tabs.helper_tabs, 'load', return_value=(True, record)), \
                 patch.object(agent_tabs.helper_tabs, 'write_record'), \
                 patch.object(server, 'shared_status', return_value={'state': 'Idle'}), \
                 patch.object(server, 'timeline', return_value={}), \
-                patch.object(server, 'review_send', return_value='queued') as send, \
-                patch.object(agent_tabs.helper_close, 'close_pane') as close:
+                patch.object(server, 'review_send', return_value='queued') as send:
             for action in ('send', 'wait', 'close'):
                 with self.subTest(action=action):
                     body = dict(action=action, pane='%15', message='Follow up.')
                     self.assertEqual(self.request(dict(body, session='%13'))[0], 400)
                     self.assertEqual(self.request(body)[0], 200)
             send.assert_called_once()
-            close.assert_called_once_with('%15', self.run)
+            self.assertEqual([args[4] for args in self.kills()],
+                             [f"'kill-pane' '-t' '%15' ; display-message -p {auto_resume._DONE}"])
 
     def test_start_refuses_invalid_placement_before_launch_or_worktree(self):
         self.mock_placement()
@@ -369,6 +414,7 @@ class AgentTabsTests(unittest.TestCase):
             worktree.assert_not_called()
 
     def test_audit_records_one_start_and_close_with_cli_actor(self):
+        self.mock_close_probes()
         headers = {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%14'}
         ownership = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD}
         with patch.object(audit.paths, 'CONFIG', self.root), patch.object(audit, '_tab_name', return_value=('Source', None)), \
@@ -378,8 +424,13 @@ class AgentTabsTests(unittest.TestCase):
                 patch.object(agent_tabs.auto_resume, 'forget_pane'):
             self.assertEqual(self.request({'action': 'start', 'agent': 'claude', 'message': 'Task'}, headers)[0], 201)
             self.assertEqual(self.request({'action': 'close', 'pane': '%13'}, headers)[0], 200)
-            entries = {entry['kind']: entry for entry in audit.query()['entries']}
-            self.assertEqual(len(audit.query()['entries']), 2)
+            rows = audit.query()['entries']
+        self.assertCountEqual([entry['kind'] for entry in rows], ['tab.start', 'tab.close', 'tab.tidy', 'tab.tidy'])
+        entries = {entry['kind']: entry for entry in rows if entry['kind'] != 'tab.tidy'}
+        self.assertCountEqual([entry['detail'] for entry in rows if entry['kind'] == 'tab.tidy'], [
+            dict(action='close', outcome=outcome, case='idle', screen=None, digest=agent_tabs.helper_tabs.digest('idle'),
+                 caller='%12', target='%13', authority='owner', agent='claude', version=None, note=None, error=None)
+            for outcome in ('started', 'done')])
         for kind, summary in (('tab.start', 'Started tab Audit Log (claude)'), ('tab.close', 'Closed tab Reviewer')):
             self.assertEqual(entries[kind]['summary'], summary)
             self.assertEqual(entries[kind]['actor'], {'source': 'agent-cli', 'pane': '%12', 'tab': 'Source'})
@@ -837,6 +888,119 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': []}))
 
+    def mock_close_probes(self):
+        self.enterContext(patch.object(tab_tidy, '_recent_closes', {}))
+        for entry in self.entries:
+            entry.setdefault('tmux_session', '$1')
+            entry.setdefault('pane_pid', 22)
+        self.capture = self.enterContext(patch.object(terminal_input, 'capture', return_value='idle'))
+        self.draft = self.enterContext(patch.object(terminal_input, '_captured_draft', return_value=[]))
+        self.enterContext(patch.object(server, '_web_draft', return_value=''))
+
+        def run(args, **kwargs):
+            output = ''
+            if args[-1] == '#{pid}:#{start_time}':
+                output = '17:30\n'
+            elif args[-1] == tab_tidy.helper_close.CLOSE_FORMAT:
+                output = f'17:30\t{args[4]}\t$1\t22\n'
+            elif args[1] == 'if-shell':
+                output = auto_resume._DONE + '\n'
+            return subprocess.CompletedProcess(args, 0, output, '')
+
+        self.run.side_effect = run
+
+    def test_working_counts_other_awake_agents_in_the_callers_session(self):
+        self.entries[:] = [
+            dict(id='%12', agent='codex', tmux_session='$7'),
+            dict(id='%13', agent='claude', tmux_session='$7', pane_name='Claude worker', label='Old name'),
+            dict(id='%14', agent='codex', tmux_session='$7', agent_name='Codex worker'),
+            dict(id='%15', agent='antigravity', tmux_session='$7', label='Antigravity worker'),
+            dict(id='%16', agent='claude', tmux_session='$8'),
+            dict(id='%17', agent='shell', tmux_session='$7'),
+            dict(id='%18', agent='codex', tmux_session='$7', sleeping=True),
+            dict(id='%19', agent='claude', tmux_session='$7'),
+            dict(id='%20', agent='codex', tmux_session='$7'),
+            dict(id='%21', agent='antigravity', tmux_session='$7'),
+        ]
+        states = {'%13': 'Working', '%14': 'Working', '%15': 'Unknown', '%19': 'Idle',
+                  '%20': 'Approval', '%21': 'Input needed'}
+
+        def status(entry):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return {'state': states[entry['id']]}
+
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())  # discovery can wait on tmux: never under the write lock
+            return self.entries
+
+        with patch.object(server, 'shared_status', side_effect=status) as shared, \
+                patch.object(server, 'sessions', side_effect=discover) as sessions:
+            self.assertEqual(self.request({'action': 'working'}), (200, {
+                'session': '$7',
+                'working': [{'pane': '%13', 'name': 'Claude worker', 'agent': 'claude'},
+                            {'pane': '%14', 'name': 'Codex worker', 'agent': 'codex'}],
+                'unknown': [{'pane': '%15', 'name': 'Antigravity worker', 'agent': 'antigravity'}],
+            }))
+            self.assertEqual([call.args[0]['id'] for call in shared.call_args_list], list(states))
+            sessions.assert_called()
+        self.assertEqual(review_links.reviewed_by(), {})
+        self.run.assert_not_called()
+
+    def test_name_uses_the_discovered_pane_name_without_the_write_lock(self):
+        full = 'x' * 45
+        self.entries[1].update(pane_name=full[:40], full_pane_name=full, agent_name='Agent name')
+
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return self.entries
+
+        with patch.object(server, 'sessions', side_effect=discover) as sessions:
+            self.assertEqual(self.request({'action': 'name', 'pane': '%13'}), (200, {'pane': '%13', 'name': full[:40]}))
+            sessions.assert_called()
+        self.assertIsNone(agent_tabs.link_target(full, self.entries, self.entries[0]))
+        self.run.assert_not_called()
+
+    def test_name_falls_back_to_the_agent_name_and_reports_shared_names(self):
+        self.entries[0].update(tmux_session='$1', pane_name='Shared')
+        self.entries[1].update(tmux_session='$2', pane_name=' Shared ', agent_name=' Agent name ')
+        self.entries[2].update(tmux_session='$3', pane_name='Other', agent_name='shared')
+        payload = {'action': 'name', 'pane': '%13'}
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'Agent name'}))
+        self.entries[1]['agent_name'] = ' '
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None,
+                                                       'reason': '2 tabs share the name "Shared"'}))
+        self.entries[1]['agent_name'] = 'x' * 81
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None,
+                                                       'reason': 'the name is 81 characters, over 80'}))
+
+    def test_name_refuses_names_that_do_not_reach_the_linker_in_backticks(self):
+        payload = {'action': 'name', 'pane': '%13'}
+        for name, reason in (
+                ('README', '"README" in backticks may open as a file, not a tab'),
+                ('notes.md', '"notes.md" in backticks may open as a file, not a tab'),
+                ('B12 fix/review', '"B12 fix/review" in backticks may open as a file, not a tab'),
+                ('fix`now', 'the name has a backtick, so it cannot sit in backticks'),
+                ('%3', 'the name "%3" reads as a pane ID, which links to that pane')):
+            with self.subTest(name=name):
+                self.entries[1].update(pane_name=name, agent_name='')
+                self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None, 'reason': reason}))
+        self.entries[1].update(pane_name='README', agent_name='Docs review')
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'Docs review'}))
+        self.entries[1].update(pane_name='B69 review v2.0 notes', agent_name='')  # a space: never a bare file name
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'B69 review v2.0 notes'}))
+
+    def test_name_reports_unnamed_own_unknown_and_invalid_panes(self):
+        for pane, status, reply in (
+                ('%13', 200, {'pane': '%13', 'name': None, 'reason': 'the tab has no name'}),
+                ('%12', 200, {'pane': '%12', 'name': None,
+                              'reason': 'this is your own tab; Tether does not link a tab in its own chat'}),
+                ('%99', 400, {'error': 'No tab %99 in Tether.'}),
+                ('13', 400, {'error': 'Choose a pane ID such as %12.'}),
+                ('%١٣', 400, {'error': 'Choose a pane ID such as %12.'}),
+                (None, 400, {'error': 'Choose a pane ID such as %12.'})):
+            with self.subTest(pane=pane):
+                self.assertEqual(self.request({'action': 'name', 'pane': pane}), (status, reply))
+
     def close(self, target='%13', record=None, exists=True, state='Idle', **extra):
         self.status_shared.return_value = {'state': state}
         with patch.object(agent_tabs.helper_tabs, 'load', return_value=(exists, record)), \
@@ -845,19 +1009,43 @@ class AgentTabsTests(unittest.TestCase):
         return result, forget
 
     def kills(self):
-        return [call for call in self.run.call_args_list if 'kill-pane' in call.args[0]]
+        return [call.args[0] for call in self.run.call_args_list
+                if call.args[0][1] == 'if-shell' and call.args[0][4].startswith("'kill-pane' ")]
 
     def test_close_by_owner_kills_pane_forgets_resume_and_drops_links(self):
+        self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         self.link(worker='%13', reviewer='%14')
         record = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD}
-        result, forget = self.close(record=record)
+        with patch.object(tab_tidy, 'act', wraps=tab_tidy.act) as tidy:
+            result, forget = self.close(record=record)
+        self.assertIs(tidy.call_args.kwargs['user_prompt_at'], server.task_user_prompt_at)
+        self.assertIs(tidy.call_args.kwargs['last_turn'], server.last_turn)
         self.assertEqual(result, (200, {'closed': '%13'}))
         forget.assert_called_once_with('%13', run=self.run)
-        self.assertEqual(self.kills()[0].args[0][-3:], ['kill-pane', '-t', '%13'])
+        self.assertEqual([args[3:] for args in self.kills()], [[
+            '#{==:#{pid}:#{start_time},17:30}', f"'kill-pane' '-t' '%13' ; display-message -p {auto_resume._DONE}",
+            'display-message -p ' + auto_resume._OTHER]])
         self.assertEqual(review_links.reviewed_by(), {})
 
+    def test_owner_closes_a_helper_without_a_conversation_on_either_first_run_screen(self):
+        self.mock_close_probes()
+        self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
+        target = self.entries[1]
+        target.update(thread=None, pending_conversation=True)
+        record = dict(owner_pane='%12', owner_thread=THREAD, helper_thread=None, sent_at=1)
+        for agent, state, name in (
+                ('claude', 'Approval', 'claude_2.1.337_trust/trust_50.ansi'),
+                ('codex', 'Input needed', 'codex_0.172.0_command_center/no_thread_120.ansi')):
+            with self.subTest(agent=agent):
+                target['agent'] = agent
+                self.capture.return_value = (Path(__file__).parent / 'fixtures' / name).read_text()
+                self.assertEqual(self.close(record=record, state=state)[0], (200, {'closed': '%13'}))
+        self.assertEqual(len(self.kills()), 2)
+        self.draft.assert_not_called()
+
     def test_close_reads_the_caller_and_target_from_uncached_discovery(self):
+        self.mock_close_probes()
         # The one-second cache still shows the reviewer's old conversation; the fresh read shows a new one.
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         self.link(worker='%13', reviewer='%12')
@@ -871,6 +1059,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.close()[0], (200, {'closed': '%13'}))
 
     def test_close_by_linked_reviewer_without_owner_record(self):
+        self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         self.link(worker='%13', reviewer='%12')
         result, forget = self.close()
@@ -878,6 +1067,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(len(self.kills()), 1)
 
     def test_close_refusals_leave_pane_open(self):
+        self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         self.link(worker='%13', reviewer='%12')
         stranger = {'owner_pane': '%14', 'owner_thread': None, 'helper_thread': None}
@@ -887,8 +1077,8 @@ class AgentTabsTests(unittest.TestCase):
             (dict(exists=False), 400, 'That session has ended.'),
             (dict(target='%14', record=stranger), 400, 'not a helper of this tab'),
             (dict(state='Working'), 503, 'That tab is working'),
-            (dict(state='Approval'), 503, 'That tab is working'),
-            (dict(state='Input needed'), 503, 'That tab is working'),
+            (dict(state='Approval'), 503, 'cannot verify this screen'),
+            (dict(state='Input needed'), 503, 'cannot verify this screen'),
         ]
         for kwargs, code, text in cases:
             with self.subTest(**kwargs):
@@ -906,6 +1096,41 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(result, (200, {'closing': '%12', 'when': 'after this reply ends'}))
         self.assertEqual(schedule.call_args.args[0]['id'], '%12')
         self.assertEqual(self.kills(), [])
+
+    def test_close_self_watch_takes_the_send_lock_after_the_request(self):
+        # B577 round 12: the route's lock is a one-use bound pane_write; the watcher needs the Lock behind it.
+        self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Idle'}))
+        jobs = []
+
+        class Deferred:
+            def __init__(self, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                jobs.append(self.target)
+
+        import self_close
+        import undo
+        self.enterContext(patch.object(self_close, 'FILE', self.root / 'self-close.json'))
+        self.enterContext(patch.object(self_close.threading, 'Thread', Deferred))
+        self.enterContext(patch.object(self_close, 'POLL', 0))
+        self.enterContext(patch.object(self_close, 'STEADY', 0))
+        self.enterContext(patch.object(undo, 'capture_safe', return_value=None))
+        close = self.enterContext(patch.object(undo, 'close_tab'))
+        watched = []
+        real_watch = self_close.watch
+        self.enterContext(patch.object(self_close, 'watch',
+                                       side_effect=lambda *a, **k: watched.append(real_watch(*a, **k)) or watched[-1]))
+        for body in ({'action': 'close', 'self': True}, {'action': 'close', 'self': True, 'thread': THREAD}):
+            with self.subTest(body=body):
+                jobs.clear(), watched.clear(), close.reset_mock()
+                self.assertEqual(self.request(body), (200, {'closing': '%12', 'when': 'after this reply ends'}))
+                self.assertFalse(server.SEND_LOCK.locked())
+                self.assertEqual(len(jobs), 1)
+                jobs[0]()  # the watcher thread, after the request ended
+                self.assertEqual(watched, ['closed'])
+                self.assertEqual(close.call_args.args[0], '%12')
+                self.assertFalse(server.SEND_LOCK.locked())
 
     def test_close_by_owner_after_thread_change_is_stale(self):
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
@@ -927,6 +1152,12 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_dismiss_only_takes_a_pane(self):
+        self.assertEqual(cli.arguments(['dismiss', '--pane', '%13']), {'action': 'dismiss', 'pane': '%13'})
+        for args in ([], ['--pane', '%13', '2'], ['--pane', '%13', '--choice', '2']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                cli.arguments(['dismiss', *args])
+
     def test_hold_and_resume_require_worker_and_pass_optional_reviewer(self):
         for action in ('hold', 'resume'):
             with self.subTest(action=action):
@@ -1029,6 +1260,20 @@ class CLITests(unittest.TestCase):
         self.assertEqual(cli.main(['escalate', '--pane', '%13']), 0)
         self.assertEqual(self.payload(), dict(action='escalate', session='%12', pane='%13'))
 
+    def test_name_prints_only_the_name_on_success(self):
+        self.assertEqual(cli.main(['name', '--pane', '%13']), 0)
+        self.assertEqual(self.payload(), dict(action='name', session='%12', pane='%13'))
+        self.assertEqual(self.stdout.getvalue(), 'task\n')
+        self.assertEqual(self.stderr.getvalue(), '')
+
+    def test_name_prints_explanation_to_stdout_when_no_name_links(self):
+        response = self.opener.open.return_value.__enter__.return_value
+        response.read.return_value = b'{"pane": "%13", "name": null, "reason": "the tab has no name"}'
+        self.assertEqual(cli.main(['name', '--pane', '%13']), 1)
+        self.assertEqual(self.stdout.getvalue(),
+                         'No linkable name for %13: the tab has no name. Describe the tab in words instead.\n')
+        self.assertEqual(self.stderr.getvalue(), '')
+
     def test_link_builds_pair_body(self):
         self.assertEqual(cli.main(['link', '--worker', '%13', '--reviewer', '%12']), 0)
         self.assertEqual(self.payload(), dict(action='link', session='%12', worker='%13', reviewer='%12'))
@@ -1043,7 +1288,7 @@ class CLITests(unittest.TestCase):
     def test_invalid_arguments_return_one_with_tab_error(self):
         for args in (['start'], ['start', '--review-it'], ['start', '--review-it', '--reviews-me'],
                      ['start', '--agent', 'shell', 'task'], ['stop'], ['link'],
-                     ['link', '--worker', '%12'], ['link', '--reviewer', '%13'], ['unknown']):
+                     ['link', '--worker', '%12'], ['link', '--reviewer', '%13'], ['name'], ['unknown']):
             with self.subTest(args=args):
                 self.stderr.seek(0)
                 self.stderr.truncate()

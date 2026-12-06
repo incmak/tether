@@ -81,7 +81,7 @@ async function fixtureServer(t) {
 async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
-  nowLocal, browserZone, skew = 0, dated, pausedClock = false,
+  nowLocal, browserZone, skew = 0, dated, pausedClock = false, instantOffset = () => nowLocal?.offset ?? 19800,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -135,6 +135,10 @@ async function open(t, browser, origin, viewport, {
         const old = live.get(body.id)
         const reject = (status, error) => route.fulfill({ status, json: { error } })
         let time = { due: body.due }
+        if (action === 'resolve' && body.zone === zone && body.when?.endsWith('Z')) {
+          const due = Date.parse(body.when) / 1000
+          if (Number.isFinite(due)) return route.fulfill({ json: { due, due_local: { zone, offset: instantOffset(due) } } })
+        }
         if ('when' in body) {
           const match = body.zone === zone && wallTimes[body.when]
           if (!match) return reject(400, 'Unexpected wall time in fixture')
@@ -1178,6 +1182,106 @@ test('Reminders in Chromium', async t => {
   const havanaOffset = { zone: havana, offset: -14400 }
   const oldHavana = { zone: havana, nowLocal: havanaOffset, browserZone: 'Etc/GMT+5' }
   const midnight = Date.parse('2026-11-02T04:30:00Z') / 1000
+
+  for (const [width, seconds, label] of [[320, 7200, 'Mon 2 Nov 2026, 00:30'], [1280, 3600, 'Sun 1 Nov 2026, 23:30']]) {
+    await t.test(`${width}px Havana elapsed preview uses the server offset and saves the elapsed time`, async t => {
+      const now = midnight - 7170
+      const { page, sheet } = await open(t, browser, origin, { width, height: 800 }, { ...oldHavana, now, pausedClock: true })
+      const field = sheet.getByRole('textbox', { name: 'When (UTC-04:00)' })
+      const add = button(sheet, 'Add reminder')
+      await field.waitFor()
+      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Use the server offset')
+      const typed = seconds === 7200
+      const request = await post(page, 'resolve', async () => {
+        if (typed) await field.fill('in 2 h')
+        else await button(sheet, 'In 1 h').click()
+        await page.clock.runFor(250)
+      })
+      assert.deepEqual(request, { when: new Date((now + seconds) * 1000).toISOString(), zone: havana })
+      await sheet.getByText(`${label} UTC-04:00`, { exact: true }).waitFor()
+      if (typed) {
+        await button(sheet, 'Repeat: Never').press('Enter')
+        const weekly = sheet.getByRole('option', { name: /^Every week(?!day)/ })
+        assert.match(await weekly.textContent(), /On Mondays/)
+        await sheet.getByRole('listbox', { name: 'Repeat' }).press('Escape')
+      }
+      const body = await post(page, 'add', () => add.click())
+      assert.deepEqual(body, { text: 'Use the server offset', repeat: null,
+        ...(typed ? { due: now + seconds + 0.25 } : { pick: 'in 1 hour', picked_at: now, zone: havana }),
+      })
+    })
+  }
+
+  const spring = Date.parse('2026-03-08T05:00:00Z') / 1000
+  const springOffset = at => at < spring ? -18000 : -14400
+
+  await t.test('Havana elapsed edit previews the offset at the target across a transition', async t => {
+    const now = spring - 1800
+    const { page, sheet } = await open(t, browser, origin, { width: 320, height: 800 }, {
+      ...oldHavana, now, nowLocal: { zone: havana, offset: springOffset(now) }, instantOffset: springOffset, records: [upcoming],
+    })
+    await button(sheet, `Edit: ${upcoming.text}`).click()
+    const edit = sheet.getByRole('form', { name: `Edit reminder: ${upcoming.text}` })
+    await edit.getByRole('textbox', { name: 'When (UTC-05:00)' }).fill('in 2 h')
+    await edit.getByText('Sun 8 Mar 2026, 02:30 UTC-04:00', { exact: true }).waitFor()
+    assert.deepEqual(await post(page, 'edit', () => button(edit, 'Save').click()), { id: upcoming.id, due: now + 7200 })
+  })
+
+  await t.test('Havana elapsed preview keeps its resolved label until the next minute reply', async t => {
+    const now = spring - 7230
+    const { page, sheet } = await open(t, browser, origin, { width: 1280, height: 800 }, {
+      ...oldHavana, now, pausedClock: true, nowLocal: { zone: havana, offset: springOffset(now) }, instantOffset: springOffset,
+    })
+    const field = sheet.getByRole('textbox', { name: 'When (UTC-05:00)' })
+    const hint = sheet.getByText('Sat 7 Mar 2026, 23:59 UTC-05:00', { exact: true })
+    const requests = []
+    const refresh = Promise.withResolvers()
+    t.after(() => refresh.resolve())
+    await page.route(`**${API}reminders/resolve`, async route => {
+      requests.push(route.request().postDataJSON())
+      if (requests.length === 1) {
+        const due = spring - 30
+        return route.fulfill({ json: { due: due + 7200, due_local: { zone: havana, offset: springOffset(due) } } })
+      }
+      await refresh.promise
+      return route.fallback()
+    })
+    await field.waitFor()
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the checked label')
+    await field.fill('in 2 h')
+    await sheet.getByText('Checking time…', { exact: true }).waitFor()
+    assert.ok(await button(sheet, 'Add reminder').isEnabled())
+    await page.clock.runFor(15000)
+    await hint.waitFor()
+    assert.deepEqual(requests, [{ when: '2026-03-08T04:59:30.000Z', zone: havana }])
+    const refreshed = page.waitForRequest(request => request.url().endsWith('/reminders/resolve'))
+    await page.clock.runFor(15000)
+    await page.clock.runFor(1000)
+    assert.deepEqual((await refreshed).postDataJSON(), { when: '2026-03-08T05:00:00.000Z', zone: havana })
+    assert.ok(await hint.isVisible())
+    refresh.resolve()
+    await sheet.getByText('Sun 8 Mar 2026, 01:00 UTC-04:00', { exact: true }).waitFor()
+  })
+
+  for (const [name, fail] of [
+    ['network abort', route => route.abort('internetdisconnected')],
+    ['server error', route => route.fulfill({ status: 503, json: { error: 'Time check unavailable' } })],
+    ['wrong zone', route => route.fulfill({ json: { due: midnight, due_local: { zone: 'UTC', offset: -14400 } } })],
+    ['invalid offset', route => route.fulfill({ json: { due: midnight, due_local: { zone: havana, offset: '-14400' } } })],
+  ]) {
+    await t.test(`Havana elapsed preview falls back after ${name} and keeps Add available`, async t => {
+      const now = midnight - 7200
+      const { page, sheet } = await open(t, browser, origin, { width: 320, height: 800 }, { ...oldHavana, now })
+      await page.route(`**${API}reminders/resolve`, fail)
+      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Use the device estimate')
+      await sheet.getByRole('textbox', { name: 'When (UTC-04:00)' }).fill('in 2 h')
+      await sheet.getByText('Sun 1 Nov 2026, 23:30 UTC-05:00. Tether checks this time when the server answers.', { exact: true }).waitFor()
+      assert.equal(await button(sheet, 'Retry time check').count(), 0)
+      const add = button(sheet, 'Add reminder')
+      assert.ok(await add.isEnabled())
+      assert.deepEqual(await post(page, 'add', () => add.click()), { text: 'Use the device estimate', due: midnight, repeat: null })
+    })
+  }
 
   await t.test('Havana uses the listing time zone when the browser is still on the previous day', async t => {
     const when = '2026-11-03T01:30:00'

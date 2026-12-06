@@ -4,7 +4,8 @@ A tab becomes the coordinator through Tether or when its agent runs `agent_coord
 @tether_role (coordinator, coordinator-needs or coordinator-off: which updates it gets) marks it. Session discovery
 reads that option (entry['coordinator']) and a resumed pane keeps it.
 The coordinator reads only the state and the last reply of each tab (tabs, reply), never a transcript. It may send a
-message to any agent tab of its own session (send). To start a tab it uses agent_tab_cli.py as every tab does.
+message to agent tabs in its own session (send), except reviewer tabs. To start a tab it uses agent_tab_cli.py as every
+tab does.
 
 Feed.observe runs in the server monitor. When a tab finishes a turn, fails, or waits on the user, the feed sends
 the coordinator one short status message, so the coordinator can tell the user without polling. It sends only while the
@@ -34,6 +35,8 @@ import needs
 import parser_store
 import paths
 import push
+import review_links
+import sleep_state
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -56,6 +59,7 @@ MAX_EVENTS = 20
 FINISHED = ('done', 'asks', 'failed')
 KNOWN = ('Idle', 'Working', 'Approval', 'Input needed')   # other states (Unknown, Unavailable) may change back
 CLAIM_FIRST = 'This tab is not the coordinator. Run claim first, when the user asked this tab to coordinate.'
+COORDINATOR_REVIEWER_SEND = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
 
 
 def cli():
@@ -89,7 +93,11 @@ def rules():
         f'6. The user sets how much you report, in words. Then run `{own} events all|needs|off` '
         '(all: finished and waiting tabs; needs: tabs that wait on the user or failed; off: none) and follow it.\n'
         '7. Tell the user which tab took each task. Write tab names in backticks.\n'
-        f'8. `{own} release` ends the coordinator role.')
+        f'8. `{own} release` ends the coordinator role.\n'
+        "9. A tab whose agent crashed, a tab with no conversation stuck on Claude's folder-trust prompt or "
+        f"Codex's command center, or a finished idle tab: `{own} close --pane %N` "
+        "(Tether saves any unsent draft to the project notes first). Codex's app sign-in dialog: "
+        f'`{own} dismiss --pane %N` (chooses Back). Tether refuses other tabs and screens; tell the user what it said.')
 
 
 def _run(run, args):
@@ -266,6 +274,8 @@ def browser_role(body, *, fresh, lock, run, status, send):
     with lock:
         entries = fresh()
         target = next((entry for entry in entries if entry['id'] == pane), None)
+        if target is not None:
+            sleep_state.check_thread(target, thread)
         if target is None or not isinstance(thread, str) or not thread or thread != target.get('thread'):
             raise ValueError('That tab started a new chat. Try again.')
         if target.get('agent') not in AGENTS:
@@ -297,9 +307,19 @@ def _send_state(target, status):
     return state
 
 
-def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline):
+def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
+        send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None):
     """One coordinator command from the tab `caller`. Returns (HTTP status, reply)."""
     action = body.get('action')
+    if action in ('close', 'dismiss'):
+        import tab_tidy  # undo imports coordinator for the tab's saved role
+
+        if caller is not None:
+            body = dict(body, session=caller['id'])
+        return 200, tab_tidy.act(body, via='coordinator', lock=send_lock if send_lock is not None else lock,
+                                 fresh=fresh, run=run, status=fresh_status, timeline=timeline, last_turn=last_turn,
+                                 user_prompt_at=user_prompt_at, watching=watching, web_draft=web_draft,
+                                 screen_write=screen_write)
     if caller.get('agent') not in AGENTS:
         raise ValueError('Only a Claude or Codex tab can be the coordinator.')
     pane, session, chat = caller['id'], caller.get('tmux_session'), caller.get('transcript')
@@ -344,12 +364,14 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
             if not _same_chat(target, session, target_chat) or target.get('agent') not in AGENTS:
                 raise ValueError('That tab moved or started a new chat. Run tabs again.')
             state = _send_state(target, fresh_status)
+            review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
             delivery = send(target, message, state)
         return 200, {'sent': True, 'pane': target['id'], 'name': name_of(target), 'delivery': delivery}
     raise ValueError('Unknown action.')
 
 
-def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline):
+def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
+          send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None):
     credential = handler.headers.get('X-Tether-Hook', '')
     if (not auth.is_loopback(handler.client_address[0]) or not credential
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
@@ -360,12 +382,14 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
         return
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
-        entries = sessions()
+        entries = [] if body.get('action') in ('close', 'dismiss') else sessions()
         caller = next((entry for entry in entries if entry['id'] == claimed), None)
-        if caller is None:
+        if caller is None and body.get('action') not in ('close', 'dismiss'):
             raise ValueError('That session has ended. Select another tab.')
         handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
-                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
+                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline,
+                             send_lock=send_lock, watching=watching, web_draft=web_draft, screen_write=screen_write,
+                             user_prompt_at=user_prompt_at, last_turn=last_turn))
 
 
 def message(events, mode):

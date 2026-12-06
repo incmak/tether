@@ -2,12 +2,14 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.error import HTTPError
 
 import agent_backlog_cli as cli
 import audit
@@ -106,6 +108,64 @@ class BacklogCliTests(unittest.TestCase):
         code, _, err = self.run_cli('done', 'nothing')
         self.assertEqual(code, 1)
         self.assertIn('No open item matches', err)
+
+    def test_priority_command_marks_and_clears_an_open_item(self):
+        backlog.add('Fix login', project='tether')
+        self.assertEqual(self.run_cli('priority', 'B1'), (0, 'Priority on: B1 Fix login\n', ''))
+        self.assertIn('  - Priority: yes\n', self.text())
+        self.assertEqual(self.run_cli('priority', 'B1', '--off'), (0, 'Priority off: B1 Fix login\n', ''))
+        self.assertNotIn('Priority:', self.text())
+
+    def test_next_reports_priority_or_none_without_a_server_call(self):
+        with mock.patch.object(cli.agent_tab_cli, 'connection') as connection:
+            backlog.add('Inbox', details=['Priority: yes'])
+            self.assertEqual(self.run_cli('next'), (0, 'none: no open item is left in tether. Stop.\n', ''))
+            backlog.add('Regular item', project='other')
+            backlog.add('Important item', project='other', details=['Priority: yes'])
+            self.assertEqual(self.run_cli('next', '--project', 'other'),
+                             (0, 'priority: 1 open priority item(s). Take one of these first:\n- B3 Important item\n', ''))
+        connection.assert_not_called()
+
+    def test_next_holds_when_the_tab_count_cannot_be_read(self):
+        backlog.add('Candidate', project='tether')
+        prefix = 'hold: Tether could not count the working agent tabs'
+        suffix = 'Do not start a new backlog tab.\n'
+        with mock.patch.object(cli.agent_tab_cli, 'connection') as connection:
+            with mock.patch.dict(os.environ, {'TMUX_PANE': ''}):
+                self.assertEqual(self.run_cli('next'), (0, f'{prefix} (Run this inside a Tether tab.). {suffix}', ''))
+            connection.assert_not_called()
+            http_error = HTTPError('http://localhost', 503, 'Unavailable', {}, io.BytesIO(b'{"error":"Try again."}'))
+            for error, reason in ((PermissionError('Blocked'), 'Blocked'), (http_error, 'Try again.')):
+                with self.subTest(reason=reason):
+                    connection.side_effect = error
+                    self.assertEqual(self.run_cli('next'), (0, f'{prefix} ({reason}). {suffix}', ''))
+            connection.side_effect = None
+            opener = mock.MagicMock()
+            connection.return_value = (opener, mock.sentinel.request)
+            read = opener.open.return_value.__enter__.return_value.read
+            for reply in (b'invalid JSON', b'{}', b'{"session":"$7","working":[]}',
+                          b'{"session":"$7","working":[],"unknown":[{"name":"Incomplete"}]}'):
+                with self.subTest(reply=reply):
+                    read.return_value = reply
+                    self.assertEqual(self.run_cli('next'), (0, f'{prefix} (Invalid working tab reply.). {suffix}', ''))
+
+    def test_next_holds_at_the_limit_and_picks_below_it(self):
+        backlog.add('Candidate', project='tether')
+        working = [dict(pane=f'%{at}', name=f'Tab {at}', agent='codex') for at in range(1, 5)]
+        unknown = [dict(pane='%5', name='Tab 5', agent='antigravity')]
+        opener = mock.MagicMock()
+        read = opener.open.return_value.__enter__.return_value.read
+        with mock.patch.object(cli.agent_tab_cli, 'connection', return_value=(opener, mock.sentinel.request)) as connection:
+            read.return_value = json.dumps(dict(session='$7', working=working, unknown=unknown)).encode()
+            self.assertEqual(self.run_cli('next'), (0,
+                'hold: 5 other agent tabs are working in this session (limit 5): Tab 1, Tab 2, Tab 3, Tab 4, '
+                'Tab 5 (state unknown). Do not start a new backlog tab.\n', ''))
+            read.return_value = json.dumps(dict(session='$7', working=working[1:], unknown=unknown)).encode()
+            self.assertEqual(self.run_cli('next'), (0,
+                'pick: 4 other agent tabs are working in this session (limit 5). Pick the open item you judge most valuable, '
+                'not simply the oldest. Skip items that need a product, business or safety decision from the user.\n'
+                '- B1 Candidate\n', ''))
+        connection.assert_called_with({'action': 'working', 'session': '%12'})
 
     def test_archive_reports_a_dry_run_then_moves_the_finished_items(self):
         self.assertEqual(self.run_cli('add', 'Keep')[0], 0)

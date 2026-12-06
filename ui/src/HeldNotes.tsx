@@ -17,13 +17,8 @@ type FocusPlan = {
   until?: number
 }
 
-// A note is armed by what it says, not by its place: a refresh can shift places under the finger.
-// Twins (one batch can save the same text twice, with the same time) differ by their copy number.
-const noteKey = (topicId: string, notes: HeldNote[], index: number) => {
-  const note = notes[index]
-  const copy = notes.slice(0, index).filter(other => other.at === note.at && other.text === note.text).length
-  return `${topicId}\n${note.at}\n${copy}\n${note.text}`
-}
+// A refresh can move a note to a different position. Its id stays the same.
+const noteKey = (topicId: string, note: HeldNote) => `${topicId}\n${note.id}`
 const clearKey = (topic: HeldTopic) => `${topic.id}\nclear`
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
 
@@ -55,7 +50,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
   // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
   const lastNote = useRef<{ id: string; notes: HeldNote[]; index: number } | null>(null)
   const sheetId = useId()
-  const shape = JSON.stringify(topics.map(topic => [topic.id, topic.notes.map(note => [note.at, note.text])]))
+  const shape = JSON.stringify(topics.map(topic => [topic.id, topic.notes.map(note => [note.id, note.text])]))
   // The draft Friday last put on screen. It opens the sheet once per request, when the list holds that revision.
   const [checked, setChecked] = useState<HeldDraftRequest | null>(null)
   const [shown, setShown] = useState<HeldDraftRequest | null>(null)
@@ -109,7 +104,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
         // Keep the latest list when the same note button keeps focus.
         if (at instanceof HTMLElement && at.matches('.live-held-remove') && sheet.current?.contains(at)) {
           for (const topic of topics) {
-            const index = topic.notes.findIndex((_, i) => noteKey(topic.id, topic.notes, i) === at.dataset.key)
+            const index = topic.notes.findIndex(note => noteKey(topic.id, note) === at.dataset.key)
             if (index < 0) continue
             lastNote.current = { id: topic.id, notes: topic.notes, index }
             break
@@ -117,7 +112,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
         }
         return
       }
-      // A refresh removed the focused row (a twin behind a removed copy changes key): follow its note.
+      // A refresh removed the focused row. Find the next surviving note from the previous list.
       // Focus that left the widget clears focusInside, and a refresh must not pull it back.
       const last = lastNote.current
       if (!last || !focusInside.current || !sheet.current) return
@@ -134,14 +129,14 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
       const topic = topics.find(item => item.id === wanted.id)
       if (topic) {
         const index = placeAfterDrop(wanted.before, topic.notes, wanted.tapped, wanted.dropped)
-        if (index >= 0) keys = [noteKey(topic.id, topic.notes, index), ...keys]
+        if (index >= 0) keys = [noteKey(topic.id, topic.notes[index]), ...keys]
       }
     }
     // Use each other topic's first note from the list on screen now.
     for (const id of plan.otherIds) {
       const topic = topics.find(item => item.id === id)
       if (!topic) continue
-      if (topic.notes[0]) keys.push(noteKey(id, topic.notes, 0))
+      if (topic.notes[0]) keys.push(noteKey(id, topic.notes[0]))
       keys.push(clearKey(topic))
     }
     const buttons = [...(sheet.current?.querySelectorAll<HTMLElement>('[data-key]') ?? [])]
@@ -226,7 +221,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
 
   async function remove(topicIndex: number, noteIndex?: number) {
     const topic = topics[topicIndex]
-    const key = noteIndex === undefined ? clearKey(topic) : noteKey(topic.id, topic.notes, noteIndex)
+    const key = noteIndex === undefined ? clearKey(topic) : noteKey(topic.id, topic.notes[noteIndex])
     if (armed !== key) { setArming({ key, shape }); setProblem(''); return }
     setBusy(true)
     const next = afterRemove(topicIndex, noteIndex)
@@ -240,9 +235,10 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
     document.addEventListener('focusin', onMove)
     stopWatch.current = () => { document.removeEventListener('focusin', onMove); stopWatch.current = null }
     try {
+      // Older servers need the note number to distinguish a note drop from a topic clear.
       await api(`${PATH}/drop`, noteIndex === undefined
         ? { id: topic.id, count: topic.notes.length, texts: topic.notes.map(item => item.text) }
-        : { id: topic.id, note: noteIndex + 1, text: topic.notes[noteIndex].text })
+        : { id: topic.id, note: noteIndex + 1, note_id: topic.notes[noteIndex].id, text: topic.notes[noteIndex].text })
       setArming({ key: '', shape: '' }); setProblem('')
     } catch (failure) {
       // A failed delete disarms too: the next delete starts again from one tap that only arms.
@@ -281,7 +277,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
         <h4><span>{topic.title}</span>{topic.chat && <small>for {topic.chat}</small>}</h4>
         <ol>
           {topic.notes.map((note, index) => {
-            const key = noteKey(topic.id, topic.notes, index), on = armed === key
+            const key = noteKey(topic.id, note), on = armed === key
             // Key by the note, not its place: when another note goes, this row and its focus stay.
             return <li key={key}>
               <span>{note.text}</span>

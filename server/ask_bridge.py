@@ -785,6 +785,16 @@ class Pending:
             return any(item['identity'] == identity(entry) and item['state'] != 'retired'
                        for item in self.records.values())
 
+    def blocks_sleep(self, entry):
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError('Tether could not check the pending prompt. Try again.')
+        try:
+            now = self.clock()
+            return any(item['identity'] == identity(entry) and item['state'] == 'pending' and item['expires'] > now
+                       for item in self.records.values())
+        finally:
+            self.lock.release()
+
 
 # Only the backend owns the saved reservations (server.py attaches the file at startup). A CLI or a worker that
 # imports this module keeps an empty store in memory and never reads or writes the file.

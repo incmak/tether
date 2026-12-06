@@ -1126,11 +1126,16 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         with patch.object(terminal, 'verify'):
-            terminal.type_text(self.CLAUDE, 'my answer', enter=True, run=run)
+            for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
+                with self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)
+            codex = dict(self.CLAUDE, agent='codex')
+            terminal.type_text(codex, 'my answer', run=run)
+            terminal.type_text(codex, 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
 
 
 class PanelAndProgramTests(unittest.TestCase):
@@ -1933,7 +1938,8 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_prompt_needs_no_size_query_even_in_a_short_pane(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                run, calls = self.run_pane(screen=f'output\n────\n{marker}\n────\nstatus\n')
+                footer = '' if agent == 'antigravity' else 'status\n'
+                run, calls = self.run_pane(screen=f'output\n────\n{marker}\n────\n{footer}')
                 self.assertFalse(any(terminal.prompt_draft({'id': '%1', 'agent': agent}, run)))
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 
@@ -2790,7 +2796,7 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsNone(model_picker.antigravity_panel(changed))
                 replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
                 run = Mock(side_effect=replay)
-                with self.assertRaisesRegex(model_picker.PickerError, 'did not finish redrawing.*1.5.19'):
+                with self.assertRaisesRegex(model_picker.PickerError, r'did not finish redrawing.*1\.5\.25'):
                     model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Down', 'Escape'])
                 self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
@@ -3206,7 +3212,7 @@ class ModelPickerTests(unittest.TestCase):
                         result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
                         self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
                         self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2)
+                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_effort_probe_survives_a_slow_slider_redraw(self):
         import model_picker
@@ -3487,7 +3493,10 @@ class ModelPickerTests(unittest.TestCase):
                 with transcript.open('a') as stream:
                     # A callable record is built now, so Claude's stamp is the time of the write.
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
-                return subprocess.CompletedProcess(argv, 0, stdout=after[min(index, len(after) - 1)])
+                screen = after[min(index, len(after) - 1)]
+                if screen is None:  # a failed capture: tmux prints nothing and exits with an error
+                    return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
+                return subprocess.CompletedProcess(argv, 0, stdout=screen)
 
             with patch.object(model_picker, 'open_picker'):
                 try:
@@ -3579,6 +3588,46 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_waits_for_a_stable_screen_after_the_transcript_receipt(self):
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for stale, frames, receipt_read, cleanup_read, keys in (
+                ('switch dialog', [dialog, dialog, dialog, idle, idle], 1, 5, ['s', 'Enter']),
+                ('picker', [picker, picker, idle, idle], 0, 4, ['s'])):
+            with self.subTest(stale=stale):
+                cleanup = Mock(return_value='')
+                result, sent = self.transcript_switch(
+                    picker, frames,
+                    {receipt_read: [lambda: self.receipt_record('set', message)], cleanup_read: [cleanup]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+                cleanup.assert_not_called()  # after a confirmed change, apply reads and presses nothing more
+
+    def test_claude_reports_the_confirmed_model_if_the_switch_dialog_stays_open(self):
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        result, keys = self.transcript_switch(picker, [dialog], {1: [lambda: self.receipt_record('set', message)]})
+        self.assertIsInstance(result, model_picker.PickerError)
+        self.assertEqual(str(result), f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_sends_no_key_after_a_receipt_when_the_screen_does_not_settle(self):
+        # B919 review: a picker still drawn after a valid receipt must not get the cleanup Escape, and failed
+        # captures (empty stdout) must not count as a closed picker.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        for name, after, receipt_read, keys in (('stale picker', [picker], 0, ['s']),
+                                                ('failed captures', [dialog, None], 1, ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
         # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record

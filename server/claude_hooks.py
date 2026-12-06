@@ -311,9 +311,11 @@ def update(state, data, now):
         return
     if now < state.get('reported_at', 0):
         return
-    agents = state.setdefault('agents', {})
+    compact = event == 'SessionStart' and data.get('source') == 'compact'
+    if not compact:
+        state.setdefault('agents', {})
     if event == 'SubagentStart' and isinstance(agent, str):
-        agents[agent] = {'name': short(data.get('agent_type')) or agent, 'started': now}
+        state['agents'][agent] = {'name': short(data.get('agent_type')) or agent, 'started': now}
     elif agent:
         return  # subagent completions must not end the parent's turn
     else:
@@ -344,9 +346,10 @@ def update(state, data, now):
                                  'text': short(tool.get('description')) or short(tool.get('command')), 'at': now}
             state['approval_tool_use_id'] = short(data.get('tool_use_id')) or next(reversed(state.get('tools', {})), '')
     if event == 'SessionStart':
-        state.update(ended=False, busy=False, waiting=False, tools={}, agents={})
-        # Compaction keeps the same process: its background shells and cron jobs go on, so keep them until the next Stop.
-        if data.get('source') != 'compact':
+        # Compaction continues the current turn and keeps its background tasks.
+        state['ended'] = False
+        if not compact:
+            state.update(busy=False, waiting=False, tools={}, agents={})
             for key in ('background_tasks', 'session_crons', 'tasks_at'):
                 state.pop(key, None)
     elif event == 'SessionEnd':
@@ -691,7 +694,7 @@ def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
         return with_effort(result, metrics)
 
 
-def crons(config, now=None):
+def crons(config, now=None, *, strict=False):
     """The session's cron jobs for the tab list, from the last Stop hook; [] when unknown or ended."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return []
@@ -702,7 +705,11 @@ def crons(config, now=None):
         if state.get('session_id') != config['thread'] or state.get('ended'):
             return []
         return session_crons.summary(state.get('session_crons'), time.time() if now is None else now)
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError, TypeError, AttributeError):
+        if strict:
+            raise
         return []
 
 

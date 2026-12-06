@@ -175,7 +175,7 @@ class Device:
             raise browser.BrowserError('Your Chrome disconnected. Ask again.')
         self.transport.message(dict(message, epoch=self.epoch))
 
-    def request(self, message, timeout=15):
+    def request(self, message, timeout=15, close_on_timeout=True):
         ident = message.get('id') or secrets.token_urlsafe(16)
         now = time.monotonic()
         event = threading.Event()
@@ -193,8 +193,9 @@ class Device:
                     if event.is_set():
                         break
                 if left <= 0:
-                    # Uncertain delivery must never leave authority available for a retry.
-                    self.close('Chrome command timed out. Ask again.')
+                    if close_on_timeout:
+                        # Uncertain delivery must never leave authority available for a retry.
+                        self.close('Chrome command timed out. Ask again.')
                     raise browser.BrowserError('Chrome command timed out. Ask again.')
                 event.wait(left)
             reply = slot['reply']
@@ -207,6 +208,10 @@ class Device:
             with self.lock:
                 self.waiters.pop(ident, None)
                 self._drop_assembly(ident)
+
+    def busy(self):
+        with self.lock:
+            return bool(self.assemblies)
 
     def _drop_assembly(self, ident):
         assembly = self.assemblies.pop(ident, None)
@@ -378,7 +383,7 @@ class Connection:
         return {'targetId': target, 'type': 'page', 'title': tab.title, 'url': tab.url,
                 'attached': True, 'browserContextId': 'signed-default', 'canAccessOpener': False}
 
-    def call(self, method, params=None, session=None, timeout=15):
+    def call(self, method, params=None, session=None, timeout=15, panel=False):
         params = params or {}
         if method == 'Browser.getVersion':
             conn = self.owner.broker.connected()
@@ -413,7 +418,7 @@ class Connection:
             params = {}
         def request():
             reply = grant.device.request({'type': 'command', 'grant': grant.row['id'], 'tab': grant.tab_id,
-                                          'method': method, 'params': params}, timeout)
+                                          'method': method, 'params': params}, timeout, close_on_timeout=not panel)
             return reply.get('result') or {}
         domain, _, action = method.partition('.')
         if domain in SHARED_DOMAINS and action in ('enable', 'disable'):
@@ -518,10 +523,13 @@ class MacBrowser(browser.Browser):
 
     def refresh(self, tab):
         """Read real metadata through the granted page; Target.getTargetInfo is synthetic on the relay."""
+        grant = tab.agent_client
+        if not grant or not self.agent_proxy.valid(grant) or grant.device.busy():
+            return
         try:
             if 'Page' not in self.conn.enabled.get(tab.session, set()):
-                self.conn.call('Page.enable', session=tab.session, timeout=5)
-            history = self.conn.call('Page.getNavigationHistory', session=tab.session, timeout=5)
+                self.conn.call('Page.enable', session=tab.session, timeout=5, panel=True)
+            history = self.conn.call('Page.getNavigationHistory', session=tab.session, timeout=5, panel=True)
             entries, index = history.get('entries') or [], history.get('currentIndex', -1)
         except Exception:  # metadata only; a failed read must never end the grant
             return
@@ -529,9 +537,13 @@ class MacBrowser(browser.Browser):
             return
         entry = entries[index]
         url, title = entry.get('url') or tab.url, entry.get('title') or ''
-        if (tab.url, tab.title) != (url, title):
-            tab.url, tab.title = url, title
+        nav = {'back': index > 0, 'forward': index < len(entries) - 1}
+        if (tab.url, tab.title, getattr(tab, 'nav', None)) != (url, title, nav):
+            tab.url, tab.title, tab.nav = url, title, nav
             self._bump()
+
+    def nav_state(self, target):
+        return getattr(self.tab(target), 'nav', {'back': False, 'forward': False})
 
     def new_tab(self, *args, **kwargs):
         raise ValueError('Ask for your Chrome access to open a tab.')
@@ -781,6 +793,10 @@ class RoutedAccess:
         states = [self.server.state(), self.mac.state()]
         return {**{key: [row for state in states for row in state[key]] for key in ('requests', 'grants')},
                 'ended': self.server.history.state(), 'auto': states[0]['auto']}
+
+    def has_grant(self, pane, identity, *, nonblocking=False):
+        return (self.server.has_grant(pane, identity, nonblocking=nonblocking)
+                or self.mac.has_grant(pane, identity, nonblocking=nonblocking))
 
     def dismiss(self, ident):
         self.mac.dismiss(ident)  # MacBrowser._bump also wakes the server panel stream.

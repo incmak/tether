@@ -264,7 +264,8 @@ fi
     def test_python_attribute_pushes(self):
         tip = self.commit('Read URL attributes', f'value = par{TAILNET}loc\nother = resul{TAILNET}work\n'.encode())
         self.push()
-        self.assertEqual(self.scan_log.read_text().splitlines(), ['detect', f'--log-opts={tip}', '--no-banner', '--redact'])
+        self.assertEqual(self.scan_log.read_text().splitlines(),
+                         ['detect', f'--log-opts={tip} --not --remotes=origin', '--no-banner', '--redact'])
 
     def test_tailnet_host_refuses_and_reports_added_line(self):
         self.commit('Add a host', f'host = "host.tail1234.{TAILNET}"\n'.encode())
@@ -300,15 +301,59 @@ fi
         self.assertFalse(self.scan_log.exists())
         new = self.commit('New topic')
         self.push('main:refs/heads/topic')
-        self.assertIn(f'--log-opts={new}^..{new}', self.scan_log.read_text())
+        self.assertIn(f'--log-opts={new} --not --remotes=origin', self.scan_log.read_text().splitlines())
 
     def test_existing_branch_scans_only_new_commits(self):
-        self.commit('Existing marker')
+        old = self.commit('Existing marker')
         self.push()
         self.git('config', '--add', 'tether.leakPattern', 'Existing marker')
         new = self.commit('New change')
         self.push()
-        self.assertIn(f'--log-opts={new}^..{new}', self.scan_log.read_text())
+        self.assertIn(f'--log-opts={new} --not {old} --remotes=origin', self.scan_log.read_text().splitlines())
+
+    def merge_origin_main(self, *, existing_branch=False):
+        self.commit('Common base')
+        self.git('branch', 'topic')
+        with patch.dict(os.environ, {'GIT_AUTHOR_EMAIL': 'old@example.invalid',
+                                     'GIT_COMMITTER_EMAIL': 'old@example.invalid'}):
+            self.commit('Existing private message', b'Existing private line\n')
+        self.git('push', '--no-verify', 'origin', 'main')
+        self.git('config', '--add', 'tether.leakPattern', 'Existing private')
+        self.git('switch', 'topic')
+        topic = self.commit('Topic change')
+        if existing_branch:
+            self.push('topic')
+            self.scan_log.unlink()
+        self.git('merge', '--no-edit', 'origin/main')
+        return topic, self.git('rev-parse', 'HEAD').stdout.strip()
+
+    def test_existing_branch_merge_scans_only_new_commits(self):
+        topic, merge = self.merge_origin_main(existing_branch=True)
+        self.push('topic')
+        self.assertEqual(self.scan_log.read_text().splitlines(),
+                         ['detect', f'--log-opts={merge} --not {topic} --remotes=origin', '--no-banner', '--redact'])
+
+    def test_new_branch_merge_scans_only_new_commits(self):
+        _, merge = self.merge_origin_main()
+        self.push('topic')
+        self.assertEqual(self.scan_log.read_text().splitlines(),
+                         ['detect', f'--log-opts={merge} --not --remotes=origin', '--no-banner', '--redact'])
+
+    def test_merge_with_new_disallowed_identity_refuses(self):
+        self.merge_origin_main(existing_branch=True)
+        with patch.dict(os.environ, {'GIT_AUTHOR_EMAIL': 'new@example.invalid'}):
+            self.commit('New commit with different identity', b'Existing private line\n')
+        result = self.push('topic', blocked_by='commits use a non-noreply identity:')
+        self.assertIn('new@example.invalid', result.stderr)
+        self.assertNotIn('old@example.invalid', result.stderr)
+
+    def test_merge_with_new_private_added_line_refuses(self):
+        self.merge_origin_main(existing_branch=True)
+        line = HOME_PREFIX + 'sample/settings'
+        self.commit('New commit with a path', f'Existing private line\n{line}\n'.encode())
+        result = self.push('topic', blocked_by='private-looking text:')
+        self.assertIn(f':+{line}', result.stderr)
+        self.assertNotIn('Existing private', result.stderr)
 
     def test_deleted_branch_does_not_scan(self):
         self.commit('Add ordinary text')
@@ -364,4 +409,4 @@ fi
             result = leak_gate.pre_push(self.repo, [f'local {"f" * 40} remote {ZERO}', f'local {tip} remote {ZERO}'])
         self.assertEqual(result, 1)
         self.assertIn('git rev-list failed', errors.getvalue())
-        self.assertIn(f'--log-opts={tip}', self.scan_log.read_text())
+        self.assertIn(f'--log-opts={tip} --not --remotes=origin', self.scan_log.read_text().splitlines())

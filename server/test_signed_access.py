@@ -30,6 +30,7 @@ import paths
 import signed_access as signed
 from test_browser import FakeHandler
 from test_browser_cdp import Chrome, Capture
+from test_browser_container import FakeContainer
 from test_browser_device import playwright_modules
 from own_time import own_time
 
@@ -149,6 +150,25 @@ class SignedChrome(Chrome):
             self.session_number += 1
             return {'sessionId': 'S%d' % self.session_number}
         return super().answer(message)
+
+
+def allow_test_grant(access):
+    slot, _ = access._queue_prompt('Read the requested account', '%12', 1, None)
+    ident = slot['row']['id']
+    with patch.object(access, '_listen'):
+        access.allow(ident)
+    return access.grants[ident]
+
+
+def lock_available_to_other_thread(lock):
+    def try_acquire():
+        acquired = lock.acquire(blocking=False)
+        if acquired:
+            lock.release()
+        return acquired
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return worker.submit(try_acquire).result(timeout=1)
 
 
 class Requests:
@@ -477,6 +497,138 @@ class AccessTests(Requests, unittest.TestCase):
         timer_thread.join(timeout=2)
         self.assertFalse(timer_thread.is_alive())
         self.assertEqual(self.real.tab(grant.row['tab']).mode, 'saved')
+
+    def test_slow_page_command_leaves_state_and_end_responsive(self):
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        target = grant.row['tab']
+        session = self.command(client, 'Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        entered, release = threading.Event(), threading.Event()
+
+        def call(method, params, real):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {'value': 42}
+
+        states = []
+        reader = threading.Thread(target=lambda: states.append(self.real.state()))
+        with patch.object(client.conn, 'call', side_effect=call), ThreadPoolExecutor(max_workers=2) as workers:
+            command = workers.submit(client.handle, {'id': 100, 'method': 'Runtime.evaluate', 'sessionId': session})
+            try:
+                self.assertTrue(entered.wait(1))
+                reader.start()
+                reader.join(timeout=1)
+                self.assertFalse(reader.is_alive())
+                self.assertEqual(states[0]['grants'], [grant.row])
+                ended = workers.submit(self.access.end, grant.row['id'])
+                self.assertEqual(ended.result(timeout=1)['grants'], [])
+                self.assertEqual(self.real.tab(target).mode, 'saved')
+                self.assertTrue(client.closed)
+            finally:
+                release.set()
+                if reader.ident is not None:
+                    reader.join(timeout=1)
+            command.result(timeout=1)
+        self.assertFalse(any(message.get('id') == 100 for message in client.transport.messages))
+
+    def test_create_target_navigates_without_browser_lock(self):
+        navigate = self.real.navigate
+
+        def check_lock(target, url):
+            self.assertTrue(lock_available_to_other_thread(self.real.lock))
+            return navigate(target, url)
+
+        url = 'https://example.test/'
+        # Fake Chrome announces new tabs before replying. Its duplicate adoption worker can take the lock independently.
+        with (patch.object(self.real, '_adopt_popup'),
+              patch.object(self.real, 'navigate', side_effect=check_lock) as navigate_call):
+            grant = allow_test_grant(self.access)
+            client = self.client(grant)
+            reply = self.command(client, 'Target.createTarget', {'url': url})
+        target = reply['result']['targetId']
+        navigate_call.assert_called_once_with(target, url)
+        self.assertEqual(self.real.tab(target).url, url)
+        self.assertIn(target, grant.targets)
+
+    def test_create_target_skips_navigation_if_grant_ends_after_adoption(self):
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        adopt = self.access.adopt
+
+        def adopt_then_end(owner, target):
+            adopt(owner, target)
+            self.access.end(owner.row['id'])
+
+        with (patch.object(self.access, 'adopt', side_effect=adopt_then_end),
+              patch.object(self.real, 'navigate') as navigate):
+            client.handle({'id': 100, 'method': 'Target.createTarget', 'params': {'url': 'https://example.test/'}})
+        navigate.assert_not_called()
+        self.assertFalse(grant.active)
+        self.assertEqual(len(grant.targets), 2)
+        self.assertTrue(client.closed)
+        self.assertEqual(client.transport.messages, [])
+
+    def test_signed_foreground_commands_and_popup_report_cover_until_grant_ends(self):
+        self.real.use_container(FakeContainer(self.fake))
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        front = self.real.new_tab()['id']
+        original = grant.row['tab']
+        session = self.command(client, 'Target.attachToTarget', {'targetId': original, 'flatten': True})['result']['sessionId']
+
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        self.assertEqual(self.real.state()['cover'], extra)
+        self.assertIn('result', self.command(client, 'Target.activateTarget', {'targetId': original}))
+        self.assertEqual(self.real.state()['cover'], original)
+        self.assertIn('result', self.command(client, 'Target.activateTarget', {'targetId': extra}))
+        self.assertIn('result', self.command(client, 'Page.bringToFront', session=session))
+        self.assertEqual(self.real.state()['cover'], original)
+        with patch.object(client.conn, 'call', side_effect=browser.BrowserError('Refused')):
+            self.assertIn('error', self.command(client, 'Target.activateTarget', {'targetId': extra}))
+        self.assertEqual(self.real.state()['cover'], original)
+
+        popup = {'targetId': 'popup', 'type': 'page', 'openerId': original}
+        adopted = threading.Event()
+        adopt = self.access.adopt
+
+        def signal_adopt(*args):
+            adopt(*args)
+            adopted.set()
+
+        with patch.object(self.access, 'adopt', side_effect=signal_adopt):
+            self.access.target_event('Target.targetCreated', {'targetInfo': popup})
+            self.assertTrue(adopted.wait(2))
+        state = self.real.state()
+        self.assertEqual((state['front'], state['cover']), (front, 'popup'))
+
+        version = self.real.popup_version
+        self.access.end(grant.row['id'])
+        state = self.real.state()
+        self.assertEqual((state['front'], state['cover']), ('popup', None))
+        self.assertTrue(all(self.real.tab(target).mode == 'saved' for target in grant.targets))
+        self.assertGreater(self.real.popup_version, version)
+
+    def test_signed_close_reads_user_focus_before_falling_back_to_a_grant_tab(self):
+        self.real.use_container(FakeContainer(self.fake))
+        grant = allow_test_grant(self.access)
+        client = self.client(grant)
+        front = self.real.new_tab()['id']
+        original = grant.row['tab']
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        with patch.object(self.real, '_read_front', return_value=None) as read_front:
+            state = self.real.close_tab(extra)
+        read_front.assert_called_once_with()
+        # The fake gives no window ids: Tether cannot tell which tab Chromium shows, so it does not guess.
+        self.assertEqual((state['front'], state['cover']), (front, None))
+        self.assertNotEqual(original, front)
+
+        other_user = self.real.order[0]
+        self.real._set_front(front)
+        extra = self.command(client, 'Target.createTarget')['result']['targetId']
+        with patch.object(self.real, '_read_front', return_value=other_user) as read_front:
+            state = self.real.close_tab(extra)
+        read_front.assert_called_once_with()
+        self.assertEqual((state['front'], state['cover']), (other_user, None))
 
     def test_popup_close_reaches_all_clients_and_browser_tab_session_is_hidden(self):
         grant, _ = self.grant()

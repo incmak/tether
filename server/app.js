@@ -158,6 +158,14 @@ function updateApproval(value, newEpoch = false) {
   document.querySelector('#approval-submit').disabled = !value?.actionable || approvalChoice === null || sending;
 }
 
+// Match answerableQuestions in ui/src/api.ts: answer_input keys answers by question text and checks
+// multi-select labels as a set. The server never sends a card without questions or with repeated question text or labels.
+function answerableQuestions(questions) {
+  const unique = values => new Set(values).size === values.length;
+  return questions.length > 0 && unique(questions.map(question => question.question))
+    && questions.every(question => unique(question.options.map(option => option.label)));
+}
+
 // Match validateAskBridge in ui/src/api.ts. A missing bridge and a malformed bridge have different controls.
 function validateAskBridge(attention) {
   const isObject = item => !!item && typeof item === 'object' && !Array.isArray(item);
@@ -177,7 +185,8 @@ function validateAskBridge(attention) {
         && typeof question.question === 'string' && optionalStrings(question, ['header'])
         && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
         && Array.isArray(question.options) && question.options.every(option => isObject(option)
-          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))) return 'mismatch';
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))
+        || !answerableQuestions(ask.questions)) return 'mismatch';
       break;
     case 'plan':
       if (typeof ask.plan !== 'string') return 'mismatch';
@@ -195,6 +204,114 @@ function validateAskBridge(attention) {
     default: return 'mismatch';
   }
   return ask;
+}
+
+function addHookQuestion(add, form, question, index, count) {
+  const field = add('fieldset', '', form);
+  const legend = add('legend', '', field);
+  const header = count > 1 ? `Question ${index + 1} of ${count}${question.header ? ' · ' + question.header : ''}` : question.header;
+  if (header) add('span', header, legend).className = 'hook-question-header';
+  add('strong', question.question, legend);
+  const multi = question.multiSelect;
+  if (multi) add('span', 'Choose one or more.', legend).className = 'hook-hint';
+  const picked = new Set();
+  const name = 'hook-answer-' + index;
+  for (const option of question.options) {
+    const row = add('label', '', field);
+    row.className = 'hook-option';
+    const input = add('input', '', row);
+    input.type = multi ? 'checkbox' : 'radio';
+    input.name = name;
+    input.value = option.label;
+    const copy = add('span', '', row);
+    add('strong', option.label, copy);
+    if (option.description) add('small', option.description, copy);
+    if (option.preview?.trim()) {
+      const preview = add('pre', option.preview, field);
+      preview.className = 'hook-option-preview';
+      preview.tabIndex = 0;
+      preview.setAttribute('role', 'region');
+      preview.setAttribute('aria-label', 'Preview: ' + option.label);
+    }
+    input.addEventListener('input', () => {
+      if (!multi) {
+        picked.clear();
+        other.value = '';
+      }
+      if (input.checked) picked.add(input);
+      else picked.delete(input);
+    });
+  }
+  const label = add('label', '', field);
+  label.className = 'hook-other';
+  add('span', multi ? 'Add your own answer' : 'Or write your own answer', label);
+  const other = add('input', '', label);
+  other.type = 'text';
+  other.maxLength = 2000;
+  other.addEventListener('input', () => {
+    if (!multi && other.value.trim()) {
+      for (const input of picked) input.checked = false;
+      picked.clear();
+    }
+  });
+  return () => {
+    const typed = other.value.trim();
+    const labels = [...picked].map(input => input.value);
+    if (multi) return typed ? [...labels, typed].join(', ') : labels;
+    return typed || labels[0] || '';
+  };
+}
+
+// Match server/ask_bridge.py MAX_ANSWER and answer_input (Python json.dumps defaults).
+const MAX_ANSWER = 16384;
+function pythonJsonLength(answers) {
+  const stringLength = value => {
+    const quoted = JSON.stringify(value);
+    // Each remaining non-ASCII UTF-16 code unit becomes a six-byte escape.
+    return quoted.length + 5 * (quoted.match(/[^\x20-\x7e]/g)?.length ?? 0);
+  };
+  const entries = Object.entries(answers);
+  let length = 2 + 2 * Math.max(0, entries.length - 1); // braces and comma-space separators
+  for (const [question, value] of entries) {
+    length += stringLength(question) + 2; // colon-space
+    length += Array.isArray(value)
+      ? 2 + 2 * Math.max(0, value.length - 1) + value.reduce((sum, item) => sum + stringLength(item), 0)
+      : stringLength(value);
+  }
+  return length;
+}
+
+function addHookAnswerForm(add, card, questions) {
+  const form = add('form', '');
+  const read = questions.map((question, index) => addHookQuestion(add, form, question, index, questions.length));
+  const answerMap = values => Object.fromEntries(questions.map((question, index) => [question.question, values[index]]));
+  const actions = add('div', '', form);
+  const send = add('button', '', actions);
+  send.type = 'submit';
+  send.className = 'primary';
+  const hint = add('p', '', form);
+  hint.className = 'hook-hint';
+  card.updateAnswerForm = disabled => {
+    const values = read.map(answer => answer());
+    const missing = values.findIndex(value => {
+      const text = Array.isArray(value) ? value.join(', ') : value;
+      // Python str.strip also treats U+001C through U+001F as whitespace.
+      return text === '(notes only)' || !/[^\p{White_Space}\x1c-\x1f]/u.test(text);
+    });
+    const tooLong = missing === -1 && pythonJsonLength(answerMap(values)) > MAX_ANSWER;
+    send.disabled = disabled || missing !== -1 || tooLong;
+    send.textContent = card.busy ? 'Sending…' : questions.length > 1 ? 'Send answers' : 'Send answer';
+    hint.textContent = tooLong ? 'Your answers are too long to send. Shorten your own answer.'
+      : missing !== -1 && questions.length > 1 ? `Answer question ${missing + 1} to send.` : '';
+    hint.hidden = !hint.textContent;
+  };
+  form.addEventListener('input', () => setHookButtons(card));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (send.disabled) return;
+    void answerHookCard(card, 'answer', answerMap(read.map(answer => answer())));
+  });
+  return actions;
 }
 
 function updateHookCard(ask, attentionText) {
@@ -237,26 +354,10 @@ function updateHookCard(ask, attentionText) {
       if (ask.detail.truncated) add('p', 'Shortened');
     } else if (ask.kind === 'plan') {
       add('pre', ask.plan).tabIndex = 0;
-    } else if (ask.kind === 'ask') {
-      for (const question of ask.questions) {
-        add('p', question.question);
-        const list = add('ul', '');
-        for (const option of question.options) {
-          const row = add('li', option.label, list);
-          if (option.preview?.trim()) {
-            const preview = add('pre', option.preview, row);
-            preview.className = 'hook-option-preview';
-            preview.tabIndex = 0;
-            preview.setAttribute('role', 'region');
-            preview.setAttribute('aria-label', 'Preview: ' + option.label);
-          }
-        }
-      }
     }
-    const buttons = add('div', '');
+    const buttons = ask.kind === 'ask' ? addHookAnswerForm(add, card, ask.questions) : add('div', '');
     buttons.className = 'hook-actions';
     const choices = ask.choices.filter(choice => choice.id !== 'answer');
-    if (ask.kind === 'ask') choices.sort((a, b) => Number(b.id === 'handoff') - Number(a.id === 'handoff'));
     for (const choice of choices) {
       const button = add('button', ask.kind === 'ask' && choice.id === 'handoff' ? 'Answer from the screen' : choice.label, buttons);
       button.type = 'button';
@@ -270,12 +371,14 @@ function updateHookCard(ask, attentionText) {
 }
 
 function setHookButtons(card) {
-  for (const button of document.querySelectorAll('#hook-card button')) {
-    button.disabled = !writable || card.busy || card.done;
+  const disabled = !writable || card.busy || card.done;
+  for (const control of document.querySelectorAll('#hook-card input, #hook-card button[type="button"]')) {
+    control.disabled = disabled;
   }
+  card.updateAnswerForm?.(disabled);
 }
 
-async function answerHookCard(card, choice) {
+async function answerHookCard(card, choice, answers) {
   if (hookCard !== card || !writable || card.busy || card.done) return;
   const {id, nonce, session, thread: conversation} = card;
   const alert = document.querySelector('#hook-card [role="alert"]');
@@ -286,11 +389,14 @@ async function answerHookCard(card, choice) {
     const requestId = crypto.randomUUID?.() ?? Date.now() + '-' + Math.random().toString(36).slice(2);
     const response = await fetch('/mobile/api/ask-answer', {method: 'POST',
       headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session, thread: conversation, id, nonce, requestId, choice})});
+      body: JSON.stringify({session, thread: conversation, id, nonce, requestId, choice, answers})});
     if (response.status === 409) {
       const failure = await response.json().catch(() => ({}));
       card.done = failure?.hold !== true;
       alert.textContent = card.done ? 'This request is no longer waiting.' : failure.error;
+    } else if (response.status === 400) {
+      const failure = await response.json().catch(() => ({}));
+      alert.textContent = typeof failure?.error === 'string' && failure.error ? failure.error : 'Could not send the answer.';
     } else if (response.ok && (await response.json()).status === (choice === 'handoff' ? 'handoff' : 'submitted')) {
       card.done = true;
       if (selected === session && thread === conversation) {
@@ -340,18 +446,21 @@ function updateAttention(value) {
   if (note) note.textContent = !center ? '' : [value.unread?.message ?? value.center?.message,
     value.unread?.kind === 'blocked' || value.center?.state === 'locked' ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.',
   ].filter(Boolean).join(' ');
-  document.querySelector('#attention-type').style.display = info ? 'none' : '';
+  const claude = agent === 'claude';
+  const loginCode = claude && value.login?.code && value.login.url;
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
-  // Anything else shows the raw keys: a card answer must name the question it answers, so the server can refuse a stale one.
+  // Screen keys for Claude come from the same status as the card.
   const card = document.querySelector('#attention-card'), answers = (value.options || []).filter(option => !option.free);
   const choices = !info && !value.ask_current?.multi && typeof value.menu_verified === 'string' && answers.length > 1;
   panel.classList.toggle('as-card', choices);
   card.hidden = !choices;
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
-  const terminalOnly = !info && ((value.reason === 'menu' && !choices) || center);
+  const terminalOnly = !info && (center || !choices &&
+    (value.reason === 'menu' || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
   document.querySelector('#attention-terminal').hidden = !terminalOnly;
   if (terminalOnly) {
     document.querySelector('#attention-keys').style.display = 'none';
@@ -363,7 +472,8 @@ function updateAttention(value) {
   for (const button of document.querySelectorAll('#attention-keys button')) {
     const key = button.dataset.key;
     button.hidden = choices ? key !== 'Escape'
-      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') ? !yesNo : false;
+      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') && !yesNo;
+    button.disabled = claude && !screenKeyBinding(value, key);
   }
   if (!choices) return;
   card.querySelector('.q').textContent = value.question || 'Choose an option';
@@ -384,6 +494,9 @@ function updateAttention(value) {
     }));
   }
 }
+function screenKeyBinding(card, key) {
+  return card?.screenPrompt && card.screenKeys?.includes(key) ? {screenPrompt: card.screenPrompt} : null;
+}
 async function sendTerminalInput(path, payload) {
   const error = document.querySelector('#attention-error');
   error.textContent = '';
@@ -397,14 +510,18 @@ async function sendTerminalInput(path, payload) {
 }
 document.querySelector('#attention-terminal').addEventListener('click', () => openModelPicker(selected, thread));
 for (const button of document.querySelectorAll('#attention-keys button'))
-  button.addEventListener('click', () => sendTerminalInput('/mobile/api/key', {
-    key: button.dataset.key
-  }));
+  button.addEventListener('click', () => {
+    if (!pendingAttention || button.hidden || button.disabled) return;
+    const key = button.dataset.key;
+    const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : {};
+    if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding});
+  });
 document.querySelector('#attention-type').addEventListener('submit', event => {
   event.preventDefault();
   const field = document.querySelector('#attention-input');
   if (!field.value) return;
   const login_url = agent === 'claude' ? pendingAttention?.login?.url : undefined;
+  if (agent === 'claude' && (!pendingAttention?.login?.code || !login_url)) return;
   sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url}); field.value = '';
 });
 const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
@@ -1045,19 +1162,30 @@ const modelDialog = document.querySelector('#model-dialog');
 const modelFrame = document.querySelector('#model-frame');
 if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
 window.TetherTerminalIme?.attachTerminalIme(modelFrame);
-let modelSession = null, modelThread = null, modelEpoch;
+let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
 const modelKeys = document.querySelector('#model-keys');
+const sendingModelKeys = new Set();
+function modelKeyBinding(key) {
+  if (!modelSession || modelKeys.hidden) return null;
+  if (modelAgent !== 'claude' || key === 'C-c') return {};
+  if (modelSession !== selected || modelThread !== thread) return null;
+  return screenKeyBinding(pendingApproval ?? pendingAttention, key);
+}
 function updateModelKeys() {
   const current = modelSession === selected && modelThread === thread;
-  if (current) modelEpoch = holdEpoch;
+  if (current) { modelEpoch = holdEpoch; modelAgent = agent; }
   const held = current && !!hookCard;
   modelKeys.hidden = held;
+  for (const button of modelKeys.querySelectorAll('button')) {
+    button.hidden = button.dataset.key === 'C-c' && modelAgent !== 'claude';
+    button.disabled = sendingModelKeys.has(button) || !modelKeyBinding(button.dataset.key);
+  }
   document.querySelector('#model-hold').hidden = !held;
 }
 // The live view and the key buttons act on the same pane: "z%N" shows that pane (zoomed), never the session's active tab.
 function openModelPicker(session, conversation) {
   if (!/^%[0-9]+$/.test(session || '')) { showNotice('Could not find the terminal for this tab. Refresh and try again.'); return; }
-  modelSession = session; modelThread = conversation; modelEpoch = holdEpoch;
+  modelSession = session; modelThread = conversation; modelAgent = agent; modelEpoch = holdEpoch;
   updateModelKeys();
   document.querySelector('#model-error').textContent = '';
   modelFrame.src = '/terminal/live/?arg=' + encodeURIComponent('z' + session);
@@ -1065,22 +1193,25 @@ function openModelPicker(session, conversation) {
 }
 document.querySelector('#close-model').addEventListener('click', () => modelDialog.close());
 modelDialog.addEventListener('close', () => {
-  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null; modelEpoch = undefined;
+  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null; modelAgent = null; modelEpoch = undefined;
   refresh();
   if (!input.disabled) input.focus({preventScroll: true});
 });
 for (const button of modelKeys.querySelectorAll('button')) button.addEventListener('click', async () => {
-  if (!modelSession || modelKeys.hidden || button.disabled) return;
+  const key = button.dataset.key;
+  const binding = modelKeyBinding(key);
+  if (!binding || button.disabled || button.hidden) return;
+  sendingModelKeys.add(button);
   button.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: modelSession, thread: modelThread, key: button.dataset.key, holdEpoch: modelEpoch})});
+      body: JSON.stringify({session: modelSession, thread: modelThread, key, holdEpoch: modelEpoch, ...binding})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not send key.');
     document.querySelector('#model-error').textContent = '';
     await refresh();
   } catch (error) { document.querySelector('#model-error').textContent = error.message; void refresh(); }
-  finally { button.disabled = false; }
+  finally { sendingModelKeys.delete(button); updateModelKeys(); }
 });
 
 // Model sheet: the server reads the agent's own /model picker (each agent draws it differently) and drives it, so the page

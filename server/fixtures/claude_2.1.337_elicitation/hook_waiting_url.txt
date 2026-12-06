@@ -1,0 +1,38 @@
+
+
+✻ Brewed for 4s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  No result recorded for 1 call
+  ⎿  probe - ask_form (MCP)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel"}.
+
+
+✻ Brewed for 2s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_url tool once, then report its result in one line.
+
+  Called probe
+
+● mcp__probe__ask_url returned {"action": "cancel"}, so the user did not open the URL.
+
+
+✻ Baked for 4s · done 2:41 PM
+
+❯ Call the mcp__probe__ask_url tool once, then report its result in one line.
+
+  Calling probe…
+
+✻ Pouncing… (running Elicitation hook · 2s · ↓ 21 tokens)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt

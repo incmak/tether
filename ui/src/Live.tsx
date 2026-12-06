@@ -4,7 +4,7 @@ import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, typ
 import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, FridayRefused, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
@@ -205,6 +205,7 @@ export function chatList(agents: Pane[], panes: Pane[], target: Pane | undefined
 interface LiveProps {
   api: Api
   panes: Pane[]
+  chatsLoading?: boolean
   attention: LiveAttention
   selected?: Pane
   commands: Command[]
@@ -217,7 +218,7 @@ interface LiveProps {
   from?: DOMRect | null
 }
 
-export function Live({ api, panes, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, reveal = 0, from = null }: LiveProps) {
+export function Live({ api, panes, chatsLoading, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, reveal = 0, from = null }: LiveProps) {
   // The floating window refits on viewport resize; its minimum must fit the same viewport too.
   const viewport = window.visualViewport
   const { ref: attachWindow, mode, setMode, moving, bubble, windowStyle, bubbleStyle, move, resize, bubbleHandlers } = useFloatingWindow('tether.live-window.v1', { minW: Math.min(300, (viewport?.width ?? window.innerWidth) - 16), minH: Math.min(360, (viewport?.height ?? window.innerHeight) - 16), bubble: BUBBLE, initial: firstRect, initialMode: 'window' })
@@ -259,8 +260,10 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     else settle(el)
   }, [mode, bubble, moving])
   const agents = panes.filter(pane => pane.agent !== 'shell')
-  const [targetId, setTargetId] = useState(() => (selected && selected.agent !== 'shell' ? selected : agents[0])?.id ?? '')
-  const target = agents.find(pane => pane.id === targetId)
+  const [targetId, setTargetId] = useState('')
+  const resolvedId = targetId || (selected && selected.agent !== 'shell' ? selected : agents[0])?.id || ''
+  if (!targetId && resolvedId) setTargetId(resolvedId)
+  const target = agents.find(pane => pane.id === resolvedId)
   const asking = agents.filter(approvalOf)
   const approvalPane = target && approvalOf(target) ? target : asking[0]
   const approval = approvalPane ? approvalOf(approvalPane) : null
@@ -789,13 +792,15 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         go('listening')
       } catch (failure) {
         reportVoice({ kind: 'friday', event: 'start-failed', detail: errorText(failure) })
-        if (gone || agent.current !== friday) return  // onClosed already fell back
+        if (gone || agent.current !== friday) return
         agent.current = null
         setAgentOn(false)
         friday.close('start-failed')
         if (blocked(failure)) { setProblem('The microphone is blocked. Allow it in the browser, then start Live mode again.'); go('idle'); return }
         console.error('Friday could not start', failure)
-        setProblem(`Friday could not start: ${errorText(failure)} Using the basic voice instead.`)
+        setProblem(failure instanceof FridayRefused
+          ? `${failure.message} Using the basic voice instead.`
+          : `Friday could not start: ${errorText(failure)} Using the basic voice instead.`)
         classic()
       }
     })
@@ -1065,7 +1070,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
   const working = agents.filter(pane => pane.state === 'Working').length
   const status = stopped ? 'Not started' : STATUS[phase]
   const talkLabel = stopped ? 'Start again' : agentOn ? 'Interrupt' : phase === 'speaking' ? 'Interrupt' : phase === 'listening' ? 'Send now' : phase === 'paused' ? 'Resume' : 'Talk'
-  const picker = agents.map(pane => <button key={pane.id} type="button" role="menuitemradio" aria-checked={pane.id === targetId} className="live-pane" data-state={approvalOf(pane) ? 'asking' : pane.state === 'Working' ? 'working' : 'idle'} onClick={() => { setTargetId(pane.id); setMenu(false) }}>
+  const picker = agents.map(pane => <button key={pane.id} type="button" role="menuitemradio" aria-checked={pane.id === resolvedId} className="live-pane" data-state={approvalOf(pane) ? 'asking' : pane.state === 'Working' ? 'working' : 'idle'} onClick={() => { setTargetId(pane.id); setMenu(false) }}>
     <i aria-hidden="true" /><span><b>{paneTitle(pane)}</b><small>{agentNames[pane.agent]}{approvalOf(pane) ? ' · needs your OK' : pane.state === 'Working' ? ' · working' : ''}</small></span><Check size={15} className="live-check" aria-hidden="true" />
   </button>)
 
@@ -1089,7 +1094,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         {mode === 'window' && <button type="button" className="live-icon live-grip" data-float-grip aria-label="Move Friday window. Use the arrow keys." title="Drag to move" onKeyDown={move.onKeyDown}><GripHorizontal size={16} aria-hidden="true" /></button>}
         <span className="live-target-wrap">
           <button type="button" className="live-target" aria-haspopup="menu" aria-expanded={menu} aria-label={target ? `Choose chat: ${name(target)}` : 'Choose chat'} onClick={() => setMenu(open => !open)}>
-            {target ? <><b>{paneTitle(target)}</b><span>{agentNames[target.agent]}</span></> : <b>No chat</b>}<ChevronDown size={15} aria-hidden="true" />
+            {target ? <><b>{paneTitle(target)}</b><span>{agentNames[target.agent]}</span></> : <b>{chatsLoading ? 'Loading chats…' : 'No chat'}</b>}<ChevronDown size={15} aria-hidden="true" />
           </button>
           {menu && <div className="live-popover" role="menu" aria-label="Send voice commands to"><h3>Commands go to</h3>{picker.length ? picker : <p className="live-note">No agent chats are open.</p>}</div>}
         </span>

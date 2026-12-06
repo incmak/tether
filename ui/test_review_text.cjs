@@ -187,4 +187,22 @@ const renamedNotice = samples.review_notice.replace('Terminal-only slash command
   .replaceAll('/srv/project/apps/tether/server/agent_tab_cli.py', '/opt/tether dev/agent_tab_cli.py')
 assert.equal(review.parseReview(renamedNotice).name, 'Review “round 2”')
 
+// B1051: the stall notice (review_links.STALL_PROMPT) is a card with the reviewer pane and the review id.
+const STALL_ACTION = 'The review is not approved: do not push, deploy or merge on it. '
+  + 'Mak has a "Review stalled" card to resend the request or forward the reviewer\'s latest reply. '
+const STALL_TAIL = 'Tell Mak in one line that the review of this tab is stalled, then stop and wait.'
+for (const piece of ["'The review is not approved: do not push, deploy or merge on it. '",
+  `'Mak has a "Review stalled" card to resend the request or forward the reviewer\\'s latest reply. '`,
+  `STALL_TAIL = '${STALL_TAIL}'`, "STALL_RESENT = ' after one automatic resend'",
+  "STALL_HEAD = '[Tether review] Stalled review: Tether could not read the reply of reviewer '"]) {
+  assert.ok(writers.includes(piece), `server stall text: ${piece}`)
+}
+const stall = (resent = '') => `[Tether review] Stalled review: Tether could not read the reply of reviewer %12 to review id 0a1b2c3d${resent}. ${STALL_ACTION}${STALL_TAIL}`
+assert.deepEqual(plain(review.parseReview(stall())), { kind: 'stalled', feedback: true, tab: '%12', id: '0a1b2c3d', resent: false,
+  reply: 'The review is not approved: do not push, deploy or merge on it.' })
+assert.equal(review.parseReview(stall(' after one automatic resend')).resent, true)
+assert.equal(review.parseReview(stall().replace('0a1b2c3d', '0A1B2C3D')), null)
+assert.equal(review.parseReview(`${stall()} Extra text.`), null)
+assert.equal(review.parseReview(stall().replace('then stop and wait.', 'then push.')), null)
+
 console.log('test_review_text: ok')

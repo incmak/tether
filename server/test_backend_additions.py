@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import DEFAULT, patch, Mock
 from urllib.parse import urlencode
 
 import history
@@ -20,10 +20,12 @@ from own_time import own_time
 
 CHAT = '12345678-1234-1234-1234-123456789abc'
 OTHER = '87654321-1234-1234-1234-123456789abc'
+OWNER_READ = [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}']
 
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(server.sleep_state, '_resume_reservations', {}))
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
@@ -39,7 +41,8 @@ class BackendTests(unittest.TestCase):
         self.addCleanup(history._previews.clear)
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
         self.run.return_value = subprocess.CompletedProcess([], 0, stdout='%13\n', stderr='')
-        self.entries = self.enterContext(patch.object(server, 'sessions', return_value=[{'id': '%12', 'thread': CHAT, 'writable': True}]))
+        self.entries = self.enterContext(patch.object(server, 'sessions', return_value=[
+            {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}]))
         self.verify = self.enterContext(patch.object(server, 'verify'))
 
     def transcript(self, records, identifier=CHAT):
@@ -77,86 +80,108 @@ class BackendTests(unittest.TestCase):
         getattr(handler, 'do_' + method)()
         return handler.respond.call_args.args if handler.respond.called else None
 
+    def mock_resume_tmux(self, *launch_results):
+        self.enterContext(patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)))
+        results = iter(launch_results)
+
+        def run(argv, **kwargs):
+            self.assertTrue(server.SEND_LOCK.locked())
+            if argv == OWNER_READ:
+                rows = ''.join(f"{entry['id']}\t{pid}\t0\t\n"
+                               for pid, entry in enumerate(self.entries.return_value, start=100))
+                return subprocess.CompletedProcess(argv, 0, stdout=rows, stderr='')
+            result = next(results, DEFAULT)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.run.side_effect = run
+
     def test_control_c_uses_existing_guards_and_tmux_key(self):
-        self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-c'})[0], 200)
+        entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        body = {'session': '%12', 'thread': CHAT, 'key': 'C-c', 'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+        self.assertEqual(self.request('/mobile/api/key', body)[0], 200)
         self.verify.assert_called_once()
         self.assertEqual(self.run.call_args.args[0], [paths.TMUX, 'send-keys', '-t', '%12', 'C-c'])
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'key': 'C-c'})[0], 409)
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-z'})[0], 400)
 
     def test_stop_escape_returns_restored_text_under_send_lock(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True}
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True,
+                'holdEpoch': server.ask_bridge.pending.epoch('%12')}
 
-        def stop(config):
+        def stop(config, *, require_working):
             self.assertIs(config, entry)
             self.assertTrue(server.SEND_LOCK.locked())
-            self.verify.assert_called_once_with(entry)
+            self.assertTrue(require_working)
             return {'restored': 'write about rivers'}
 
-        with patch.object(terminal, 'stop_turn', side_effect=stop) as restore:
+        with patch.object(terminal_input, 'stop_turn', side_effect=stop) as restore:
             self.assertEqual(self.request('/mobile/api/key', body),
                              (200, {'accepted': True, 'restored': 'write about rivers'}))
-            restore.assert_called_once_with(entry)
+            restore.assert_called_once_with(entry, require_working=True)
             self.run.assert_not_called()
             self.assertEqual(self.request('/mobile/api/key', {**body, 'thread': OTHER})[0], 409)
             self.assertEqual(self.request('/mobile/api/key', body, headers={'X-Codex-Mobile': ''})[0], 403)
             self.assertEqual(restore.call_count, 1)
 
     def test_stop_restoration_requires_claude_escape_and_literal_true(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        with patch.object(terminal, 'stop_turn') as restore, \
-                patch.object(terminal, 'drop_double_escape', return_value=False):
-            for agent, key, flag in (('claude', 'Escape', 1), ('claude', 'Escape', False),
-                                     ('claude', 'C-c', True), ('codex', 'Escape', True),
-                                     ('antigravity', 'Escape', True)):
-                entry['agent'] = agent
-                body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag}
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                self.assertEqual(self.run.call_args.args[0][-1], key)
+        hold_epoch = server.ask_bridge.pending.epoch('%12')
+        with patch.object(terminal_input, 'stop_turn') as restore:
+            for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
+                                             ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
+                                             ('antigravity', 'Escape', True, 200)):
+                with self.subTest(agent=agent, key=key, stop=flag):
+                    entry['agent'] = agent
+                    body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag, 'holdEpoch': hold_epoch}
+                    self.run.reset_mock()
+                    code, payload = self.request('/mobile/api/key', body)
+                    self.assertEqual(code, status)
+                    if status == 409:
+                        self.assertIn('The terminal prompt changed', payload['error'])
+                        self.run.assert_not_called()
+                    else:
+                        self.assertEqual(payload, {'accepted': True})
+                        self.assertEqual(self.run.call_args.args[0][-1], key)
             restore.assert_not_called()
 
-    def test_double_escape_guard_uses_a_fake_clock_and_keeps_response_contract(self):
-        import terminal_input as terminal
+    def test_double_escape_guard_uses_a_fake_clock(self):
         entry = {'id': '%esc-guard', 'agent': 'claude', 'thread': CHAT, 'writable': True}
-        self.entries.return_value = [entry]
-        body = {'session': entry['id'], 'thread': CHAT, 'key': 'Escape'}
         screen = ['──────────\n❯ \n──────────\n']
         clock = [100.0]
-        with patch.dict(terminal._escape_seen, clear=True), \
-                own_time(terminal, monotonic=Mock(side_effect=lambda: clock[0])), \
-                patch.object(terminal, 'capture', side_effect=lambda *args, **kwargs: screen[0]), \
-                patch('builtins.print') as log:
-            def press():
-                self.run.reset_mock()
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                return [call.args[0][-1] for call in self.run.call_args_list if 'send-keys' in call.args[0]]
+        with patch.dict(terminal_input._escape_seen, clear=True), \
+                own_time(terminal_input, monotonic=Mock(side_effect=lambda: clock[0])), \
+                patch.object(terminal_input, 'capture', side_effect=lambda *args, **kwargs: screen[0]):
+            def dropped():
+                return terminal_input.drop_double_escape(entry, self.run)
 
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .5
-            self.assertEqual(press(), [])
-            log.assert_called_once()
-            self.assertIn('Escape', log.call_args.args[0])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
+            clock[0] += .5
+            self.assertTrue(dropped())
             clock[0] += 1.0
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
             clock[0] += .2
             screen[0] = '──────────\n❯ Keep this draft\n──────────\n'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = (Path(__file__).parent / 'test_fixtures/pickers/claude_rewind_150x39.txt').read_text()
-            self.assertEqual(press(), ['Escape'])  # Esc must still cancel an open picker.
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = 'No input box on screen'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = '──────────\n❯ \n──────────\n'
             entry['agent'] = 'codex'
-            self.assertEqual(press(), ['Escape'])
-            log.assert_called_once()
+            self.assertFalse(dropped())
 
     def test_chat_folder_validates_and_resolves(self):
         self.assertEqual(server.chat_folder('~'), str(self.root.resolve()))
@@ -230,6 +255,7 @@ class BackendTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_pane_name_sets_and_clears_a_tmux_pane_option(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'shell', 'writable': False}]
         self.assertEqual(self.request('/mobile/api/pane-name', {'pane': '%12', 'name': ' build logs '}), (200, {'pane': '%12', 'name': 'build logs'}))
         command = self.run.call_args_list[0].args[0]
         self.assertEqual(command[:7], [paths.TMUX, 'set-option', '-p', '-t', '%12', '@chat_name', 'build logs'])
@@ -469,13 +495,14 @@ class BackendTests(unittest.TestCase):
     def test_resume_uses_transcript_cwd_literal_text_enter_and_session_id(self):
         self.entries.return_value = []
         self.transcript([{'cwd': str(self.root)}])
-        self.run.side_effect = [subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
-                                subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
-                                subprocess.CompletedProcess([], 0, stdout='$7\n')]
+        self.mock_resume_tmux(subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
+                              subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
+                              subprocess.CompletedProcess([], 0, stdout='$7\n'))
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'past-chat'}),
                          (201, {'session': '$7', 'pane': '%13', 'name': 'past-chat'}))
         commands = [call.args[0] for call in self.run.call_args_list]
-        self.assertEqual(commands, [[paths.TMUX, 'new-session', '-d', '-s', 'past-chat', '-c', str(self.root), '-P', '-F', '#{pane_id}'],
+        self.assertEqual(commands, [OWNER_READ,
+                                    [paths.TMUX, 'new-session', '-d', '-s', 'past-chat', '-c', str(self.root), '-P', '-F', '#{pane_id}'],
                                     [paths.TMUX, 'send-keys', '-t', '%13', '-l', 'claude --resume ' + CHAT],
                                     [paths.TMUX, 'send-keys', '-t', '%13', 'Enter'],
                                     [paths.TMUX, 'display-message', '-p', '-t', '%13', '#{session_id}']])
@@ -483,9 +510,13 @@ class BackendTests(unittest.TestCase):
 
     def test_resume_validation_fallback_duplicate_and_failures(self):
         self.entries.return_value = []
+        self.mock_resume_tmux()
         for identifier in ('../bad', '', None, 123):
             self.assertEqual(self.request('/mobile/api/resume', {'id': identifier, 'name': 'ok'})[0], 400)
+        self.run.assert_not_called()
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], 404)
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ])
+        self.run.reset_mock()
         self.transcript([{'cwd': str(self.root / 'missing')}])
         for name in ('../bad', '-bad', '', 'x' * 65, None):
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': name})[0], 400)
@@ -494,7 +525,7 @@ class BackendTests(unittest.TestCase):
             self.run.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr=error)
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], status)
             self.assertEqual(self.run.call_args.args[0][6], str(paths.HOME))
-        self.run.side_effect = subprocess.TimeoutExpired('tmux', 5)
+        self.mock_resume_tmux(subprocess.TimeoutExpired('tmux', 5))
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], 503)
 
     def test_codex_history_interactive_rows_titles_and_search_text(self):
@@ -808,10 +839,10 @@ class BackendTests(unittest.TestCase):
         self.hide(kind='chat', agent='codex', id=CHAT, hidden=True)
         self.hide(kind='chat', agent='claude', id=CHAT, hidden=True)
         with patch.object(server.codex_provider, 'launch_profile', return_value=None):
-            self.run.side_effect = subprocess.CalledProcessError(1, 'tmux')
+            self.mock_resume_tmux(subprocess.CalledProcessError(1, 'tmux'))
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past'})[0], 503)
             self.assertIn('codex:' + CHAT, chat_hidden.load()['chats'])
-            self.run.side_effect = None
+            self.mock_resume_tmux()
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past'})[0], 201)
         self.assertNotIn('codex:' + CHAT, chat_hidden.load()['chats'])
         self.assertIn('claude:' + CHAT, chat_hidden.load()['chats'])
@@ -849,31 +880,29 @@ class BackendTests(unittest.TestCase):
         self.entries.return_value = []
         self.codex_database([{}])
         for profile in (None, 'foundry'):
-            with self.subTest(profile=profile), patch.object(server.codex_provider, 'launch_profile', return_value=profile) as launch:
+            with self.subTest(profile=profile), patch.object(server.sleep_state, '_resume_reservations', {}), \
+                    patch.object(server.codex_provider, 'launch_profile', return_value=profile) as launch:
                 self.run.reset_mock()
-                self.run.side_effect = [subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
-                                        subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
-                                        subprocess.CompletedProcess([], 0, stdout='$7\n')]
+                self.mock_resume_tmux(subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
+                                      subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
+                                      subprocess.CompletedProcess([], 0, stdout='$7\n'))
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past-chat'}),
                                  (201, {'session': '$7', 'pane': '%13', 'name': 'past-chat'}))
                 command = 'codex' + (' -p foundry' if profile else '') + ' resume ' + CHAT
-                self.assertEqual(self.run.call_args_list[1].args[0], [paths.TMUX, 'send-keys', '-t', '%13', '-l', command])
+                self.assertEqual(self.run.call_args_list[2].args[0], [paths.TMUX, 'send-keys', '-t', '%13', '-l', command])
                 launch.assert_called_once_with()
 
     def test_resume_after_opens_next_window_names_and_launches_under_lock(self):
         self.entries.return_value = [{'id': '%12', 'thread': OTHER}]
         title = 'A chat title ' * 8
         self.codex_database([{'name': title}])
-        commands = []
         outputs = ['@7\t/old\n', 'manual\t120\t40\n', '%13\n', '', '', '', '', '$7\n']
-        def run(command, **kwargs):
-            self.assertTrue(server.SEND_LOCK.locked())
-            commands.append(command)
-            return subprocess.CompletedProcess([], 0, stdout=outputs[len(commands) - 1], stderr='')
-        self.run.side_effect = run
+        self.mock_resume_tmux(*(subprocess.CompletedProcess([], 0, stdout=output, stderr='') for output in outputs))
         with patch.object(server.codex_provider, 'launch_profile', return_value='foundry'):
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'after': '%12'}),
                              (201, {'session': '$7', 'pane': '%13', 'name': title[:60]}))
+        owner_read, *commands = [call.args[0] for call in self.run.call_args_list]
+        self.assertEqual(owner_read, OWNER_READ)
         self.assertEqual(commands[:4], [
             [paths.TMUX, 'display-message', '-p', '-t', '%12', '#{window_id}\t#{pane_current_path}\t#{@group}'],
             [paths.TMUX, 'display-message', '-p', '-t', '@7', '#{window-size}\t#{window_width}\t#{window_height}'],
@@ -889,12 +918,14 @@ class BackendTests(unittest.TestCase):
 
     def test_resume_targets_agent_unknown_pane_and_live_conflicts(self):
         self.transcript([{'type': 'user', 'message': {'content': 'Title'}}])
+        self.mock_resume_tmux()
         for body in ({'id': CHAT}, {'id': CHAT, 'name': 'new', 'after': '%12'},
                      {'id': CHAT, 'agent': 'exec', 'name': 'new'}, {'id': CHAT, 'agent': None, 'name': 'new'}):
             self.assertEqual(self.request('/mobile/api/resume', body)[0], 400)
         for agent in ('claude', 'codex'):
             if agent == 'codex':
                 self.codex_database([{}])
+            self.entries.return_value = [{'id': '%12', 'thread': CHAT, 'agent': agent}]
             for target in ({'name': 'new'}, {'after': '%12'}):
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': agent, **target}),
                                  (409, {'error': 'That chat is already open.', 'pane': '%12'}))
@@ -903,7 +934,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'new'}),
                          (409, {'error': 'That chat is already open.', 'pane': '%14'}))
         # A stale startup argument names the chat in %13, but %14 may show it now: select the pane that may show it.
-        self.entries.return_value = [{'id': '%13', 'thread': CHAT, 'codex_binding': 'resume'},
+        self.entries.return_value = [{'id': '%13', 'thread': CHAT, 'codex_binding': 'resume', 'agent': 'codex'},
                                      {'id': '%14', 'thread': 'pending-1-1', 'pending_conversation': True, 'codex_candidates': [CHAT]}]
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'new'}),
                          (409, {'error': 'That chat is already open.', 'pane': '%14'}))
@@ -912,7 +943,7 @@ class BackendTests(unittest.TestCase):
             status, body = self.request('/mobile/api/resume', {'id': CHAT, 'after': pane})
             self.assertEqual(status, 400)
             self.assertIn('live session list', body['error'])
-        self.run.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ] * 10)
 
     def test_resume_rejects_bad_command_values_before_creating_a_target(self):
         for identifier, agent, profile in ((CHAT + ';echo', 'claude', None), (None, 'codex', None),
@@ -922,10 +953,11 @@ class BackendTests(unittest.TestCase):
                 terminal_input.resume_session('new', str(self.root), identifier, self.run, agent=agent, profile=profile)
         self.codex_database([{}])
         self.entries.return_value = [{'id': '%12', 'thread': OTHER}]
+        self.mock_resume_tmux()
         with patch.object(server.codex_provider, 'launch_profile', return_value='bad;profile'):
             for target in ({'name': 'new'}, {'after': '%12'}):
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', **target})[0], 400)
-        self.run.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ] * 2)
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ import re
 import helper_tabs
 import injected_prompts
 import paths
+import sleep_state
 
 BACKLOG_ID = re.compile(r'\bB\d{1,5}\b')
 ROLES = {'reviewer': 'Review', 'advisor': 'Advisor', 'second-advisor': 'Second advisor'}
@@ -88,8 +89,8 @@ def state(row):
     return 'idle' if row.get('state') == 'Idle' else 'working'
 
 
-def manual_mark(entry, options, user_prompt_at=None):
-    thread = helper_tabs.verified_thread(entry)
+def manual_mark(entry, options, user_prompt_at=None, *, display=False):
+    thread = sleep_state.identity(entry)[1] if display and entry.get('sleeping') else helper_tabs.verified_thread(entry)
     if not thread or options is None or options.done != thread:
         return False
     if options.done_at and user_prompt_at is not None:
@@ -98,7 +99,7 @@ def manual_mark(entry, options, user_prompt_at=None):
         except (ValueError, TypeError):
             return True
         try:
-            return user_prompt_at(entry) <= done_at
+            return user_prompt_at(sleep_state.read_entry(entry) if display else entry) <= done_at
         except injected_prompts.ProvenanceUnknown as exc:
             if exc.user_at > done_at:
                 return False  # a proven user prompt after Done
@@ -110,12 +111,14 @@ def manual_mark(entry, options, user_prompt_at=None):
     return True
 
 
-def is_done(entry, row, children, options, backlog_done, user_prompt_at=None):
-    thread = helper_tabs.verified_thread(entry)
+def is_done(entry, row, children, options, backlog_done, user_prompt_at=None, *, display=False):
+    thread = sleep_state.identity(entry)[1] if display and entry.get('sleeping') else helper_tabs.verified_thread(entry)
+    if display and entry.get('sleeping'):
+        row = dict(row, state='Idle')  # The history view can show Done without enabling automatic close.
     if not thread or any(state(member) != 'idle' for member in (row, *children)):
         return False
     try:
-        if manual_mark(entry, options, user_prompt_at):
+        if manual_mark(entry, options, user_prompt_at, display=display):
             return True
     except injected_prompts.ReceiptsUnreadable:
         return False
@@ -151,7 +154,7 @@ def annotate_done(rows, entries, options, user_prompt_at=None):
         marks = options.get(pane)
         entry = entries[pane]
         try:
-            holds = manual_mark(entry, marks, user_prompt_at)
+            holds = manual_mark(entry, marks, user_prompt_at, display=True)
         except injected_prompts.ReceiptsUnreadable:
             continue  # unknown: neither Done nor a Done mark on this read
         # Replay that decision in is_done without a second transcript read.
@@ -159,7 +162,7 @@ def annotate_done(rows, entries, options, user_prompt_at=None):
         if holds:
             row['done_mark'] = True
             row['done_by'] = marks.done_by if marks.done_by in ('agent', 'user') else 'user'
-        if pane not in pending and is_done(entry, row, children.get(pane, []), marks, done, read_prompt):
+        if pane not in pending and is_done(entry, row, children.get(pane, []), marks, done, read_prompt, display=True):
             row['done'] = True
 
 

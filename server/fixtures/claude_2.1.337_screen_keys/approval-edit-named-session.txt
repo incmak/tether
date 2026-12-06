@@ -1,0 +1,40 @@
+
+● Write(notes.txt)
+  ⎿  Rejected write to notes.txt
+      1 hello
+
+❯ Make a one-line plan to add a comment line at the top of sample.txt. Keep the plan very short and then ask for
+  approval.
+
+● Updated plan
+  ⎿  /plan to preview
+
+● Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/make-a-one-line-plan-hidden-taco-of-00000000-0000-0000-0000-000000000000.md · /plan
+     to edit
+     Plan: add a comment line to the top of sample.txt
+
+     Context: sample.txt is an untracked file in the repo root. The user wants one comment line added at its top.
+
+     1. Insert one comment line at line 1 of sample.txt, then leave the rest of the file unchanged.
+
+  Read 1 file
+
+● Update(sample.txt)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ sample.txt
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1 +# sample file
+ 2  alpha beta gamma
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to sample.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt
+──────────────────────────────────────────────────────────────────────────────────────────────── add-comment-to-sample ─

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -697,20 +698,33 @@ class OfficeTests(unittest.TestCase):
                         self.assertEqual(json.loads(data), {'error': 'Sign in required.'})
             sockets.create_connection.assert_not_called()
             cookie.assert_called_with(None)
-            tailscale.assert_called_with(None, '127.0.0.1')
-        for cookie_auth, tailscale_auth in ((True, False), (False, True)):
-            with mock.patch.object(auth, 'signed_in', return_value=cookie_auth) as cookie, \
-                    mock.patch.object(auth, 'tailscale_signed_in', return_value=tailscale_auth) as tailscale, \
-                    mock.patch.object(server.OfficeOriginHandler, 'proxy_office', autospec=True,
-                                      side_effect=lambda handler: handler.respond(200, b'')) as proxy:
+            handler, = tailscale.call_args.args
+            self.assertIsInstance(handler, server.OfficeOriginHandler)
+            self.assertIsNone(handler.headers.get('Tailscale-User-Login'))
+            self.assertEqual(handler.client_address[0], '127.0.0.1')
+        own_ips = {ipaddress.ip_address('100.64.0.10').packed}
+        for cookie_auth in (True, False):
+            with (mock.patch.object(auth, 'signed_in', return_value=cookie_auth) as cookie,
+                  mock.patch.object(auth, 'MODE', 'token'), mock.patch.object(auth, 'TAILSCALE', True),
+                  mock.patch.object(auth, 'tailscale_users', return_value={'owner@test.invalid'}),
+                  mock.patch.object(auth, '_tailscale_status', return_value=({}, own_ips)),
+                  mock.patch.object(auth.procinfo, 'tcp_peer_uid', return_value=0),
+                  mock.patch.object(auth, 'tailscale_signed_in', wraps=auth.tailscale_signed_in) as tailscale,
+                  mock.patch.object(server.OfficeOriginHandler, 'proxy_office', autospec=True,
+                                    side_effect=lambda handler: handler.respond(200, b'')) as proxy):
                 for method in methods:
                     with self.subTest(method=method, cookie=cookie_auth):
                         self.assertEqual(self.request(http, method, '/mobile/api/host', headers={
-                            'Cookie': 'session-cookie', 'Tailscale-User-Login': 'owner@test.invalid'}), (200, b''))
+                            'Cookie': 'session-cookie', 'Tailscale-User-Login': 'owner@test.invalid',
+                            'X-Forwarded-For': '100.64.0.9'}), (200, b''))
                 self.assertEqual(proxy.call_count, len(methods))
                 cookie.assert_called_with('session-cookie')
-                if not cookie_auth:
-                    tailscale.assert_called_with('owner@test.invalid', '127.0.0.1')
+                if cookie_auth:
+                    tailscale.assert_not_called()
+                else:
+                    handler, = tailscale.call_args.args
+                    self.assertIs(handler, proxy.call_args.args[0])
+                    self.assertEqual(handler.headers.get('Tailscale-User-Login'), 'owner@test.invalid')
 
     def test_editor_origin_listener_start(self):
         with mock.patch.object(server, 'ThreadingHTTPServer') as bind:

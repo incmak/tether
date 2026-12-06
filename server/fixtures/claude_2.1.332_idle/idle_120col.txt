@@ -1,0 +1,40 @@
+
+
+  Ran 1 shell command
+
+● ok
+
+  The 904-second sleep runs in the background as bddaqg2a7. I did not wait for it.
+
+  Needs you: no
+
+✻ Sautéed for 3s · done Wednesday 7:31 PM
+
+● Background command "Start a 904-second sleep under systemd-run in the background" failed with exit code 143
+
+● The background sleep bddaqg2a7 failed with exit code 143, which means it was stopped by SIGTERM before the 904 seconds
+  ended. I did not find the cause. I did not check whether the earlier 902 and 903 second sleeps also ended early.
+
+  Needs you: no
+
+✻ Cooked for 2s · done Wednesday 7:31 PM
+  ⎿  SessionStart:resume says: Session charter loaded.
+
+❯ Run the bash command sleep 20 (not in background), then reply ok.
+
+  Ran 1 shell command
+
+● ok
+
+  The 20-second sleep ran in the foreground and exited with no output.
+
+  Needs you: no
+
+✻ Brewed for 25s · done Wednesday 10:01 PM
+  ⎿  SessionStart:resume says: Session charter loaded.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Haiku 5.5 | ctx 12% (118k/1000k) | tether | main
+  ⏵⏵ auto mode on (shift+tab to cycle)

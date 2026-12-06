@@ -1,16 +1,21 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import http.client
 import json
+import os
 import re
+import subprocess
 import threading
 import unittest
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlencode
 
 import auth
+import procinfo
 import server
 
 
@@ -49,11 +54,25 @@ class LoginContrastTests(unittest.TestCase):
 
 
 class AuthTests(unittest.TestCase):
+    tailscale_header = {'Tailscale-User-Login': 'owner@example.com', 'X-Forwarded-For': '100.64.0.9',
+                       'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'phone.test'}
+    own_ipv4 = '100.64.0.10'
+    own_ipv6 = 'fd7a:115c:a1e0::10'
+
+    def status_response(self, *addresses):
+        return SimpleNamespace(stdout=json.dumps({'Self': {'UserID': 1, 'TailscaleIPs': addresses},
+                                                  'User': {'1': {'LoginName': 'owner@example.com'}}}))
+
     def setUp(self):
         self.folder = TemporaryDirectory()
+        self.tailscale_status = mock.Mock(return_value=self.status_response(self.own_ipv4, self.own_ipv6))
         self.patches = [mock.patch.object(auth, 'MODE', 'token'), mock.patch.object(auth, 'TOKEN_FILE', Path(self.folder.name) / 'token'),
                         mock.patch.dict(auth._failures, clear=True), mock.patch.object(auth, 'TAILSCALE', True),
-                        mock.patch.object(auth, 'tailscale_users', lambda: {'owner@example.com'})]
+                        mock.patch.object(auth, 'TAILSCALE_USERS_FILE', Path(self.folder.name) / 'tailscale-users'),
+                        mock.patch.object(auth, '_tailscale_status_cache', None),
+                        mock.patch.object(auth, 'subprocess', SimpleNamespace(run=self.tailscale_status,
+                                                                            SubprocessError=subprocess.SubprocessError)),
+                        mock.patch.dict(os.environ, {'MOBILE_TMUX_TAILSCALE_UIDS': ''})]
         for patch in self.patches:
             patch.start()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
@@ -98,19 +117,136 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.request('DELETE', '/mobile/api/session', '{}', {'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'})[0].status, 401)
 
     def test_your_tailscale_login_signs_in_without_the_token(self):
-        page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'Owner@example.com'})
-        self.assertNotEqual(page.getheader('Location'), '/mobile/login')
-        login, _ = self.request('GET', '/mobile/login', headers={'Tailscale-User-Login': 'owner@example.com'})
-        self.assertEqual((login.status, login.getheader('Location')), (302, '/chat/'))
+        for address in ('100.64.0.9', 'fd7a:115c:a1e0::9 '):
+            with self.subTest(address=address):
+                headers = {**self.tailscale_header, 'Tailscale-User-Login': 'Owner@example.com', 'X-Forwarded-For': address}
+                page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                self.assertEqual(page.status, 200)
+                login, _ = self.request('GET', '/mobile/login', headers=headers)
+                self.assertEqual((login.status, login.getheader('Location')), (302, '/chat/'))
+        self.tailscale_status.assert_called_once_with(['tailscale', 'status', '--json'], capture_output=True,
+                                                      text=True, timeout=5, check=True)
+
+    def test_tailscale_needs_token_for_local_or_invalid_forwarded_ip(self):
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0):
+            for address in (self.own_ipv4, self.own_ipv6, self.own_ipv6 + '%eth0', '::ffff:' + self.own_ipv4,
+                            None, '', '100.64.0.9, 100.64.0.8', 'garbage', '127.0.0.2', '::1', '::ffff:127.0.0.1'):
+                with self.subTest(address=address):
+                    headers = dict(self.tailscale_header)
+                    if address is None:
+                        del headers['X-Forwarded-For']
+                    else:
+                        headers['X-Forwarded-For'] = address
+                    page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                    self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+                    login, body = self.request('GET', '/mobile/login', headers=headers)
+                    self.assertEqual(login.status, 200)
+                    self.assertIn(b'Access token', body)
+            headers = {**self.tailscale_header, 'x-forwarded-for': self.own_ipv4}
+            page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+            self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+
+    def test_tailscale_retries_own_ip_lookup_with_a_users_file(self):
+        auth.TAILSCALE_USERS_FILE.write_text('friend@example.com\n')
+        headers = {**self.tailscale_header, 'Tailscale-User-Login': 'friend@example.com'}
+        self.tailscale_status.side_effect = [FileNotFoundError(), self.status_response(),
+                                            self.status_response(self.own_ipv4, self.own_ipv6)]
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0):
+            for calls in (1, 2):
+                page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+                self.assertEqual(self.tailscale_status.call_count, calls)
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=headers)[0].status, 200)
+            self.assertEqual(self.tailscale_status.call_count, 3)
+
+    def test_tailscale_expires_own_ips_after_300_seconds(self):
+        self.tailscale_status.side_effect = [self.status_response(self.own_ipv4), self.status_response('100.64.0.9')]
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0), \
+                mock.patch.object(auth.time, 'monotonic', return_value=1000) as clock:
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=self.tailscale_header)[0].status, 200)
+            clock.return_value = 1299.999
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=self.tailscale_header)[0].status, 200)
+            self.assertEqual(self.tailscale_status.call_count, 1)
+            clock.return_value = 1300
+            page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
+            self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+            self.assertEqual(self.tailscale_status.call_count, 2)
 
     def test_other_tailscale_logins_and_the_off_switch_still_need_the_token(self):
-        page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'friend@example.com'})
+        headers = {**self.tailscale_header, 'Tailscale-User-Login': 'friend@example.com'}
+        page, _ = self.request('GET', '/mobile/chat/', headers=headers)
         self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
-        self.assertEqual(self.request('GET', '/mobile/login', headers={'Tailscale-User-Login': 'friend@example.com'})[0].status, 200)
+        self.assertEqual(self.request('GET', '/mobile/login', headers=headers)[0].status, 200)
         with mock.patch.object(auth, 'TAILSCALE', False):
-            page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'owner@example.com'})
+            page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
             self.assertEqual(page.getheader('Location'), '/mobile/login')
-        self.assertFalse(auth.tailscale_signed_in('owner@example.com', '100.64.0.5'))  # only Serve on this machine may vouch
+        handler = SimpleNamespace(headers=self.tailscale_header, client_address=('100.64.0.5', 12345),
+                                  connection=mock.Mock())
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0) as lookup:
+            self.assertFalse(auth.tailscale_signed_in(handler))
+            lookup.assert_not_called()
+
+    def test_tailscale_needs_the_token_when_socket_owner_is_untrusted_or_unknown(self):
+        for uid in (os.getuid() + 1, None):
+            with self.subTest(uid=uid), mock.patch.object(procinfo, 'tcp_peer_uid', return_value=uid):
+                page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
+                self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+                login, body = self.request('GET', '/mobile/login', headers=self.tailscale_header)
+                self.assertEqual(login.status, 200)
+                self.assertIn(b'Access token', body)
+
+    def test_tailscale_accepts_an_explicitly_configured_uid(self):
+        uid = os.getuid() + 1
+        with mock.patch.dict(os.environ, MOBILE_TMUX_TAILSCALE_UIDS=f'{uid}, {uid + 1}'), \
+                mock.patch.object(procinfo, 'tcp_peer_uid', return_value=uid):
+            auth.check_startup('127.0.0.1')
+            page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
+            self.assertEqual(page.status, 200)
+
+    def test_startup_rejects_invalid_tailscale_uid_lists(self):
+        for value in ('-1', 'root', '1001,', '1_001'):
+            with self.subTest(value=value), mock.patch.dict(os.environ, MOBILE_TMUX_TAILSCALE_UIDS=value):
+                with self.assertRaisesRegex(SystemExit, 'MOBILE_TMUX_TAILSCALE_UIDS.*non-negative integers'):
+                    auth.check_startup('127.0.0.1')
+
+    def test_tailscale_caches_uid_but_rechecks_login_and_trusted_uids_on_keep_alive(self):
+        uid = os.getuid() + 1
+        with mock.patch.object(server.Handler, 'protocol_version', 'HTTP/1.1'), \
+                mock.patch.object(procinfo, 'tcp_peer_uid', return_value=uid) as lookup, \
+                mock.patch.object(auth, 'tailscale_users', return_value={'owner@example.com'}) as users, \
+                closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=2)) as connection:
+            def request():
+                connection.request('GET', '/mobile/login', headers=self.tailscale_header)
+                response = connection.getresponse()
+                response.read()
+                return response.status
+
+            with mock.patch.dict(os.environ, MOBILE_TMUX_TAILSCALE_UIDS=str(uid)):
+                self.assertEqual(request(), 302)
+                users.return_value = set()
+                self.assertEqual(request(), 200)
+                users.return_value = {'owner@example.com'}
+            self.assertEqual(request(), 200)
+            lookup.assert_called_once()
+            self.assertEqual(users.call_count, 3)
+
+    def test_tailscale_caches_failed_lookups_on_keep_alive(self):
+        with mock.patch.object(server.Handler, 'protocol_version', 'HTTP/1.1'), \
+                mock.patch.object(procinfo, 'tcp_peer_uid', side_effect=OSError('lookup failed')) as lookup, \
+                closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=2)) as connection:
+            for _ in range(2):
+                connection.request('GET', '/mobile/login', headers=self.tailscale_header)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'Access token', response.read())
+            lookup.assert_called_once()
+
+    def test_request_without_tailscale_header_does_no_lookup(self):
+        with mock.patch.object(procinfo, 'tcp_peer_uid') as lookup:
+            page, _ = self.request('GET', '/mobile/chat/')
+            self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+            lookup.assert_not_called()
+            self.tailscale_status.assert_not_called()
 
     def test_login_page_and_icons_are_public(self):
         response, page = self.request('GET', '/mobile/login')
@@ -499,3 +635,158 @@ class AuthTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HostHeaderTests(unittest.TestCase):
+    """B1066: a DNS name rebound to 127.0.0.1 must not reach Tether, even when Origin equals Host."""
+    serve_name = 'box.tailnet.test'
+
+    def setUp(self):
+        self.status = mock.Mock(return_value=SimpleNamespace(stdout=json.dumps(
+            {'Self': {'UserID': 1, 'TailscaleIPs': ['100.64.0.10'], 'DNSName': self.serve_name + '.'}})))
+        self.patches = [mock.patch.object(auth, 'MODE', 'token'),
+                        mock.patch.object(auth, '_tailscale_status_cache', None),
+                        mock.patch.object(auth, '_serve_name_retry', [0.0]),
+                        mock.patch.object(auth.sys, 'platform', 'linux'),
+                        mock.patch.object(auth, 'subprocess', SimpleNamespace(run=self.status,
+                                                                            SubprocessError=subprocess.SubprocessError)),
+                        mock.patch.dict(os.environ, {'MOBILE_TMUX_ALLOWED_HOSTS': '', 'MOBILE_TMUX_HOST': '127.0.0.1'})]
+        for patch in self.patches:
+            patch.start()
+        self.servers = []
+
+    def tearDown(self):
+        for http in self.servers:
+            http.shutdown()
+            http.server_close()
+        for patch in self.patches:
+            patch.stop()
+
+    def serve(self, handler=server.Handler):
+        http = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
+        self.servers.append(http)
+        return http.server_address[1]
+
+    def raw(self, port, head):
+        import socket
+        with closing(socket.create_connection(('127.0.0.1', port), timeout=5)) as sock:
+            sock.sendall(head.encode() + b'\r\n')
+            data = b''
+            while chunk := sock.recv(65536):
+                data += chunk
+        return int(data.split(b' ', 2)[1]), data
+
+    def status_for(self, port, method, path, host, origin=None):
+        headers = 'Host: %s\r\n' % host + ('Origin: %s\r\n' % origin if origin else '')
+        return self.raw(port, '%s %s HTTP/1.1\r\n%sConnection: close\r\n' % (method, path, headers))
+
+    def test_known_names_pass_and_rebound_names_get_403_before_any_route(self):
+        port = self.serve()
+        for host in ('127.0.0.1:%d' % port, 'localhost:%d' % port, 'LOCALHOST', '[::1]:%d' % port, '100.64.0.10',
+                     self.serve_name, self.serve_name.upper() + '.:443', '192.168.1.20:7683'):
+            with self.subTest(host=host):
+                self.assertNotEqual(self.status_for(port, 'GET', '/mobile/login', host)[0], 403)
+        refused = [(host, 403) for host in ('evil.example', 'evil.example:%d' % port, 'localhost.evil.example',
+                                            '127.0.0.1.evil.example', 'box.tailnet.test.evil.example', 'xn--localhost')]
+        refused += [(host, 400) for host in ('localhost:%d@evil.example' % port, '[fe80::1%25eth0]', '[127.0.0.1]',
+                                             '', '.', 'localhost:99999999', 'local host')]
+        for host, expected in refused:
+            for method, path in (('GET', '/mobile/login'), ('GET', '/chat/'), ('HEAD', '/chat/'),
+                                 ('OPTIONS', '/mobile/api/sessions'), ('POST', '/mobile/login'),
+                                 ('DELETE', '/mobile/api/session')):
+                with self.subTest(host=host, method=method, path=path):
+                    status, data = self.status_for(port, method, path, host, origin='http://' + host)
+                    self.assertEqual(status, expected)
+                    if method != 'HEAD':
+                        self.assertIn(b'MOBILE_TMUX_ALLOWED_HOSTS' if expected == 403 else b'Bad request', data)
+                        self.assertNotIn(b'evil', data)
+
+    def test_missing_repeated_or_hidden_host_gets_400(self):
+        port = self.serve()
+        self.assertEqual(self.raw(port, 'GET /mobile/login HTTP/1.1\r\nConnection: close\r\n')[0], 400)
+        self.assertEqual(self.raw(port, 'GET /mobile/login HTTP/1.0\r\n')[0], 400)
+        self.assertEqual(self.raw(port, 'GET /mobile/login HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n'
+                                        'Connection: close\r\n')[0], 400)
+        # A line with no colon is a parse defect: the parser keeps only the fields before it, here one good Host.
+        status, _ = self.raw(port, 'GET /mobile/login HTTP/1.1\r\nHost: localhost\r\nno colon here\r\n'
+                                   'Host: evil.example\r\nConnection: close\r\n')
+        self.assertEqual(status, 400)
+        status, _ = self.raw(port, 'GET /mobile/login HTTP/1.1\r\nHost: localhost\r\n folded\r\nConnection: close\r\n')
+        self.assertEqual(status, 400)
+
+    def test_configured_names_and_bind_name_pass(self):
+        port = self.serve()
+        with mock.patch.dict(os.environ, {'MOBILE_TMUX_ALLOWED_HOSTS': ' Tether.Example.com. , other.example',
+                                          'MOBILE_TMUX_HOST': 'bound.example'}):
+            for host in ('tether.example.com', 'TETHER.example.com:8443', 'other.example', 'bound.example:7683'):
+                with self.subTest(host=host):
+                    self.assertNotEqual(self.status_for(port, 'GET', '/mobile/login', host)[0], 403)
+            self.assertEqual(self.status_for(port, 'GET', '/mobile/login', 'example.com')[0], 403)
+
+    def test_tailscale_lookup_failure_waits_before_the_next_lookup(self):
+        self.status.side_effect = OSError('no tailscale')
+        with mock.patch.object(auth.time, 'monotonic', return_value=1000.0) as clock:
+            self.assertEqual(auth.host_status(['evil.example']), 403)
+            self.assertEqual(auth.host_status(['evil.example']), 403)
+            self.assertIsNone(auth.host_status(['localhost']))
+            self.assertEqual(self.status.call_count, 1)
+            clock.return_value = 1000.0 + auth.HOST_RETRY
+            self.status.side_effect = None
+            self.assertIsNone(auth.host_status([self.serve_name]))
+        self.assertEqual(self.status.call_count, 2)
+
+    def test_concurrent_unknown_names_start_one_lookup_during_an_outage(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_failure(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise OSError('no tailscale')
+
+        self.status.side_effect = slow_failure
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(auth.host_status(['evil.example']))) for _ in range(4)]
+        threads[0].start()
+        self.assertTrue(entered.wait(5))
+        for thread in threads[1:]:
+            thread.start()
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual((results, self.status.call_count), ([403] * 4, 1))
+
+    def test_macos_finds_the_launcher_or_the_app_store_cli_off_path(self):
+        bundle = auth.MAC_TAILSCALE_CLIS[1]
+        with mock.patch.object(auth.sys, 'platform', 'darwin'), mock.patch.object(auth.shutil, 'which', return_value=None), \
+                mock.patch.object(auth.os, 'access', side_effect=lambda path, mode: path == bundle):
+            self.assertEqual(auth._tailscale_cli(), bundle)
+        with mock.patch.object(auth.sys, 'platform', 'darwin'), \
+                mock.patch.object(auth.shutil, 'which', return_value='/opt/bin/tailscale'):
+            self.assertEqual(auth._tailscale_cli(), 'tailscale')
+        with mock.patch.object(auth.sys, 'platform', 'linux'), mock.patch.object(auth.shutil, 'which', return_value=None):
+            self.assertEqual(auth._tailscale_cli(), 'tailscale')
+
+    def test_macos_status_lookup_forces_cli_mode(self):
+        bundle = auth.MAC_TAILSCALE_CLIS[1]
+        with mock.patch.object(auth.sys, 'platform', 'darwin'), mock.patch.object(auth.shutil, 'which', return_value=None), \
+                mock.patch.object(auth.os, 'access', side_effect=lambda path, mode: path == bundle):
+            self.assertIsNone(auth.host_status([self.serve_name]))
+        args, kwargs = self.status.call_args
+        self.assertEqual(args[0], [bundle, 'status', '--json'])
+        self.assertEqual(kwargs['env']['TAILSCALE_BE_CLI'], '1')
+        self.assertEqual(kwargs['env'].get('HOME'), os.environ.get('HOME'))
+
+    def test_static_names_do_no_tailscale_lookup(self):
+        for host in ('localhost:7683', '127.0.0.1:7683', '[::1]:7683'):
+            self.assertIsNone(auth.host_status([host]))
+        self.status.assert_not_called()
+
+    def test_office_and_browser_live_listeners_check_host(self):
+        from functools import partial
+        office = self.serve(server.OfficeOriginHandler)
+        live = self.serve(partial(server.BrowserLiveOriginHandler, panel_browser=SimpleNamespace(container=None)))
+        for port, path in ((office, '/'), (live, '/browser/live/')):
+            with self.subTest(port=port):
+                self.assertEqual(self.status_for(port, 'GET', path, 'evil.example')[0], 403)
+                self.assertEqual(self.status_for(port, 'GET', path, 'localhost')[0], 401)
