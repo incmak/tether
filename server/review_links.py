@@ -3583,13 +3583,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             intent = ('resend_intent', request) if resend else None
 
             def ready():
+                if ((named or link.get('named_paused')) and target is not None
+                        and review_scope.repo_identity(target['folder']) != target.get('repo')):
+                    return False  # A named target must still be in the verified repository when it is sent.
+                # The Git directory check comes last, right before delivery: a worktree that replaces the target
+                # during the repository read above has another Git directory.
                 if (target is not None and _is_git_dir(target.get('git_dir'))
                         and commit_gate.live_git_dir_key(target['folder'])
                         != commit_gate.git_dir_key(target['git_dir'])):
                     return False
-                if ((named or link.get('named_paused')) and target is not None
-                        and review_scope.repo_identity(target['folder']) != target.get('repo')):
-                    return False  # A named target must still be in the verified repository when it is sent.
                 return _linked(link, snapshot, entries, delivery=delivery if resend else None, resend=resend,
                                intent=intent)
 

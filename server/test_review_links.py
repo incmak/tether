@@ -11430,6 +11430,40 @@ class ReviewLinksTests(unittest.TestCase):
                 if unreadable:
                     self.assert_named_retry_paused()
 
+    def test_named_retry_refuses_worktree_replaced_during_send_guard_repository_read(self):
+        # Review confirm round: a replacement with the same commit and repository but another Git directory took the
+        # folder while the guard read the repository identity. The Git directory check must run after that read.
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=unreadable)
+                folder = live['folder']
+                read_repo = review_links.review_scope.repo_identity
+
+                def replace_during_read(path):
+                    found = read_repo(path)
+                    if path == folder:
+                        self.git_dirs[folder] = dict(live['git_dir'], ino=live['git_dir']['ino'] + 100)
+                    return found
+
+                def send_after_guard(reviewer, prompt, state, *, ready):
+                    with patch.object(review_links.review_scope, 'repo_identity', side_effect=replace_during_read):
+                        if not ready():
+                            return False
+                    self.send(reviewer, prompt, state)
+                    return True
+
+                self.request_send = Mock(side_effect=send_after_guard)
+                self.request_review()
+
+                self.request_send.assert_called_once()
+                self.assertNotIn('review_commit', self.links()[0])
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+
     def test_paused_named_retry_does_not_record_unconfirmed_resend(self):
         self.named_sibling(unreadable=True)
         request_id = 'a1b2c3d4'
