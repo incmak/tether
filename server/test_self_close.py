@@ -147,7 +147,8 @@ class DurableCloseTests(unittest.TestCase):
         actor = {'source': 'agent-cli', 'pane': '%12', 'tab': 'Audit Log'}
 
         def start(job):
-            self.assertEqual(self.records(), {'%12': dict(agent='claude', thread='T1', at=self.clock.wall(), actor=actor)})
+            self.assertEqual(self.records(), {'%12': dict(agent='claude', thread='T1', owner_pid=None, process_start=None,
+                                                               pending=False, at=self.clock.wall(), actor=actor)})
             self.jobs.append(job)
 
         with patch.object(audit, 'capture_actor', return_value=actor):
@@ -274,6 +275,85 @@ class DurableCloseTests(unittest.TestCase):
         self.assertEqual(job(), 'timeout')
         self.close.assert_not_called()
         self.assertEqual(self.records(), {})
+
+    def process(self, entry=None, started='500'):
+        """The entry as discovery shows it: agent pid 77 with a start time, and that process alive at the kill."""
+        self.entry = dict(entry or self.entry, owner_pid=77, process_start='500')
+        import procinfo
+        self.enterContext(patch.object(procinfo, 'start_ticks', side_effect=lambda pid: started))
+
+    def test_a_replacement_pane_with_the_same_conversation_is_left_alone(self):
+        # tmux gave a new pane the old id, and a new agent process reopened the same conversation.
+        self.process()
+        self.schedule()
+        replacement = dict(self.entry, owner_pid=91, process_start='900')
+        self.restart(sessions=lambda: [replacement])
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(job(), 'gone')
+        self.close.assert_not_called()
+        self.assertEqual(self.records(), {})
+
+    def test_the_same_process_restarted_in_place_is_left_alone_without_a_restart_too(self):
+        self.process()
+        replacement = dict(self.entry, owner_pid=77, process_start='777')
+        self.schedule(sessions=lambda: [replacement])
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(job(), 'gone')
+        self.close.assert_not_called()
+
+    def test_a_codex_placeholder_conversation_at_start_is_not_a_change(self):
+        self.process(dict(self.entry, agent='codex'))
+        self.schedule()
+        placeholder = dict(self.entry, thread='pending-77-500', pending_conversation=True)
+        entries = iter([[placeholder], [placeholder]])
+        run = self.restart(sessions=lambda: next(entries, [self.entry]))
+        job, = self.jobs
+        self.assertEqual(job(), 'closed')
+        self.close.assert_called_once_with('%12', run)
+
+    def test_a_placeholder_at_the_request_binds_to_the_same_process(self):
+        self.process(dict(self.entry, agent='codex', thread='pending-77-500', pending_conversation=True))
+        self.schedule(sessions=lambda: [dict(self.entry, thread='T9', pending_conversation=False)])
+        job, = self.jobs
+        self.assertEqual(job(), 'closed')
+
+    def test_the_agent_ends_just_before_the_kill(self):
+        self.process(started='501')  # start_ticks no longer matches: the pid belongs to another process now
+        self.schedule()
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(job(), 'gone')
+        self.close.assert_not_called()
+        self.assertIn('left open', errors.getvalue())
+        self.assertEqual(self.records(), {})
+
+    def test_the_deadline_passes_while_undo_saves_its_checkpoint(self):
+        import undo
+        self.schedule()
+        self.clock.sleep(self_close.WAIT - 10)
+        real = undo.CloseJournal.save
+
+        def slow_save(journal, *args, **kwargs):
+            self.clock.sleep(20)
+            return real(journal, *args, **kwargs)
+
+        with patch.object(undo.CloseJournal, 'save', slow_save), redirect_stderr(io.StringIO()):
+            job, = self.jobs
+            self.assertEqual(job(), 'timeout')
+        self.close.assert_not_called()
+
+    def test_a_wall_clock_set_back_does_not_stretch_the_wait(self):
+        offset = [0.0]
+        self.clock.wall = lambda: 10000.0 + self.clock.t - offset[0]
+        status = Mock(side_effect=lambda entry: offset.__setitem__(0, 60.0) or {'state': 'Working'})
+        self.schedule(status)
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(job(), 'timeout')
+        self.assertLessEqual(self.clock.t, self_close.WAIT + self_close.POLL)
+        self.close.assert_not_called()
 
     def test_failed_watch_removes_the_record(self):
         self.schedule(Mock(side_effect=RuntimeError('status failed')))

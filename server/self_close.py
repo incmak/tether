@@ -54,10 +54,42 @@ def _valid(pane, record):
         return False
     at = record.get('at')
     thread = record.get('thread', False)
+    owner = record.get('owner_pid')
+    started = record.get('process_start')
     return (isinstance(record.get('agent'), str)
             and (thread is None or isinstance(thread, str))
+            and (owner is None or type(owner) is int) and (started is None or isinstance(started, str))
+            and isinstance(record.get('pending', False), bool)
             and type(at) in (int, float) and math.isfinite(at)
             and isinstance(record.get('actor'), dict))
+
+
+def _identity(entry):
+    """What binds a close to one tab: the agent process (pid and start time) and its conversation. tmux can give a
+    new pane the old pane id, and a new process can reopen the same conversation."""
+    started = entry.get('process_start')
+    return dict(agent=entry.get('agent'), thread=entry.get('thread'),
+                owner_pid=entry.get('owner_pid') if type(entry.get('owner_pid')) is int else None,
+                process_start=str(started) if started is not None else None,
+                pending=bool(entry.get('pending_conversation')))
+
+
+def _match(identity, current):
+    """'same', 'changed', or 'unsure': the same agent process shows a placeholder conversation for now (Codex discovery
+    reports one until it binds the pane), so it is not yet proof of a change."""
+    if current.get('agent') != identity.get('agent'):
+        return 'changed'
+    process = identity.get('owner_pid') is not None
+    if process and (current.get('owner_pid'), str(current.get('process_start'))) != (
+            identity['owner_pid'], identity.get('process_start')):
+        return 'changed'
+    if current.get('thread') == identity.get('thread'):
+        return 'same'
+    if process and current.get('pending_conversation'):
+        return 'unsure'
+    if process and identity.get('pending'):
+        return 'same'  # the process asked before discovery bound its conversation
+    return 'changed'
 
 
 def _write(records):
@@ -95,12 +127,12 @@ def schedule(entry, run, status, *, sessions, lock, fresh, start=None, sleep=tim
             actor = audit.capture_actor()
             try:
                 records = _read()
-                records[pane] = dict(agent=entry['agent'], thread=entry.get('thread'), at=at, actor=actor)
+                records[pane] = dict(_identity(entry), at=at, actor=actor)
                 _write(records)
             except OSError as exc:
                 raise RuntimeError('Tether could not save the close for this tab. Try again.') from exc
-            job = lambda: watch(entry, run, status, sessions=sessions, lock=lock,
-                                fresh=fresh, sleep=sleep, now=now, wall=wall, deadline=at + WAIT, actor=actor)
+            job = lambda: watch(entry, run, status, sessions=sessions, lock=lock, fresh=fresh, sleep=sleep, now=now,
+                                wall=wall, deadline=at + WAIT, actor=actor, identity=records[pane])
             _start(pane, job, start)
     return {'closing': pane, 'when': 'after this reply ends'}
 
@@ -135,11 +167,11 @@ def _resume_watch(pane, record, run, status, *, sessions, lock, fresh, sleep, no
     while wall() < deadline:
         try:
             current = next((item for item in sessions() if item['id'] == pane), None)
-            if current is not None:
-                if not _same_identity(record, current):
-                    return _finish(pane, 'gone')
-                if status(current).get('state') not in (None, 'Unavailable', 'Unknown'):
-                    break
+            match = 'unsure' if current is None else _match(record, current)
+            if match == 'changed':
+                return _finish(pane, 'gone')
+            if match == 'same' and status(current).get('state') not in (None, 'Unavailable', 'Unknown'):
+                break
             error = None
         except Exception as exc:  # discovery can fail while the server starts: keep the close and look again
             error = exc
@@ -147,18 +179,35 @@ def _resume_watch(pane, record, run, status, *, sessions, lock, fresh, sleep, no
     else:
         return _finish(pane, 'failed', error) if error is not None else _finish(pane, 'timeout')
     return watch(current, run, status, sessions=sessions, lock=lock, fresh=fresh, sleep=sleep, now=now,
-                 wall=wall, deadline=deadline, actor=record['actor'])
+                 wall=wall, deadline=deadline, actor=record['actor'], identity=record)
 
 
-def _same_identity(entry, current):
-    return current.get('agent') == entry.get('agent') and current.get('thread') == entry.get('thread')
-
-
-def same_tab(entry, sessions):
-    """The live entry for this pane when it still runs the same agent and conversation, else None.
-    tmux can reuse a pane id, and a pane can change conversations while the close waits."""
+def same_tab(entry, sessions, identity=None):
+    """(live entry, 'same' | 'changed' | 'unsure') for this pane. 'changed' also covers a pane that ended."""
     current = next((item for item in sessions() if item['id'] == entry['id']), None)
-    return current if current is not None and _same_identity(entry, current) else None
+    if current is None:
+        return None, 'changed'
+    return current, _match(identity or _identity(entry), current)
+
+
+def _kill_guard(pane, run, identity, expired):
+    """The close callback for undo.close_tab: the last check runs after Undo saves its checkpoint, just before the kill."""
+    import helper_tabs  # here: helper_tabs imports modules that import this one
+    import procinfo
+
+    def close():
+        if expired():
+            raise helper_tabs.Stale('The wait for this tab to finish ended.')
+        owner = identity.get('owner_pid')
+        if owner is not None:
+            try:
+                alive = procinfo.start_ticks(owner) == identity.get('process_start')
+            except (OSError, IndexError, ValueError):
+                alive = False
+            if not alive:
+                raise helper_tabs.Stale('The agent in this tab has ended.')
+        helper_close.close_pane(pane, run)
+    return close
 
 
 def _finish(pane, outcome, error=None):
@@ -182,18 +231,23 @@ def _finish(pane, outcome, error=None):
 
 
 def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=time.monotonic, actor=None,
-          deadline=None, wall=time.time):
-    """'closed', 'gone' (the pane ended or changed first), 'timeout' or 'failed'."""
+          deadline=None, wall=time.time, identity=None):
+    """'closed', 'gone' (the pane ended or changed first), 'timeout' or 'failed'.
+    The wait ends at the saved wall-clock deadline, and in this process also after the same time on the monotonic
+    clock, so a wall clock set back cannot stretch it."""
     pane = entry['id']
+    identity = identity or _identity(entry)
     outcome = 'timeout'
     try:
         if deadline is None:
             deadline = wall() + WAIT
+        limit = now() + max(0.0, deadline - wall())
+        expired = lambda: wall() >= deadline or now() >= limit
         quiet_since = None
-        while wall() < deadline:
+        while not expired():
             sleep(POLL)
             state = status(entry).get('state')
-            if wall() >= deadline:
+            if expired():
                 break
             if state == 'Unavailable':
                 outcome = 'gone'
@@ -208,23 +262,26 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
             if not lock.acquire(timeout=2):
                 continue
             try:
-                current = same_tab(entry, sessions)
-                if current is None:
+                current, match = same_tab(entry, sessions, identity)
+                if match == 'changed':
                     outcome = 'gone'
                     break
-                if fresh(current).get('state') not in helper_close.QUIET:
+                if match == 'unsure' or fresh(current).get('state') not in helper_close.QUIET:
                     quiet_since = None
                     continue
-                if wall() >= deadline:
-                    break
                 import undo  # here: undo.py imports helper_close, which this module imports
                 import undo_store
                 name = current.get('pane_name') or current.get('agent_name') or current.get('label') or ''
                 with undo_store.acting('agent', name), backlog_release.budget():
                     closed = undo.capture_safe(pane, run, [current])
-                    if wall() >= deadline:
+                    try:
+                        undo.close_tab(pane, run, closed, name or pane,
+                                       close=_kill_guard(pane, run, identity, expired))
+                    except undo.CloseInterrupted as exc:
+                        if not exc.stale:
+                            raise
+                        outcome = 'timeout' if expired() else 'gone'
                         break
-                    undo.close_tab(pane, run, closed, name or pane)
                     audit.record('tab.close', f"Closed tab {(closed or {}).get('name') or name or pane}",
                                  actor=actor, pane=pane)
                 outcome = 'closed'
