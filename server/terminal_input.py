@@ -1068,14 +1068,25 @@ class AntigravityScreenUnreadable(ScreenPromptChanged):
                               f'Open the terminal to check. {update} may have changed its screen.')
 
 
-def require_antigravity_key_screen(entry, run=subprocess.run):
+class AntigravityPanelKeyRefused(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'This Antigravity panel does not offer that key. Open the terminal to use it.')
+
+
+def require_antigravity_key_screen(entry, key, run=subprocess.run):
     screen = prompt_actions.plain(capture(entry, run, styled=True))
     card = approval(screen)
     if card and card.get('_trust'):
         raise AntigravityTrustRequired()
     rows = [row.rstrip() for row in screen.splitlines()]
-    if (_antigravity_composer(rows) or AGY_PANEL.search(joined_lines(rows[-40:]))
-            or (card and card['actionable'])):
+    if panel := antigravity_panel(rows):
+        if key not in panel['keys']:
+            raise AntigravityPanelKeyRefused()
+        return
+    if (box := _antigravity_composer(rows)) and not AGY_PANEL_HEADER.fullmatch(' '.join(box[2].split())):
+        # A clipped panel header can look like an indented composer footer.
+        return
+    if card and card['actionable']:
         return
     raise AntigravityScreenUnreadable(entry)
 
@@ -3147,6 +3158,13 @@ AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+AGY_PANEL_HEADER = detection_rules.pattern('antigravity', 'AGY_PANEL_HEADER')
+AGY_PANEL_FOOTER = detection_rules.pattern('antigravity', 'AGY_PANEL_FOOTER')
+AGY_PANEL_MODEL_STATUS = detection_rules.pattern('antigravity', 'AGY_PANEL_MODEL_STATUS')
+AGY_PANEL_KEYS = {
+    'help': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape'),
+    'usage': ('Up', 'Down', 'Escape'),
+}
 
 
 def _antigravity_composer(rows):
@@ -3176,6 +3194,33 @@ def _antigravity_composer(rows):
     if index < 1 or not re.match(r'^>(?: |$)', rows[index]) or rows[index - 1] != rule:
         return None
     return index, end, footer
+
+
+def antigravity_panel(rows):
+    """Verify a captured 1.5.25 panel layout in plain, right-trimmed rows."""
+    status = len(rows) - 1
+    while status >= 0 and not rows[status]:
+        status -= 1
+    if status < 0 or not AGY_PANEL_MODEL_STATUS.fullmatch(rows[status]):
+        return None
+
+    for index in range(3, status):
+        if not (header := AGY_PANEL_HEADER.fullmatch(' '.join(rows[index].split()))):
+            continue
+        # The right-aligned status ends in the same column as the composer rules.
+        if len(rows[index - 1]) != len(rows[status]):
+            continue
+        if not (box := _antigravity_composer(rows[:index])) or box[1] != index - 1:
+            continue
+        name = header.lastgroup
+        tail = [' '.join(row.split()) for row in rows[index + 1:status] if row][-3:]
+        for start in range(len(tail)):
+            # The narrow usage footer drops a separator at the physical row break.
+            for separator in (' ', '\n'):
+                footer = AGY_PANEL_FOOTER.fullmatch(separator.join(tail[start:]))
+                if footer and footer.lastgroup == name:
+                    return {'name': name, 'keys': AGY_PANEL_KEYS[name]}
+    return None
 
 
 def _antigravity_queue_rows(rows, start):

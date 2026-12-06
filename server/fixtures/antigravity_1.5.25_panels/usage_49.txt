@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.25
+  user@example.com (Antigravity Starter Quot
+  Gemini 4 Hydrogen (High)
+  /workspace/probe
+
+> /help
+  ⎿  Exited /help command
+
+─────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: user@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Hydrogen
+
+  Weekly Limit Remaining
+    [█████████████████████░░░░░░░░░░░░░░░░] 55.99
+    Refreshes in 6d 2h 12m
+
+
+  │Within each group, models share a weekly
+  │limit. Quota is consumed proportionally to the
+  │cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-
+  │effective models. Your weekly limit is tied
+  │directly to your individual tier.
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom
+  ctrl+home Top · esc Close
+                         Gemini 4 Hydrogen · high

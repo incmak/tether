@@ -163,6 +163,34 @@ class BackendTests(unittest.TestCase):
                     }))
                     self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
 
+    def test_antigravity_trust_text_cannot_prove_a_panel(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        screen = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        before_choices = screen.split('> Yes, I trust this folder', 1)[0]
+        footer = 'Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close'
+        for name, frame in (
+            ('clipped, panel text in folder path', before_choices.replace(
+                '/workspace/probe', '/workspace/general commands shortcuts')),
+            ('clipped, help footer', before_choices + footer + '\n'),
+            ('full card, help footer', screen.replace('  ↑/↓ Navigate · enter Confirm', footer)),
+        ):
+            with self.subTest(frame=name):
+                self.run.reset_mock()
+                self.run.return_value.stdout = frame
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape'})
+                self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
+                                 (409, ['capture-pane']))
+
+    def test_antigravity_lone_close_hint_refuses_escape(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        for frame in ('esc Close\n', 'Unrelated text\n  esc Close\n'):
+            with self.subTest(frame=frame):
+                self.run.reset_mock()
+                self.run.return_value.stdout = frame
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape'})
+                self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
+                                 (409, ['capture-pane']))
+
     def test_antigravity_quoted_trust_question_allows_key_and_type(self):
         self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
         self.enterContext(patch.object(terminal_input, 'verify', self.verify))
