@@ -277,6 +277,22 @@ def _before_helper_send(helper, run):
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
+def _working_tabs(caller, entries, status):
+    session = caller.get('tmux_session')
+    working, unknown = [], []
+    for entry in entries:
+        if (entry['id'] == caller['id'] or entry.get('tmux_session') != session or entry.get('sleeping')
+                or entry.get('agent') not in ('claude', 'codex', 'antigravity')):
+            continue
+        state = (status(entry) or {}).get('state')
+        if state in ('Idle', 'Approval', 'Input needed'):
+            continue
+        (working if state == 'Working' else unknown).append({
+            'pane': entry['id'], 'agent': entry['agent'],
+            'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''})
+    return {'session': session, 'working': working, 'unknown': unknown}
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
@@ -332,6 +348,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
         undo.record_tab_start(pane, run)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
+        return
+    if body.get('action') == 'working':
+        # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.keep_sessions = True
+        handler.respond(200, _working_tabs(caller, entries, status))
         return
     with lock:
         action = body.get('action')

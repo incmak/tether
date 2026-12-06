@@ -214,7 +214,7 @@ class AgentTabsTests(unittest.TestCase):
 
     def test_every_action_checks_the_caller_before_effects(self):
         requests = [dict(action=action) for action in
-                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list')]
+                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list', 'working')]
         requests.append(dict(action='start', worktree='feature/other'))
         with contextlib.ExitStack() as stack:
             effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
@@ -836,6 +836,43 @@ class AgentTabsTests(unittest.TestCase):
             {'pane': '%14', 'name': 'Second reviewer', 'held': False}]}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': []}))
+
+    def test_working_counts_other_awake_agents_in_the_callers_session(self):
+        self.entries[:] = [
+            dict(id='%12', agent='codex', tmux_session='$7'),
+            dict(id='%13', agent='claude', tmux_session='$7', pane_name='Claude worker', label='Old name'),
+            dict(id='%14', agent='codex', tmux_session='$7', agent_name='Codex worker'),
+            dict(id='%15', agent='antigravity', tmux_session='$7', label='Antigravity worker'),
+            dict(id='%16', agent='claude', tmux_session='$8'),
+            dict(id='%17', agent='shell', tmux_session='$7'),
+            dict(id='%18', agent='codex', tmux_session='$7', sleeping=True),
+            dict(id='%19', agent='claude', tmux_session='$7'),
+            dict(id='%20', agent='codex', tmux_session='$7'),
+            dict(id='%21', agent='antigravity', tmux_session='$7'),
+        ]
+        states = {'%13': 'Working', '%14': 'Working', '%15': 'Unknown', '%19': 'Idle',
+                  '%20': 'Approval', '%21': 'Input needed'}
+
+        def status(entry):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return {'state': states[entry['id']]}
+
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())  # discovery can wait on tmux: never under the write lock
+            return self.entries
+
+        with patch.object(server, 'shared_status', side_effect=status) as shared, \
+                patch.object(server, 'sessions', side_effect=discover) as sessions:
+            self.assertEqual(self.request({'action': 'working'}), (200, {
+                'session': '$7',
+                'working': [{'pane': '%13', 'name': 'Claude worker', 'agent': 'claude'},
+                            {'pane': '%14', 'name': 'Codex worker', 'agent': 'codex'}],
+                'unknown': [{'pane': '%15', 'name': 'Antigravity worker', 'agent': 'antigravity'}],
+            }))
+            self.assertEqual([call.args[0]['id'] for call in shared.call_args_list], list(states))
+            sessions.assert_called()
+        self.assertEqual(review_links.reviewed_by(), {})
+        self.run.assert_not_called()
 
     def close(self, target='%13', record=None, exists=True, state='Idle', **extra):
         self.status_shared.return_value = {'state': state}
