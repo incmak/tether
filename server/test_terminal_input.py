@@ -3,9 +3,11 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
+import antigravity
 from own_time import own_time
 import paths
 import server
@@ -17,6 +19,104 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
+
+
+class AntigravityStopTests(unittest.TestCase):
+    # The same shape as a live Antigravity entry: no agent_version field (B911 review 1).
+    ENTRY = {'id': '%45', 'agent': 'antigravity', 'thread': 'agy-thread', 'owner_pid': 4242, 'writable': True}
+    BUSY = FIXTURES / 'antigravity_1.5.25_busy'
+    WORKING = FIXTURES / 'antigravity_1.5.22_working'
+    STOP = FIXTURES / 'antigravity_1.5.25_stop'
+    IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
+    UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.')
+
+    def setUp(self):
+        self.tmux = Mock()
+        self.enterContext(patch.object(terminal, 'verify', self.tmux.verify))
+        self.enterContext(patch.object(terminal, 'capture', self.tmux.capture))
+
+    def screen(self, path):
+        self.tmux.reset_mock()
+        self.tmux.capture.return_value = terminal.ANSI_SGR.sub('', path.read_text())
+
+    def reads(self, entry):
+        return [call.verify(entry, self.tmux.run), call.capture(entry, self.tmux.run, join_wrapped=True)]
+
+    def refuses(self, entry, message):
+        with self.assertRaises(terminal.ScreenPromptChanged) as caught:
+            terminal.stop_antigravity(entry, self.tmux.run)
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(self.tmux.mock_calls, self.reads(entry))
+
+    def test_stop_sends_escape_only_after_reading_working_screen(self):
+        working = [self.BUSY / name for name in ('busy_before_send.ansi', 'busy_narrow50.ansi', 'queued.ansi')]
+        working += [self.WORKING / 'working_tool.ansi', *sorted(self.STOP.glob('working_*.ansi'))]
+        for path in working:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.assertEqual(terminal.stop_antigravity(self.ENTRY, self.tmux.run), {})
+                self.assertEqual(self.tmux.mock_calls, self.reads(self.ENTRY) + [
+                    call.run([paths.TMUX, 'send-keys', '-t', '%45', 'Escape'],
+                             check=True, capture_output=True, timeout=5)])
+
+    def test_stop_refuses_idle_screens(self):
+        idle = [self.WORKING / name for name in ('idle_after_escape.ansi', 'idle_narrow50.ansi',
+                                                'idle_reply_quotes_status.ansi', 'idle_after_escape_draft.ansi')]
+        idle += sorted(self.STOP.glob('idle_*.ansi'))
+        for path in idle:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_refuses_hidden_composer_with_version_hint(self):
+        for name in ('approval_command.ansi', 'overlay_tasks.ansi'):
+            with self.subTest(fixture=name):
+                self.screen(self.WORKING / name)
+                self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stop_refuses_when_spinner_and_footer_disagree(self):
+        # Review 1: one signal alone must not send Escape, and must not claim the turn finished either.
+        for path in sorted(self.STOP.glob('working_*.ansi')):
+            text = terminal.ANSI_SGR.sub('', path.read_text())
+            rows = text.splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith('esc to cancel'))
+            idle_footer = rows[:footer] + ['? for shortcuts' + rows[footer][len('esc to cancel'):]] + rows[footer + 1:]
+            spinner = next(i for i, row in enumerate(rows) if terminal.AGY_STATUS_ROW.match(row.rstrip()))
+            no_spinner = rows[:spinner] + rows[spinner + 1:]
+            for label, changed in (('idle footer', idle_footer), ('no spinner', no_spinner)):
+                with self.subTest(fixture=path.name, change=label):
+                    self.assertIs(terminal.antigravity_screen_working('\n'.join(changed)), label == 'idle footer')
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stop_refuses_unverified_queue_footer(self):
+        # Review 2: the queue hint counts only whole, and only above a queue row. AGY_FOOTER alone reads a changed hint
+        # as right-column text.
+        hint = '  Press up to edit queued messages'
+        for name in ('queued.ansi', 'queued_narrow50.ansi'):
+            rows = terminal.ANSI_SGR.sub('', (self.BUSY / name).read_text()).splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith(hint))
+            queue = next(i for i, row in enumerate(rows) if terminal.AGY_QUEUED_LAST.match(row.rstrip()))
+            changes = {'no queue row': rows[:queue] + rows[queue + 1:],
+                       'changed hint': rows[:footer] + [hint + ' disabled'] + rows[footer + 1:],
+                       'busy hint over a queue row': rows[:footer] + ['esc to cancel'] + rows[footer + 1:]}
+            for label, changed in changes.items():
+                with self.subTest(fixture=name, change=label):
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stale_busy_hook_does_not_override_idle_screen(self):
+        self.screen(self.WORKING / 'idle_after_escape_draft.ansi')
+        with patch.object(antigravity, 'current_report', return_value={'agent_state': 'working'}):
+            self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_rejects_other_agents_before_reading(self):
+        with self.assertRaises(ValueError):
+            terminal.stop_antigravity(dict(self.ENTRY, agent='codex'), self.tmux.run)
+        self.assertEqual(self.tmux.mock_calls, [])
 
 
 class Clock:
@@ -394,7 +494,7 @@ class PermissionsAttentionTests(unittest.TestCase):
                 self.assertNotIn('permissions', found or {})
 
 
-class PermissionsKeyRouteTests(unittest.TestCase):
+class KeyRouteTests(unittest.TestCase):
     retry_frame = frame('recently_blocked', 'ansi').replace(
         'No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command').replace(
         '↓ to select', 'r to retry')
@@ -410,6 +510,8 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         handler = object.__new__(server.Handler)
         handler.path = '/mobile/api/key'
         body = {'session': '%12', 'thread': 'chat', 'key': 'r', **extra}
+        if body['key'] == 'Escape':
+            body.setdefault('escape', 'key')  # B911: pages mark an intended Escape key
         payload = json.dumps(body).encode()
         handler.rfile = io.BytesIO(payload)
         handler.headers = {'Host': 'phone.test', 'Origin': 'http://phone.test',
@@ -431,10 +533,17 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.capture.return_value = frame('recently_blocked', 'ansi')
         for agent in ('codex', 'antigravity', 'shell'):
             with self.subTest(agent=agent):
+                self.capture.reset_mock()
                 self.entry['agent'] = agent
-                self.assertEqual(self.request(), (400, {'error': 'Open Recently blocked first.'}))
-        self.capture.assert_not_called()
-        self.run.assert_not_called()
+                if agent == 'antigravity':
+                    code, payload = self.request()
+                    self.assertEqual(code, 409)
+                    self.assertIn('Tether cannot read this Antigravity screen', payload['error'])
+                    self.capture.assert_called_once_with(self.entry, ANY, styled=True)
+                else:
+                    self.assertEqual(self.request(), (400, {'error': 'Open Recently blocked first.'}))
+                    self.capture.assert_not_called()
+                self.run.assert_not_called()
 
     def test_retry_uses_verified_live_styled_screen_under_lock(self):
         def capture(config, run, styled=False):
@@ -455,6 +564,205 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.assertEqual(self.request(thread='old')[0], 409)
         self.capture.assert_not_called()
         self.run.assert_not_called()
+
+    def test_antigravity_panels_only_send_offered_keys(self):
+        self.entry['agent'] = 'antigravity'
+        fixtures = FIXTURES / 'antigravity_1.5.25_panels'
+        denied = {'error': 'This Antigravity panel does not offer that key. Open the terminal to use it.'}
+        for name, allowed, refused in (
+            ('help_49', ('Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'), 'Enter'),
+            ('help_120', ('Escape',), 'Enter'),
+            ('usage_49', ('Escape', 'Up', 'Down'), 'Left'),
+            ('usage_120', ('Escape',), 'Left'),
+        ):
+            for suffix in ('txt', 'ansi'):
+                self.capture.return_value = (fixtures / f'{name}.{suffix}').read_text()
+                for key in (*allowed, refused):
+                    with self.subTest(fixture=name, suffix=suffix, key=key):
+                        self.run.reset_mock()
+                        result = self.request(key=key)
+                        keys = [call.args[0] for call in self.run.call_args_list]
+                        if key == refused:
+                            self.assertEqual((result, keys), ((409, denied), []))
+                        else:
+                            self.assertEqual((result, keys), ((200, {'accepted': True}),
+                                                             [[paths.TMUX, 'send-keys', '-t', '%12', key]]))
+
+    def test_antigravity_panel_accepts_another_model_status(self):
+        """The status row is shape, not one model: another model and effort, right-aligned to the same column."""
+        self.entry['agent'] = 'antigravity'
+        screen = (FIXTURES / 'antigravity_1.5.25_panels' / 'help_49.txt').read_text()
+        old = 'Gemini 4 Hydrogen · high'
+        row = next(line for line in screen.splitlines() if line.rstrip().endswith(old)).rstrip()
+        new = 'Gemini 5 Flash · low'
+        self.capture.return_value = screen.replace(row, ' ' * (len(row) - len(new)) + new)
+        self.run.reset_mock()
+        self.assertEqual(self.request(key='Escape'), (200, {'accepted': True}))
+        self.assertEqual([call.args[0] for call in self.run.call_args_list],
+                         [[paths.TMUX, 'send-keys', '-t', '%12', 'Escape']])
+
+    def test_antigravity_panel_requires_complete_layout(self):
+        self.entry['agent'] = 'antigravity'
+        fixtures = FIXTURES / 'antigravity_1.5.25_panels'
+        screen = (fixtures / 'help_49.txt').read_text()
+        usage = (fixtures / 'usage_120.txt').read_text()
+        header = ' general    commands    shortcuts'
+        before_header = screen.split(header, 1)[0]
+        for name, frame in (
+            ('header separated from composer', screen.replace(header, '\n' + header)),
+            ('header embedded in a longer row', screen.replace(header, header + ' for this project')),
+            ('clipped just after header', before_header + ' ' + header),
+            ('footer clipped', screen.replace('  esc Close', '')),
+            ('usage separator missing inside a row', usage.replace('Bottom · ctrl+home', 'Bottom ctrl+home')),
+            ('status missing', screen.replace('                         Gemini 4 Hydrogen · high', '')),
+            ('status misaligned', screen.replace('                         Gemini', '  Gemini')),
+            ('another row under the status', screen.rstrip() + '\nUnrelated text'),
+        ):
+            with self.subTest(frame=name):
+                self.capture.return_value = frame
+                self.run.reset_mock()
+                status, payload = self.request(key='Escape')
+                self.assertEqual((status, self.run.call_count), (409, 0))
+                self.assertIn('Tether cannot read this Antigravity screen', payload['error'])
+
+
+class AntigravityTrustKeyTests(unittest.TestCase):
+    fixtures = FIXTURES / 'antigravity_1.5.25_trust'
+    working_fixtures = FIXTURES / 'antigravity_1.5.22_working'
+    entry = {'id': '%811', 'agent': 'antigravity', 'owner_pid': 811, 'writable': True}
+    tool_approval = working_fixtures / 'approval_command.ansi'
+
+    @staticmethod
+    def require_escape(entry, run):
+        terminal.require_antigravity_key_screen(entry, 'Escape', run)
+
+    def test_guards_report_full_trust_cards_on_trust_captures(self):
+        for width in (120, 50, 36):
+            for suffix in ('txt', 'ansi'):
+                for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                    with self.subTest(width=width, suffix=suffix, guard=guard.__name__):
+                        screen = (self.fixtures / f'trust_{width}.{suffix}').read_text()
+                        run = Mock(return_value=SimpleNamespace(stdout=screen))
+                        with self.assertRaisesRegex(terminal.ScreenPromptChanged, 'Answer with Yes or No in the chat'):
+                            guard(self.entry, run)
+                        run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                                    check=True, capture_output=True, text=True, timeout=5)
+
+    def test_guards_refuse_every_contiguous_trust_window(self):
+        fixtures = sorted(path for path in self.fixtures.glob('trust_*.*') if path.suffix in ('.txt', '.ansi'))
+        fixtures.append(FIXTURES / 'antigravity_1.5.24_trust' / 'trust_50.txt')
+        for fixture in fixtures:
+            rows = fixture.read_text().splitlines()
+            for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                with self.subTest(fixture=str(fixture.relative_to(FIXTURES)), guard=guard.__name__):
+                    captured = SimpleNamespace(stdout='')
+
+                    def run(command, **_):
+                        self.assertEqual(command[1], 'capture-pane')
+                        return captured
+
+                    for start in range(len(rows)):
+                        for end in range(start + 1, len(rows) + 1):
+                            captured.stdout = '\n'.join(rows[start:end])
+                            with self.assertRaises(terminal.ScreenPromptChanged, msg=f'rows {start}:{end}'):
+                                guard(self.entry, run)
+
+    def test_guards_refuse_partial_older_and_blank_trust_screens(self):
+        screen = (self.fixtures / 'trust_50.txt').read_text()
+        clipped = '\n'.join(line for line in screen.splitlines() if not line.startswith('Do you trust'))
+        self.assertIsNone(terminal.approval(clipped))
+        older = FIXTURES / 'antigravity_1.5.24_trust' / 'trust_50.txt'
+        for case, frame in (
+            ('clipped', clipped),
+            ('options only', '> Yes, I trust this folder\n  No, exit\n'),
+            ('yes only', '  ❯ Yes, I trust this folder  \n'),
+            ('no only', '  › No, exit  \n'),
+            ('question only', 'Do you trust the contents of this project?\n'),
+            ('workspace only', '  Accessing workspace:  \n'),
+            ('blank', ' \n\t\n'),
+            ('1.5.24', older.read_text()),
+        ):
+            message = ('Answer with Yes or No in the chat' if case == '1.5.24'
+                       else 'Tether cannot read this Antigravity screen')
+            for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                with self.subTest(case=case, guard=guard.__name__):
+                    run = Mock(return_value=SimpleNamespace(stdout=frame))
+                    with self.assertRaisesRegex(terminal.ScreenPromptChanged, message):
+                        guard(self.entry, run)
+                    self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
+
+    def test_guards_allow_idle_and_busy_composers(self):
+        busy_fixtures = sorted((FIXTURES / 'antigravity_1.5.25_busy').glob('*.ansi'))
+        for fixture in (self.fixtures / 'after_yes_120.txt', *busy_fixtures):
+            for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                with self.subTest(fixture=fixture.name, guard=guard.__name__):
+                    run = Mock(return_value=SimpleNamespace(stdout=fixture.read_text()))
+                    self.assertIsNone(guard(self.entry, run))
+                    run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                                check=True, capture_output=True, text=True, timeout=5)
+
+    def test_older_help_panel_allows_only_offered_keys_and_refuses_type(self):
+        screen = (self.working_fixtures / 'overlay_help.ansi').read_text()
+        run = Mock(return_value=SimpleNamespace(stdout=screen))
+        self.assertIsNone(terminal.require_antigravity_key_screen(self.entry, 'Escape', run))
+        self.assertIsNone(terminal.require_antigravity_key_screen(self.entry, 'Left', run))
+        with self.assertRaisesRegex(terminal.ScreenPromptChanged, 'This Antigravity panel does not offer that key'):
+            terminal.require_antigravity_key_screen(self.entry, 'Enter', run)
+        with self.assertRaises(terminal.ScreenPromptChanged):
+            terminal.require_antigravity_type_screen(self.entry, run)
+
+    def test_tool_approval_allows_keys_but_refuses_type(self):
+        run = Mock(return_value=SimpleNamespace(stdout=self.tool_approval.read_text()))
+        self.assertIsNone(terminal.require_antigravity_key_screen(self.entry, 'Escape', run))
+        with self.assertRaises(terminal.ScreenPromptChanged):
+            terminal.require_antigravity_type_screen(self.entry, run)
+
+    def test_overlays_without_raw_key_evidence_refuse_keys(self):
+        for name in ('overlay_slash.ansi', 'overlay_tasks.ansi'):
+            with self.subTest(fixture=name):
+                run = Mock(return_value=SimpleNamespace(stdout=(self.working_fixtures / name).read_text()))
+                with self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.require_antigravity_key_screen(self.entry, 'Escape', run)
+                if name == 'overlay_slash.ansi':
+                    self.assertIsNone(terminal.require_antigravity_type_screen(self.entry, run))
+                else:
+                    with self.assertRaises(terminal.ScreenPromptChanged):
+                        terminal.require_antigravity_type_screen(self.entry, run)
+
+    def test_guards_allow_task_panel_composers_and_refuse_tasks_overlays(self):
+        fixtures = FIXTURES / 'antigravity_1.5.25_tasks'
+        for fixture in sorted(fixtures.glob('*.ansi')):
+            for guard in (self.require_escape, terminal.require_antigravity_type_screen):
+                with self.subTest(fixture=fixture.name, guard=guard.__name__):
+                    run = Mock(return_value=SimpleNamespace(stdout=fixture.read_text(encoding='utf-8')))
+                    if fixture.stem.startswith('overlay_'):
+                        with self.assertRaises(terminal.ScreenPromptChanged):
+                            guard(self.entry, run)
+                    else:
+                        self.assertIsNone(guard(self.entry, run))
+                    run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                                check=True, capture_output=True, text=True, timeout=5)
+
+    def test_live_status_exposes_no_raw_keys_for_antigravity_trust(self):
+        for width in (120, 50, 36):
+            with self.subTest(width=width):
+                screen = (self.fixtures / f'trust_{width}.ansi').read_text()
+                run = Mock(return_value=SimpleNamespace(stdout=screen))
+                card = terminal.live_status(self.entry, run, read_only=True)['approval']
+                self.assertEqual(card['screenKeys'], [])
+                self.assertTrue(card['actionable'])
+                self.assertEqual([option['text'] for option in card['options']],
+                                 ['Yes, I trust this folder', 'No, exit'])
+
+    def test_live_status_omits_screen_keys_for_codex_trust_and_antigravity_tool_approval(self):
+        codex_trust = 'Do you trust this folder?\n› Yes, I trust this folder\n  No, exit\n'
+        self.assertTrue(terminal.approval(codex_trust)['_trust'])
+        for agent, screen in (('codex', codex_trust), ('antigravity', self.tool_approval.read_text())):
+            with self.subTest(agent=agent):
+                run = Mock(return_value=SimpleNamespace(stdout=screen))
+                card = terminal.live_status(dict(self.entry, agent=agent), run, read_only=True)['approval']
+                self.assertTrue(card['actionable'])
+                self.assertNotIn('screenKeys', card)
 
 
 if __name__ == '__main__':

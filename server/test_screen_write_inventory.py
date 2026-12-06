@@ -43,6 +43,7 @@ WRITES = {
     'terminal_input:shell_submit': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:stash_quiet_draft': ('B', 'review_send before delivery'),
     'terminal_input:start_agent': ('C', 'Requires a shell entry and checks it before launch.'),
+    'terminal_input:stop_antigravity': ('A', '/key with stop on Antigravity, under SEND_LOCK and screen_write.'),
     'terminal_input:stop_turn': ('A', '/key with stop'),
     'terminal_input:submit': ('B', 'submit_locked. The rename routes use an A reservation around the same primitive.'),
     'terminal_input:type_text': ('A', '/type'),

@@ -1,11 +1,13 @@
 """Platform process information and the raw readers used by injectable process scans."""
 from collections import defaultdict
+from contextlib import contextmanager
 import ctypes
 import errno
 import ipaddress
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -320,7 +322,7 @@ def fd_names(pid, proc=Path('/proc')):
     return [entry.name for entry in (proc / str(pid) / 'fd').iterdir()]
 
 
-def fd_targets(pid, proc=Path('/proc')):
+def fd_targets(pid, proc=Path('/proc'), *, strict=False):
     if DARWIN:
         return [(name, target) for name, target in _darwin_lsof(pid).items() if name.isdigit()]
     targets = []
@@ -329,9 +331,36 @@ def fd_targets(pid, proc=Path('/proc')):
         for entry in entries:
             try:
                 targets.append((entry.name, os.readlink(entry.path)))
+            except FileNotFoundError:
+                continue  # The descriptor closed after the listing.
             except OSError:
-                continue
+                if strict:
+                    raise
     return targets
+
+
+def fd_flags(pid, fd, proc=Path('/proc')):
+    """Return the Linux descriptor's open flags."""
+    if DARWIN:
+        raise OSError(errno.ENOTSUP, 'Descriptor flags are unavailable on macOS')
+    for line in (proc / str(pid) / 'fdinfo' / str(fd)).read_text().splitlines():
+        key, _, value = line.partition(':')
+        if key == 'flags':
+            mode = value.strip()
+            if mode and all(digit in '01234567' for digit in mode):
+                return int(mode, 8)
+            raise ValueError('Invalid descriptor flags')
+    raise ValueError('Missing descriptor flags')
+
+
+@contextmanager
+def open_fd_file(pid, fd, proc=Path('/proc')):
+    """Open a held regular file from the start, even if its old path has been replaced."""
+    path = proc / str(pid) / 'fd' / str(fd)
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('File descriptor does not refer to a regular file')
+        yield stream
 
 
 def resolved_fds(pid, proc=Path('/proc')):

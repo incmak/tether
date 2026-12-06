@@ -16,10 +16,30 @@
       ],
       "comment": "Find Antigravity panel navigation or line counts."
     },
+    "AGY_PANEL_HEADER": {
+      "regex": "(?P<help>Antigravity CLI general commands shortcuts \\(←/→ or tab to cycle\\)|general commands shortcuts)|(?P<usage>└ Models & Quota)",
+      "flags": [],
+      "comment": "Match the normalized help or usage header immediately below the composer."
+    },
+    "AGY_PANEL_FOOTER": {
+      "regex": "(?P<help>Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close)|(?P<usage>↑/↓ Scroll · pgup/pgdown Page · ctrl\\+end Bottom(?: · |\\n)ctrl\\+home Top · esc Close)",
+      "flags": [],
+      "comment": "Match the help or usage key hints. The narrow usage capture drops the separator at its row break."
+    },
+    "AGY_PANEL_MODEL_STATUS": {
+      "regex": " {2,}\\S(?:.*\\S)? · [a-z]+",
+      "flags": [],
+      "comment": "Match the right-aligned model status row (model, middle dot, one effort word) below a panel."
+    },
     "MODEL_CURRENT": {
       "regex": "\\(curr",
       "flags": [],
       "comment": "Find the current model marker even when it is clipped."
+    },
+    "BANNER_START": {
+      "regex": "^\\s*(?:[▀▄█▌▐░▒▓]+\\s+)?Antigravity CLI \\d+(?:\\.\\d+)+\\s*$",
+      "flags": [],
+      "comment": "Match the whole Antigravity startup header row, with or without its logo."
     },
     "BANNER_END": {
       "regex": "^\\s*─{3,}",

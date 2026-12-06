@@ -553,15 +553,17 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
   const closedAtFirst = (key: Section) => key === 'past' || key === 'archived'
   const toggle = (key: Section) => update(current => ({ collapsed: { ...current.collapsed, [key]: !(current.collapsed[key] ?? closedAtFirst(key)) } }))
   const isOpen = (key: Section) => !!search || !(prefs.collapsed[key] ?? closedAtFirst(key))
-  // Collapse all / Expand all (Sessions view): folds or opens every session with several tabs, the chevron rows.
-  // Expand all also opens the folded sections, except Past chats and Archived, which start closed on purpose.
+  // Collapse all / Expand all (Sessions view): folds or opens every group (and Shells) and every session with
+  // several tabs. Past chats and Archived start closed on purpose, so neither button touches them.
+  // The button offers Collapse all while any group is open. Shells is left out of that test: its row shows only
+  // when shells exist, and an open but hidden Shells would keep the button on Collapse all.
   // Both write the same prefs as one chevron does (expanded, collapsed), so the state persists the same way.
-  const foldable = groups.filter(group => !closedAtFirst(group.key)).flatMap(group => group.items).filter(session => session.panes.length > 1)
-  const sessionOpen = (session: Session) => prefs.expanded[session.id] ?? (waitCount(session.panes, now, prefs.attention) > 0 || session.panes.some(pane => pane.id === selected))
-  const anyOpen = groups.some(group => !closedAtFirst(group.key) && isOpen(group.key) && group.items.some(session => session.panes.length > 1 && sessionOpen(session)))
+  const foldGroups = groups.filter(group => !closedAtFirst(group.key))
+  const foldable = foldGroups.flatMap(group => group.items).filter(session => session.panes.length > 1)
+  const anyOpen = foldGroups.some(group => isOpen(group.key))
   const foldAll = (open: boolean) => update(current => ({
     expanded: { ...current.expanded, ...Object.fromEntries(foldable.map(session => [session.id, open])) },
-    ...(open ? { collapsed: { ...current.collapsed, ...Object.fromEntries(groups.filter(group => !closedAtFirst(group.key)).map(group => [group.key, false])) } } : {}),
+    collapsed: { ...current.collapsed, ...Object.fromEntries([...foldGroups.map(group => group.key), 'shells'].map(key => [key, !open])) },
   }))
   // After the refresh, a target the list does not show (search, closed group) gets no rename box later.
   const shown = groups.filter(group => isOpen(group.key)).flatMap(group => group.items.map(session => session.id))
@@ -603,7 +605,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
         </button>
         <button type="button" aria-pressed={!catchUp} onClick={() => update(() => ({ sideMode: 'sessions' }))}>Sessions</button>
       </div>
-      {(compact || (!catchUp && foldable.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldable.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
+      {(compact || (!catchUp && foldGroups.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldGroups.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
       {(compact || !catchUp) && <button type="button" className="side-active" data-slot-hidden={compact && catchUp ? '' : undefined} aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
     </div>}
     {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} at={organizing.at} onClose={() => setOrganizing(null)} />}
