@@ -2,11 +2,13 @@ import unittest_isolated  # noqa: F401  (isolate before project fixtures)
 import builtins
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
+import errno
 import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -192,6 +194,159 @@ class ProjectSettingsTests(unittest.TestCase):
         state = self.state()
         self.assertEqual((state['revision'], state['instructions']), (1, 'Original rules.\n'))
         self.assertEqual(self.post('instructions', request)[0], 200)
+
+    def two_project_panes(self):
+        panes = f'$1\t{PID}\t%1\t\n$1\t{PID}\t%2\t\n$2\t{ALIAS}\t%3\t\n'
+        return Mock(return_value=SimpleNamespace(returncode=0, stdout=panes))
+
+    def test_bad_records_leave_both_projects_available(self):
+        projects.set_instructions(PID, 'Project A rules', 0)
+        projects.set_instructions(ALIAS, 'Project B rules', 0)
+        target = self.folder / 'INSTRUCTIONS.md'
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        quarantine = self.folder / '.settings-quarantine'
+        original = target.read_bytes()
+        change = {'path': target.name, 'previous': [1, 2, 3, 4], 'next': projects._file_id(target)}
+        bad_records = (
+            ('empty', b''),
+            ('revision mismatch', json.dumps(dict(change, revision=7)).encode()),
+            ('list', b'[]'),
+            ('missing backup', json.dumps(dict(change, revision=4)).encode()),
+        )
+        run = self.two_project_panes()
+
+        for revision, (kind, record) in enumerate(bad_records, start=1):
+            with self.subTest(kind=kind):
+                files = {journal.name: record, projects.SETTINGS_NEXT: b'staged bytes\xff'}
+                if kind != 'missing backup':
+                    files[projects.SETTINGS_PREVIOUS] = b'backup bytes\x00'
+                for name, content in files.items():
+                    (self.folder / name).write_bytes(content)
+                existing = set(quarantine.glob('*'))
+                with patch.object(sys, 'stderr', new_callable=io.StringIO) as log:
+                    marks = projects.marks(run, self.home)
+                self.assertEqual({session: mark['project'] for session, mark in marks.items()},
+                                 {'$1': PID, '$2': ALIAS})
+                self.assertEqual(self.post('budget', {'revision': revision, 'chars': 2000})[0], 200)
+                self.assertIn('Project A rules', projects.render(PID, home=self.home))
+                self.assertEqual(target.read_bytes(), original)
+                moved, = set(quarantine.iterdir()) - existing
+                self.assertEqual({file.name: file.read_bytes() for file in moved.iterdir()}, files)
+                for name in files:
+                    self.assertFalse((self.folder / name).exists())
+                for folder in (quarantine, moved):
+                    self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                line, = log.getvalue().splitlines()
+                self.assertTrue(line.startswith(f'tether: project {PID}: quarantined an unreadable settings recovery record ('))
+                self.assertTrue(line.endswith(f') in {moved}'))
+
+    def test_marks_skips_a_failed_session_without_retrying_its_other_panes(self):
+        projects.set_instructions(PID, 'Project A rules', 0)
+        projects.set_instructions(ALIAS, 'Project B rules', 0)
+        snapshot = projects._settings_snapshot
+
+        def fail_one(pid, home):
+            if pid == PID:
+                raise OSError('Injected snapshot failure')
+            return snapshot(pid, home)
+
+        with patch.object(projects, '_settings_snapshot', side_effect=fail_one) as read:
+            marks = projects.marks(self.two_project_panes(), self.home)
+        self.assertEqual({session: mark['project'] for session, mark in marks.items()}, {'$2': ALIAS})
+        self.assertEqual([call.args[0] for call in read.call_args_list], [PID, ALIAS])
+
+    def test_marks_keeps_other_sessions_when_a_stack_project_is_unreadable(self):
+        stack = 'c1b2c3d4e5f6'
+        projects.set_instructions(PID, 'Project A rules', 0)
+        projects.set_instructions(ALIAS, 'Project B rules', 0)
+        (projects.bundle(stack) / 'project.json').mkdir(parents=True)
+        layout = json.dumps([{'id': 'gaaaaaaaa', 'name': 'Docs', 'project': stack}])
+        panes = (f'$1\t{PID}\t%1\t{PID}:1+{stack}:1\tgaaaaaaaa\t{layout}\n'
+                 f'$1\t{PID}\t%2\t{PID}:0\t\t{layout}\n'
+                 f'$2\t{ALIAS}\t%3\t{ALIAS}:0\t\t\n')
+        marks = projects.marks(Mock(return_value=SimpleNamespace(returncode=0, stdout=panes)), self.home)
+        self.assertEqual({session: (mark['project'], mark['stale']) for session, mark in marks.items()},
+                         {'$1': (PID, ['%2']), '$2': (ALIAS, ['%3'])})
+
+    def test_an_oversized_record_is_quarantined_not_read_as_its_first_4096_bytes(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        head = json.dumps({'revision': 1, 'path': 'INSTRUCTIONS.md', 'previous': None, 'next': None})
+        record = (head[:-1] + ' ' * (4096 - len(head)) + '}').encode() + b'\xff trailing bytes'
+        self.assertEqual(json.loads(record[:4096])['revision'], 1)
+        journal.write_bytes(record)
+        with patch.object(sys, 'stderr', new_callable=io.StringIO):
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+        kept, = (self.folder / '.settings-quarantine').glob(f'*/{journal.name}')
+        self.assertEqual(kept.read_bytes(), record)
+        self.assertFalse(journal.exists())
+
+    def test_repeated_bad_records_keep_only_the_three_newest_quarantines(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        with patch.object(sys, 'stderr', new_callable=io.StringIO):
+            for record in (b'first', b'second', b'third', b'fourth'):
+                journal.write_bytes(record)
+                self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+        kept = (self.folder / '.settings-quarantine').glob(f'*/{journal.name}')
+        self.assertEqual(sorted(file.read_bytes() for file in kept), [b'fourth', b'second', b'third'])
+
+    def test_a_nonregular_journal_is_moved_without_following_it(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        target = self.folder / 'INSTRUCTIONS.md'
+        quarantine = self.folder / '.settings-quarantine'
+        with patch.object(sys, 'stderr', new_callable=io.StringIO):
+            journal.symlink_to(target)
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+            moved_link, = quarantine.glob(f'*/{journal.name}')
+            self.assertEqual(moved_link.readlink(), target)
+            journal.mkdir()
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+            moved_dir, = (file for file in quarantine.glob(f'*/{journal.name}') if file.is_dir())
+            self.assertTrue(moved_dir.is_dir())
+            os.mkfifo(journal)
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+            self.assertTrue(any(stat.S_ISFIFO(file.lstat().st_mode) for file in quarantine.glob(f'*/{journal.name}')))
+        self.assertFalse(journal.exists())
+        self.assertEqual(target.read_bytes(), b'Original rules.\n')
+
+    def test_journal_open_io_error_still_raises_without_quarantine(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        journal.write_bytes(b'')
+        open_file = os.open
+
+        def deny_journal(path, *args, **kwargs):
+            if path == journal:
+                raise PermissionError(errno.EACCES, 'Injected journal open failure', path)
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(os, 'open', deny_journal), self.assertRaises(PermissionError):
+            projects.instructions(PID)
+        self.assertEqual(journal.read_bytes(), b'')
+        self.assertFalse((self.folder / '.settings-quarantine').exists())
+
+    def test_failed_quarantine_leaves_files_available_for_a_retry(self):
+        projects.set_instructions(PID, 'Original rules.', 0)
+        journal = self.folder / projects.SETTINGS_JOURNAL
+        previous = self.folder / projects.SETTINGS_PREVIOUS
+        journal.write_bytes(b'')
+        previous.write_bytes(b'backup')
+        replace = os.replace
+
+        def fail_move(source, target):
+            if source == journal:
+                raise PermissionError('Injected quarantine move failure')
+            return replace(source, target)
+
+        with patch.object(os, 'replace', fail_move):
+            self.assertEqual(projects.instructions(PID), 'Original rules.\n')
+            self.assertEqual(self.post('budget', {'revision': 1, 'chars': 2000})[0], 500)
+        self.assertEqual(previous.read_bytes(), b'backup')
+        self.assertEqual(journal.read_bytes(), b'')
+        self.assertEqual(list((self.folder / '.settings-quarantine').iterdir()), [])
+        self.assertEqual(projects.meta(PID)['revision'], 1)
 
     def test_metadata_failure_on_the_first_instructions_save_leaves_revision_zero(self):
         request = {'revision': 0, 'text': 'First instructions.'}

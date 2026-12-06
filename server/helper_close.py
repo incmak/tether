@@ -8,13 +8,17 @@ closed them, and owners often forgot, so idle helpers piled up. The server now c
   with no work pending review).
 A task helper stays until its owner is gone: its result can matter to the user.
 A tab that works, waits on a prompt, or that someone views stays open. Timers start fresh after a server restart.
+Each close writes a tab.close audit record with its reason.
 """
+from contextlib import nullcontext
 import re
 import subprocess
 import sys
 import time
 
+import audit
 import auto_resume
+import backlog_release
 import groups
 import helper_tabs
 import paths
@@ -32,14 +36,27 @@ CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
 
 
-def close_pane(pane, run, *, guard=None):
+class CloseUnconfirmed(RuntimeError):
+    """The bound kill may have run before tmux lost its server."""
+
+
+def close_pane(pane, run, *, guard=None, hold=None, server=None):
     """The shared close: forget the resume record, end the pane, drop its review links."""
     if guard is None:
         auto_resume.forget_pane(pane, run=run)
+    kill = auto_resume._bound(run, server) if server is not None else run
     with groups.closing(pane, run):  # its auto stack goes when empty or root-only
-        if guard is not None:
-            guard()
-        run([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+        with (hold() if hold is not None else nullcontext()):
+            if guard is not None:
+                guard()
+            try:
+                kill([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+            except auto_resume.ServerChanged as exc:
+                if exc.may_have_run:
+                    # tmux lost the server after the kill may have run: not a refusal. undo's CloseJournal then
+                    # reads the outcome and keeps the pending Undo entry while it stays unknown.
+                    raise CloseUnconfirmed('tmux did not confirm the close.') from exc
+                raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)
     release_reviews(pane)
@@ -47,7 +64,8 @@ def close_pane(pane, run, *, guard=None):
 
 def close_identity(entry):
     return (entry['id'], entry.get('tmux_session'), entry.get('agent'), helper_tabs.verified_thread(entry),
-            entry.get('owner_pid'), entry.get('process_start'), entry.get('pane_pid'), entry.get('pane_start'))
+            entry.get('owner_pid'), entry.get('process_start'), entry.get('pane_pid'), entry.get('pane_start'),
+            (entry['sleeping']['agent'], entry['sleeping']['thread']) if entry.get('sleeping') else None)
 
 
 def close_bucket(status):
@@ -59,14 +77,18 @@ def close_bucket(status):
     return 'idle' if task_tree.state(status) == 'idle' else 'working'
 
 
-def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None):
+def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None, hold=None):
     """Read the conversation and its state after Undo is ready, immediately before the kill."""
     def guard():
-        current = next((entry for entry in fresh() if entry['id'] == pane), None)
-        if current is None or expected != close_identity(current) or bucket != close_bucket(status(current)):
+        entries = fresh()
+        current = next((entry for entry in entries if entry['id'] == pane), None)
+        if current is None or expected != close_identity(current):
+            raise helper_tabs.Stale(CLOSE_CHANGED)
+        info = status(current)
+        if bucket != close_bucket(info):
             raise helper_tabs.Stale(CLOSE_CHANGED)
         if recheck is not None:
-            recheck()
+            recheck(entries, current, info)
         result = run([paths.TMUX, 'display-message', '-p', '-t', pane, CLOSE_FORMAT],
                      capture_output=True, text=True, timeout=5)
         identity = result.stdout.rstrip('\n').split('\t')
@@ -74,7 +96,7 @@ def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, r
                 or current.get('pane_pid') is not None and identity[3] != str(current['pane_pid'])):
             raise helper_tabs.Stale(CLOSE_CHANGED)
 
-    close_pane(pane, run, guard=guard)
+    close_pane(pane, run, guard=guard, hold=hold, server=server)
 
 
 def release_reviews(pane):
@@ -106,6 +128,12 @@ def _panes(run):
 def _thread(entry):
     thread = entry.get('thread') if entry else None
     return thread if isinstance(thread, str) and UUID.fullmatch(thread) else None
+
+
+def _owner(record):
+    if record.get('moved_by') == 'user':
+        return helper_tabs.placement_owner(record)
+    return record.get('owner_pane'), record.get('owner_thread')
 
 
 class Closer:
@@ -144,8 +172,13 @@ class Closer:
         if panes is None:
             return []
         by_id = {entry['id']: entry for entry in entries}
-        links = review_links.reviewed_by()
-        worker_of = {reviewer: worker for worker, reviewers in links.items() for reviewer in reviewers}
+        links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
+        worker_of = {}
+        workers_by_reviewer = {}
+        for worker, reviewers in links.items():
+            for reviewer, state in reviewers.items():
+                worker_of[reviewer] = worker
+                workers_by_reviewer.setdefault(reviewer, {})[worker] = state
         idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now)
                 for pane, (record, _, _) in panes.items()}
         self.active = {pane: when for pane, when in self.active.items() if pane in panes}
@@ -165,9 +198,11 @@ class Closer:
             started = self.since.setdefault(key, now)
             if idle[pane] <= 0 or now - started < wait:
                 continue
+            worker_pane = worker_of.get(pane)
             try:
-                worker = by_id.get(worker_of.get(pane)) if condition == 'idle' else None
-                if not self._still_quiet(pane, (record, role, group_by), by_id[pane], fresh or status, watching, run, lock, worker):
+                worker = by_id.get(worker_pane) if condition == 'idle' else None
+                if not self._still_quiet(pane, (record, role, group_by), by_id[pane], fresh or status,
+                                         watching, run, lock, worker):
                     self.active[pane] = self.since[key] = now  # it got work or a viewer: start both timers again
                     continue
             except (OSError, groups.GroupError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -176,6 +211,32 @@ class Closer:
             self.active.pop(pane, None)
             closed.append((pane, reason))
             (log or (lambda text: print(text, file=sys.stderr)))(f'closed helper tab {pane}: {reason}')
+            name = helper_tabs.visible_name(by_id[pane]) or pane
+            detail = {'condition': condition}
+            workers = workers_by_reviewer.get(pane)
+            audit_role = role or ('reviewer' if workers else record.get('kind'))
+            owner, _ = _owner(record)
+            if isinstance(audit_role, str):
+                detail['role'] = audit_role
+            if isinstance(owner, str):
+                detail['owner'] = owner
+            if workers:
+                detail['workers'] = sorted(workers)
+                held = sorted(worker for worker, state in workers.items() if state == 'held')
+                if len(held) == len(workers):
+                    detail['link'] = 'held'
+                elif held:
+                    detail['link'] = 'partly held'
+                    detail['held'] = held
+                else:
+                    detail['link'] = 'linked'
+            elif audit_role == 'reviewer':
+                detail['link'] = 'ended'
+            try:
+                audit.record_soon('tab.close', f'Closed helper tab {name}: {reason}',
+                                  actor={'source': 'server'}, pane=pane, **detail)
+            except Exception as exc:
+                print(f'helper close audit failed: {exc!r}', file=sys.stderr)
         self.since = {key: when for key, when in self.since.items() if key in seen}
         return closed
 
@@ -184,7 +245,7 @@ class Closer:
         if lock is not None and not lock.acquire(timeout=2):
             return False
         try:
-            with groups.LOCK(), helper_tabs.record_lock():
+            with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
                 def quiet():
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement
@@ -220,8 +281,7 @@ class Closer:
         if record.get('kind') == 'own' and record.get('moved_by') == 'user':
             return None  # a helper kept open by Mak is now a separate task
         if task_tree.is_child(record, role, group_by):
-            owner, bound = (helper_tabs.placement_owner(record) if record.get('moved_by') == 'user'
-                            else (record['owner_pane'], record.get('owner_thread')))
+            owner, bound = _owner(record)
             if owner not in panes:
                 return 'owner-gone', 'its owner tab is gone', GRACE
             now_thread = _thread(by_id.get(owner))

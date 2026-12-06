@@ -4,7 +4,7 @@ import io
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from own_time import own_time
 import paths
@@ -192,6 +192,28 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [0])
         self.assertAlmostEqual(self.clock.now, .45)
 
+    def submit_proof(self):
+        proof = {}
+        terminal.submit(self.entry, self.message, self.run_tmux, proof=proof)
+        return proof
+
+    def test_proof_needs_the_paste_seen_then_cleared(self):
+        # B1071: a review restart follows only this proof. An accepted send without it stays accepted.
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.enters.clear()
+        self.paste_delay = self.enter_delay = .44
+        self.assertEqual(self.submit_proof(), {'delivered': True})  # seen late, cleared in the retry window
+
+    def test_paste_that_never_shows_is_accepted_without_proof(self):
+        self.paste_delay = 100  # the box reads empty before and after Enter
+        self.assertEqual(self.submit_proof(), {})
+        self.assertEqual(len(self.enters), 1)
+
+    def test_unseen_paste_proves_delivery_once_a_retry_clears_it(self):
+        self.paste_delay, self.swallow = .3, 1
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.assertEqual(len(self.enters), 2)
+
     def test_swallowed_enters_keep_the_four_attempt_limit_and_budget(self):
         self.swallow = 4
         with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
@@ -205,6 +227,17 @@ class SubmitTimingTests(unittest.TestCase):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer'])
         self.assertFalse(self.enters)
+
+    def test_review_submit_reports_unknown_delivery_when_the_read_after_enter_fails(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.enters.clear()
+                entry = dict(self.entry, agent=agent, _review=True)
+                with patch.object(terminal, 'empty_prompt'), patch.object(terminal, 'wait_for_draft',
+                                  side_effect=[[self.message], terminal.PaneTooSmall('Pane too small.')]):
+                    with self.assertRaises(terminal.UnconfirmedDelivery):
+                        terminal.submit(entry, self.message, self.run_tmux)
+                self.assertEqual(len(self.enters), 1)
 
     def test_approval_appearing_after_paste_refuses_enter(self):
         def run(command, **kwargs):
@@ -362,11 +395,15 @@ class PermissionsAttentionTests(unittest.TestCase):
 
 
 class PermissionsKeyRouteTests(unittest.TestCase):
+    retry_frame = frame('recently_blocked', 'ansi').replace(
+        'No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command').replace(
+        '↓ to select', 'r to retry')
+
     def setUp(self):
         self.entry = {'id': '%12', 'thread': 'chat', 'agent': 'claude', 'writable': True}
         self.enterContext(patch.object(server, 'sessions', return_value=[self.entry]))
         self.verify = self.enterContext(patch.object(server, 'verify'))
-        self.capture = self.enterContext(patch.object(server, 'capture'))
+        self.capture = self.enterContext(patch.object(terminal, 'capture'))
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
 
     def request(self, **extra):
@@ -383,10 +420,11 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         return handler.respond.call_args.args
 
     def test_retry_refused_without_live_recently_blocked_tab(self):
-        for screen in ('❯ ', frame('ask', 'ansi'), frame('recently_blocked')):
+        binding = terminal.screen_key_prompt(self.entry, self.retry_frame)[1]['screenPrompt']
+        for screen in ('❯ ', frame('ask', 'ansi'), frame('recently_blocked'), frame('recently_blocked', 'ansi')):
             with self.subTest(screen=screen[-100:]):
                 self.capture.return_value = screen
-                self.assertEqual(self.request(), (400, {'error': 'Open Recently blocked first.'}))
+                self.assertEqual(self.request(screenPrompt=binding)[0], 409)
                 self.run.assert_not_called()
 
     def test_other_agents_cannot_retry_even_with_dialog_text(self):
@@ -399,16 +437,17 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_retry_uses_verified_live_styled_screen_under_lock(self):
-        def capture(config, styled=False):
+        def capture(config, run, styled=False):
             self.assertIs(config, self.entry)
             self.assertTrue(styled)
             self.assertTrue(server.SEND_LOCK.locked())
             self.verify.assert_called_once_with(self.entry)
-            return frame('recently_blocked', 'ansi')
+            return self.retry_frame
 
         self.capture.side_effect = capture
-        self.assertEqual(self.request(), (200, {'accepted': True}))
-        self.capture.assert_called_once_with(self.entry, styled=True)
+        binding = terminal.screen_key_prompt(self.entry, self.retry_frame)[1]['screenPrompt']
+        self.assertEqual(self.request(screenPrompt=binding), (200, {'accepted': True}))
+        self.capture.assert_called_once_with(self.entry, ANY, styled=True)
         self.run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'r'],
                                          check=True, capture_output=True, timeout=5)
 

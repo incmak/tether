@@ -1,4 +1,6 @@
-"""On-demand host and cgroup v2 samples. No privileged container API."""
+"""On-demand host, cgroup v2 and process samples."""
+from collections import defaultdict
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -10,9 +12,55 @@ import threading
 import time
 from urllib.request import ProxyHandler, HTTPRedirectHandler, build_opener
 
+import host_actions
+import host_procs
 import procinfo
 
 GLANCES_URL = 'http://127.0.0.1:61208'
+GROUP_PATH = '/mobile/api/host-stats/group'
+GIB = 1024**3
+CACHE_SECONDS = 5
+DETAIL_FIELDS = ('id', 'category', 'mem_bytes', 'mem_current', 'mem_limit', 'cache_bytes', 'reclaimable',
+                 'oom_kills', 'mem_max_events', 'pressure', 'duplicates', 'actions')
+
+# A NUL ends each record so a cwd with tabs or newlines cannot change which PID owns a record. A PID that ended, or
+# a zombie whose cwd cannot be read, must not drop the records of the others: the list is up to 5 s old.
+GUEST_DETAILS = """for p do
+    owner=$(stat -c %U "/proc/$p" 2>/dev/null) || continue
+    printf '%s\\t%s\\t' "$p" "$owner"
+    readlink -n "/proc/$p/cwd" 2>/dev/null
+    printf '\\000'
+done
+exit 0"""
+
+
+class UnknownGroup(ValueError):
+    def __init__(self):
+        super().__init__('Unknown resource group.')
+
+
+@dataclass(frozen=True)
+class Group:
+    kind: str
+    name: str
+    category: str
+    paths: tuple
+
+    @property
+    def id(self):
+        return f'{self.kind}:{self.name}'
+
+    @property
+    def path(self):
+        return self.paths[0]
+
+
+@dataclass
+class Snapshot:
+    payload: dict
+    groups: dict
+    processes: dict
+    boot_time: int | None
 
 
 def enabled():
@@ -75,13 +123,50 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def working_set(path):
-    """Memory the group really holds: memory.current minus the inactive file cache the kernel frees on demand.
-    docker stats and the kubelet count it the same way. Without that, cached files make a group look larger than the host's used memory."""
+def memory(path):
+    """The working set excludes the inactive file cache, which the kernel frees on demand."""
     current = number(read(path / 'memory.current'))
-    if current is None:
+    stats = fields(path / 'memory.stat')
+    inactive = number(stats.get('inactive_file'))
+    return dict(mem_current=current, cache_bytes=number(stats.get('file')), reclaimable=inactive,
+                mem_bytes=max(0, current - (inactive or 0)) if current is not None else None,
+                mem_limit=number(read(path / 'memory.max')))
+
+
+def pressure(path):
+    data = {}
+    try:
+        for line in read(path).splitlines():
+            kind, *parts = line.split()
+            data[kind] = dict(part.split('=', 1) for part in parts)
+        return dict(some10=float(data['some']['avg10']), some60=float(data['some']['avg60']),
+                    full10=float(data['full']['avg10']))
+    except (ValueError, KeyError):
         return None
-    return max(0, current - (number(fields(path / 'memory.stat').get('inactive_file')) or 0))
+
+
+def limit_bounds(working_set, total):
+    if working_set is None or total is None:
+        return None
+    minimum = (working_set * 5 + 4 * GIB - 1) // (4 * GIB)
+    return dict(min=max(1, minimum) * GIB, max=(total // GIB) * GIB, step=GIB)
+
+
+def _sum_known(rows, field):
+    values = [row[field] for row in rows if row[field] is not None]
+    return sum(values) if values else None
+
+
+def _system_sample(parts, docker):
+    system = {key: _sum_known(parts, key) for key in
+              ('cpu_pct', 'mem_bytes', 'mem_current', 'cache_bytes', 'reclaimable', 'io_read', 'io_write',
+               'pids', 'oom_kills', 'mem_max_events')}
+    for key in ('cpu_pct', 'mem_bytes', 'mem_current', 'cache_bytes', 'reclaimable', 'pids'):
+        if system[key] is not None:
+            system[key] = max(0, system[key] - (_sum_known(docker, key) or 0))
+    if system['cpu_pct'] is not None:
+        system['cpu_pct'] = round(system['cpu_pct'], 1)
+    return dict(system, mem_limit=None, cpu_limit=None, pressure=None)
 
 
 def glances():
@@ -118,17 +203,109 @@ class Sampler:
         self.cached = None
         self.cached_at = 0
         self.lock = threading.Lock()
+        self.process_sampler = host_procs.Sampler(self.proc)
+        self.guest_details = {}
+        self.guest_lock = threading.Lock()
 
     def payload(self):
+        sample = self.snapshot()
+        return sample.payload if sample is not None else None
+
+    def snapshot(self):
         if not enabled():
             return None
         with self.lock:
             now = self.clock()
-            if self.cached is not None and now - self.cached_at < 5:
+            actions = host_actions.enabled(self.root)
+            if self.cached is not None and now - self.cached_at < CACHE_SECONDS:
+                if self.cached.payload['actions'] != actions:
+                    sample = self.cached
+                    rows = {group_id: (group, dict(row, actions=host_actions.availability(group.category, row, actions)))
+                            for group_id, (group, row) in sample.groups.items()}
+                    self.cached = Snapshot(dict(sample.payload, actions=actions, groups=[row for _, row in rows.values()]),
+                                           rows, sample.processes, sample.boot_time)
                 return self.cached
-            self.cached = dict(host=self.host(), groups=self.groups(), btop=bool(shutil.which('btop')), **glances())
+            host = self.host()
+            rows = self._groups(actions)
+            prefixes = sorted(((self.prefix(path), group.id) for group, _ in rows for path in group.paths),
+                              key=lambda item: -len(item[0]))
+            processes = defaultdict(list)
+            if prefixes:
+                for process in self.process_sampler.take(self.clock()):
+                    for prefix, group_id in prefixes:
+                        if host_procs.inside(process.cgroup, prefix):
+                            processes[group_id].append(process)
+                            break
+            for group, row in rows:
+                row['duplicates'] = host_procs.duplicates(processes.get(group.id, ()))
+            payload = dict(host=host, groups=[row for _, row in rows], actions=actions,
+                           btop=bool(shutil.which('btop')), **glances())
+            self.cached = Snapshot(payload, {group.id: (group, row) for group, row in rows}, processes,
+                                   self.process_sampler.boot_time)
             self.cached_at = now
             return self.cached
+
+    def invalidate(self):
+        with self.lock:
+            self.cached = None
+
+    def prefix(self, path):
+        return '/' + path.relative_to(self.root).as_posix()
+
+    def target(self, group_id):
+        sample = self.snapshot()
+        if sample is None or group_id not in sample.groups:
+            raise UnknownGroup()
+        group, row = sample.groups[group_id]
+        return sample, group, row
+
+    def group_detail(self, group_id):
+        sample, group, row = self.target(group_id)
+        processes = sample.processes.get(group_id, ())
+        rss_top = sorted(processes, key=lambda p: (-p.rss_bytes, p.pid))[:25]
+        cpu_top = sorted(processes, key=lambda p: (p.cpu_pct is None, -(p.cpu_pct or 0), p.pid))[:10]
+        listed = {p.pid: p for p in (*rss_top, *cpu_top)}
+        guest = self._guest_details(group, listed.values()) if group.kind == 'lxc' else {}
+        protected = host_procs.ancestors(self.proc)
+        ticks = os.sysconf('SC_CLK_TCK') if sample.boot_time is not None else None
+        details = {}
+        for p in listed.values():
+            guest_pid = p.guest_pid if group.kind == 'lxc' else None
+            user, cwd = guest.get(guest_pid, (None, None))
+            if group.category == 'me':
+                try:
+                    user = pwd.getpwuid(p.uid).pw_name
+                except (KeyError, OSError):
+                    pass
+                try:
+                    cwd = os.readlink(self.proc / str(p.pid) / 'cwd')
+                except OSError:
+                    pass
+            reason = host_actions.stop_reason(p, group.category, protected, row['actions']['stop'])
+            details[p.pid] = dict(pid=p.pid, guest_pid=guest_pid, start=p.start, user=user, cmd=p.cmd,
+                                  comm=p.stat.comm, cwd=cwd, rss_bytes=p.rss_bytes, cpu_pct=p.cpu_pct,
+                                  started_at=sample.boot_time + p.start / ticks if ticks else None,
+                                  can_stop=reason is None, why_not=reason)
+        return dict({key: row[key] for key in DETAIL_FIELDS},
+                    processes=[details[p.pid] for p in rss_top], cpu_top=[details[p.pid] for p in cpu_top],
+                    limit_bounds=(limit_bounds(row['mem_bytes'], sample.payload['host']['mem_total'])
+                                  if group.kind == 'lxc' else None))
+
+    def _guest_details(self, group, processes):
+        identities = sorted((p.guest_pid, p.pid, p.start) for p in processes if p.guest_pid is not None)
+        if not identities or not shutil.which('incus'):
+            return {}
+        with self.guest_lock:
+            now = self.clock()
+            self.guest_details = {key: value for key, value in self.guest_details.items()
+                                  if now - value[1] < CACHE_SECONDS}
+            previous = self.guest_details.get(group.id)
+            if previous is not None and previous[0] == identities:
+                return previous[2]
+            pids = sorted({pid for pid, _, _ in identities})
+            details = _guest_process_details(group.name, pids)
+            self.guest_details[group.id] = (identities, self.clock(), details)
+            return details
 
     def host(self):
         metrics = _darwin_host() if procinfo.DARWIN else self._linux_host()
@@ -168,10 +345,14 @@ class Sampler:
                     uptime=uptime)
 
     def groups(self):
-        if not (self.root / 'cgroup.controllers').exists():
+        return [row for _, row in self._groups(host_actions.enabled(self.root))]
+
+    def _groups(self, actions):
+        if not host_actions.cgroup_v2(self.root):
             self.previous = {}
             return []
-        candidates = [(p, 'lxc', p.name.removeprefix('lxc.payload.')) for p in self.root.glob('lxc.payload.*') if p.is_dir()]
+        candidates = [Group('lxc', p.name.removeprefix('lxc.payload.'), 'guests', (p,))
+                      for p in self.root.glob('lxc.payload.*') if p.is_dir()]
         docker = [(p, 'docker', m.group(1)) for p in (self.root / 'system.slice').glob('docker-*.scope')
                   if p.is_dir() and (m := re.fullmatch(r'docker-([a-f0-9]+)\.scope', p.name))]
         names = {}
@@ -182,7 +363,8 @@ class Sampler:
                     names = dict(line.split('\t', 1) for line in result.stdout.splitlines() if '\t' in line)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        candidates += [(p, kind, next((name for short, name in names.items() if ident.startswith(short)), ident[:12])) for p, kind, ident in docker]
+        candidates += [Group(kind, next((name for short, name in names.items() if ident.startswith(short)), ident[:12]),
+                             'docker', (p,)) for p, kind, ident in docker]
         for p in (self.root / 'user.slice').glob('user-*.slice'):
             match = re.fullmatch(r'user-(\d+)\.slice', p.name)
             if not p.is_dir() or not match:
@@ -192,32 +374,63 @@ class Sampler:
                 name = pwd.getpwuid(uid).pw_name
             except KeyError:
                 name = str(uid)
-            candidates.append((p, 'user', name))
+            candidates.append(Group('user', name, 'me' if uid == os.getuid() else 'users', (p,)))
         samples, groups = {}, []
-        for path, kind, name in candidates:
-            usage = number(fields(path / 'cpu.stat').get('usage_usec'))
-            now = self.clock()
-            cpu = None
-            old = self.previous.get(str(path))
-            if usage is not None:
-                if old and now > old[0] and usage >= old[1]:
-                    cpu = round((usage - old[1]) / ((now - old[0]) * 10000), 1)
-                samples[str(path)] = (now, usage)
-            limit = read(path / 'cpu.max').split()
-            cpu_limit = None
-            if len(limit) == 2 and number(limit[0]) is not None and number(limit[1]) and int(limit[1]) > 0:
-                cpu_limit = int(limit[0]) / int(limit[1])
-            io = {'rbytes': 0, 'wbytes': 0}
-            for line in read(path / 'io.stat').splitlines():
-                for part in line.split()[1:]:
-                    key, _, value = part.partition('=')
-                    if key in io and number(value) is not None:
-                        io[key] += int(value)
-            groups.append(dict(kind=kind, name=name, cpu_pct=cpu, cpu_limit=cpu_limit,
-                               mem_bytes=working_set(path), mem_limit=number(read(path / 'memory.max')),
-                               io_read=io['rbytes'], io_write=io['wbytes'], pids=number(read(path / 'pids.current'))))
+        for group in candidates:
+            groups.append((group, self._cgroup_sample(group.path, samples)))
+        paths = tuple(path for name in ('system.slice', 'init.scope') if (path := self.root / name).is_dir())
+        if paths:
+            parts = [self._cgroup_sample(path, samples) for path in paths]
+            groups.append((Group('system', 'system', 'system', paths),
+                           _system_sample(parts, [row for group, row in groups if group.kind == 'docker'])))
+        for group, row in groups:
+            row.update(kind=group.kind, name=group.name, id=group.id, category=group.category, duplicates=[],
+                       actions=host_actions.availability(group.category, row, actions))
         self.previous = samples
         return groups
+
+    def _cgroup_sample(self, path, samples):
+        usage = number(fields(path / 'cpu.stat').get('usage_usec'))
+        now = self.clock()
+        cpu = None
+        old = self.previous.get(path)
+        if usage is not None:
+            if old and now > old[0] and usage >= old[1]:
+                cpu = round((usage - old[1]) / ((now - old[0]) * 10000), 1)
+            samples[path] = (now, usage)
+        limit = read(path / 'cpu.max').split()
+        cpu_limit = None
+        if len(limit) == 2 and number(limit[0]) is not None and number(limit[1]) and int(limit[1]) > 0:
+            cpu_limit = int(limit[0]) / int(limit[1])
+        io = {'rbytes': 0, 'wbytes': 0}
+        for line in read(path / 'io.stat').splitlines():
+            for part in line.split()[1:]:
+                key, _, value = part.partition('=')
+                if key in io and number(value) is not None:
+                    io[key] += int(value)
+        events = fields(path / 'memory.events')
+        return dict(cpu_pct=cpu, cpu_limit=cpu_limit, io_read=io['rbytes'], io_write=io['wbytes'],
+                    pids=number(read(path / 'pids.current')), pressure=pressure(path / 'memory.pressure'),
+                    oom_kills=number(events.get('oom_kill')), mem_max_events=number(events.get('max')), **memory(path))
+
+
+def _guest_process_details(name, pids):
+    try:
+        result = subprocess.run(['incus', 'exec', name, '--', 'sh', '-c', GUEST_DETAILS, 'sh', *map(str, pids)],
+                                capture_output=True, timeout=3)
+        details = {}
+        # Only complete records: the text after the last NUL may be cut short.
+        for line in result.stdout.split(b'\0')[:-1]:
+            try:
+                pid, owner, cwd = line.split(b'\t', 2)
+                pid = int(pid)
+            except ValueError:
+                continue
+            if pid in pids:
+                details[pid] = (owner.decode('utf-8', 'replace') or None, cwd.decode('utf-8', 'replace') or None)
+        return details
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
 
 
 SAMPLER = Sampler()
@@ -225,3 +438,7 @@ SAMPLER = Sampler()
 
 def payload():
     return SAMPLER.payload()
+
+
+def group_detail(group_id):
+    return SAMPLER.group_detail(group_id)

@@ -1,15 +1,15 @@
 [
-  {"zone": "America/New_York", "when": "2027-03-14T02:30"},
-  {"zone": "America/New_York", "when": "2027-11-07T01:30"},
-  {"zone": "America/New_York", "when": "2027-03-13T10:00"},
-  {"zone": "America/New_York", "when": "2027-03-14T10:00"},
-  {"zone": "America/New_York", "when": "2027-07-14T10:00"},
-  {"zone": "Europe/Berlin", "when": "2027-03-28T02:30"},
-  {"zone": "Europe/Berlin", "when": "2027-10-31T02:30"},
-  {"zone": "Europe/Berlin", "when": "2027-07-14T10:00"},
-  {"zone": "Asia/Kolkata", "when": "2027-03-14T10:00"},
+  {"zone": "America/New_York", "when": "2026-03-08T02:30"},
+  {"zone": "America/New_York", "when": "2026-11-01T01:30"},
+  {"zone": "America/New_York", "when": "2026-03-07T10:00"},
+  {"zone": "America/New_York", "when": "2026-03-08T10:00"},
+  {"zone": "America/New_York", "when": "2026-07-14T10:00"},
+  {"zone": "Europe/Berlin", "when": "2026-03-29T02:30"},
+  {"zone": "Europe/Berlin", "when": "2026-10-25T02:30"},
+  {"zone": "Europe/Berlin", "when": "2026-07-14T10:00"},
+  {"zone": "Asia/Kolkata", "when": "2026-03-08T10:00"},
   {"zone": "America/Havana", "when": "2026-03-08T00:30"},
   {"zone": "America/Havana", "when": "2026-11-01T01:30"},
   {"zone": "America/Havana", "when": "2027-03-14T00:30"},
-  {"zone": "America/Havana", "when": "2027-07-14T10:00"}
+  {"zone": "America/Havana", "when": "2026-07-14T10:00"}
 ]

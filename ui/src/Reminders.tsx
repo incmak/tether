@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlarmClock, BellRing, Check, ChevronRight, ClipboardList, Pencil, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
 import type { Api } from './api'
@@ -42,33 +42,50 @@ function pickedSchedule(when: When, zone: string, reference?: WallOffset | null,
 function useSchedule(api: Api, when: When, now: number, onClock: (now: number) => void, zone: string, reference?: WallOffset | null) {
   const request = useMemo(() => pickedSchedule(when, zone, reference) ?? parseWhen(when.text, now, zone, reference),
     [when, now, zone, reference])
+  const elapsed = request && 'due' in request ? request : null
   const wallTime = request && 'when' in request ? request : null
   const wall = wallTime?.when, wallZone = wallTime?.zone
+  const resolveZone = wallZone ?? zone
   const [attempt, setAttempt] = useState(0)
-  const key = wallTime ? `${wallZone} ${wall} ${attempt}` : null
-  const [preview, setPreview] = useState<{ key: string; input: When; time?: ResolvedTime; error?: string; unavailable?: boolean }>()
+  const key = elapsed ? `elapsed ${zone} ${Math.floor(elapsed.due / 60)} ${attempt}`
+    : wallTime ? `${wallZone} ${wall} ${attempt}` : null
+  const [preview, setPreview] = useState<{ key: string; input: When; elapsedZone?: string; time?: ResolvedTime; error?: string; unavailable?: boolean }>()
+  const elapsedDue = useEffectEvent(() => elapsed?.due)
   useEffect(() => {
-    if (!wall || !wallZone || key === null) return
+    if (key === null || !resolveZone) return
+    const due = elapsedDue()
     const controller = new AbortController()
     const timer = window.setTimeout(async () => {
       try {
-        const time = await api<ResolvedTime>('reminders/resolve', { when: wall, zone: wallZone }, controller.signal)
-        if (!Number.isFinite(time?.due)) throw new Error('Tether did not return a time.')
-        if (!controller.signal.aborted) {
+        const time = await api<ResolvedTime>('reminders/resolve', {
+          when: due === undefined ? wall : new Date(due * 1000).toISOString(), zone: resolveZone,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        if (due === undefined) {
+          if (!Number.isFinite(time?.due)) throw new Error('Tether did not return a time.')
           onClock(nowSeconds())
           setPreview({ key, input: when, time })
+        } else {
+          const local = time?.due_local
+          if (local?.zone !== resolveZone || !Number.isFinite(local.offset)) throw new Error('Tether did not return an offset.')
+          setPreview({ key, input: when, elapsedZone: resolveZone, time: { due, due_local: local } })
         }
       } catch (error) {
-        if (!controller.signal.aborted) setPreview({ key, input: when, error: errorText(error), unavailable: noResponse(error) })
+        if (controller.signal.aborted) return
+        setPreview(due === undefined ? { key, input: when, error: errorText(error), unavailable: noResponse(error) }
+          : { key, input: when, elapsedZone: resolveZone, unavailable: true })
       }
     }, 250)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [api, key, wall, wallZone, when, onClock])
+  }, [api, key, wall, resolveZone, when, onClock])
   const resolved = preview?.key === key && preview.input === when ? preview : undefined
-  const offline = resolved?.unavailable === true
+  const elapsedPreview = elapsed && preview?.elapsedZone === zone && preview.input === when ? preview : undefined
+  const offline = (elapsed ? elapsedPreview : resolved)?.unavailable === true
   const dated = wall?.includes('T')
   const estimate = offline && dated && wallTime ? deviceWallTime(wallTime) : null
-  const time: ResolvedTime | undefined = request && 'due' in request ? request : estimate ?? resolved?.time
+  const time: ResolvedTime | undefined = elapsed
+    ? { due: elapsed.due, due_local: elapsedPreview?.time?.due_local } : estimate ?? resolved?.time
+  const previewTime = elapsedPreview?.time ?? time
   const nextClockTime = wall && !dated ? resolved?.time?.due : undefined
   useEffect(() => {
     if (nextClockTime === undefined) return
@@ -82,9 +99,10 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     : request
   // Keep the device instant from this render. Elapsed times need the clock estimate at submit.
   const save = (submittedAt: number) => estimate ?? (body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body)
-  return { time, save, wallTime, invalid: !!when.text.trim() && request === null,
-    pending: wallTime !== null && resolved === undefined, unavailable: offline && !dated,
-    offline, estimateZone: estimate?.zone,
+  return { time, previewTime, save, wallTime, invalid: !!when.text.trim() && request === null,
+    pending: wallTime !== null && resolved === undefined, unavailable: wallTime !== null && offline && !dated,
+    checkingOffset: elapsed !== null && elapsedPreview === undefined,
+    offline, estimateZone: elapsed ? zone : estimate?.zone,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
 }
 
@@ -93,14 +111,14 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
   id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]
 }) {
   const value = when.text
-  const { time, invalid, pending, offline, estimateZone, error, retry } = schedule
+  const { time, previewTime, invalid, pending, checkingOffset, offline, estimateZone, error, retry } = schedule
   const input = useRef<HTMLInputElement>(null)
   const hint = `${id}-hint`
   const message = invalid ? 'Not a time. Try "tomorrow 10:00" or "in 2 h".'
     : time && time.due <= now ? 'That time has passed.'
     : offline ? `${time ? `${fullLabel(time.due, null, estimateZone)}. ` : ''}Tether checks this time when the server answers.`
-    : error ?? (pending ? 'Checking time…' : !time ? 'Type a time, or pick one.'
-      : fullLabel(time.due, time.due_local, time.due_local?.zone))
+    : error ?? (pending || checkingOffset ? 'Checking time…' : !previewTime ? 'Type a time, or pick one.'
+      : fullLabel(previewTime.due, previewTime.due_local, previewTime.due_local?.zone))
   return <div className="reminder-when">
     <label htmlFor={id}>When <span className="reminder-zone">({label})</span></label>
     <input id={id} ref={input} type="text" value={value} autoComplete="off" enterKeyHint="done" placeholder="tomorrow 10:00, in 2 h, fri 18:00"
@@ -211,7 +229,7 @@ function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onO
         <p className="reminder-keep">{typed ? '' : `Leave When empty to keep ${whenLabel(item.due, now, item.due_local, reference)}.`}</p>
         {/* A kept due (blank or re-typed) can be a snoozed time; the server keeps the rule's own occurrence then. */}
         {/* A new time gives the rule a new day; a kept time keeps the rule's own day and month. */}
-        <RepeatField id={`${formId}-repeat`} value={repeat} at={changedTime ? at : item.repeat?.anchor ?? item.due}
+        <RepeatField id={`${formId}-repeat`} value={repeat} at={changedTime ? schedule.previewTime?.due ?? at : item.repeat?.anchor ?? item.due}
           local={changedTime ? schedule.time?.due_local : item.repeat && item.repeat.anchor !== item.due ? undefined : item.due_local}
           rule={changedTime ? null : item.repeat} onChange={setRepeatDraft} />
         {item.repeat && (repeat.pick !== 'never'
@@ -401,7 +419,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
         setNow(nowSeconds())
         setWhen(next)
       }} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
-      <RepeatField id={`${ids}-repeat`} value={repeat} at={at} local={schedule.time?.due_local} onChange={setRepeat} />
+      <RepeatField id={`${ids}-repeat`} value={repeat} at={schedule.previewTime?.due ?? null} local={schedule.time?.due_local} onChange={setRepeat} />
       {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} onChange={event => setLinkTab(event.target.checked)} />
         <span>Link to this tab: {chatTitle(current)}</span></label>}
       <button type="submit" className="primary reminder-submit" disabled={!ready || saving}><BellRing size={15} aria-hidden="true" />{saving ? 'Adding…' : 'Add reminder'}</button>

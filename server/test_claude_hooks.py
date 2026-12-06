@@ -1,5 +1,6 @@
 """Hook capture uses isolated cache files; footer reads never touch tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,39 @@ class HookTests(unittest.TestCase):
 
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
+
+    def test_resolution_keeps_only_last_32_digests_and_tracks_main_turns(self):
+        for index in range(33):
+            event = claude_hooks.RESOLVING_EVENTS[index % 3]
+            self.feed(event, now=100 + index, tool_name='Bash', tool_input={'z': index, 'a': 'content'},
+                      agent_id='child' if index % 2 else None)
+        for index, event in enumerate(claude_hooks.TURN_EVENTS):
+            self.feed(event, now=200 + index)
+        self.feed('Stop', now=300, agent_id='child')
+        self.feed('UserPromptSubmit', now=180)
+        resolved, turn_at, seen_at = claude_hooks.prompt_resolution(self.config)
+        self.assertEqual(turn_at, 204)
+        self.assertEqual(seen_at, 300)
+        self.assertEqual([item['at'] for item in resolved], list(range(101, 133)))
+        self.assertEqual(resolved[0], dict(tool='Bash', agent='child', at=101,
+                         digest=hashlib.sha256(b'{"a":"content","z":1}').hexdigest()))
+        self.assertEqual(set(resolved[0]), {'tool', 'agent', 'at', 'digest'})
+        (self.cache / 'hooks' / 'abc123.json').write_text('{"session_id":"wrong"}')
+        self.assertEqual(claude_hooks.prompt_resolution(self.config), ((), float('-inf'), None))
+
+    def test_every_claude_event_updates_seen_at_even_when_it_returns_early(self):
+        target = self.cache / 'hooks' / 'abc123.json'
+        for index, event in enumerate(claude_hooks.EVENTS, 100):
+            with self.subTest(event=event):
+                self.feed(event, index, agent_id='child')
+                self.assertEqual(json.loads(target.read_text())['seen_at'], index)
+        self.feed('Notification', 90)
+        self.assertEqual(json.loads(target.read_text())['seen_at'], index)
+        self.feed('SessionEnd', index + 1)
+        self.assertEqual(json.loads(target.read_text())['seen_at'], index + 1)
+        self.assertEqual(claude_hooks.prompt_resolution(self.config), ([], index + 1, None))
+        claude_hooks.capture(dict(session_id='codex-123', hook_event_name='PreToolUse'), index, agent='codex')
+        self.assertNotIn('seen_at', json.loads((target.parent / 'codex-123.json').read_text()))
 
     # Hook process start ticks. LINEAGE_FRESH seconds at 100 ticks per second is 500 ticks.
     NOW_TICKS = 1_000_000
@@ -314,6 +348,24 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.read()['tasks'], self.screen['tasks'])
         self.assertNotIn('task_details', self.read())
 
+    def test_compact_keeps_claude_turn_and_background_state(self):
+        self.feed('Stop', 99, background_tasks=[{'id': 'shell', 'type': 'shell'}],
+                  session_crons=[{'id': 'cron'}])
+        self.feed('UserPromptSubmit')
+        self.feed('PreToolUse', 101, tool_name='Bash', tool_use_id='one')
+        self.feed('PostToolUse', 102, tool_use_id='one')
+        self.feed('SubagentStart', 103, agent_id='child')
+        self.feed('PreToolUse', 104, tool_name='Read', tool_use_id='two')
+        self.feed('PermissionRequest', 105, tool_name='Read')
+        before = claude_hooks.read_state(self.config['thread'])
+
+        self.feed('SessionStart', 106, source='compact')
+        after = claude_hooks.read_state(self.config['thread'])
+        self.assertTrue(after['busy'])
+        self.assertTrue(after['waiting'])
+        for field in ('tools', 'agents', 'started', 'background_tasks', 'session_crons', 'tasks_at'):
+            self.assertEqual(after[field], before[field], field)
+
     def test_background_shell_start_is_replaced_and_keeps_elapsed_origin(self):
         command = 'printf "line one\\nline two" ' + 'x' * 300
         self.feed('PreToolUse', tool_name='Bash', tool_use_id='one',
@@ -529,11 +581,11 @@ class HookTests(unittest.TestCase):
 
     def test_set_mode_keeps_instant_screen_reads(self):
         self.feed('Stop', permission_mode='plan')
-        screen = dict(self.screen, mode='')
+        screen = dict(self.screen, mode='⏸ manual mode on', mode_row='⏸ manual mode on')
         presses = []
         def press():
             presses.append('BTab')
-            screen['mode'] = '⏵⏵ accept edits on'
+            screen['mode'] = screen['mode_row'] = '⏵⏵ accept edits on'
         with patch.object(claude_hooks, 'overlay', side_effect=AssertionError('mode control must read the screen')):
             self.assertEqual(footer.set_mode(lambda: screen, press, 'accept', sleep=lambda _: None), {'mode': 'accept'})
         self.assertEqual(presses, ['BTab'])

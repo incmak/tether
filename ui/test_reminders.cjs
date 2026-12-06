@@ -124,7 +124,7 @@ test('labels use the New York day and the offset of the displayed time', () => {
   const labels = [
     ['2026-11-18T15:00:00Z', 'Today 10:00'], ['2026-11-19T15:00:00Z', 'Tomorrow 10:00'],
     ['2026-11-17T23:00:00Z', 'Yesterday 18:00'], ['2026-11-25T15:00:00Z', 'Wed 25 Nov 10:00'],
-    ['2027-11-25T15:00:00Z', 'Thu 25 Nov 2027 10:00'], ['2026-11-18T19:00:00Z', 'Today 14:00'],
+    ['2025-11-25T15:00:00Z', 'Tue 25 Nov 2025 10:00'], ['2026-11-18T19:00:00Z', 'Today 14:00'],
   ]
   for (const [iso, expected] of labels) assert.equal(whenLabel(seconds(iso), NOW), expected)
   assert.equal(fullLabel(seconds('2026-11-19T15:00:00Z')), 'Thu 19 Nov 2026, 10:00 UTC-05:00')
@@ -135,21 +135,21 @@ test('the offline save body carries the instant shown in the hint', async t => {
   const { deviceWallTime, wallInstant, fullLabel } = loadReminders()
   const labels = {
     'America/New_York': {
-      '2027-03-14T02:30': 'Sun 14 Mar 2027, 03:30 UTC-04:00',
-      '2027-11-07T01:30': 'Sun 7 Nov 2027, 01:30 UTC-04:00',
-      '2027-03-13T10:00': 'Sat 13 Mar 2027, 10:00 UTC-05:00',
-      '2027-03-14T10:00': 'Sun 14 Mar 2027, 10:00 UTC-04:00',
-      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC-04:00',
+      '2026-03-08T02:30': 'Sun 8 Mar 2026, 03:30 UTC-04:00',
+      '2026-11-01T01:30': 'Sun 1 Nov 2026, 01:30 UTC-04:00',
+      '2026-03-07T10:00': 'Sat 7 Mar 2026, 10:00 UTC-05:00',
+      '2026-03-08T10:00': 'Sun 8 Mar 2026, 10:00 UTC-04:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC-04:00',
     },
     'Europe/Berlin': {
-      '2027-03-28T02:30': 'Sun 28 Mar 2027, 03:30 UTC+02:00',
-      '2027-10-31T02:30': 'Sun 31 Oct 2027, 02:30 UTC+02:00',
-      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC+02:00',
+      '2026-03-29T02:30': 'Sun 29 Mar 2026, 03:30 UTC+02:00',
+      '2026-10-25T02:30': 'Sun 25 Oct 2026, 02:30 UTC+02:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC+02:00',
     },
-    'Asia/Kolkata': { '2027-03-14T10:00': 'Sun 14 Mar 2027, 10:00 UTC+05:30' },
+    'Asia/Kolkata': { '2026-03-08T10:00': 'Sun 8 Mar 2026, 10:00 UTC+05:30' },
     'America/Havana': {
       '2026-03-08T00:30': 'Sun 8 Mar 2026, 01:30 UTC-04:00',
-      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC-04:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC-04:00',
     },
   }
   for (const { zone, when } of require('../server/fixtures/wall_time_vectors.json')) {
@@ -167,7 +167,7 @@ test('the offline save body carries the instant shown in the hint', async t => {
 
 test('wall times preserve seconds and reject inputs the device cannot resolve', () => {
   const { wallInstant } = loadReminders()
-  assert.equal(wallInstant('2027-03-14T02:30:59', 'America/New_York'), seconds('2027-03-14T07:30:59Z'))
+  assert.equal(wallInstant('2026-03-08T02:30:59', 'America/New_York'), seconds('2026-03-08T07:30:59Z'))
   assert.equal(wallInstant('2027-03-14T10:00', 'Not/AZone'), null)
   for (const when of ['18:00:00', '2027-02-30T10:00', '2027-03-14T24:00']) {
     assert.equal(wallInstant(when, 'UTC'), null, when)

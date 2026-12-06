@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 10   Needs you 0   Working 0   Ready 0   Inactive 10                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │ Task details
+  ~/apps/tether  7                                                            │
+  › ○ Read and implement the spec in /srv/work/apps…  Inactive           now  │ Read and implement the spec in /srv/w…
+    ○ Build iPad tab row                              Inactive        1s ago  │ ○ Inactive
+    ● Implement the spec in /srv/work/apps/tether/.…  Inactive        2m ago  │
+    ○ Review B774 and B672                            Inactive        9m ago  │ Model: gpt-6.2-sol
+    ○ Review B507 round 7                             Inactive        9m ago  │ Reasoning: high
+    ○ Review evidence and decide                      Inactive       10m ago  │
+    ○ Assess agent decision evidence                  Inactive       10m ago  │ Project
+                                                                              │ /srv/work/apps/tether-wt/send-timing
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  2                   │
+    ● Run sleep command                               Inactive        2m ago  │ Branch
+    ○ Reply ready                                     Inactive        5m ago  │ send-timing
+                                                                              │
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex2  1                   │ Prompt
+    ○ Write two                                       Inactive       23s ago  │ Read and implement the spec in /srv/w
+                                                                              │ …
+      Show more                                                               │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  ↑/↓ move  enter open  n new

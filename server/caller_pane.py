@@ -8,10 +8,12 @@ import re
 import subprocess
 import time
 
+import auth
 import paths
 import procinfo
 
 PANE = re.compile(r'%\d+')
+NO_PANE_MESSAGE = 'Run this command in a Tether tab.'
 MISMATCH_MESSAGE = (
     'This command did not come from tab {claimed}. Run it in that tab, not from a detached background process.')
 UNKNOWN_MESSAGE = 'Tether could not check which tab sent this command. Try again.'
@@ -57,6 +59,8 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
 
     try:
         peer, peer_port = handler.client_address[:2]
+        if not auth.is_loopback(peer):
+            raise Mismatch
         local, local_port = handler.connection.getsockname()[:2]
         addresses = (peer, local)
         uid = os.getuid() if uid is None else uid
@@ -101,3 +105,18 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
         raise Unknown from exc
     if actual != claimed:
         raise Mismatch
+
+
+def gate(handler, claimed, *, verify=verify) -> bool:
+    """Return True for a verified claim, or send the refusal."""
+    try:
+        verify(handler, claimed)
+    except Mismatch:
+        message = (MISMATCH_MESSAGE.format(claimed=claimed)
+                   if isinstance(claimed, str) and PANE.fullmatch(claimed) else NO_PANE_MESSAGE)
+        handler.respond(403, {'error': message})
+        return False
+    except Unknown:
+        handler.respond(503, {'error': UNKNOWN_MESSAGE})
+        return False
+    return True

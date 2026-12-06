@@ -3,18 +3,12 @@ import type { LucideIcon } from 'lucide-react'
 import { Bold, Code, Italic, Link, List, ListIndentDecrease, ListIndentIncrease, ListOrdered, ListTodo, Minus, Quote, Redo2, SquareCode, Strikethrough, Undo2 } from 'lucide-react'
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
 import type { Editor } from '@tiptap/react'
-import StarterKit from '@tiptap/starter-kit'
-import { Markdown } from '@tiptap/markdown'
-import { TableKit } from '@tiptap/extension-table'
-import { TaskItem, TaskList } from '@tiptap/extension-list'
+import { richExtensions, unsafeLink } from './richExtensions'
 import type { EditorProps } from './textEdit'
 import { wheelSideways } from './wheelSideways'
 
 // StarterKit's trailing node adds an empty last paragraph on the first transaction, which only adds trailing newlines; a file ends with one newline.
 const markdownOf = (editor: Editor) => editor.getMarkdown().replace(/\n*$/, '\n')
-
-/** Links may be web addresses, mail, anchors or paths. Script and data URLs are refused. */
-const unsafeLink = (href: string) => /^\s*(javascript|data|vbscript|file):/i.test(href)
 
 type Block = 'paragraph' | 'h1' | 'h2' | 'h3' | 'h4' | 'other'
 const BLOCKS: { value: Block; label: string }[] = [
@@ -123,12 +117,7 @@ export default function RichEditor({ initial, path, handleRef, onDirty, onSave }
   const dirty = useRef(false)
   const dirtyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const editor = useEditor({
-    extensions: [
-      StarterKit.configure({ underline: false, link: { openOnClick: false, autolink: true, isAllowedUri: (url, ctx) => !unsafeLink(url) && ctx.defaultValidate(url) } }),
-      Markdown.configure({ indentation: { style: 'space', size: 2 } }),
-      TableKit.configure({ table: { resizable: false } }),
-      TaskList, TaskItem.configure({ nested: true }),
-    ],
+    extensions: richExtensions().extensions,
     content: initial,
     contentType: 'markdown',
     autofocus: 'start',

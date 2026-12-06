@@ -348,10 +348,10 @@ class NarrowControlTests(unittest.TestCase):
                 else:
                     self.assertIsNone(pending['_once'])
                 run = Screen(screen, 22)
-                with patch.object(terminal, 'verify'), self.assertRaises(RuntimeError) as caught:
-                    terminal.respond_approval({'id': '%test', 'agent': 'claude'}, pending['id'],
-                                              action='approve', run=run)
-                self.assertNotIsInstance(caught.exception, terminal.PaneTooSmall)
+                entry = {'id': '%test', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
+                identifier = terminal.live_status(entry, run)['approval']['id']
+                with patch.object(terminal, 'verify'), self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.respond_approval(entry, identifier, action='approve', run=run)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
 
     def test_approval_last_option_continuation_is_bound_to_request(self):
@@ -447,8 +447,15 @@ class CapturedScreenTests(unittest.TestCase):
             if kind not in ('empty', 'typed', 'typed_hint', 'wrapped_hint', 'wrapped_draft'):
                 continue
             with self.subTest(agent=fixture['agent'], width=fixture['width'], kind=kind, source=fixture['source']):
-                run = Screen(fixture['screen'], fixture['width'])
+                screen = fixture['screen']
+                if fixture['agent'] == 'antigravity' and kind in ('wrapped_hint', 'wrapped_draft'):
+                    # These renderer replays have one logical input row. tmux -J joins its physical wraps.
+                    top, *rows, end = screen.splitlines()
+                    screen = '\n'.join((top, ''.join(rows), end))
+                run = Screen(screen, fixture['width'])
                 draft = terminal.prompt_draft({'id': '%test', 'agent': fixture['agent']}, run)
+                if fixture['agent'] == 'antigravity':
+                    self.assertIn('-J', run.commands[0])
                 self.assertEqual(any(draft), kind in ('typed', 'typed_hint', 'wrapped_draft'))
                 if kind == 'typed':
                     self.assertEqual(draft, ['keep this draft'])

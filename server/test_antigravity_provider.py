@@ -20,6 +20,7 @@ import antigravity
 import antigravity_provider as provider
 import server
 import terminal_input
+from test_agy_working import BUSY_FIXTURES, capture
 
 
 FAKE_KEY = 'fake-key-for-antigravity-tests'
@@ -261,42 +262,57 @@ class AntigravityProviderTest(unittest.TestCase):
         return {'id': '%1', 'agent': 'antigravity', 'thread': 'agy-thread', 'owner_pid': 123,
                 'process_start': '1234', 'transcript': str(self.folder / 'transcript.jsonl'), 'writable': True}
 
-    def agy_send(self, prompt, screen, rows=(), *, after=(), now=1800000000, draft=None, entry=None, bound=None):
+    def agy_send(self, prompt, screen=None, rows=(), *, after=(), after_screen=None, pasted_screen=None,
+                 now=1800000000, entry=None, bound=None, folder_note='', state=None):
         entry = entry or self.agy_entry()
+        screen = screen if screen is not None else capture('idle_start')
         transcript = Path((bound or entry)['transcript'])
-        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-        enters = []
+        if rows is None:
+            transcript.mkdir()  # A non-file produces no native receipt or baseline.
+        else:
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        keys = []
+        pasted = False
 
         def run(command, **kwargs):
-            if command[1] == 'send-keys' and command[-1] == 'Enter':
-                enters.append(command)
-                with transcript.open('a') as stream:
-                    for row in after:
-                        stream.write(json.dumps(row) + '\n')
+            nonlocal pasted
+            if command[1] == 'capture-pane':
+                frame = (after_screen if keys else pasted_screen if pasted else None) or screen
+                output = frame if '-e' in command else terminal_input.ANSI_SGR.sub('', frame)
+                return subprocess.CompletedProcess(command, 0, stdout=output)
+            if command[1] == 'load-buffer':
+                self.assertEqual(kwargs['input'].decode(), folder_note + prompt.strip())
+            if command[1] == 'paste-buffer':
+                pasted = True
+            if command[1] == 'send-keys':
+                keys.append(command[-1])
+                if after:
+                    with transcript.open('a') as stream:
+                        for row in after:
+                            stream.write(json.dumps(row) + '\n')
             return subprocess.CompletedProcess(command, 0, stdout='0\t\n')
 
+        if state is None:
+            working = terminal_input.antigravity_screen_working(terminal_input.ANSI_SGR.sub('', screen))
+            state = 'Working' if working else 'Idle'
         with (
             patch.object(terminal_input, 'verify'),
-            patch.object(terminal_input, 'empty_prompt'),
-            patch.object(terminal_input, 'capture', return_value=screen),
-            patch.object(terminal_input, 'capture_screen', return_value=screen),
-            patch.object(terminal_input, 'prompt_draft', return_value=prompt.splitlines() if draft is None else draft),
             patch.object(terminal_input.time, 'sleep'),
             patch.object(terminal_input.time, 'time', return_value=now),
-            patch.object(antigravity, 'live_entry', side_effect=lambda _: bound if enters and bound else entry),
+            patch.object(antigravity, 'live_entry', side_effect=lambda _: bound if keys and bound else entry),
             patch.object(server, 'choose', return_value=entry),
-            patch.object(server, 'live_status', return_value={'state': 'Working' if 'Working' in screen else 'Idle'}),
+            patch.object(server, 'live_status', return_value={'state': state}),
             patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=run)),
             patch.object(server, 'task_user_delivery') as delivered,
             patch.object(server, 'agent_folder', return_value=''),
-            patch.object(server.shell_log, 'folder_note', return_value=''),
+            patch.object(server.shell_log, 'folder_note', return_value=folder_note),
             patch.object(server.continuations, 'prepare', side_effect=lambda _, text: (text, None)),
             patch.object(server.attention.STORE, 'clear') as clear,
         ):
             status, body = self.request('POST', {'session': entry['id'], 'thread': entry['thread'], 'message': prompt},
                                         '/mobile/api/message')
-        self.assertEqual(len(enters), 1)
-        self.assertEqual(delivered.called, body.get('delivery') == 'submitted')
+        self.assertEqual(keys, ['Enter'])
+        self.assertEqual(delivered.called, body.get('accepted', False))
         self.assertEqual(clear.called, delivered.called)
         return status, body
 
@@ -307,9 +323,11 @@ class AntigravityProviderTest(unittest.TestCase):
 
     def test_dropped_send_with_old_matching_text_or_busy_footer_is_unknown(self):
         for prompt, screen, rows in (
-            ('Generated case with a distinct new ending', 'Generated case with an old matching prefix', ()),
-            ('Check the release logs.', 'Working · esc to cancel\n>', (self.agy_prompt(4, 'Check the release logs.'),)),
-            ('ok', '>', ()),
+            ('Generated case with a distinct new ending',
+             'Generated case with an old matching prefix\n' + capture('idle_start'), ()),
+            ('Check the release logs.', capture('busy_before_send', BUSY_FIXTURES),
+             (self.agy_prompt(4, 'Check the release logs.'),)),
+            ('ok', None, ()),
         ):
             with self.subTest(prompt=prompt):
                 status, body = self.agy_send(prompt, screen, rows)
@@ -320,8 +338,78 @@ class AntigravityProviderTest(unittest.TestCase):
         prompt = 'Check the release logs.\nReport only errors.'
         old = self.agy_prompt(4, f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>older')
         fresh = dict(old, step_index=6)
-        status, body = self.agy_send(prompt, 'Working · esc to cancel\n>', [old], after=[fresh])
+        status, body = self.agy_send(prompt, capture('busy_before_send', BUSY_FIXTURES), [old], after=[fresh])
         self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
+
+    def test_busy_prompt_queue_receipts(self):
+        busy = capture('busy_before_send', BUSY_FIXTURES)
+        queued = capture('queued', BUSY_FIXTURES)
+        prompt = 'After that, reply with the single word banana.'
+        narrow = capture('busy_narrow50', BUSY_FIXTURES)
+        long_prompt = 'After that, reply with banana. ' + ' '.join(f'filler{i}' for i in range(20))
+        for message, start, end in (
+            (prompt, busy, queued),
+            (prompt, narrow, capture('queued_narrow50', BUSY_FIXTURES)),
+            ('After that, reply with banana.\nThen stop.', busy, capture('queued_multiline', BUSY_FIXTURES)),
+            (long_prompt, busy, capture('queued_long', BUSY_FIXTURES)),
+            ('After that,\treply with the single word banana.', busy, queued),
+        ):
+            with self.subTest(message=message, width=50 if start == narrow else 120):
+                status, body = self.agy_send(message, start, after_screen=end)
+                self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'queued'}))
+
+    def test_queue_confirmation_runs_without_a_readable_native_log(self):
+        status, body = self.agy_send(
+            'After that, reply with the single word banana.',
+            capture('busy_before_send', BUSY_FIXTURES), rows=None,
+            pasted_screen=capture('busy_draft', BUSY_FIXTURES),
+            after_screen=capture('queued', BUSY_FIXTURES), state='Idle',
+        )
+        self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'queued'}))
+
+    def test_native_confirmation_takes_precedence_over_a_queue_receipt(self):
+        prompt = 'After that, reply with the single word banana.'
+        status, body = self.agy_send(
+            prompt, capture('busy_before_send', BUSY_FIXTURES),
+            after=[self.agy_prompt(6, prompt)], after_screen=capture('queued', BUSY_FIXTURES),
+        )
+        self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
+
+    def test_second_queued_prompt(self):
+        screen = terminal_input.ANSI_SGR.sub('', capture('working_queued_two_narrow50'))
+        after = screen.replace('> draft row one', '>')
+        before = after.replace('▸ And a second queu... (alt+m to send immediately)\n', '')
+        before = before.replace('one short line...', 'one short line... (alt+m to send immediately)')
+        status, body = self.agy_send('And a second queued prompt.', before, after_screen=after)
+        self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'queued'}))
+
+    def test_queue_receipt_matches_the_pasted_folder_note(self):
+        note = server.shell_log._FOLDER_NOTE % '/workspace/agyrun'
+        after = terminal_input.ANSI_SGR.sub('', capture('queued', BUSY_FIXTURES))
+        after = after.replace('▸ After that, reply with the single word banana.',
+                              '▸ [Working directory changed to /workspace/agyrun. Run commands and resolve ...')
+        status, body = self.agy_send('Then reply with banana.', capture('busy_before_send', BUSY_FIXTURES),
+                                     after_screen=after, folder_note=note)
+        self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'queued'}))
+
+    def test_queue_confirmation_requires_a_new_matching_row_and_empty_composer(self):
+        prompt = 'After that, reply with the single word banana.'
+        busy = capture('busy_before_send', BUSY_FIXTURES)
+        queued = capture('queued', BUSY_FIXTURES)
+        narrow = capture('busy_narrow50', BUSY_FIXTURES)
+        draft = terminal_input.ANSI_SGR.sub('', queued).replace('\n>\n', '\n> draft still in the composer\n')
+        for case, message, before, after in (
+            ('wrong text', 'After that, reply with cherry.', busy, queued),
+            ('unchanged count', prompt, queued, queued),
+            ('draft left', prompt, busy, draft),
+            ('approval', prompt, busy, capture('approval_command_2')),
+            ('idle before Enter', prompt, capture('idle_start'), queued),
+            ('ellipsis without additional text', 'After that, reply', narrow, capture('queued_narrow50', BUSY_FIXTURES)),
+        ):
+            with self.subTest(case=case):
+                status, body = self.agy_send(message, before, after_screen=after)
+                self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+                self.assertIn('Delivery unknown', body['error'])
 
     def test_changed_step_old_time_or_partial_text_cannot_confirm_delivery(self):
         prompt = 'Read the deployment log and report the final line.'
@@ -333,7 +421,7 @@ class AntigravityProviderTest(unittest.TestCase):
                      [self.agy_prompt(6, prompt), self.agy_prompt(6, 'Revised to a different prompt.')],
                      [self.agy_prompt(6, prompt), self.agy_prompt(8, prompt)]):
             with self.subTest(rows=rows):
-                status, body = self.agy_send(prompt, 'Working · esc to cancel\n>', [old], after=rows, draft=['Other draft'])
+                status, body = self.agy_send(prompt, capture('busy_before_send', BUSY_FIXTURES), [old], after=rows)
                 self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
                 self.assertEqual(body['evidence'], {'after': 4, 'since': 1800000000, 'key': antigravity.attempt_key(prompt)})
 
@@ -365,7 +453,7 @@ class AntigravityProviderTest(unittest.TestCase):
                 with self.subTest(case=case):
                     at = int(datetime.fromisoformat(record['created_at']).timestamp())
                     prompt = prompts[case]
-                    status, body = self.agy_send(prompt, '>', after=[record], now=at)
+                    status, body = self.agy_send(prompt, after=[record], now=at)
                     self.assertEqual((status, body.get('delivery')), (200, 'submitted'))
                     snapshot = server.snapshot(entry)
                     self.assertEqual(snapshot['messages'][0]['agy_input'], antigravity.attempt_key(prompt))
@@ -387,10 +475,10 @@ class AntigravityProviderTest(unittest.TestCase):
                                  (antigravity.user_request(unfamiliar_cut), dict(record, content=unfamiliar_cut)),
                                  (prompt, dict(record, created_at='2026-12-01T14:59:49Z'))):
                 with self.subTest(matches_export=row == record, matches_input=changed == prompt):
-                    status, body = self.agy_send(changed, '>', after=[row], now=at)
+                    status, body = self.agy_send(changed, after=[row], now=at)
                     self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
             database.rename(self.folder / 'unavailable.db')
-            status, body = self.agy_send(prompt, '>', after=[record], now=at)
+            status, body = self.agy_send(prompt, after=[record], now=at)
             self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
             self.assertNotIn('agy_input', server.snapshot(entry)['messages'][0])
             evidence = dict(after=15, since=at, key=antigravity.attempt_key(prompt), thread=entry['thread'])
@@ -401,7 +489,7 @@ class AntigravityProviderTest(unittest.TestCase):
             self.assertTrue(antigravity.delivery_log(entry['transcript'], stamp, **evidence)[2])
             with closing(sqlite3.connect(database)) as db, db:
                 db.execute('UPDATE trajectory_meta SET cascade_id = ?', ('different-agy-thread',))
-            status, body = self.agy_send(prompt, '>', after=[record], now=at)
+            status, body = self.agy_send(prompt, after=[record], now=at)
             self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
             self.assertNotIn('agy_input', server.snapshot(entry)['messages'][0])
 
@@ -420,7 +508,7 @@ class AntigravityProviderTest(unittest.TestCase):
                'truncated_fields': ['content'], 'content': content}
         self.native_conversation(entry['thread'], {'synthetic': row}, {'synthetic': prompt})
         with patch.object(antigravity, 'ROOT', self.folder):
-            status, body = self.agy_send(prompt, '>', after=[row], now=at)
+            status, body = self.agy_send(prompt, after=[row], now=at)
             self.assertEqual((status, body.get('delivery')), (200, 'submitted'))
             stamp, latest, confirmed = antigravity.delivery_log(entry['transcript'], after=6, since=at,
                                                                key=antigravity.attempt_key(prompt), thread=entry['thread'])
@@ -447,7 +535,7 @@ class AntigravityProviderTest(unittest.TestCase):
                                                    ('pending-124-1234', '1234', 503, 'unknown'),
                                                    (pending, '1235', 503, 'unknown')):
             with self.subTest(thread=thread, started=started):
-                result, body = self.agy_send('ok', '>', after=[self.agy_prompt(0, 'ok')], entry=entry,
+                result, body = self.agy_send('ok', after=[self.agy_prompt(0, 'ok')], entry=entry,
                                              bound=dict(bound, pending_thread=thread, process_start=started))
                 self.assertEqual((result, body.get('delivery')), (status, delivery))
 

@@ -104,7 +104,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
   async function saveName() {
     setBusy('name'); setError(''); setStatus('')
     try {
-      const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name: draft.trim() })
+      const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name: draft.trim(), thread, holdEpoch: pane.holdEpoch })
       setEditing(''); onRenamed()
       if (saved.note) setError(`Saved in Tether. ${saved.note}`); else setStatus(draft.trim() ? 'Name saved.' : 'Name cleared.')
     } catch (failure) { setError(errorText(failure)) } finally { setBusy('') }

@@ -310,8 +310,10 @@ class SessionControlTests(unittest.TestCase):
         self.assertTrue(request['actionable'])
         self.assertEqual([item['text'] for item in request['options']], ['Yes, I trust this folder', 'No, exit'])
         self.assertEqual(keys, [])
+        entry = {'id': 'test', 'agent': 'antigravity', 'owner_pid': 1, 'writable': True}
+        identifier = terminal.live_status(entry, run)['approval']['id']
         with patch.object(terminal, 'verify'):
-            terminal.respond_approval({'id': 'test'}, request['id'], choice=2, run=run)
+            terminal.respond_approval(entry, identifier, choice=2, run=run)
         self.assertEqual(keys, ['Down', 'Enter'])
 
     def test_antigravity_bootstrap_does_not_require_a_transcript_or_lock(self):
@@ -1124,11 +1126,16 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         with patch.object(terminal, 'verify'):
-            terminal.type_text(self.CLAUDE, 'my answer', enter=True, run=run)
+            for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
+                with self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)
+            codex = dict(self.CLAUDE, agent='codex')
+            terminal.type_text(codex, 'my answer', run=run)
+            terminal.type_text(codex, 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
 
 
 class PanelAndProgramTests(unittest.TestCase):
@@ -1931,7 +1938,8 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_prompt_needs_no_size_query_even_in_a_short_pane(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                run, calls = self.run_pane(screen=f'output\n────\n{marker}\n────\nstatus\n')
+                footer = '' if agent == 'antigravity' else 'status\n'
+                run, calls = self.run_pane(screen=f'output\n────\n{marker}\n────\n{footer}')
                 self.assertFalse(any(terminal.prompt_draft({'id': '%1', 'agent': agent}, run)))
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 
@@ -2163,7 +2171,7 @@ class ModelPickerTests(unittest.TestCase):
 
     """The parsers read screens captured from the three real agents (test_fixtures/pickers)."""
     FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
-    CLAUDE_HINT = 'Enter to set as default · s to use this session only · Esc to cancel\n'
+    CLAUDE_HINT = '\nEnter to set as default · s to use this session only · Esc to cancel\n'
     CLAUDE_MODEL = 'claude_2.1.332_model_row_120x40.txt'
     CLAUDE_MORE = 'claude_2.1.332_more_models_selected_120x40.txt'
     CODEX_MENUS = Path(__file__).parent / 'fixtures' / 'codex_0.170.0_menus'
@@ -2788,7 +2796,7 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsNone(model_picker.antigravity_panel(changed))
                 replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
                 run = Mock(side_effect=replay)
-                with self.assertRaisesRegex(model_picker.PickerError, 'did not finish redrawing.*1.5.19'):
+                with self.assertRaisesRegex(model_picker.PickerError, r'did not finish redrawing.*1\.5\.25'):
                     model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Down', 'Escape'])
                 self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
@@ -2872,19 +2880,19 @@ class ModelPickerTests(unittest.TestCase):
         entry = {'id': '%1', 'agent': 'claude'}
         model_menu = self.screen('claude_models.txt')
         self.assertTrue(model_picker.picker_open('claude', model_menu))
-        self.assertTrue(model_picker.picker_open('claude', '\n'.join(model_menu.splitlines()[-10:])))
+        self.assertTrue(model_picker.picker_open('claude', model_menu.split('\n\n', 1)[1]))
         for name in ('claude_rewind_150x39.txt', 'claude_2.1.325_external_imports_60x40.txt'):
             with self.subTest(dialog=name):
                 dialog = self.screen(name)
                 # An earlier model-picker footer can still be visible above the current dialog.
-                dialog = self.CLAUDE_HINT + dialog
+                dialog = model_menu + '\n' + dialog
                 run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=dialog))
                 model_picker.close(entry, run, lambda _: None)
                 self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
 
     def test_claude_save_hint_needs_the_active_model_heading(self):
         import model_picker
-        hint = 's to use this session only · Enter to save · Esc to cancel\n'
+        hint = '\ns to use this session only · Enter to save · Esc to cancel\n'
         picker = 'Select model\n❯ 1. Sonnet 5.5 ✔\n' + hint
         effort_dialog = '──────────────\nAdjust effort\n' + hint
         self.assertTrue(model_picker.picker_open('claude', picker))
@@ -3057,8 +3065,9 @@ class ModelPickerTests(unittest.TestCase):
                     last = max(2, selected)
                     rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
                     heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
-                    overflow = f'… +{reported - last} models\n' if last < reported else ''
-                    text = heading + rows + overflow + self.CLAUDE_HINT
+                    above = f'↑ {last - 2} more\n' if last > 2 else ''
+                    below = f'↓ {reported - last} more\n' if last < reported else ''
+                    text = heading + above + rows + below + self.CLAUDE_HINT
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 if reported == actual:
@@ -3107,7 +3116,7 @@ class ModelPickerTests(unittest.TestCase):
                             text += '\nEnter to expand · Esc to cancel\n'
                         else:
                             text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
-                            text += 's to use this session only · Enter to save · Esc to cancel\n'
+                            text += '\ns to use this session only · Enter to save · Esc to cancel\n'
                     return subprocess.CompletedProcess(argv, 0, stdout=text)
 
                 with patch.object(model_picker, 'open_picker'):
@@ -3203,7 +3212,7 @@ class ModelPickerTests(unittest.TestCase):
                         result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
                         self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
                         self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2)
+                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_effort_probe_survives_a_slow_slider_redraw(self):
         import model_picker
@@ -3484,7 +3493,10 @@ class ModelPickerTests(unittest.TestCase):
                 with transcript.open('a') as stream:
                     # A callable record is built now, so Claude's stamp is the time of the write.
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
-                return subprocess.CompletedProcess(argv, 0, stdout=after[min(index, len(after) - 1)])
+                screen = after[min(index, len(after) - 1)]
+                if screen is None:  # a failed capture: tmux prints nothing and exits with an error
+                    return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
+                return subprocess.CompletedProcess(argv, 0, stdout=screen)
 
             with patch.object(model_picker, 'open_picker'):
                 try:
@@ -3576,6 +3588,46 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_waits_for_a_stable_screen_after_the_transcript_receipt(self):
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for stale, frames, receipt_read, cleanup_read, keys in (
+                ('switch dialog', [dialog, dialog, dialog, idle, idle], 1, 5, ['s', 'Enter']),
+                ('picker', [picker, picker, idle, idle], 0, 4, ['s'])):
+            with self.subTest(stale=stale):
+                cleanup = Mock(return_value='')
+                result, sent = self.transcript_switch(
+                    picker, frames,
+                    {receipt_read: [lambda: self.receipt_record('set', message)], cleanup_read: [cleanup]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+                cleanup.assert_not_called()  # after a confirmed change, apply reads and presses nothing more
+
+    def test_claude_reports_the_confirmed_model_if_the_switch_dialog_stays_open(self):
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        result, keys = self.transcript_switch(picker, [dialog], {1: [lambda: self.receipt_record('set', message)]})
+        self.assertIsInstance(result, model_picker.PickerError)
+        self.assertEqual(str(result), f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.')
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_sends_no_key_after_a_receipt_when_the_screen_does_not_settle(self):
+        # B919 review: a picker still drawn after a valid receipt must not get the cleanup Escape, and failed
+        # captures (empty stdout) must not count as a closed picker.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        for name, after, receipt_read, keys in (('stale picker', [picker], 0, ['s']),
+                                                ('failed captures', [dialog, None], 1, ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
         # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record
@@ -3757,7 +3809,7 @@ class ModelPickerTests(unittest.TestCase):
 
                     with patch.object(model_picker, 'open_picker'):
                         error = r'^Could not confirm the model change\. Check the terminal view\.'
-                        suffix = r' .*Claude Code.*2\.1\.336\.$' if agent == 'claude' else '$'
+                        suffix = r' .*Claude Code.*2\.1\.337\.$' if agent == 'claude' else '$'
                         with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
                             model_picker.apply(entry, model, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])

@@ -1,7 +1,7 @@
 // The real app, with fixture-only sessions and writes.
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, overlaysClosed } = require('./browser_test_helper.cjs')
 const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const viewport = { width: 1366, height: 800 }
@@ -304,6 +304,7 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   await choice('Scroll sideways').click()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   assert.ok(await row.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await overlaysClosed(page)
   await page.reload()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   const add = row.locator('.tab-add')
@@ -342,6 +343,7 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   assert.ok(await squeeze.isChecked())
   await fit.getByRole('radio', { name: 'Scroll' }).check()
   await settings.getByRole('button', { name: 'Close settings' }).click()
+  await overlaysClosed(page)
   await page.reload()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   assert.deepEqual(errors, [])
@@ -428,6 +430,7 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   await row.locator('.tab-add').click({ button: 'right' })
   await page.getByRole('menuitemradio', { name: 'Scroll sideways' }).click()
   assert.ok(await strip.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await overlaysClosed(page)
   await page.reload()
   await strip.waitFor()
   assert.equal(await strip.getAttribute('data-tab-fit'), 'scroll')
@@ -466,6 +469,7 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   assert.ok(await setting.getByRole('radio', { name: 'Strip' }).isChecked())
   await setting.getByRole('radio', { name: 'Dropdown' }).check()
   await settings.getByRole('button', { name: 'Close settings' }).click()
+  await overlaysClosed(page)
   await page.reload()
   await toggle.click()
   await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()

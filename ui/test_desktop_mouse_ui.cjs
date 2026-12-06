@@ -11,7 +11,7 @@ const { getBrowser } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 
 async function main() {
-  let browser, page, failed = 0
+  let browser, context, page, failed = 0
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     // Only this build's stylesheets: a deployed dist keeps old chunks, and an old rule later in the cascade would win.
@@ -20,10 +20,11 @@ async function main() {
     const names = new Set(`${html}\n${fs.readFileSync(path.join(DIST, entry), 'utf8')}`.match(/assets\/[^"'\s]+\.css/g))
     const css = [...names].map(name => fs.readFileSync(path.join(DIST, name), 'utf8')).join('\n')
     browser = await getBrowser()
-    const context = browser.contexts()[0] || await browser.newContext()
+    // An own context: when any page of the shared browser's default context closes, Chromium clears :hover on the
+    // other pages of that context, and the parallel UI tests open and close pages there (B702).
+    context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
     page = await context.newPage()
     // A background tab of the shared browser runs no animation frames, so the waits poll on a timer.
-    await page.setViewportSize({ width: 1280, height: 800 })
     await page.setContent(`<!doctype html><style>${css}</style><div style="padding:40px;display:flex;gap:12px">
       <button id="pressed" class="icon-button" aria-pressed="true">A</button>
       <button id="rich" class="rich-tool" aria-pressed="true">B</button>
@@ -32,14 +33,17 @@ async function main() {
     // No transition, so the computed fill is final as soon as :hover matches.
     await page.addStyleTag({ content: '* { transition: none !important; }' })
     check('mouse: hover and fine pointer', await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches))
-    const fill = id => page.$eval(`#${id}`, element => getComputedStyle(element).backgroundColor)
+    // Each fill is read in the same call that sees the hover state, so the state cannot change between check and read.
+    const fill = async (id, hovered) => (await page.waitForFunction(([target, hovered]) => {
+      const element = document.getElementById(target)
+      const ok = hovered ? element.matches(':hover') : !document.querySelector('button:hover')
+      return ok && getComputedStyle(element).backgroundColor
+    }, [id, hovered], { polling: 50 })).jsonValue()
     const hover = async id => {
       await page.mouse.move(2, 2)
-      await page.waitForFunction(() => !document.querySelector('button:hover'), null, { polling: 50 })
-      const rest = await fill(id)
+      const rest = await fill(id, false)
       await page.hover(`#${id}`, { force: true })
-      await page.waitForFunction(target => document.getElementById(target).matches(':hover'), id, { polling: 50 })
-      return { rest, hovered: await fill(id) }
+      return { rest, hovered: await fill(id, true) }
     }
     for (const id of ['pressed', 'rich', 'plain']) {
       const { rest, hovered } = await hover(id)
@@ -157,7 +161,7 @@ async function main() {
     failed++
     console.log(`FAIL harness ${error.stack}`)
   } finally {
-    if (page) await page.close().catch(() => {})
+    if (context) await context.close().catch(() => {})
   }
   console.log(failed ? `${failed} failed` : 'all ok')
   process.exit(failed ? 1 : 0)

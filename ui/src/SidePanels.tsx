@@ -14,14 +14,14 @@ import { fmtTime, useTetherZone } from './zone'
 export function TasksPanel({ api, pane }: PanelBodyProps) {
   useTetherZone()
   const claude = pane.agent === 'claude'
-  const fetcher = useCallback((signal: AbortSignal) => claude ? api<LiveState>(`live?session=${encodeURIComponent(pane.id)}`, undefined, signal) : Promise.resolve({ goal: null, tasks: [] }), [api, pane.id, claude])
+  const fetcher = useCallback((signal: AbortSignal): Promise<LiveState> => claude ? api<LiveState>(`live?session=${encodeURIComponent(pane.id)}`, undefined, signal) : Promise.resolve({ goal: null, tasks: [] }), [api, pane.id, claude])
   const { data, error, refresh } = usePolling(fetcher, 5000)
   const [stopping, setStopping] = useState<string | null>(null)
   const [stopError, setStopError] = useState('')
   const stop = async (task: string) => {
     if (!window.confirm('Stop this shell?')) return
     setStopping(task); setStopError('')
-    try { await api('stop-task', { session: pane.id, task }); await refresh() }
+    try { await api('stop-task', { session: pane.id, thread: data?.thread, holdEpoch: data?.holdEpoch, task }); await refresh() }
     catch (failure) { setStopError(errorText(failure)) }
     finally { setStopping(null) }
   }

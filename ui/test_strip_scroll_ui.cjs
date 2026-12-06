@@ -241,6 +241,9 @@ async function main() {
     check('settings: Space turns it off and saves it on this device (same key: headerSwipe)', !(await toggle.isChecked()) && saved.headerSwipe === false)
     await page.getByRole('button', { name: 'Close settings', exact: true }).click()
     await page.setViewportSize({ width: 1280, height: 800 })
+    // B700: wait on the desktop shell's title, never on any '.chat-header .chat-title'. Right after the resize the
+    // phone title is still mounted; React swaps it for the desktop one about 250 ms later, and a box read on the
+    // phone node then returns null.
     await page.locator(DESKTOP_TITLE).waitFor()
     const t2 = await box(DESKTOP_TITLE)
     wheels = await swipe(1, { x: t2.x + t2.width / 2, y: t2.y + t2.height / 2 })

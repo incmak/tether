@@ -42,10 +42,20 @@ _lock = threading.RLock()
 LOCK = _lock  # undo.py holds it over an undo's check and change, so a save cannot slip in between
 
 
-def _read():
+def _read(*, bounded=False):
     try:
-        data = json.loads(FILE.read_text())
+        if bounded:
+            from sleep_files import read_small
+            data = json.loads(read_small(FILE, 8 * 1024 * 1024))
+            if not isinstance(data, dict) or not isinstance(data.get('prefs'), dict):
+                raise ValueError('Invalid preferences store.')
+        else:
+            data = json.loads(FILE.read_text())
+    except FileNotFoundError:
+        data = {}
     except (OSError, ValueError):
+        if bounded:
+            raise
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -57,8 +67,8 @@ def _stored(data):
             'version': data['version'] if isinstance(data.get('version'), int) else 0}
 
 
-def load():
-    return _stored(_read())
+def load(*, bounded=False):
+    return _stored(_read(bounded=bounded))
 
 
 ORIGIN = re.compile(r'https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?')

@@ -1,6 +1,6 @@
 """B204: the commit gate. Real git in temp folders; the mode files, the log and the session state are isolated."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-import fcntl
+import file_lock
 import io
 import json
 import os
@@ -1168,7 +1168,9 @@ class Check(Base):
     def test_landed_needs_a_commit(self):
         data, _ = self.pre('git commit -m "No stamp"')
         commit_gate.landed(dict(data, hook_event_name='PostToolUseFailure'), now=1001)  # the commit failed
-        self.assertEqual(self.rows()[-1]['landed'], 'no-commit')
+        row = self.rows()[-1]
+        self.assertEqual(row['landed'], 'no-commit')
+        self.assertTrue({'folder', 'git_dir', 'commit'}.isdisjoint(row))
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1002)  # a second result for one call
         self.assertEqual(len(self.rows()), 2)
 
@@ -1187,6 +1189,19 @@ class Check(Base):
         self.commit_file('c', 'C')
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1002)
         self.assertEqual((self.rows()[-1]['landed'], self.rows()[-1]['count']), ('missing', 2))
+        self.assertEqual(self.rows()[-1]['commit'], self.git('rev-parse', 'HEAD').strip())
+
+    def test_landed_keeps_the_old_row_when_git_dir_cannot_be_read(self):
+        for lookup in ({'return_value': None}, {'side_effect': OSError('unreadable Git directory')}):
+            with self.subTest(lookup=lookup):
+                data, _ = self.pre('git commit -m "No stamp"')
+                self.commit_file(f'file-{self.calls}', 'No stamp')
+                with mock.patch.object(commit_gate, '_git_path', **lookup):
+                    commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1001)
+                self.assertEqual(self.rows()[-1], {
+                    'at': 1001, 'event': 'landed', 'id': data['tool_use_id'], 'session': 's1', 'project': PID,
+                    'landed': 'missing', 'count': 1,
+                })
 
     def test_no_result_when_the_folder_is_not_known(self):
         commit_gate.set_global('enforce')
@@ -1253,8 +1268,7 @@ class Check(Base):
         commit_gate.set_global('enforce')
         folder = paths.CACHE / 'commit-gate'
         folder.mkdir(parents=True)
-        with (folder / '.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(folder / '.writer.lock', legacy=False, blocking=False):
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 self.pre('git commit -m x')
@@ -1277,9 +1291,9 @@ class Check(Base):
         write = os.write
 
         def write_while_locked(descriptor, data):
-            with (commit_gate._state_folder() / '.lock').open('a') as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                with file_lock.exclusive(commit_gate._state_folder() / '.writer.lock', legacy=False, blocking=False):
+                    pass
             return write(descriptor, data)
 
         with (own_time(commit_gate, time=lambda: 1001.0 if rotated.exists() else 999.0),
@@ -1701,10 +1715,9 @@ class HookProcess(Base):
         config = self.root / 'home/.config/mobile-tmux'
         config.mkdir(parents=True)
         (config / 'commit-gate').write_text('enforce\n')
-        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.lock'
+        lock_path = self.root / 'home/.cache/mobile-tmux/commit-gate/.writer.lock'
         lock_path.parent.mkdir(parents=True)
-        with lock_path.open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.exclusive(lock_path, legacy=False, blocking=False):
             ran = self.hook(self.data('git commit -m x'))
         self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, '', ''))
         self.assertEqual(self.log(), [])

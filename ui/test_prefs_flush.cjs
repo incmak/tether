@@ -5080,7 +5080,7 @@ for (const [name, invalid, remaining] of [
     const posts = []
     const page = prefsHarness(undefined, server.get, (changes, context) => {
       posts.push(changes)
-      if (posts.length === 1) throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, undefined, invalid)
+      if (posts.length === 1) throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, undefined, false, invalid)
       return server.post(changes, context)
     })
     const [, update] = await page.pull()
@@ -5106,7 +5106,7 @@ test('r11 F2: a late named 400 never refuses a newer edit and retries the other 
     if (posts.length === 1) {
       started.resolve()
       await answer.promise
-      throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, undefined, { drafts: ['x'] })
+      throw new api.ApiError(400, 'Invalid preference: drafts.', false, false, undefined, undefined, false, { drafts: ['x'] })
     }
     return server.post(changes, context)
   })

@@ -822,6 +822,18 @@ def launch(agent, args):
 
 MOVED_NOTE = ('This tab moved here from another project. Until it restarts, it may not have file access to this '
               'project folder.')
+STACK_NOTE = ('This tab started outside this stack, or the stack changed its project. Until it restarts, it may not '
+              'have file access to the stack project folder.')
+
+
+def started_mark():
+    """This pane's @project_rev: the project and stack revisions its agent started with (record_revision). None
+    outside tmux or on a tmux failure."""
+    pane = os.environ.get('TMUX_PANE', '')
+    if not os.environ.get('TMUX') or not re.fullmatch(r'%[0-9]+', pane):
+        return None
+    shown = _tmux('display-message', '-p', '-t', pane, '#{@project_rev}')
+    return None if shown.returncode else shown.stdout.strip()
 
 
 def live_project(pid):
@@ -846,11 +858,17 @@ def hook(pid):
         live = live_project(pid)
         group = current_group()
         text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name())
-        if live == pid:
+        # File access holds the folders granted at start (claude_args). Record the new revision only when the start
+        # granted every folder the tab needs now; else the stale mark stays (projects.marks) until a restart (B631).
+        started = started_mark() if live == pid else None
+        stack_ok = started is not None and (not group or projects.started_stack(started) == group['pid'])
+        if live == pid and stack_ok:
             record_revision(pid, group)
         elif text:
-            # The stale mark stays (projects.marks): file access still holds the old project folder until a restart.
-            text += '\n\n' + MOVED_NOTE
+            if live != pid:
+                text += '\n\n' + MOVED_NOTE
+            elif started is not None:
+                text += '\n\n' + STACK_NOTE
     except Exception:  # noqa: BLE001 - a hook must never stop a session
         return
     if text:

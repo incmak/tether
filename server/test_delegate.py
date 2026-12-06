@@ -419,7 +419,7 @@ class LaunchTests(unittest.TestCase):
                     patch.object(delegate.review_links, 'add') as add:
                 delegate.start(entry(thread=thread), body(review='source'), '/project', run=Mock())
             add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=None,
-                                        name='Fix the bug', agent='claude')
+                                        name='Fix the bug', agent='claude', source=True)
 
     def test_name_and_cwd_overrides_and_reviewer_default_names(self):
         for request, source, expected in (
@@ -638,7 +638,8 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(calls[4][1:], ['send-keys', '-t', '%13', '-l', f'claude "$(cat {shlex.quote(str(path))})"'])
         self.assertEqual(calls[5][1:], ['send-keys', '-t', '%13', 'Enter'])
         self.assertEqual(len(calls), 6)
-        add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=THREAD, name=name, agent='claude')
+        add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=THREAD, name=name, agent='claude',
+                                    source=True)
 
     def test_user_placement_is_marked_before_launch(self):
         source_group = 'g0123abcd'
@@ -653,6 +654,14 @@ class LaunchTests(unittest.TestCase):
                 first_send = next(i for i, args in enumerate(calls) if args[0] == 'send-keys')
                 self.assertGreater(first_send, 3)
                 self.assertFalse(any('@tether_helper' in args for args in calls))
+
+    def test_helper_start_records_the_launched_agent(self):
+        source = entry()
+        owner = delegate.helper_tabs.new_record(source)
+        run = self.placement_run('')
+        with patch.object(delegate.helper_tabs, 'write_record') as write:
+            delegate.start(source, body(agent='codex'), '/project', run=run, owner=owner)
+        write.assert_called_once_with('%13', None, dict(owner, agent='codex'), run)
 
     def test_failed_user_placement_removes_the_new_pane_without_launching(self):
         for group in ('g0123abcd', ''):
@@ -824,23 +833,29 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'settings', return_value={'thread': THREAD}), \
                 patch.object(server.groups, 'list_layouts', return_value=({}, {})), \
                 patch.object(server.review_links, 'reviewed_by', return_value={'%13': ['%12', '%20'], '%12': []}) as reviewed_by, \
-                patch.object(server.review_links, 'paused', return_value={'%13': ['%20']}) as paused:
+                patch.object(server.review_links, 'paused', return_value={'%13': ['%20']}) as paused, \
+                patch.object(server.review_links, 'held', create=True, return_value={'%13': ['%12']}) as held:
             listing = get()
             reviewed_by.assert_called_once_with()
             paused.assert_called_once_with()
+            held.assert_called_once_with()
             self.assertEqual(listing, {'sessions': [
-                {'id': '%13', 'reviewers': ['%12', '%20'], 'reviewers_paused': ['%20']},
-                {'id': '%12', 'reviewers_paused': []}, {'id': '%20', 'reviewers_paused': []}], 'default_thread': THREAD})
+                {'id': '%13', 'reviewers': ['%12', '%20'], 'reviewers_paused': ['%20'], 'reviewers_held': ['%12']},
+                {'id': '%12', 'reviewers_paused': [], 'reviewers_held': []},
+                {'id': '%20', 'reviewers_paused': [], 'reviewers_held': []}], 'default_thread': THREAD})
+            empty = {'sessions': [dict(row, reviewers_paused=[], reviewers_held=[]) for row in rows],
+                     'default_thread': THREAD}
             reviewed_by.reset_mock()
             reviewed_by.side_effect = OSError('disk')
             listing = get()
             reviewed_by.assert_called_once_with()
-            self.assertEqual(listing, {'sessions': [dict(row, reviewers_paused=[]) for row in rows],
-                                       'default_thread': THREAD})
+            self.assertEqual(listing, empty)
             reviewed_by.side_effect = None
             paused.side_effect = OSError('disk')
-            self.assertEqual(get(), {'sessions': [dict(row, reviewers_paused=[]) for row in rows],
-                                     'default_thread': THREAD})
+            self.assertEqual(get(), empty)
+            paused.side_effect = None
+            held.side_effect = OSError('disk')
+            self.assertEqual(get(), empty)
 
     def test_route_bypasses_default_choose_and_holds_send_lock(self):
         source = entry()

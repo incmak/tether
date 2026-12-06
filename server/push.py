@@ -1,12 +1,14 @@
 """Web Push notifications for agent state changes (finished, needs approval, needs input)."""
 import base64
 from contextlib import contextmanager
-import fcntl
+import errno
+import file_lock
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -56,24 +58,79 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
 
 
-def vapid_keys(path=KEYS):
-    """The server's VAPID identity, created on first use and kept private to the owner."""
-    with LOCK:
-        try:
-            stored = json.loads(path.read_text())
-            return stored['private_pem'], stored['public']
-        except (OSError, ValueError, KeyError):
-            pass
-        vapid = Vapid02()
-        vapid.generate_keys()
-        pem = vapid.private_pem().decode()
-        public = b64url(vapid.public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps({'private_pem': pem, 'public': public}))
-        temporary.chmod(0o600)
-        temporary.replace(path)
+class KeyFileError(RuntimeError):
+    """An existing VAPID key file cannot be read or is invalid."""
+
+
+def _read_vapid_keys(path):
+    try:
+        stored = json.loads(path.read_text())
+        if not isinstance(stored, dict):
+            raise ValueError('The push key file must contain a JSON object.')
+        pem, public = stored.get('private_pem'), stored.get('public')
+        if not all(isinstance(key, str) and key for key in (pem, public)):
+            raise ValueError('The push key file must contain non-empty private_pem and public strings.')
         return pem, public
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        raise KeyFileError(f'{path}: Tether does not replace an existing push key file.') from exc
+
+
+def _new_vapid_identity():
+    vapid = Vapid02()
+    vapid.generate_keys()
+    pem = vapid.private_pem().decode()
+    return pem, b64url(vapid.public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+
+
+def _create_vapid_keys(path):
+    pem, public = _new_vapid_identity()
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            json.dump({'private_pem': pem, 'public': public}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return _read_vapid_keys(path)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                raise
+            try:
+                return _read_vapid_keys(path)
+            except FileNotFoundError:
+                os.replace(temporary, path)
+        try:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            pass
+        return pem, public
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def vapid_keys(path=KEYS):
+    """Read the server's VAPID identity or create it on first use."""
+    try:
+        return _read_vapid_keys(path)
+    except FileNotFoundError:
+        pass
+    with LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Older processes use replace without this lock until they restart. Only this version shares the lock.
+        with file_lock.exclusive(path.with_name(path.name + '.lock'), legacy=False):
+            try:
+                return _read_vapid_keys(path)
+            except FileNotFoundError:
+                pass
+            return _create_vapid_keys(path)
 
 
 def valid_subscription(value):
@@ -117,12 +174,8 @@ def save(data, store=STORE):
 def _subscription_lock(store):
     """Serialize subscription writes in the server and Friday across each JSON replacement."""
     store.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(store.with_name(store.name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(store.with_name(store.name + '.lock')):
         yield
-    finally:
-        os.close(fd)
 
 
 def subscribe(subscription, store=STORE):
@@ -369,8 +422,10 @@ class Notifier:
             record['sent'] = None
             return
         kind, token = None, None
+        pending = {}
         if state == 'Approval':
-            kind, token = 'approval', (status.get('approval') or {}).get('id')
+            pending = status.get('approval') if isinstance(status.get('approval'), dict) else {}
+            kind, token = 'approval', pending.get('text_id') or pending.get('id')
         elif state == 'Input needed':
             kind, token = 'input', (status.get('attention') or {}).get('id')
         elif state == 'Idle' and record['worked'] is not None and record['since'] - record['worked'] >= self.minimum_work:
@@ -404,7 +459,6 @@ class Notifier:
             return
         payload = {'title': notification_title(entry), 'body': self.MESSAGES[kind], 'tag': 'session-' + entry['id'],
                    'session': entry['id'], 'priority': priority, 'silent': mode == 'silent', 'url': '/mobile/#session=' + quote(entry['id'], safe='')}
-        pending = status.get('approval') if kind == 'approval' and isinstance(status.get('approval'), dict) else {}
         if kind == 'done':
             if priority == 'urgent':
                 if urgent := attention.urgent_text(reply):
@@ -421,6 +475,8 @@ class Notifier:
                 payload['body'] += ': ' + summary
         quick = quick_approval(pending)
         if quick:
-            # The service worker answers with this exact id; the server refuses it once the prompt on screen changes.
+            # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if 'holdEpoch' in status:
+                payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

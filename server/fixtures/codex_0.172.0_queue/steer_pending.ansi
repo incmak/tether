@@ -1,0 +1,40 @@
+[2m╰─────────────────────────────────────────────────╯[0m
+
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m/tmp/codex-probe/throwaway-0001/scratchpad/b638/proj[0m
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mRun exactly one shell command: sleep 60 (blocking, wait for it to finish). Then reply with the[39m
+[38;5;255m  word done.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mI’ll run the command and wait for it to finish.
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238msteer one: also say hello[39m
+[38;5;255m [39m
+[49m
+[1m[38;5;2m•[0m [1mRan[0m [38;2;137;180;250msleep[38;2;205;214;244m 60[39m
+[2m  └ (no output)[0m
+
+[2m• [0mdone
+  hello
+
+[2m  Worked for 1m 5s • 13:21
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mWithout using any tools, write a 900-word story about a lighthouse keeper.[39m
+[38;5;255m [39m
+[49m
+[2m◦[0m [2mWorking[0m [2m(2s • [0;1mesc[0;2m to interrupt) · Running hooks[0m
+
+[2m• [0mMessages to be submitted after next tool call[2m (press [0;1mesc[0;2m to interrupt and send immediately)[0m
+[2m  ↳ steer two: make it rhyme[0m
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Sol low fast[39m · [38;5;151m/tmp/codex-probe/throwaway-0001/scratchpad/b638/proj[39m · [38;5;183mnever[39m · [38;5;216mContext 3%[39m
+  [38;5;216mused[39m · [38;5;175mweekly 95% left[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                          ⚠ [38;5;179m5 warnings[39m · [1mf2[0m to view

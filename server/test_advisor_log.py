@@ -1,6 +1,6 @@
 """advisor_log.py: concurrent writers, damaged JSONL lines and the full text of each ask."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-import fcntl
+import file_lock
 import json
 import os
 from pathlib import Path
@@ -57,20 +57,16 @@ class AdvisorLogTests(unittest.TestCase):
         self.assertEqual(len(advisor_log.listing(self.folder)), 100)
 
     def test_append_waits_while_another_writer_holds_the_lock(self):
-        lock = os.open(self.folder / '.advisor-log.lock', os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with file_lock.exclusive(self.folder / '.advisor-log.writer.lock', legacy=False):
             start = self.folder.parent / 'start'
             start.touch()
             child = writer(self.folder, start, 'late', 1)
             time.sleep(0.5)
             self.assertIsNone(child.poll())
             self.assertFalse((self.folder / 'advisor-log.jsonl').exists())
-        finally:
-            os.close(lock)
         self.assertEqual(child.wait(timeout=30), 0)
         self.assertEqual([entry['question'] for entry in self.jsonl()], ['late 0'])
-        self.assertEqual((self.folder / '.advisor-log.lock').stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.folder / '.advisor-log.writer.lock').stat().st_mode & 0o777, 0o200)
 
     def test_bad_lines_are_skipped_and_good_entries_still_load(self):
         good = self.entry()

@@ -9,7 +9,7 @@ def notice(identifier, time, text):
     return {'id': str(identifier), 'role': 'assistant', 'kind': 'notice', 'text': text, 'time': time}
 
 
-def mark_worked(messages, duration, turn_start):
+def mark_worked(messages, duration, turn_start, *, turn_error=False):
     """Mark the reply that ends this turn, using the same row rules as Chat.tsx."""
     if type(duration) is not int or duration < 0:
         return
@@ -24,6 +24,8 @@ def mark_worked(messages, duration, turn_start):
             continue
         if message['role'] == 'assistant' and not kind:
             messages[at] = dict(message, worked_ms=duration)
+            if turn_error:
+                messages[at]['turn_error'] = True
         break
 
 
@@ -32,7 +34,8 @@ def merge(messages):
     merged = []
     for message in messages:
         previous = merged[-1] if merged else None
-        if message.get('kind') == 'notice' and previous and previous.get('kind') == 'notice' and previous['text'] == message['text']:
+        if (message.get('kind') == 'notice' and previous and previous.get('kind') == 'notice'
+                and previous.get('title') == message.get('title') and previous['text'] == message['text']):
             continue
         merged.append(message)
     return merged

@@ -7,6 +7,8 @@ import detection_rules
 SGR = re.compile(r'\x1b\[([0-9;]*)m')
 TAB_ROW = detection_rules.pattern('claude', 'PERMISSIONS_TAB_ROW', groups=1)
 HINT = detection_rules.pattern('claude', 'PERMISSIONS_HINT')
+TAB_NAMES = {'Recently blocked', 'Allow', 'Ask', 'Deny', 'Auto mode', 'Workspace'}
+LIST_HINTS = {'↑/↓ to navigate', '↓ to navigate', '↓ to select', 'Enter to select', 'Enter to confirm'}
 
 
 def highlighted_text(line, include_inverse=True):
@@ -52,25 +54,43 @@ def parse(screen: str, styled: str | None) -> dict | None:
         return None
     row = rows[-1]
     tabs = re.split(r'\s{2,}', lines[row].strip())[1:]
+    tab_rows = 1
+    if row + 1 < len(lines):
+        following = lines[row + 1]
+        first_tab = TAB_ROW.match(lines[row]).start(1)
+        if following.strip() and len(following) - len(following.lstrip()) == first_tab:
+            more = re.split(r' {2,}', following.strip())
+            if set(more) <= TAB_NAMES.difference(tabs) and len(set(more)) == len(more):
+                tabs.extend(more)  # the narrow pane continues the tab row at the first tab's column
+                tab_rows += 1
     styled_lines = styled.splitlines() if styled else []
     styled_rows = [index for index, line in enumerate(styled_lines) if TAB_ROW.match(SGR.sub('', line))]
     styled_row = styled_rows[-1] if styled_rows else None
+    styled_tabs = styled_lines[styled_row:styled_row + tab_rows] if styled_row is not None else []
     # The active tab has a background colour; once the list has focus, Claude shows it in inverse instead.
-    tab = next((tab for inverse in (False, True) for span in highlighted_text(styled_lines[styled_row], include_inverse=inverse)
-                for tab in tabs if span.strip() == tab), None) if styled_row is not None else None
-    end = next((index for index in range(row + 1, len(lines)) if HINT.search(lines[index])), len(lines))
-    body = lines[row + 1:end]
+    tab = None
+    for inverse in (False, True):
+        marked_tabs = set(tabs).intersection(
+            span.strip() for line in styled_tabs for span in highlighted_text(line, include_inverse=inverse))
+        if marked_tabs:
+            tab = next(iter(marked_tabs)) if len(marked_tabs) == 1 else None
+            break
+    start = row + tab_rows
+    end = next((index for index in range(start, len(lines))
+                if HINT.search(lines[index]) or LIST_HINTS.intersection(lines[index].strip().split(' · '))), len(lines))
+    if any(line.strip() for line in lines[end + 1:]):
+        return None  # A newer input box or other content makes this dialog history.
+    body = lines[start:end]
     while body and not body[-1].strip():
         body.pop()
     indent = min((len(line) - len(line.lstrip()) for line in body if line.strip()), default=0)
     body = [line[indent:] if line.strip() else '' for line in body]
-    selected = None
+    marked_rows = []
     for index, line in enumerate(body):
-        at = styled_row + 1 + index if styled_row is not None else len(styled_lines)
+        at = styled_row + tab_rows + index if styled_row is not None else len(styled_lines)
         if (line.lstrip().startswith(('❯', '›')) or
                 at < len(styled_lines) and any(span.strip() for span in highlighted_text(styled_lines[at]))):
-            selected = index
-            break
-    return {'tabs': tabs, 'tab': tab, 'lines': body, 'selected': selected,
+            marked_rows.append(index)
+    return {'tabs': tabs, 'tab': tab, 'lines': body, 'selected': marked_rows[0] if len(marked_rows) == 1 else None,
             'hint': lines[end].strip() if end < len(lines) else '',
             'empty': tab == 'Recently blocked' and any('No recent blocks' in line for line in body)}

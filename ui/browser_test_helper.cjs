@@ -122,11 +122,12 @@ async function serveLocal(route) {
   try {
     response = await route.fetch({ headers: { ...route.request().headers(), connection: 'close' } })
   } catch (error) {
-    // Closing the browser context can cancel an in-flight asset fetch after the page closes.
-    if (/^route\.fetch: Request context disposed\.(?:\n|$)/.test(error?.message)) return route.abort()
     // Teardown closes the page, then the test's server resets open sockets. A fetch still in flight (often a
     // prefetch) then fails after the test is over: that is teardown, not a failure. An open page still fails.
-    if (pageClosed(route)) return route.abort().catch(() => {})
+    // context.close() disposes the request context before it closes the pages, so a fetch cancelled in that gap
+    // fails with one of these messages while page.isClosed() is still false (B705).
+    const fetchClosed = /^route\.fetch: (?:Request context disposed\.|Target page, context or browser has been closed)(?:\n|$)/.test(error?.message)
+    if (fetchClosed || pageClosed(route)) return route.abort().catch(() => {})
     throw error
   }
   if (response.url() !== route.request().url()) throw new Error(`serveLocal: ${route.request().url()} redirects to ${response.url()}; serve the final URL directly`)
@@ -143,6 +144,26 @@ function shotsDir(name, ...sub) {
 // Tether permits commands on the already attached page and denies browser-wide sessions.
 function pageCdp(page) {
   return page._connection.toImpl(page).delegate._mainFrameSession._client
+}
+
+// Click a control whose click handler closes its own page, such as the pop-out's window.close().
+// Chromium can close the page before it acknowledges the mouse event: then the click rejects although it ran (B725).
+// Accept only that rejection, after the click action ran. The caller still waits for the page's close event and checks the effect.
+async function clickClosingPage(locator, options) {
+  try {
+    await locator.click(options)
+  } catch (error) {
+    const message = String(error?.message)
+    if (!message.startsWith('locator.click: Target page, context or browser has been closed') ||
+        !message.includes('performing click action')) throw error
+  }
+}
+
+// Closing an overlay (Escape, Close, a tap outside) steps back off its history entry (ui/src/backNav.ts). The step is
+// async, and a same-document step that lands while page.goto waits for its response aborts that navigation with
+// net::ERR_ABORTED (B730). Before a goto or reload, wait until the current entry is not an overlay's entry.
+async function overlaysClosed(page) {
+  await page.waitForFunction(() => !(history.state?.layer > 0))
 }
 
 // Mirror the stored copy returned by the prefs API. Create one store for each page or case.
@@ -199,4 +220,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }

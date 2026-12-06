@@ -776,7 +776,16 @@ test('tablet sessions panel meets the board grid and tree geometry with touch', 
     await visible(menu.getByRole('button', { name: /^Reopen/ }).getByText(attribution, { exact: true }))
     await menu.getByRole('button', { name: 'Close', exact: true }).tap()
     await hidden(menu)
-    await measureWhen(done.locator('.pane-child-name'), ({ node }) => node.scrollWidth <= node.clientWidth)
+    // Closing the menu returns focus to the row and shows its actions.
+    // The name makes room and clips with an ellipsis, so the check works with any font.
+    assert.deepEqual(await measureWhen(done, ({ node: button }) => {
+      const actions = button.parentElement.querySelector(':scope > .task-row-actions')
+      if (document.activeElement !== button || !actions || getComputedStyle(actions).display === 'none') return false
+      const name = button.querySelector('.pane-child-name')
+      const nameRight = name.getBoundingClientRect().right
+      const actionsLeft = actions.getBoundingClientRect().left
+      return [nameRight <= actionsLeft, getComputedStyle(name).textOverflow]
+    }), [true, 'ellipsis'])
   }
   thePanelGrid(await panelGeometry(withPaths))
   await withPaths.screenshot({ path: path.join(SHOTS, 'panel-done-2x.png'), animations: 'disabled' })

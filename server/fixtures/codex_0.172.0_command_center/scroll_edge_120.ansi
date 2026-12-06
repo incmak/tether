@@ -1,0 +1,40 @@
+  [1mAgent command center[0;2m  Group: Project  g[0m
+  [1;4m All 31 [0m [2m Needs you 0 [0m [2m Working 0 [0m [2m Ready 1 [0m [2m Inactive 30 [0m                                      [1mtab/shift+tab[0m filter
+  [2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+  [2m↑[0m   [2mTasks[0m                                           [2mStatus[0m         [2mUpdated[0m  [2m│[0m [1mTask details[0m
+  [1;7m› [48;5;33m●[49m Implement the spec in /srv/work/apps/tether/.…  Inactive        1h ago [0m [2m│[0m
+    [38;5;244m○[39m [38;2;203;166;247mBuild B824 top row                            [39m  Inactive     [2m   1h ago[0m  [2m│[0m [1m[38;2;249;226;175mImplement the spec in /srv/work/apps/…[0m
+    [38;5;244m○[39m [38;2;242;205;205mReview Antigravity task launch                [39m  Inactive     [2m   1h ago[0m  [2m│[0m [2m○[0m Inactive
+    [38;5;244m○[39m [38;2;180;190;254mReview B507 round 7                           [39m  Inactive     [2m   1h ago[0m  [2m│[0m
+    [38;5;244m○[39m [38;2;137;220;235mReview evidence and decide                    [39m  Inactive     [2m   1h ago[0m  [2m│[0m [2mModel: [0mgpt-6.2-sol
+    [38;5;244m○[39m [38;2;148;226;213mAssess agent decision evidence                [39m  Inactive     [2m   1h ago[0m  [2m│[0m [2mReasoning: [0mhigh
+    [38;5;33m●[39m [38;2;243;139;168mImplement /srv/work/apps/tether-notes/2026-11…[39m  Inactive     [2m   1h ago[0m  [2m│[0m
+    [38;5;244m○[39m [38;2;245;194;231mReview B506 Friday consent words              [39m  Inactive     [2m   1h ago[0m  [2m│[0m [2mProject[0m
+    [38;5;33m●[39m [38;2;203;166;247mRead and implement the spec in /srv/work/apps…[39m  Inactive     [2m   1h ago[0m  [2m│[0m /srv/work/apps/tether-wt/b553-gate-
+    [38;5;244m○[39m [38;2;243;139;168mReview B805 Claude canary                     [39m  Inactive     [2m   1h ago[0m  [2m│[0m log-window
+    [38;5;244m○[39m [38;2;245;194;231mStart B556 responsive tools CI                [39m  Inactive     [2m   1h ago[0m  [2m│[0m
+    [38;5;33m●[39m [38;2;203;166;247mImplement /srv/work/apps/tether/.release-work…[39m  Inactive     [2m   2h ago[0m  [2m│[0m [2mBranch[0m
+    [38;5;33m●[39m [38;2;245;224;220mRead and implement the spec at /srv/work/apps…[39m  Inactive     [2m   2h ago[0m  [2m│[0m b553-gate-log-window
+    [38;5;33m●[39m [38;2;137;180;250mImplement /srv/work/apps/tether-notes/2026-11…[39m  Inactive     [2m   2h ago[0m  [2m│[0m
+    [38;5;244m○[39m [38;2;180;190;254mReview B515 history delete UI                 [39m  Inactive     [2m   2h ago[0m  [2m│[0m [2mLast message[0m
+    [38;5;33m●[39m [38;2;116;199;236mImplement /srv/work/apps/tether/.release-work…[39m  Inactive     [2m   2h ago[0m  [2m│[0m Implemented B553 in this worktree. All
+    [38;5;244m○[39m [38;2;116;199;236mReview B542 untracked gate                    [39m  Inactive     [2m   2h ago[0m  [2m│[0m changes are uncommitted.
+    [38;5;33m●[39m [38;2;249;226;175mRead and do /srv/work/apps/tether/.release-wo…[39m  Inactive     [2m   2h ago[0m  [2m│[0m
+    [38;5;244m○[39m [38;2;180;190;254mReview hook-first prompts                     [39m  Inactive     [2m   2h ago[0m  [2m│[0m [38;5;116m• [1m[38;5;211mVerified[0m — Rotation writes a
+    [38;5;33m●[39m [38;2;137;180;250mRead /srv/work/apps/tether-notes/2026-12-02-b…[39m  Inactive     [2m   2h ago[0m  [2m│[0m   timestamped marker first under the
+    [38;5;244m○[39m [38;2;235;160;172mReview B524 binding identity                  [39m  Inactive     [2m   2h ago[0m  [2m│[0m   writer lock. Stats ignore the
+    [38;5;244m○[39m [38;2;243;139;168mStart B532 fixture task                       [39m  Inactive     [2m   2h ago[0m  [2m│[0m   marker. Rotation test ([38;2;166;227;161mserver/[39m
+    [38;5;33m●[39m [38;2;116;199;236mRead /srv/work/apps/tether-notes/2026-12-03-b…[39m  Inactive     [2m   2h ago[0m  [2m│[0m   [38;2;166;227;161mtest_commit_gate.py:1271[39m)
+                                                                              [2m│[0m
+  [2m~/apps/tether/ui  1[0m                                                         [2m│[0m [38;5;116m• [1m[38;5;211mVerified[0m — Review reads and caches
+    [38;5;244m○[39m [38;2;243;139;168mReview B649 offline outbox                    [39m  Inactive     [2m   2h ago[0m  [2m│[0m   both complete logs, removes
+                                                                              [2m│[0m   duplicate rows, and retries if
+  [2m/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  2[0m                   [2m│[0m   rotation interrupts the read. Tests
+    [38;5;244m○[39m [38;2;245;194;231mRun sleep command                             [39m  Ready        [2m   1h ago[0m  [2m│[0m   found commits near the front of a 2
+    [38;5;244m○[39m [38;2;203;166;247mReply ready                                   [39m  Inactive     [2m   1h ago[0m  [2m│[0m   MB log and behind nine aborted
+                                                                              [2m│[0m [2m…[0m
+  [2m/tmp/agent-00000/s/000000000000/scratchpad  1[0m                               [2m│[0m
+    [38;5;244m○[39m [38;2;166;227;161mRun live input test                           [39m  Inactive     [2m   1h ago[0m  [2m│[0m [2mPrompt[0m
+                                                                              [2m│[0m Implement the spec in /srv/work/apps/
+  [2m↓[0m                                                                           [2m│[0m [2m…[0m
+  [1m?[0m help[2m  [0;1mesc[0m back[2m  [0;1m↑/↓[0m move[2m  [0;1menter[0m open[2m  [0;1mn[0m new

@@ -1,0 +1,11 @@
+100 1 100 100 34817 100 /dev/pts/1 /dev/pts/1 zsh
+101 100 101 100 34817 101 /dev/pts/1 /dev/pts/1 claude
+102 101 101 100 34817 150 socket:[401] socket:[403] npm exec @playw
+103 102 101 100 34817 240 socket:[401] socket:[403] sh
+104 103 101 100 34817 380 socket:[401] socket:[403] MainThread
+held 101 socket:[402] socket:[404]
+peer 401 402
+peer 403 404
+argv 102 ["npm exec @playwright/mcp@latest", "", "", "", "", "", "", "", "", ""]
+argv 103 ["sh", "-c", "'playwright-mcp'"]
+argv 104 ["node", "/srv/fixture-user/.npm/_npx/9833c18b2d85bc59/node_modules/.bin/playwright-mcp"]

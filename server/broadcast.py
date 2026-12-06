@@ -11,6 +11,9 @@ messaging. It gets no approval authority; targets that wait on the user are skip
 """
 import subprocess
 
+from ask_bridge import ScreenReplyBlocked
+import pane_transition
+import sleep_state
 from terminal_input import DraftError
 
 MAX_TEXT = 20000
@@ -52,6 +55,10 @@ def check(pane, thread, bound, entry, status):
     """Why this pane must not get the text now ('' = it may), and its fresh state."""
     if not entry:
         return 'The pane has ended.', None
+    if blocked := pane_transition.reason(pane):
+        return blocked, None
+    if bound and entry.get('sleeping') and thread != sleep_state.identity(entry)[1]:
+        return sleep_state.CHANGED, None
     if entry.get('agent') not in AGENTS:
         return 'Not an agent pane.', None
     if not entry.get('writable') or entry.get('ambiguous'):
@@ -74,6 +81,8 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         delivery = send(entry, text, state)
     except DraftError:
         return row(pane, entry, 'skipped', 'Its input box has an unsent draft.')
+    except ScreenReplyBlocked as exc:
+        return row(pane, entry, 'skipped', str(exc))
     except RuntimeError as exc:
         message = str(exc)
         # submit() refuses these before it pastes anything, so nothing was typed.

@@ -73,15 +73,15 @@ def matches_private_text(line, private_patterns=()):
     return any(pattern.search(line) for pattern in (*GENERIC_PATTERNS, *private_patterns))
 
 
-def _scan_ref(repo, revision_range, email, patterns, gitleaks):
-    identities = _git(repo, 'log', '--format=%ae%n%ce', revision_range).stdout.splitlines()
+def _scan_ref(repo, revisions, email, patterns, gitleaks):
+    identities = _git(repo, 'log', '--format=%ae%n%ce', *revisions).stdout.splitlines()
     bad = sorted(set(identities) - {email})
     if bad:
         print('pre-push: commits use a non-noreply identity: ' + b'\n'.join(bad).decode(errors='replace'),
               file=sys.stderr)
 
-    messages = _git(repo, 'log', '--format=%B', revision_range).stdout
-    patch = _git(repo, 'log', '-p', '--format=', revision_range).stdout
+    messages = _git(repo, 'log', '--format=%B', *revisions).stdout
+    patch = _git(repo, 'log', '-p', '--format=', *revisions).stdout
     lines = messages.decode(errors='replace').split('\n')[:-1]
     lines.extend(line.decode(errors='replace') for line in patch.split(b'\n')
                  if line.startswith(b'+') and not line.startswith(b'+++'))
@@ -90,7 +90,7 @@ def _scan_ref(repo, revision_range, email, patterns, gitleaks):
         print('pre-push: private-looking text:', *hits, sep='\n', file=sys.stderr)
 
     try:
-        result = subprocess.run([gitleaks, 'detect', f'--log-opts={revision_range}', '--no-banner', '--redact'],
+        result = subprocess.run([gitleaks, 'detect', f"--log-opts={' '.join(revisions)}", '--no-banner', '--redact'],
                                 cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except FileNotFoundError:
         print('pre-push: gitleaks is not installed, so the secret scan did not run.', file=sys.stderr)
@@ -125,14 +125,13 @@ def _push_refs(repo, stdin, gitleaks):
                 raise GateRefused('Invalid object ID in a pre-push ref line.')
             if local == '0' * len(local):
                 continue
-            revisions = (local, '--not', '--remotes=origin') if remote == '0' * len(remote) else (f'{remote}..{local}',)
-            commits = _git(repo, 'rev-list', '--reverse', *revisions).stdout.splitlines()
-            if not commits:
+            if remote == '0' * len(remote):
+                revisions = (local, '--not', '--remotes=origin')
+            else:
+                revisions = (local, '--not', remote, '--remotes=origin')
+            if not _git(repo, 'rev-list', *revisions).stdout:
                 continue
-            parent = commits[0].decode(errors='replace') + '^'
-            has_parent = _git(repo, 'rev-parse', '-q', '--verify', parent, allowed=(0, 1)).returncode == 0
-            revision_range = f'{parent}..{local}' if has_parent else local
-            if not _scan_ref(repo, revision_range, emails[0], patterns, gitleaks):
+            if not _scan_ref(repo, revisions, emails[0], patterns, gitleaks):
                 failed = True
         except GateRefused as error:
             print(f'pre-push: {error}', file=sys.stderr)

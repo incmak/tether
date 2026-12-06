@@ -72,6 +72,8 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
+      // Each load starts empty; IndexedDB would keep the draft that an earlier case typed.
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
       window.filesPickerCalls = []
@@ -121,7 +123,10 @@ async function main() {
       check(`${width}px Up Arrow from the trigger opens at the last action`, await hasFocus(items.last()))
       await key('Shift+Tab')
       await menu.waitFor({ state: 'detached' })
-      check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
+      // The desktop one-row box shows + before the message box, so Shift+Tab goes on to what comes before the composer.
+      if (width === 1280) check(`${width}px Shift+Tab closes the menu and continues before the leading +`,
+        await page.evaluate(() => !document.querySelector('form.composer').contains(document.activeElement) && document.activeElement !== document.body))
+      else check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
       await key('Tab')
       await key('Space')
       await menu.waitFor()
@@ -130,6 +135,40 @@ async function main() {
       await menu.waitFor({ state: 'detached' })
       check(`${width}px Tab closes the menu and continues past the trigger`, !(await hasFocus(add)) &&
         await page.evaluate(() => document.activeElement !== document.body))
+      // B745: focus that leaves the open menu closes it. Each case starts on a fresh page, so one failure cannot hide the next.
+      const box = form.locator('textarea')
+      const focusCase = async (name, keys, want) => {
+        try {
+          await openAttachments()
+          const before = await box.inputValue()
+          for (const name of keys) await key(name)
+          await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+          const state = await page.evaluate(() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') || document.activeElement?.getAttribute('placeholder') }))
+          const ok = await menu.count() === 0 && await want(state, before)
+          check(`${width}px ${name}`, ok, JSON.stringify({ open: await menu.count(), before, draft: await box.inputValue(), ...state }))
+        } catch (error) { check(`${width}px ${name}`, false, error.message.split('\n')[0]) }
+      }
+      const typedX = async (state, before) => state.tag === 'TEXTAREA' && await box.inputValue() === before + 'x'
+      // A printable key goes to the message box (App type-to-focus); the menu must not stay behind it.
+      await focusCase('a printable key closes the menu and types into the message box', ['x'], typedX)
+      // Alt+1 blurs the menu item and leaves focus on the page; the next letter still moves focus to the message box.
+      await focusCase('Alt+1 then a printable key closes the menu', ['Alt+1', 'x'], typedX)
+      if (width === 1280) {
+        // A shortcut that moves focus elsewhere: Ctrl+K opens Search.
+        await focusCase('Ctrl+K closes the menu when it moves focus to Search', ['Control+k'], async state => state.tag === 'INPUT')
+        // A mouse press where + shows closes the menu (the backdrop takes it) and the next press opens it again.
+        try {
+          await openAttachments()
+          const spot = await add.boundingBox()
+          await page.mouse.click(spot.x + spot.width / 2, spot.y + spot.height / 2)
+          await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+          const closed = await menu.count() === 0
+          await add.click()
+          const reopened = await menu.waitFor({ timeout: 2000 }).then(() => true, () => false)
+          check(`${width}px a press on + closes the open menu and the next press opens it`, closed && reopened, JSON.stringify({ closed, reopened }))
+        } catch (error) { check(`${width}px a press on + closes the open menu and the next press opens it`, false, error.message.split('\n')[0]) }
+      }
     }
 
     // Check the activation separately so it also runs on builds with broken arrow navigation.

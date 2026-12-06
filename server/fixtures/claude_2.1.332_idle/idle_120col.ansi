@@ -1,0 +1,40 @@
+
+
+  [38;5;246mRan [1m1[0m[38;5;246m shell command [39m
+
+[38;5;231m●[39m ok
+
+  The 904-second sleep runs in the background as [38;5;153mbddaqg2a7[39m. I did not wait for it.
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mSautéed for 3s · done Wednesday 7:31 PM[39m
+
+[38;5;211m●[39m Background command "Start a 904-second sleep under systemd-run in the background" failed with exit code 143
+
+[38;5;231m●[39m The background sleep [38;5;153mbddaqg2a7[39m failed with exit code 143, which means it was stopped by SIGTERM before the 904 seconds
+  ended. I did not find the cause. I did not check whether the earlier 902 and 903 second sleeps also ended early.
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mCooked for 2s · done Wednesday 7:31 PM[39m
+[38;5;246m  ⎿  SessionStart:resume says: Session charter loaded.[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the bash command sleep 20 (not in background), then reply ok.[39m
+
+[49m  [38;5;246mRan [1m1[0m[38;5;246m shell command [39m
+
+[38;5;231m●[39m ok
+
+  The 20-second sleep ran in the foreground and exited with no output.
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mBrewed for 25s · done Wednesday 10:01 PM[39m
+[38;5;246m  ⎿  SessionStart:resume says: Session charter loaded.[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mHaiku 5.5 | ctx 12% (118k/1000k) | tether | main[39m
+  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle)[39m

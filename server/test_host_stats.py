@@ -42,8 +42,9 @@ class HostStatsTests(unittest.TestCase):
         self.group('lxc.payload.worker', memory='2097152', cpu='200000 100000')
         self.group('lxc.payload.helper')
         groups = {g['name']: g for g in self.sampler.payload()['groups']}
-        self.assertEqual(groups['worker'], dict(kind='lxc', name='worker', cpu_pct=None, cpu_limit=2,
-                         mem_bytes=1048576, mem_limit=2097152, io_read=105, io_write=207, pids=4))
+        old_fields = dict(kind='lxc', name='worker', cpu_pct=None, cpu_limit=2,
+                          mem_bytes=1048576, mem_limit=2097152, io_read=105, io_write=207, pids=4)
+        self.assertEqual({key: groups['worker'][key] for key in old_fields}, old_fields)
         self.assertIsNone(groups['helper']['mem_limit'])
         self.assertIsNone(groups['helper']['cpu_limit'])
 
@@ -101,7 +102,7 @@ class HostStatsTests(unittest.TestCase):
             host_sample_time = self.now
             docker.side_effect = slow_docker
             second = self.sampler.payload()
-        self.assertEqual([g['cpu_pct'] for g in second['groups']], [100, 100, 100])
+        self.assertEqual([g['cpu_pct'] for g in second['groups'] if g['kind'] != 'system'], [100, 100, 100])
         self.assertEqual(self.sampler.host_previous[0], host_sample_time)
 
     def test_cache_expires_at_five_seconds(self):

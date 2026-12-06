@@ -103,6 +103,7 @@ class FallbackRecorderTests(unittest.TestCase):
         self.assertEqual((folder / 'screen.ansi').read_text(), self.screen)
         for path in (folder, self.root, *folder.iterdir(), self.root / 'index.json', self.root / '.lock'):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700 if path.is_dir() else 0o600)
+        self.assertEqual(stat.S_IMODE((self.root / '.writer.lock').stat().st_mode), 0o200)  # B605
         self.run.assert_called_once_with(
             [paths.TMUX, 'display-message', '-p', '-t', ENTRY['id'], '#{pane_width}\t#{pane_height}'],
             check=True, capture_output=True, text=True, timeout=5)

@@ -761,6 +761,13 @@ class HttpTests(Base):
                     self.assertEqual(result['reminder']['repeat']['zone'], zone)
                     self.assertEqual(result['reminder']['due'], datetime(2027, 1, 1, 10, tzinfo=ZoneInfo(zone)).timestamp())
 
+    def test_resolve_keeps_iso_instants_and_returns_the_offset_at_each_instant(self):
+        zone = 'America/Havana'
+        for when, offset in (('2026-03-08T04:30:00.125Z', -18000), ('2026-03-08T05:30:00.125Z', -14400)):
+            with self.subTest(when=when):
+                self.assertEqual(self.call('resolve', {'when': when, 'zone': zone}), (
+                    200, {'due': datetime.fromisoformat(when).timestamp(), 'due_local': {'zone': zone, 'offset': offset}}))
+
     def test_invalid_wall_time_leaves_state_alone_and_due_still_takes_precedence(self):
         made = self.add()
         body = {'when': '2026-11-19T10:00:00', 'zone': 'Invalid/Zone'}

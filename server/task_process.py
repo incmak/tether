@@ -43,17 +43,25 @@ def children(owner_pid):
     return found
 
 
-def _child_of(pid, owner_pid):
+def _child_of(pid, owner_pid, *, strict=False):
     try:
         return procinfo.parent(pid) == owner_pid
+    except (FileNotFoundError, ProcessLookupError):
+        return False
     except (OSError, ValueError, KeyError, IndexError):
+        if strict:
+            raise
         return False
 
 
-def _group_leader(pid):
+def _group_leader(pid, *, strict=False):
     try:
         return os.getpgid(pid) == pid and procinfo.uid(pid) == os.getuid()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
     except (OSError, ValueError, KeyError):
+        if strict:
+            raise
         return False
 
 
@@ -70,11 +78,15 @@ def _writes_to(pid, output):
     return False
 
 
-def _runs(pid, command, started):
+def _runs(pid, command, started, *, strict=False):
     try:
         args = b' '.join(procinfo.argv(pid)).decode('utf-8', 'replace')
         begun = procinfo.start_ms(procinfo.start_ticks(pid)) / 1000
+    except (FileNotFoundError, ProcessLookupError):
+        return False
     except (OSError, ValueError, KeyError, IndexError):
+        if strict:
+            raise
         return False
     return (f'eval {quoted(command)}' in args
             and (started is None or started - START_BEFORE <= begun <= started + START_AFTER))
@@ -111,7 +123,34 @@ def find(owner_pid, task, output, started, pids=None):
     return process if same(process) else None
 
 
-def running(owner_pid, task, started, pids=None):
+def holds(owner_pid, output, pids=None):
+    """True while a child of owner_pid has output open, False when none has, None when a child cannot be read.
+
+    Claude Code appends "[killed]" when it asks for the kill, before the shell exits, and a command
+    can print footer-shaped text itself. So a footer counts only once no child holds the file."""
+    try:
+        candidates = children(owner_pid) if pids is None else pids
+    except (OSError, ValueError):
+        return None
+    for pid in candidates:
+        if not _child_of(pid, owner_pid):
+            continue
+        try:
+            targets = procinfo.fd_targets(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, ValueError, KeyError):
+            return None
+        for _, target in targets:
+            try:
+                if os.path.realpath(target) == output:
+                    return True
+            except (OSError, ValueError):
+                return None
+    return False
+
+
+def running(owner_pid, task, started, pids=None, *, strict=False):
     """True when at least one live process runs this monitor's command near its start time.
 
     For the listing only, never for a signal. Same-command twins all count as running: the
@@ -120,8 +159,15 @@ def running(owner_pid, task, started, pids=None):
     command = task.get('command')
     if not isinstance(command, str) or not command.strip() or started is None:
         return False
-    candidates = children(owner_pid) if pids is None else pids
-    return any(_child_of(pid, owner_pid) and _group_leader(pid) and _runs(pid, command, started) for pid in candidates)
+    if pids is None:
+        if strict:
+            candidates = [pid for pid, (parent, _) in procinfo.table(fresh=True).items() if parent == owner_pid]
+        else:
+            candidates = children(owner_pid)
+    else:
+        candidates = pids
+    return any(_child_of(pid, owner_pid, strict=strict) and _group_leader(pid, strict=strict)
+               and _runs(pid, command, started, strict=strict) for pid in candidates)
 
 
 def _alive(pid, ticks):
