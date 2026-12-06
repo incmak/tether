@@ -65,7 +65,7 @@ function ProcessRow({ process, guest, state, reasons, onStop }: { process: Proce
     <div className="resource-process-use"><span>{bytes(process.rss_bytes)}</span><small>{process.cpu_pct == null ? '—' : `${(process.cpu_pct / 100).toFixed(1)} cores`}</small></div>
     <div className="resource-process-action">
       {state === 'stopping' ? <Spinner label="Stopping" /> : process.can_stop
-        ? <button type="button" className={state === 'alive' ? 'danger' : 'secondary'} aria-label={`${state === 'alive' ? 'Force stop' : 'Stop'} ${program(process.cmd, process.comm)}, pid ${process.pid}`} onClick={() => onStop(state === 'alive')}>{state === 'alive' ? 'Force stop' : 'Stop'}</button>
+        ? <button type="button" className={state === 'alive' ? 'danger' : 'secondary'} aria-label={`${state === 'alive' ? 'Force stop' : 'Stop'} ${program(process.cmd, process.comm)}, pid ${guest && process.guest_pid != null ? process.guest_pid : process.pid}`} onClick={() => onStop(state === 'alive')}>{state === 'alive' ? 'Force stop' : 'Stop'}</button>
         : reasons && process.why_not ? <small className="resource-process-why">{process.why_not}</small> : null}
     </div>
   </li>
@@ -98,6 +98,7 @@ export function ResourceDetail({ api, id, name, actionsOn, onChanged }: { api: A
   const pressure = data.pressure?.some60
   const anyAction = data.actions.limit || data.actions.reclaim
   return <div className="resource-detail-body">
+    {error && <p className="error" role="alert">Could not refresh: {error} The list below may be out of date.</p>}
     <dl className="resource-facts">
       <div><dt>Memory</dt><dd>{bytes(data.mem_bytes)} of {data.mem_limit == null ? 'no limit' : bytes(data.mem_limit)}{limitPct != null && ` (${limitPct}%)`}</dd></div>
       <div><dt>File cache</dt><dd>{bytes(data.cache_bytes)}</dd></div>

@@ -23,13 +23,15 @@ CACHE_SECONDS = 5
 DETAIL_FIELDS = ('id', 'category', 'mem_bytes', 'mem_current', 'mem_limit', 'cache_bytes', 'reclaimable',
                  'oom_kills', 'mem_max_events', 'pressure', 'duplicates', 'actions')
 
-# A NUL ends each record so a cwd with tabs or newlines cannot change which PID owns a record.
+# A NUL ends each record so a cwd with tabs or newlines cannot change which PID owns a record. A PID that ended, or
+# a zombie whose cwd cannot be read, must not drop the records of the others: the list is up to 5 s old.
 GUEST_DETAILS = """for p do
-    owner=$(stat -c %U "/proc/$p") || exit 1
+    owner=$(stat -c %U "/proc/$p" 2>/dev/null) || continue
     printf '%s\\t%s\\t' "$p" "$owner"
-    readlink -n "/proc/$p/cwd" || exit 1
+    readlink -n "/proc/$p/cwd" 2>/dev/null
     printf '\\000'
-done"""
+done
+exit 0"""
 
 
 class UnknownGroup(ValueError):
@@ -416,15 +418,16 @@ def _guest_process_details(name, pids):
     try:
         result = subprocess.run(['incus', 'exec', name, '--', 'sh', '-c', GUEST_DETAILS, 'sh', *map(str, pids)],
                                 capture_output=True, timeout=3)
-        if result.returncode:
-            return {}
         details = {}
-        for line in result.stdout.split(b'\0'):
-            if not line:
+        # Only complete records: the text after the last NUL may be cut short.
+        for line in result.stdout.split(b'\0')[:-1]:
+            try:
+                pid, owner, cwd = line.split(b'\t', 2)
+                pid = int(pid)
+            except ValueError:
                 continue
-            pid, owner, cwd = line.split(b'\t', 2)
-            if int(pid) in pids:
-                details[int(pid)] = (owner.decode('utf-8', 'replace'), cwd.decode('utf-8', 'replace'))
+            if pid in pids:
+                details[pid] = (owner.decode('utf-8', 'replace') or None, cwd.decode('utf-8', 'replace') or None)
         return details
     except (OSError, subprocess.SubprocessError, ValueError):
         return {}

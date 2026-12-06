@@ -1425,7 +1425,7 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
   .resource-table tbody th, .resource-table td { width: auto; padding: 0; border: 0; }
   .resource-table tbody th { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .resource-table .resource-kind { flex: none; margin: 0; }
-  .resource-table .resource-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .resource-table .resource-name { overflow-wrap: anywhere; }
   .resource-table td.resource-cpu { text-align: right; }
   .resource-table .resource-memory { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(30px, 1fr); align-items: center; gap: 10px; }
   .resource-meter { margin: 0; }

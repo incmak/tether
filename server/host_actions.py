@@ -97,7 +97,7 @@ def _check_incus(result):
         raise ActionError(502, _incus_message('Incus failed.', result.stderr))
 
 
-def _stop(sampler, group, body):
+def _stop(sampler, group, body, trail):
     pid, start, sig = body.get('pid'), body.get('start'), body.get('signal')
     if type(pid) is not int or not 0 < pid < 2**31 or type(start) is not int or start < 0 or sig not in ('TERM', 'KILL'):
         raise ActionError(400, 'Send a PID, start time, and TERM or KILL signal.')
@@ -114,6 +114,7 @@ def _stop(sampler, group, body):
         return process
 
     process = verify()
+    trail.update(pid=pid, guest_pid=process.guest_pid, comm=process.stat.comm[:64], uid=process.uid, signal=sig)
     if group.kind == 'lxc':
         result = _incus(['exec', group.name, '--', 'sh', '-c', GUEST_STOP, 'sh',
                          str(process.guest_pid), str(start), sig], timeout=5)
@@ -138,7 +139,7 @@ def _stop(sampler, group, body):
     return dict(ok=True, alive=current is not None and current.start == start and current.state not in ('Z', 'X'))
 
 
-def _limit(sampler, group, body, memory):
+def _limit(sampler, group, body, memory, trail):
     from host_stats import GIB, fields, limit_bounds, number, read
 
     limit = body.get('limit_bytes')
@@ -152,6 +153,7 @@ def _limit(sampler, group, body, memory):
         raise ActionError(409, TOO_LOW)
     if limit > bounds['max']:
         raise ActionError(400, 'That limit exceeds the host memory capacity.')
+    trail.update(old_limit=memory['mem_limit'], limit_bytes=limit)
     _check_incus(_incus(['config', 'set', group.name, f'limits.memory={limit // GIB}GiB'], timeout=15))
     new_limit = number(read(group.path / 'memory.max'))
     if new_limit is None:
@@ -160,11 +162,16 @@ def _limit(sampler, group, body, memory):
 
 
 def _reclaim(group, amount):
+    """memory.reclaim succeeds only after it reclaimed the whole amount; EAGAIN means it reclaimed less. Only then is
+    the cache measured, before minus after, capped at the amount: other programs change the cache at the same time."""
     from host_stats import fields, number
 
     request = f'{amount} swappiness=0'
+    before = number(fields(group.path / 'memory.stat').get('file'))
+    complete = True
     if group.kind == 'lxc':
         result = _incus(['exec', group.name, '--', 'sh', '-c', GUEST_RECLAIM, 'sh', request], timeout=20)
+        complete = result.returncode == 0
     else:
         uid = os.getuid()
         try:
@@ -172,19 +179,24 @@ def _reclaim(group, amount):
         except OSError as exc:
             if exc.errno != errno.EAGAIN:
                 raise ActionError(409, 'Could not reclaim memory from the user service.') from exc
+            complete = False
+    if complete:
+        return dict(ok=True, freed_bytes=amount)
     remaining = number(fields(group.path / 'memory.stat').get('file'))
-    freed = max(0, amount - remaining) if remaining is not None else 0
+    freed = min(amount, max(0, before - remaining)) if before is not None and remaining is not None else 0
     if group.kind == 'lxc' and freed == 0:
         _check_incus(result)
     return dict(ok=True, freed_bytes=freed)
 
 
-def _audit(body, status):
+def _audit(body, status, trail=None):
+    """One entry per attempt. trail: what the action reached (pid, command name, signal, limits, bytes freed), so a
+    stop of another person's process can be traced. Never the full command line."""
     data = body if isinstance(body, dict) else {}
     group_id, action = data.get('id'), data.get('action')
     audit.record('resource.action', 'Host resource action', status=status,
                  group_id=group_id if isinstance(group_id, str) else None,
-                 action=action if isinstance(action, str) else None)
+                 action=action if isinstance(action, str) else None, **(trail or {}))
 
 
 def perform(body, sampler):
@@ -192,6 +204,7 @@ def perform(body, sampler):
     from host_stats import UnknownGroup, memory
 
     status = 500
+    trail = {}
     try:
         if not enabled(sampler.root):
             raise ActionError(403, OFF)
@@ -213,11 +226,12 @@ def perform(body, sampler):
             if not availability(group.category, current, True)[action]:
                 raise ActionError(409, 'This action is unavailable for the resource group now.')
             if action == 'stop':
-                result = _stop(sampler, group, body)
+                result = _stop(sampler, group, body, trail)
             elif action == 'limit':
-                result = _limit(sampler, group, body, current)
+                result = _limit(sampler, group, body, current, trail)
             else:
                 result = _reclaim(group, current['cache_bytes'])
+                trail.update(cache_bytes=current['cache_bytes'], freed_bytes=result['freed_bytes'])
         finally:
             sampler.invalidate()
             ACTION_LOCK.release()
@@ -227,7 +241,7 @@ def perform(body, sampler):
         status = exc.status
         raise
     finally:
-        _audit(body, status)
+        _audit(body, status, trail)
 
 
 def post(handler, sampler):

@@ -286,6 +286,9 @@ class ResourceActionTests(ResourceTree):
             os.fstat(self.pidfd)
         self.assertIsNot(self.sampler.payload(), first)
         self.audit.assert_called_once()
+        self.assertEqual({key: self.audit.call_args.kwargs[key] for key in ('status', 'group_id', 'action', 'pid', 'guest_pid', 'comm', 'signal')},
+                         dict(status=200, group_id='user:user1234', action='stop', pid=50, guest_pid=None, comm='worker', signal='TERM'))
+        self.assertNotIn('cmd', self.audit.call_args.kwargs)
         self.send.reset_mock()
 
         def reuse(pid):
@@ -355,6 +358,8 @@ class ResourceActionTests(ResourceTree):
         self.run.side_effect = set_limit
         self.assertEqual(self.perform('lxc:worker', 'limit', limit_bytes=3 * GIB),
                          {'ok': True, 'mem_limit': 3 * GIB})
+        self.assertEqual(self.audit.call_args.kwargs['limit_bytes'], 3 * GIB)
+        self.assertEqual(self.audit.call_args.kwargs['status'], 200)
 
     def test_reclaim_writes_only_to_service_and_accepts_partial_eagain(self):
         knob = self.mine / 'user@1234.service' / 'memory.reclaim'
@@ -371,6 +376,24 @@ class ResourceActionTests(ResourceTree):
             self.assertEqual(self.perform(action='reclaim'), {'ok': True, 'freed_bytes': 250 * MIB})
             self.error(409, action='reclaim')
             write.assert_called_once()
+
+    def test_reclaim_reports_cache_before_minus_after(self):
+        # Live: a 64 MiB reclaim from a 35 GB cache reported 0 freed, because it took the amount minus what was left.
+        import host_actions
+        knob = self.mine / 'user@1234.service' / 'memory.reclaim'
+        self.write(knob, '')
+        group = host_stats.Group('user', 'user1234', 'me', (self.mine,))
+        self.write(self.mine / 'memory.stat', f'file {1000 * MIB}\ninactive_file 0')
+        original_write = Path.write_text
+
+        def reclaim(path, content, *args, **kwargs):
+            original_write(self.mine / 'memory.stat', f'file {936 * MIB}\ninactive_file 0')
+
+        with patch.object(Path, 'write_text', autospec=True, side_effect=reclaim), \
+                patch.object(host_actions.os, 'getuid', return_value=1234):
+            self.assertEqual(host_actions._reclaim(group, 64 * MIB), {'ok': True, 'freed_bytes': 64 * MIB})
+            self.write(self.mine / 'memory.stat', f'file {1000 * MIB}\ninactive_file 0')
+            self.assertEqual(host_actions._reclaim(group, 32 * MIB), {'ok': True, 'freed_bytes': 32 * MIB})
 
     def test_guest_reclaim_partial_and_incus_errors(self):
         def partial(argv, **kwargs):
@@ -423,3 +446,28 @@ class ResourceActionTests(ResourceTree):
         self.env['TETHER_RESOURCE_ACTIONS'] = '0'
         handler.do_POST()
         handler.respond.assert_called_with(403, {'error': 'Resource actions are off. Set TETHER_RESOURCE_ACTIONS=1.'})
+
+
+@unittest.skipUnless(os.path.isdir('/proc/self') and hasattr(os, 'waitid'), 'needs Linux /proc')
+class GuestDetailsScriptTests(unittest.TestCase):
+    """The real guest script on this host's /proc: one ended or zombie PID must not drop the other records (B1059 review)."""
+
+    def test_ended_and_zombie_pids_keep_other_records(self):
+        ended = subprocess.Popen(['true'])
+        ended.wait()
+        zombie = subprocess.Popen(['true'])
+        self.addCleanup(zombie.wait)
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)  # it has exited and is not reaped: a zombie
+        pids = [os.getpid(), zombie.pid, ended.pid]
+        run = subprocess.run  # without incus: run the script itself
+        with patch.object(host_stats.subprocess, 'run', side_effect=lambda argv, **kwargs: run(
+                argv[4:], capture_output=True, timeout=kwargs['timeout'])):
+            details = host_stats._guest_process_details('worker', pids)
+        self.assertEqual(details[os.getpid()], (Path('/proc/self').owner(), os.getcwd()))
+        self.assertEqual(details[zombie.pid][1], None)
+        self.assertNotIn(ended.pid, details)
+
+    def test_cut_record_is_ignored(self):
+        output = b'7\troot\t/work\x008\troot\t/cut'
+        with patch.object(host_stats.subprocess, 'run', return_value=Mock(returncode=0, stdout=output)):
+            self.assertEqual(host_stats._guest_process_details('worker', [7, 8]), {7: ('root', '/work')})

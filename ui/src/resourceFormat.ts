@@ -12,6 +12,9 @@ export function program(cmd: string, comm = '') {
   const base = (word = '') => word.split('/').pop() || word
   const first = base(words[0]) || comm
   if (/^(node|python[\d.]*|bun|deno|ruby|perl)$/.test(first)) {
+    // Inline code (python3 -c "...", node -e "...") has no script name: its first word would mislead.
+    const inline = words.slice(1).find(word => /^-[ce]$/.test(word) || !word.startsWith('-'))
+    if (inline === '-c' || inline === '-e') return `${first} ${inline}`
     const script = words.slice(1).find(word => !word.startsWith('-'))
     if (script) return `${first} ${base(script)}`
   }
