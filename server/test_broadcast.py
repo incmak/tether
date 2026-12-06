@@ -205,10 +205,11 @@ class EndpointTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'task_user_delivery'))
         self.enterContext(patch.object(server.attention.STORE, 'clear'))
         self.sent = []
+        self.proven = True
         entries = [self.worker, self.sender, pane('%3')]
         states = {'%1': 'Idle', '%2': 'Working', '%3': 'Approval'}
         for name, value in (('current_sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
-                            ('terminal_submit', lambda config, message: self.sent.append((config['id'], message))),
+                            ('terminal_submit', self.terminal_submit),
                             ('agent_folder', lambda entry: '/w')):
             self.enterContext(patch.object(server, name, value))
         httpd = self.enterContext(ThreadingHTTPServer(('127.0.0.1', 0), server.Handler))
@@ -217,6 +218,11 @@ class EndpointTests(unittest.TestCase):
         self.addCleanup(listener.join, 5)
         self.addCleanup(httpd.shutdown)
         self.port = httpd.server_address[1]
+
+    def terminal_submit(self, config, message, *, proof=None):
+        self.sent.append((config['id'], message))
+        if proof is not None and self.proven:
+            proof['delivered'] = True  # the terminal saw the paste and Enter cleared it
 
     def post(self, body, origin=True, *, path='/mobile/api/broadcast', headers=None):
         request_headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', **(headers or {})}
@@ -316,6 +322,14 @@ class EndpointTests(unittest.TestCase):
             self.assertEqual(self.message()[0], 200)
         self.assertEqual(held, [True])
         self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+
+    def test_unproven_delivery_leaves_saved_cap_unchanged(self):
+        # B1071: a Codex paste that never showed in the box, then an empty box, is an accepted send without proof.
+        cap = self.save_cap()
+        self.proven = False
+        self.assertEqual(self.message(), (200, {'accepted': True, 'delivery': 'submitted'}))
+        self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+        self.assert_cap_unchanged(cap)
 
     def test_failed_message_leaves_saved_cap_unchanged(self):
         cap = self.save_cap()
@@ -417,7 +431,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.sent, [('%1', body['text'])] * 2)
         self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
 
-    def test_task_tree_menu_text_answer_restarts_saved_cap_and_a_pick_does_not(self):
+    def test_task_tree_menu_answers_leave_saved_cap_unchanged(self):
+        # B1071: menu_choose has no positive proof that a question card took the answer, so neither answer restarts.
         cap = self.save_cap()
         row = {'state': 'Input needed', 'attention': {'reason': 'menu', 'menu_verified': 'fixture',
                'options': [{'id': 1, 'text': 'Yes'}, {'id': 2, 'text': 'Other', 'free': True}]}}
@@ -426,15 +441,30 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'fresh_status', return_value=row), \
                 patch.object(terminal_input, 'menu_choose') as pick:
             digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=None)
-            for answer in ({'choice': 1}, {'text': '/status'}):
+            for answer in ({'choice': 1}, {'text': 'Other answer.'}):
                 with self.subTest(answer=answer):
                     body = dict(pane='%1', thread=WORKER_THREAD, digest=digest, **answer)
                     self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
                     self.assert_cap_unchanged(cap)
-            body = dict(pane='%1', thread=WORKER_THREAD, digest=digest, text='Other answer.')
+        self.assertEqual(pick.call_count, 2)
+
+    def test_task_tree_text_answer_without_proof_leaves_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        self.proven = False
+        ask = {'kind': 'reply', 'since': 1, 'next': 'Which option?'}
+        row = {'state': 'Idle', 'ask': ask}
+        reply_turn = Mock(return_value=('Which option?\nNeeds you: yes', 2))
+        tree = Mock(fields={'%1': {}}, bound=Mock(return_value=self.worker))
+        with patch.object(server.attention.STORE, 'reply_identity', return_value=(ask, 2)), \
+                patch.object(server, 'notification_reply_turn', reply_turn), \
+                patch.object(server, 'live_task_tree', return_value=tree), \
+                patch.object(server, 'fresh_status', return_value=row), \
+                patch.object(server.shell_log, 'folder_note', return_value=''):
+            digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=reply_turn)
+            body = {'pane': '%1', 'thread': WORKER_THREAD, 'digest': digest, 'text': 'Use the second option.'}
             self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
-        self.assertEqual(pick.call_count, 3)
-        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+        self.assertEqual(self.sent, [('%1', body['text'])])
+        self.assert_cap_unchanged(cap)
 
     def test_saved_cap_store_failure_does_not_fail_accepted_send(self):
         cap = self.save_cap()

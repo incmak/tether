@@ -928,8 +928,6 @@ class FakePicker:
         self.at, self.typed, self.keys = at, typed, []
 
     def screen(self):
-        if 'Enter' in self.keys:
-            return 'done\n'  # Enter answered the question and closed it
         rows = []
         for index, text in enumerate(self.ROWS):
             label = text if text is not None else (self.typed or 'Type something.')

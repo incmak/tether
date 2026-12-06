@@ -192,6 +192,28 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [0])
         self.assertAlmostEqual(self.clock.now, .45)
 
+    def submit_proof(self):
+        proof = {}
+        terminal.submit(self.entry, self.message, self.run_tmux, proof=proof)
+        return proof
+
+    def test_proof_needs_the_paste_seen_then_cleared(self):
+        # B1071: a review restart follows only this proof. An accepted send without it stays accepted.
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.enters.clear()
+        self.paste_delay = self.enter_delay = .44
+        self.assertEqual(self.submit_proof(), {'delivered': True})  # seen late, cleared in the retry window
+
+    def test_paste_that_never_shows_is_accepted_without_proof(self):
+        self.paste_delay = 100  # the box reads empty before and after Enter
+        self.assertEqual(self.submit_proof(), {})
+        self.assertEqual(len(self.enters), 1)
+
+    def test_unseen_paste_proves_delivery_once_a_retry_clears_it(self):
+        self.paste_delay, self.swallow = .3, 1
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.assertEqual(len(self.enters), 2)
+
     def test_swallowed_enters_keep_the_four_attempt_limit_and_budget(self):
         self.swallow = 4
         with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):

@@ -1566,17 +1566,6 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
         sleep(.3)
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
-    if answer is None:
-        return
-    # A typed answer can stay in its row after Enter. It counts as sent only once that row with the answer is gone.
-    for _ in range(30):  # up to 3 s for the redraw
-        sleep(.1)
-        menu = verified_numbered_menu(entry, capture(entry, run, styled=True))
-        row = menu and not menu.get('multi') and menu_digest(menu) == expected and next(
-            (option for option in menu['options'] if option['id'] == choice), None)
-        if not row or ' '.join((row['text'] + ' ' + row['detail']).split()) != typed:
-            return
-    raise UnconfirmedDelivery('The typed answer is still in the question after Enter. Open the terminal to check it.')
 
 
 PROMPT_MARKERS = {'claude': ('❯',), 'codex': ('›', '»'), 'antigravity': ('>',)}
@@ -3994,7 +3983,10 @@ ENTER_SETTLE = {'codex': 0}
 ENTER_POLL = ('claude', 'codex')
 
 
-def submit(entry, message, run=subprocess.run):
+def submit(entry, message, run=subprocess.run, *, proof=None):
+    """proof: a dict that gets delivered=True only on positive evidence that the agent took the message: Claude and
+    Codex showed the paste in the input box and Enter cleared it; Antigravity showed its receipt. A clean return without
+    it is still an accepted send (B1072 tracks the stricter checks)."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     parts = [message]
@@ -4024,7 +4016,10 @@ def submit(entry, message, run=subprocess.run):
             buffer_pending = False
         verify(entry, run)
         if agy_prompt:
-            return antigravity_submit(entry, message, run)
+            delivery = antigravity_submit(entry, message, run)
+            if proof is not None:
+                proof['delivered'] = True  # it returns only after its receipt; else it raises DeliveryUnknown
+            return delivery
         # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
         poll = entry['agent'] in ENTER_POLL
         if poll:
@@ -4048,6 +4043,8 @@ def submit(entry, message, run=subprocess.run):
                 time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
                 draft = wait_for_draft(entry, run, present=False, budget=0)
             if not any(draft):
+                if proof is not None and seen and poll:
+                    proof['delivered'] = True
                 return
             seen = True
             # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
@@ -4063,6 +4060,8 @@ def submit(entry, message, run=subprocess.run):
                 verify(entry, run)
                 current = wait_for_draft(entry, run, present=False, budget=.2)
                 if not any(current):
+                    if proof is not None:
+                        proof['delivered'] = True  # the box held the paste after Enter, and now it is empty
                     return
                 if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
                     raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')

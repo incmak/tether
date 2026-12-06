@@ -936,15 +936,16 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
 
     def send_answer(config, text, state):
-        return send_text(config, text, state, held=True, user=True, resume_check=resume_check)
+        # Only this plain reply can prove delivery. A menu answer goes through menu_choose, which has no proof (B1072).
+        restart = ({'on_sent': partial(_restart_saved_review, config, headers)}
+                   if headers is not None and _mak_reply(headers, text) else {})
+        return send_text(config, text, state, held=True, user=True, resume_check=resume_check, **restart)
 
     with screen_write(entry, body):
         result = task_tree_answer.answer(body, entry, tree.run, fresh_status, send_answer,
                                          reply_turn=notification_reply_turn)
     if body.get('text') is not None:
         task_user_delivery(entry)
-        if headers is not None and _mak_reply(headers, body['text']):
-            _restart_saved_review(entry, headers)  # the caller still holds SEND_LOCK
     else:
         TASK_SEND_AT[pane] = time.monotonic()
     attention.STORE.clear(pane, entry['thread'])
@@ -2698,7 +2699,7 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
 
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None, on_sent=None):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
-    on_sent: called after the delivery, before the caller releases SEND_LOCK."""
+    on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
     pane_transition.check(config['id'])
     _require_writable(config)
     if resume_check is None and resume_targets(message)[0]:
@@ -2723,9 +2724,10 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         if marker:
             continuations.stage(config, wrapped, marker)
         started = time.time()
+        proof = {} if on_sent is not None else None
         with send_timing.phase('submit'), (nullcontext() if resume_check is None else sleep_state.reserve_resumes(
                 resume_check[0], pane, run=subprocess.run, pending=True)):
-            delivery = terminal_submit(config, wrapped)
+            delivery = terminal_submit(config, wrapped, **({'proof': proof} if proof is not None else {}))
     thread = helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -2742,7 +2744,7 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             if config.get('_review'):
                 raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
             raise
-    if on_sent is not None:
+    if proof is not None and proof.get('delivered'):
         on_sent()
     return delivery
 
@@ -2768,7 +2770,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context.
-    on_sent: called after the delivery, while SEND_LOCK is still held."""
+    on_sent: called while SEND_LOCK is still held, only when the terminal proved the delivery."""
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
