@@ -1,11 +1,13 @@
 """Session list sharing and ETag tests: mocked discovery, no tmux, no terminals."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
@@ -291,6 +293,7 @@ class SessionContextTests(unittest.TestCase):
 class SessionsListingTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(server, 'LISTING_CACHE', dict(at=0.0, generation=None, body=b'', tag='')))
+        self.enterContext(patch.object(server, 'LISTING_BUILD', dict(future=None, generation=None)))
         self.enterContext(patch.object(server, 'SESSIONS_CACHE', [0.0, []]))
         self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.builds = 0
@@ -408,6 +411,99 @@ class SessionsListingTests(unittest.TestCase):
             self.clock[0] += 0.5
             self.assertEqual(server.sessions_listing(), first)
         self.assertEqual(self.builds, 1)
+
+    @contextmanager
+    def blocked_build(self):
+        started, release = threading.Event(), threading.Event()
+        workers = []
+
+        def slow():
+            workers.append(threading.current_thread())
+            rows = self.rows
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('Test did not release listing')
+            return {'sessions': rows, 'default_thread': None}
+
+        with patch.object(server, 'build_listing', side_effect=slow) as build:
+            try:
+                yield started, release, build
+            finally:
+                release.set()
+                for worker in workers:
+                    if worker.name == 'sessions-listing':
+                        worker.join(2)
+                        self.assertFalse(worker.is_alive())
+
+    def test_slow_refresh_returns_the_earlier_list_within_the_wait_bound(self):
+        for after_write in (False, True):
+            with self.subTest(after_write=after_write):
+                first = server.sessions_listing()
+                self.rows = [{'id': '%1', 'after_write': after_write}]
+                if after_write:
+                    server.forget_sessions()
+                else:
+                    self.clock[0] += 2
+                with ThreadPoolExecutor(1) as pool, self.blocked_build() as (started, _, build), \
+                        patch.object(server, 'LISTING_WAIT', 0.2):
+                    before = time.perf_counter()
+                    reader = pool.submit(server.sessions_listing)
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(reader.result(1), first)
+                    self.assertGreaterEqual(time.perf_counter() - before, 0.2)
+                body, tag = server.sessions_listing()
+                self.assertEqual(json.loads(body)['sessions'], self.rows)
+                self.assertNotEqual(tag, first[1])
+                build.assert_called_once_with()
+                self.assertEqual(self.builds, 1)
+
+    def test_reader_waits_for_a_build_without_an_eligible_earlier_list(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                if expired:
+                    server.sessions_listing()
+                    self.clock[0] += 61
+                self.rows = [{'id': '%2', 'expired': expired}]
+                with ThreadPoolExecutor(1) as pool, self.blocked_build() as (started, release, build), \
+                        patch.object(server, 'LISTING_WAIT', 0.2):
+                    reader = pool.submit(server.sessions_listing)
+                    self.assertTrue(started.wait(2))
+                    with self.assertRaises(TimeoutError):
+                        reader.result(0.3)
+                    release.set()
+                    body, _ = reader.result(2)
+                self.assertEqual(json.loads(body)['sessions'], self.rows)
+                build.assert_called_once_with()
+
+    def test_reader_after_a_write_waits_for_a_build_from_its_generation(self):
+        with ThreadPoolExecutor(2) as pool, self.blocked_build() as (started, release, build):
+            old_rows = self.rows
+            previous = pool.submit(server.sessions_listing)
+            self.assertTrue(started.wait(2))
+            server.forget_sessions()
+            self.rows = [{'id': '%2'}]
+            reader = pool.submit(server.sessions_listing)
+            with self.assertRaises(TimeoutError):
+                reader.result(0.1)
+            build.assert_called_once_with()
+            release.set()
+            self.assertEqual(json.loads(previous.result(2)[0])['sessions'], old_rows)
+            self.assertEqual(json.loads(reader.result(2)[0])['sessions'], self.rows)
+            self.assertEqual(build.call_count, 2)
+
+    def test_build_exception_propagates_and_a_later_reader_can_retry(self):
+        server.sessions_listing()
+        for error in (OSError('status unavailable'), TimeoutError('status timed out')):
+            with self.subTest(error=error):
+                server.forget_sessions()
+                self.rows = [{'id': '%2', 'recovered': str(error)}]
+                rows = {'sessions': self.rows, 'default_thread': None}
+                with patch.object(server, 'build_listing', side_effect=[error, rows]) as build:
+                    with self.assertRaises(type(error)) as caught:
+                        server.sessions_listing()
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(json.loads(server.sessions_listing()[0]), rows)
+                self.assertEqual(build.call_count, 2)
 
     def route(self, if_none_match=None):
         handler = server.Handler.__new__(server.Handler)
