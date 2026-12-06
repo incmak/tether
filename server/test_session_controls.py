@@ -203,55 +203,19 @@ class ReviewDraftTests(unittest.TestCase):
             clear.assert_not_called()
             clear_unsent.assert_called_once_with(dict(self.entry, _review=True), self.message)
 
-    def test_review_send_failure_cleans_up_the_text_that_was_pasted(self):
+    def test_review_send_keeps_the_unsent_note_when_it_wraps_io_errors(self):
         entry = dict(self.entry, agent='antigravity')
-        failure = RuntimeError('An approval appeared during delivery.')
-        failure.pasted = 'Folder note\n\n' + self.message + '\n\n[Tether id example]'
-        with patch.object(server, 'send_text', side_effect=failure), \
-                patch.object(server, 'clear_unsent') as clear:
-            with self.assertRaises(RuntimeError) as caught:
-                server.review_send(entry, self.message, 'Working')
-        self.assertIs(caught.exception, failure)
-        self.assertEqual(str(failure), 'An approval appeared during delivery.')
-        clear.assert_called_once_with(dict(entry, _review=True), failure.pasted, pasted=True)
-
-    def test_review_send_kept_antigravity_paste_is_reported(self):
-        entry = dict(self.entry, agent='antigravity')
-        failure = RuntimeError('An approval appeared during delivery.')
-        failure.pasted = self.message
-        with patch.object(server, 'send_text', side_effect=failure), \
-                patch.object(server, 'clear_unsent', side_effect=RuntimeError(terminal.UNSENT_KEPT)):
-            with self.assertRaises(RuntimeError) as caught:
-                server.review_send(entry, self.message, 'Working')
-        self.assertIs(caught.exception, failure)
-        self.assertEqual(str(failure), 'An approval appeared during delivery. ' + terminal.UNSENT_KEPT)
-
-    def test_review_send_reports_kept_or_unchecked_paste_also_when_wrapping_io_errors(self):
-        entry = dict(self.entry, agent='antigravity')
-        for cleanup, note in ((RuntimeError(terminal.UNSENT_KEPT), terminal.UNSENT_KEPT),
-                              (RuntimeError('Antigravity is working.'), terminal.UNSENT_UNCHECKED),
-                              (OSError('tmux gone'), terminal.UNSENT_UNCHECKED)):
-            for failure, shown in ((RuntimeError('failed.'), 'failed.'),
-                                   (OSError('pipe'), 'Could not deliver the review message.')):
-                with self.subTest(cleanup=cleanup, failure=failure):
-                    failure.pasted = self.message
-                    with patch.object(server, 'send_text', side_effect=failure), \
-                            patch.object(server, 'clear_unsent', side_effect=cleanup):
-                        with self.assertRaises(RuntimeError) as caught:
-                            server.review_send(entry, self.message, 'Working')
-                    self.assertEqual(str(caught.exception), f'{shown} {note}')
-
-    def test_review_send_pasted_text_is_only_used_for_antigravity(self):
-        for agent in ('claude', 'codex'):
-            with self.subTest(agent=agent):
-                failure = RuntimeError('failed')
-                failure.pasted = 'Folder note\n\n' + self.message
-                with patch.object(server, 'stash_quiet_draft', return_value=None), \
-                        patch.object(server, 'send_text', side_effect=failure), \
+        for note in (terminal.UNSENT_KEPT, terminal.UNSENT_UNCHECKED, ''):
+            with self.subTest(note=note):
+                failure = OSError('pipe')
+                failure.unsent_note = note
+                with patch.object(server, 'send_text', side_effect=failure), \
                         patch.object(server, 'clear_unsent') as clear:
-                    with self.assertRaises(RuntimeError):
-                        server.review_send(dict(self.entry, agent=agent), self.message)
-                clear.assert_called_once_with(dict(self.entry, agent=agent, _review=True), self.message)
+                    with self.assertRaises(RuntimeError) as caught:
+                        server.review_send(entry, self.message, 'Working')
+                self.assertEqual(str(caught.exception), ' '.join(
+                    filter(None, ('Could not deliver the review message.', note))))
+                clear.assert_called_once_with(dict(entry, _review=True), self.message)
 
     def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
         for review, expected_enters in ((True, 1), (False, 2)):

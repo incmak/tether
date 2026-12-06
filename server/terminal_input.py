@@ -3123,50 +3123,18 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
         return
 
 
-AGY_PASTE_LINES = re.compile(r'\[Pasted text #\d+ \+(\d+) lines\]')
-AGY_PASTE_CHARS = re.compile(r'\[Pasted text #\d+ (\d+) chars\]')
-AGY_CAPPED_TOP = re.compile(r'↑ \d+ more lines')
-UNSENT_KEPT = 'The unsent text is still in the Antigravity input box. Clear it there, or tap Clear in the chat.'
+UNSENT_KEPT = "Tether's text is still in the Antigravity input box. Clear it in the terminal."
 UNSENT_UNCHECKED = ('Tether could not check the Antigravity input box after the failed send. '
-                    'Open the terminal: the unsent text may still be there.')
+                    'Open the terminal: its text may still be there.')
 
 
-def _agy_paste_shown(draft, pasted):
-    """True when the Antigravity box shows exactly the paste of `pasted`, in one of agy 1.5.25's three shapes:
-    the text itself or a placeholder with its count (counts read live, B1038). A capped composer never matches."""
-    rows = [row.strip() for row in draft if row.strip()]
-    flat = lambda text: ''.join(text.split())
-    if not rows:
-        return False
-    if len(rows) == 1 and ((m := AGY_PASTE_LINES.fullmatch(rows[0])) and int(m[1]) == len(pasted.splitlines())
-                           or (m := AGY_PASTE_CHARS.fullmatch(rows[0])) and int(m[1]) == len(pasted)):
-        return True
-    if AGY_CAPPED_TOP.fullmatch(rows[0]):
-        return False  # the hidden rows cannot be matched to the paste
-    return flat(''.join(rows)) == flat(pasted)
-
-
-def clear_unsent(entry, message, run=subprocess.run, *, pasted=False):
-    """Remove only the review message left in the box by a failed submit.
-    pasted: submit proved that it pasted `message` (exception attribute `pasted`). Antigravity clears only then,
-    also while it works, and raises with UNSENT_KEPT when the box holds text it cannot match to the paste."""
-    agy = entry['agent'] == 'antigravity'
-    if agy and not pasted:
-        return
+def clear_unsent(entry, message, run=subprocess.run):
+    """Remove only the review message left in the box by a failed submit."""
+    if entry['agent'] == 'antigravity':
+        return  # No key: Tether cannot prove the text in the box is its own paste; submit reports it (B1038).
     try:
-        draft = prompt_draft(entry, run, busy_ok=agy)
-        if agy:
-            if not any(draft):
-                return
-            if not _agy_paste_shown(draft, message):
-                raise RuntimeError(UNSENT_KEPT)
-            try:
-                clear_draft(entry, run, expect=draft)
-            except DraftChanged:
-                raise RuntimeError(UNSENT_KEPT) from None
-            return
         prefix = ''.join(message.split())[:30]
-        text = ''.join(''.join(draft).split())
+        text = ''.join(''.join(prompt_draft(entry, run)).split())
         if prefix and text.startswith(prefix):
             clear_draft(entry, run)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -3986,7 +3954,7 @@ class DraftChanged(DraftError):
 def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None):
     """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
-    # Live probes verified the clear keys in Antigravity's busy composer.
+    # The chat's Clear button, on request: live probes verified these keys in agy's busy composer (B1038).
     busy_ok = entry['agent'] == 'antigravity'
     try:
         draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex, busy_ok=busy_ok)
@@ -4002,30 +3970,14 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     if before_clear is not None:
         before_clear()
     keys('C-e')
-    shown = ''.join(''.join(draft).split())
-
-    def cleared():
-        """True when the box is empty. With `expect` on Antigravity, each read must keep only the start of the
-        last one (C-u and BSpace delete from the end); any other text is someone else's, so stop before a key."""
-        nonlocal shown
-        now = prompt_draft(entry, run, busy_ok=busy_ok)
-        if not any(now):
-            return True
-        if expect is not None and busy_ok:
-            text = ''.join(''.join(now).split())
-            if not shown.startswith(text):
-                raise DraftChanged
-            shown = text
-        return False
-
     # Ctrl+U clears to the start of the line; Backspace joins the previous line of a multi-line draft.
     for _ in range(40):
         keys('C-u')
         time.sleep(.05)
-        if cleared():
+        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
             return
         keys('BSpace')
-        if cleared():
+        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
             return
     raise DraftError('Could not clear the draft. Clear it in Termius.')
 
@@ -4213,12 +4165,21 @@ ENTER_SETTLE = {'codex': 0}
 ENTER_POLL = ('claude', 'codex')
 
 
-def _mark_pasted(exc, pasted, message):
-    """Tell the caller which text a failed send left in the input, so its cleanup can match it. Only before Enter:
-    after Enter the paste may be gone and a later paste may look the same (B1038)."""
-    if pasted and not isinstance(exc, UnconfirmedDelivery) and not hasattr(exc, 'pasted'):
-        exc.pasted = message
-    return exc
+def _note_unsent(exc, entry, run):
+    """After an Antigravity paste and before Enter, say whether Tether's text stayed in the box. No key is sent:
+    Tether cannot prove which draft is there (B1038). The note goes on `unsent_note` and, for a plain message,
+    at the end of the error text, so the chat, the work board and review_send all show it."""
+    if hasattr(exc, 'unsent_note'):
+        return
+    try:
+        verify(entry, run)
+        note = UNSENT_KEPT if any(prompt_draft(entry, run, busy_ok=True)) else ''
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        note = UNSENT_UNCHECKED
+    exc.unsent_note = note
+    if note and not isinstance(exc, (OSError, subprocess.SubprocessError)) and len(exc.args) == 1 \
+            and isinstance(exc.args[0], str):
+        exc.args = (f'{exc.args[0]} {note}',)
 
 
 def submit(entry, message, run=subprocess.run, *, proof=None):
@@ -4241,7 +4202,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
     enter_attempted = False
-    pasted = False  # a failure after this leaves our text in the input; review_send clears it (B1038)
+    pasted = False  # a failure after this and before Enter can leave our text in the input (B1038)
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -4306,13 +4267,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
                 if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
                     raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
-    except (DraftError, UnconfirmedDelivery) as exc:
-        _mark_pasted(exc, pasted and not enter_attempted, message)
+    except (DraftError, UnconfirmedDelivery):
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         if enter_attempted and entry.get('_review'):
             raise UnconfirmedDelivery('Could not confirm review message delivery.') from exc
-        _mark_pasted(exc, pasted and not enter_attempted, message)
+        if entry['agent'] == 'antigravity' and pasted and not enter_attempted:
+            _note_unsent(exc, entry, run)
         raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.

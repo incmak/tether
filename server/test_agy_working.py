@@ -215,104 +215,72 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
             terminal.clear_draft(self.entry, run)
         self.assert_keys(run, 'C-e', 'C-u')
 
-    def test_clear_unsent_clears_only_a_proved_paste_of_this_text(self):
+    def test_clear_unsent_never_reads_or_sends_keys(self):
+        # Tether cannot prove which draft is in the box, so it keeps any text (coordinator cut, B1038).
+        run = Mock(side_effect=AssertionError('no tmux call'))
+        for message in ('another line\n' * 19 + 'last line', 'é' * 1489,
+                        'After that, reply with the single word banana.'):
+            terminal.clear_unsent(self.entry, message, run)
+        run.assert_not_called()
+
+    def fail_after_paste(self, message, *frames, failure=None):
+        failure = failure or RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        empty = capture('busy_before_send', BUSY_FIXTURES)
+        run = self.pane(empty, empty, *frames)
+        with patch.object(terminal, 'antigravity_submit', side_effect=failure), \
+                self.assertRaises(type(failure)) as caught:
+            terminal.submit(self.entry, message, run)
+        self.assertIs(caught.exception, failure)
+        self.assert_keys(run)  # the paste only: no clear key
+        return failure, run
+
+    def test_failure_after_paste_reports_kept_text_without_keys(self):
         lines = 'another line\n' * 19
-        capped = '\n'.join(' '.join(f'word{n}' for n in range(50)) for _ in range(8))  # the probe's paste
-        for name, message, clears in (
-            ('busy_paste_lines', lines + 'last line', True),
-            ('busy_paste_lines', lines, False),
-            ('busy_paste_lines_narrow50', lines + 'last line', True),
-            ('busy_paste_chars', 'é' * 1489, True),
-            ('busy_paste_chars', 'é' * 1488, False),
-            ('busy_capped_draft', capped, False),  # hidden rows cannot be matched
-            ('busy_capped_draft', capped + ' extra', False),
-            ('busy_draft', 'After that, reply with the single word banana.', True),
-            ('busy_draft', 'After that, reply with the single word banana. More.', False),
-            ('busy_draft', 'Someone else typed this.', False),
+        for name, message in (
+            ('busy_paste_lines', lines + 'last line'),
+            ('busy_paste_lines_narrow50', lines + 'last line'),
+            ('busy_paste_chars', 'é' * 1489),
+            ('busy_capped_draft', 'word ' * 400),
+            ('busy_draft', 'After that, reply with the single word banana.'),
+            ('queued_draft', 'Draft under a queued row.\nSecond line.'),
         ):
-            with self.subTest(frame=name, length=len(message), clears=clears):
-                draft = capture(name, BUSY_FIXTURES)
-                run = self.pane(draft, draft, capture('busy_after_clear', BUSY_FIXTURES))
-                if clears:
-                    terminal.clear_unsent(self.entry, message, run, pasted=True)
-                else:
-                    with self.assertRaisesRegex(RuntimeError, 'still in the Antigravity input box'):
-                        terminal.clear_unsent(self.entry, message, run, pasted=True)
-                self.assert_keys(run, *(('C-e', 'C-u') if clears else ()))
-
-    def test_clear_unsent_without_proof_of_paste_keeps_a_matching_draft(self):
-        # A send refused before its paste: the box holds someone's draft, even when its count matches.
-        for name, message in (('busy_paste_lines', 'another line\n' * 19 + 'last line'),
-                              ('busy_paste_chars', 'é' * 1489),
-                              ('busy_draft', 'After that, reply with the single word banana.')):
             with self.subTest(frame=name):
-                run = self.pane()
-                terminal.clear_unsent(self.entry, message, run)
-                run.assert_not_called()
+                failure, _ = self.fail_after_paste(message, capture(name, BUSY_FIXTURES))
+                self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
+                self.assertEqual(str(failure), 'An approval appeared during delivery. Check Termius before retrying. '
+                                 + terminal.UNSENT_KEPT)
 
-    def test_clear_unsent_keeps_a_draft_that_changed_after_the_match(self):
-        run = self.pane(capture('busy_paste_lines', BUSY_FIXTURES), capture('busy_draft', BUSY_FIXTURES))
-        with self.assertRaisesRegex(RuntimeError, 'still in the Antigravity input box'):
-            terminal.clear_unsent(self.entry, 'another line\n' * 19 + 'last line', run, pasted=True)
-        self.assert_keys(run)
+    def test_reviewer_counterexamples_send_zero_keys(self):
+        # 1. Our 20-line paste, a failure before Enter, then a different 20-line paste: kept and reported.
+        failure, _ = self.fail_after_paste('another line\n' * 19 + 'other text',
+                                           capture('busy_paste_lines', BUSY_FIXTURES))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
+        # 2. A two-line draft that becomes other text: no clear loop runs, so no key can follow.
+        failure, _ = self.fail_after_paste('Draft under a queued row.\nSecond line.',
+                                           capture('busy_draft', BUSY_FIXTURES))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
 
-    def test_clear_with_expect_stops_when_a_later_read_is_not_what_is_left_of_the_draft(self):
-        three = capture('queued_draft', BUSY_FIXTURES)
-        for later in ('busy_draft', 'busy_paste_lines'):
-            with self.subTest(later=later):
-                run = self.pane(three, capture(later, BUSY_FIXTURES))
-                draft = terminal.prompt_draft(self.entry, self.pane(three), busy_ok=True)
-                with self.assertRaises(terminal.DraftChanged):
-                    terminal.clear_draft(self.entry, run, expect=draft)
-                self.assert_keys(run, 'C-e', 'C-u')
+    def test_failure_after_paste_with_an_empty_or_unreadable_box(self):
+        failure, _ = self.fail_after_paste('Short.', capture('busy_before_send', BUSY_FIXTURES))
+        self.assertEqual((failure.unsent_note, str(failure)), ('', 'An approval appeared during delivery. '
+                                                                   'Check Termius before retrying.'))
+        rows = plain(capture('busy_draft', BUSY_FIXTURES)).rstrip().splitlines()
+        rows[-6] = '  ' + rows[-6]
+        failure, _ = self.fail_after_paste('Short.', '\n'.join(rows))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_UNCHECKED)
+        failure, _ = self.fail_after_paste('Short.', capture('busy_draft', BUSY_FIXTURES), failure=OSError(5, 'pipe'))
+        self.assertEqual((failure.unsent_note, failure.args), (terminal.UNSENT_KEPT, (5, 'pipe')))
 
-    def test_clear_with_expect_follows_a_draft_that_shrinks_from_the_end(self):
-        two = capture('queued_draft', BUSY_FIXTURES)
-        rows = plain(two).splitlines()
-        start, end = terminal.antigravity_input_box(rows, busy_ok=True)
-        rows[start + 1] = ''  # C-u emptied the last row
-        run = self.pane(two, '\n'.join(rows), capture('queued', BUSY_FIXTURES))
-        draft = terminal.prompt_draft(self.entry, self.pane(two), busy_ok=True)
-        terminal.clear_draft(self.entry, run, expect=draft)
-        self.assert_keys(run, 'C-e', 'C-u', 'BSpace')
-
-    def test_submit_error_after_enter_carries_no_pasted_text(self):
-        empty = capture('busy_before_send', BUSY_FIXTURES)
-        failure = terminal.DeliveryUnknown({})
-        with patch.object(terminal, 'antigravity_submit', side_effect=failure), self.assertRaises(
-                terminal.DeliveryUnknown) as caught:
-            terminal.submit(self.entry, 'Keep working.', self.pane(empty, empty))
-        self.assertFalse(hasattr(caught.exception, 'pasted'))
-
-    def test_clear_unsent_with_an_empty_box_sends_nothing(self):
-        run = self.pane(capture('busy_before_send', BUSY_FIXTURES))
-        terminal.clear_unsent(self.entry, 'Anything.', run, pasted=True)
-        self.assert_keys(run)
-
-    def test_submit_error_after_paste_carries_full_message(self):
-        message = 'Keep working.\n\n[Tether id example]'
-        empty = capture('busy_before_send', BUSY_FIXTURES)
-        for previous in (None, 'earlier paste'):
-            with self.subTest(previous=previous):
-                failure = RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-                if previous is not None:
-                    failure.pasted = previous
-                run = self.pane(empty, empty)
-                with patch.object(terminal, 'antigravity_submit', side_effect=failure), \
-                        self.assertRaises(RuntimeError) as caught:
-                    terminal.submit(self.entry, message, run)
-                self.assertIs(caught.exception, failure)
-                self.assertIn('paste-buffer', [call.args[0][1] for call in run.call_args_list])
-                self.assertEqual(getattr(caught.exception, 'pasted', None), previous or message)
-
-    def test_submit_error_before_paste_has_no_pasted_message(self):
+    def test_failure_before_paste_or_after_enter_has_no_note(self):
         draft = capture('busy_draft', BUSY_FIXTURES)
-        run = self.pane(draft, draft)
         with self.assertRaises(terminal.DraftError) as caught:
-            terminal.submit(self.entry, 'Keep working.', run)
-        self.assertNotIn('paste-buffer', [call.args[0][1] for call in run.call_args_list])
-        self.assertFalse(hasattr(caught.exception, 'pasted'))
-
+            terminal.submit(self.entry, 'Keep working.', self.pane(draft, draft))
+        self.assertFalse(hasattr(caught.exception, 'unsent_note'))
+        empty = capture('busy_before_send', BUSY_FIXTURES)
+        with patch.object(terminal, 'antigravity_submit', side_effect=terminal.DeliveryUnknown({})), \
+                self.assertRaises(terminal.DeliveryUnknown) as caught:
+            terminal.submit(self.entry, 'Keep working.', self.pane(empty, empty))
+        self.assertFalse(hasattr(caught.exception, 'unsent_note'))
 
 class AntigravityTaskPanel1525Tests(unittest.TestCase):
     def test_captured_task_panels(self):
