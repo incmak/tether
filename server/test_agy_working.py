@@ -9,6 +9,7 @@ from prompt_actions import plain
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.22_working'
 BUSY_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_busy')
+TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
 
 
 def capture(name, folder=FIXTURES):
@@ -157,6 +158,37 @@ class AntigravityInputBoxTests(unittest.TestCase):
         with patch.object(terminal, 'verify'), self.assertRaises(terminal.DraftError):
             terminal.submit(entry, 'Keep working.', run)
         self.assertFalse(any(call.args[0][1] in ('paste-buffer', 'send-keys') for call in run.call_args_list))
+
+
+class AntigravityTaskPanel1525Tests(unittest.TestCase):
+    def test_captured_task_panels(self):
+        expected = {
+            'idle_task_120': ((16, 17), (16, 17), False, False),
+            'idle_task_draft_120': ((16, 17), (16, 17), False, False),
+            'idle_task_long_50': ((25, 26), (25, 26), False, False),
+            'idle_two_tasks_40': ((26, 27), (26, 27), False, False),
+            'idle_two_tasks_120': ((18, 19), (18, 19), False, False),
+            'working_task_120': (None, (14, 15), True, True),
+            'working_task_finished_120': (None, (23, 24), True, True),
+            'overlay_tasks_120': (None, None, None, None),
+            'overlay_tasks_40': (None, None, None, None),
+        }
+        paths = sorted(TASK_FIXTURES.glob('*.ansi'))
+        self.assertCountEqual([path.stem for path in paths], expected.keys())
+        for path in paths:
+            with self.subTest(frame=path.name):
+                box, busy_box, working, stop_state = expected[path.stem]
+                screen = plain(capture(path.stem, TASK_FIXTURES))
+                rows = screen.splitlines()
+                self.assertEqual(terminal.antigravity_input_box(rows), box)
+                self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), busy_box)
+                self.assertIs(terminal.antigravity_screen_working(screen), working)
+                self.assertIs(terminal.antigravity_stop_state(screen), stop_state)
+
+    def test_task_panel_lower_rule_must_match_composer(self):
+        rows = plain(capture('idle_task_120', TASK_FIXTURES)).rstrip().splitlines()
+        rows[-2] = rows[-2][:-1]
+        self.assertIsNone(terminal.antigravity_input_box(rows))
 
 
 class AntigravityLiveStatusTests(unittest.TestCase):
