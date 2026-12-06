@@ -1,5 +1,6 @@
 """Subagent reads use isolated transcripts and never write to real terminals."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import os
@@ -277,6 +278,114 @@ class SubagentTests(unittest.TestCase):
                 stream.write(json.dumps(self.record('assistant', str(index))) + '\n')
             subagents._cached(path, subagents._parse)
         self.assertEqual(len(subagents._cache), 1)
+
+    def test_parse_resumes_with_the_same_bounded_steps_and_tool_results(self):
+        def call(identifier, command):
+            return {'type': 'tool_use', 'id': identifier, 'name': 'Bash', 'input': {'command': command}}
+
+        def result(identifier, error=False):
+            return {'type': 'tool_result', 'tool_use_id': identifier, 'is_error': error}
+
+        path = self.agent(records=[self.record('assistant', [
+            call('dropped', 'old command'),
+            *({'type': 'text', 'text': str(index)} for index in range(399)),
+            call('duplicate', 'first command'),
+            call('cross', 'crosses the offset'),
+            call('duplicate', 'last command'),
+        ], model='initial-model', usage={'input_tokens': 10})])
+        info = path.stat()
+        first = subagents._parse(path)
+        snapshot = deepcopy(first)
+        self.assertFalse(first['_has_prompt'])
+        self.assertEqual(len(first['steps']), 400)
+        self.assertTrue(first['steps_cut'])
+        self.assertFalse(any(step.get('id') == 'dropped' for step in first['steps']))
+
+        with path.open('a') as stream:
+            stream.write(json.dumps(self.record('user', [
+                {'type': 'text', 'text': 'Late prompt'},
+                result('dropped'), result('cross', True), result('duplicate', True),
+            ])) + '\n')
+        second = subagents._parse(path, ((info.st_mtime_ns, info.st_size), first))
+        self.assertEqual(second, subagents._parse(path))
+        self.assertEqual(first, snapshot)
+        self.assertEqual(second['prompt'], 'Late prompt')
+        self.assertIn('dropped', second['tool_ids'])
+        self.assertIs(second['_results']['dropped'], False)
+        self.assertEqual([(step['title'], step['status'], step['is_error'])
+                          for step in second['steps'] if step['kind'] == 'tool'], [
+            ('first command', 'pending', False),
+            ('crosses the offset', 'complete', True),
+            ('last command', 'complete', True),
+        ])
+
+        info = path.stat()
+        with path.open('a') as stream:
+            stream.write(json.dumps(self.record('assistant', 'Final report', model='last-model')) + '\n')
+        last = subagents._parse(path, ((info.st_mtime_ns, info.st_size), second))
+        self.assertEqual(last, subagents._parse(path))
+        self.assertEqual(last['_offset'], path.stat().st_size)
+
+    def test_parse_reads_a_line_only_after_its_newline(self):
+        path = self.agent(records=[self.record('user', 'Prompt')])
+        offset = path.stat().st_size
+        line = json.dumps(self.record('assistant', 'Complete report', seconds=-90)).encode()
+        with path.open('ab') as stream:
+            stream.write(line[:30])
+        info = path.stat()
+        partial = subagents._parse(path)
+        self.assertEqual(partial['_offset'], offset)
+        self.assertIsNone(partial['report'])
+
+        # A complete JSON object without its newline can still grow into a longer, malformed line.
+        with path.open('ab') as stream:
+            stream.write(line[30:])
+        whole = subagents._parse(path, ((info.st_mtime_ns, info.st_size), partial))
+        self.assertEqual(whole['_offset'], offset)
+        self.assertIsNone(whole['report'])
+        info = path.stat()
+        with path.open('ab') as stream:
+            stream.write(json.dumps(self.record('assistant', 'Glued report', model='next-model')).encode() + b'\n')
+        glued = subagents._parse(path, ((info.st_mtime_ns, info.st_size), whole))
+        self.assertEqual(glued, subagents._parse(path))
+        self.assertIsNone(glued['report'])
+        self.assertNotEqual(glued['model'], 'next-model')
+        self.assertEqual(glued['_offset'], path.stat().st_size)
+
+        info = path.stat()
+        with path.open('ab') as stream:
+            stream.write(b'{malformed}\n' + json.dumps(self.record('assistant', 'Next report')).encode() + b'\n')
+        resumed = subagents._parse(path, ((info.st_mtime_ns, info.st_size), glued))
+        self.assertEqual(resumed, subagents._parse(path))
+        self.assertEqual([step['text'] for step in resumed['steps']], ['Next report'])
+        self.assertEqual(resumed['_offset'], path.stat().st_size)
+
+    def test_parse_reads_from_start_after_a_growing_rewrite_on_the_same_inode(self):
+        path = self.agent(records=[self.record('user', 'Prompt'),
+                                   self.record('assistant', 'Old report', model='old-model')])
+        info = path.stat()
+        first = subagents._parse(path)
+        replacement = b''.join(json.dumps(record).encode() + b'\n' for record in [
+            self.record('user', 'New prompt ' + 'x' * 400),
+            self.record('assistant', 'New report', model='new-model')])
+        self.assertGreater(len(replacement), info.st_size)
+        with path.open('r+b') as stream:  # Same inode.
+            stream.write(replacement)
+            stream.truncate()
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+        second = subagents._parse(path, ((info.st_mtime_ns, info.st_size), first))
+        self.assertEqual(second, subagents._parse(path))
+        self.assertEqual(second['model'], 'new-model')
+        self.assertEqual(second['report'], 'New report')
+
+    def test_parse_cache_reads_from_start_after_a_shrinking_rewrite(self):
+        path = self.agent()
+        self.assertEqual(subagents.detail(self.config, 'abc')['tools'], 3)
+        old_size = path.stat().st_size
+        self.write(path, [self.record('user', 'Replacement prompt')])
+        self.assertLess(path.stat().st_size, old_size)
+        data = subagents.detail(self.config, 'abc')
+        self.assertEqual((data['prompt'], data['tools'], data['steps']), ('Replacement prompt', 0, []))
 
     def test_cached_read_does_not_block_another_file(self):
         first_path, second_path = self.agent('first'), self.agent('second')

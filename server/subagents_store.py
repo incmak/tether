@@ -1,4 +1,4 @@
-"""Disk cache for the two resumable Claude transcript scans."""
+"""Disk cache for resumable Claude transcript and subagent log scans."""
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -18,6 +18,9 @@ CHECK_BYTES = 4096
 _TASK_FIELDS = {'starts', 'calls', 'stop_calls', 'shell_stops', 'notifications',
                 'completion_notices', 'refs', '_offset'}
 _MAIN_FIELDS = {'model', 'context', 'title', '_notifications', '_offset'}
+_PARSE_FIELDS = {'model', 'tokens', 'started', 'ended', 'tools', 'prompt', 'report', 'steps_cut',
+                 'tool_ids', '_results', '_assistant', '_has_prompt', 'steps', '_offset', '_check'}
+_TOOL_TEXT_FIELDS = {'id', 'name', 'title', 'status'}
 
 
 def encode(kind, value):
@@ -25,6 +28,8 @@ def encode(kind, value):
         value = dict(value, refs=list(value['refs']))
         for field in ('shell_stops', 'completion_notices'):
             value[field] = list(value[field].items())
+    elif kind == 'parse':
+        value = dict(value, tool_ids=list(value['tool_ids']))
     return zlib.compress(json.dumps(value, separators=(',', ':')).encode(), level=1)
 
 
@@ -83,15 +88,42 @@ def _completion(value):
     return tuple(value)
 
 
+def _parse_step(step):
+    _require(isinstance(step, dict) and step.get('kind') in ('text', 'tool'))
+    if step['kind'] == 'text':
+        _require(step.keys() == {'kind', 'text'} and isinstance(step['text'], str))
+    else:
+        _require(step.keys() - {'description'} == _TOOL_TEXT_FIELDS | {'kind', 'is_error'}
+                 and all(isinstance(step[field], str) for field in _TOOL_TEXT_FIELDS)
+                 and type(step['is_error']) is bool
+                 and ('description' not in step or isinstance(step['description'], str)))
+
+
 def decode(kind, blob):
     value = json.loads(zlib.decompress(blob))
-    _require(isinstance(value, dict) and value.keys() == (_TASK_FIELDS if kind == 'tasks' else _MAIN_FIELDS))
+    fields = {'tasks': _TASK_FIELDS, 'main': _MAIN_FIELDS, 'parse': _PARSE_FIELDS}.get(kind)
+    _require(isinstance(value, dict) and value.keys() == fields)
     _require(type(value['_offset']) is int and value['_offset'] >= 0)
     if kind == 'main':
         # The scan takes model directly from the transcript JSON.
         _require(value['context'] is None or type(value['context']) is int)
         _require(_text_or_none(value['title']))
         value['_notifications'] = _notifications(value['_notifications'])
+        return value
+    if kind == 'parse':
+        _require(all(_text_or_none(value[field]) for field in ('model', 'prompt', 'report')))
+        _require(value['tokens'] is None or type(value['tokens']) is int)
+        _require(type(value['tools']) is int and value['tools'] >= 0)
+        _require(isinstance(value['_check'], str) and len(value['_check']) == 64)
+        _require(all(type(value[field]) is bool for field in ('steps_cut', '_assistant', '_has_prompt')))
+        _require(all(value[field] is None or type(value[field]) in (str, int, float)
+                     for field in ('started', 'ended')))
+        _require(_strings(value['tool_ids']))
+        _require(isinstance(value['_results'], dict) and all(type(result) is bool for result in value['_results'].values()))
+        _require(isinstance(value['steps'], list) and len(value['steps']) <= 400)
+        for step in value['steps']:
+            _parse_step(step)
+        value['tool_ids'] = set(value['tool_ids'])
         return value
     _require(isinstance(value['stop_calls'], dict))
     for field in ('starts', 'calls'):
