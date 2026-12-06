@@ -1,4 +1,4 @@
-// A tab clicked inside a split slot opens in that slot; the split stays.
+// A tab clicked in the shared workspace tab row opens in the focused slot; a split with a guest of another session stays.
 // Serve the build in ui/dist (or DIST) through request routes. Every API request uses fixtures.
 const { strict: assert } = require('node:assert')
 const { mkdirSync } = require('node:fs')
@@ -66,27 +66,39 @@ async function main() {
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'domcontentloaded', timeout: 45000 })
     await page.locator('.slot').nth(1).waitFor()
     const labels = () => page.locator('.slot .chat-header h1').allInnerTexts()
-    const tab = (slot, name) => page.locator(`.slot[data-slot="${slot}"] .pane-tabs [role="tab"]`).filter({ hasText: name })
+    // One shared tab row above the slots (774bc045): the layout session's tabs, then the guests from other sessions.
+    const row = page.locator('.desktop-top-tabs > .workspace-tabs')
+    const tab = name => row.locator('[role="tab"]').filter({ hasText: name })
     const settle = want => page.waitForFunction(want => [...document.querySelectorAll('.slot .chat-header h1')].map(el => el.innerText).join('|') === want.join('|'), want)
+    const focused = async slot => assert.equal(await page.locator(`.slot[data-slot="${slot}"].focused`).count(), 1, `Slot ${slot} has the focus`)
+    const split = async () => assert.equal(await page.locator('.slot').count(), 2, 'The split stays')
     assert.deepEqual(await labels(), ['Alpha', 'Gamma'])
+    assert.equal(await page.locator('.slots .pane-tabs').count(), 0, 'The slots have no tab strips of their own')
+    assert.equal(await row.locator('.workspace-own-tabs [role="tab"]').count(), 2, 'The layout session has two tabs in the row')
+    assert.equal(await row.locator('.workspace-guests [role="tab"]').filter({ hasText: 'Gamma' }).count(), 1, 'The guest has a tab in the row')
+    await focused(0)
 
-    // The guest slot: a sibling tab of another session opens in that slot, not as its own full-width layout.
-    await tab(1, 'Delta').click()
-    await settle(['Alpha', 'Delta'])
-    assert.equal(await page.locator('.slot').count(), 2, 'The split stays')
-    assert.equal(await page.locator('.slot[data-slot="1"].focused').count(), 1, 'The clicked slot has the focus')
-    console.log('Split: a tab of the guest session opens in its slot')
-
-    // The first slot: a tab of the layout session opens in that slot.
-    await tab(0, 'Beta').click()
-    await settle(['Beta', 'Delta'])
-    assert.equal(await page.locator('.slot[data-slot="0"].focused').count(), 1)
-    console.log('Split: a tab of the layout session opens in its slot')
-
-    // Back to the guest slot: its first tab opens there again, and the first slot keeps Beta.
-    await tab(1, 'Gamma').click()
+    // A tab of the layout session opens in the focused slot.
+    await tab('Beta').click()
     await settle(['Beta', 'Gamma'])
-    assert.equal(await page.locator('.slot').count(), 2)
+    await split()
+    await focused(0)
+    console.log('Split: a tab of the layout session opens in the focused slot')
+
+    // The guest tab of another session moves into the focused slot. It does not open its own session layout.
+    await tab('Gamma').click()
+    await settle(['Gamma', 'Beta'])
+    await split()
+    await focused(0)
+    console.log('Split: the guest tab moves into the focused slot; the layout stays')
+
+    // Focus the second slot: the next tab opens there, and the first slot keeps the guest.
+    await page.locator('.slot[data-slot="1"] .slot-badge').click()
+    await focused(1)
+    await tab('Alpha').click()
+    await settle(['Gamma', 'Alpha'])
+    await split()
+    await focused(1)
     console.log('Split: the slots stay after each tab click')
     assert.deepEqual(errors, [])
   } finally {
