@@ -512,11 +512,7 @@ def mak_reply(worker, thread, *, actor=None):
     if not thread:
         return 0
     key = (worker, thread)
-    try:  # Most sends have no saved cap: look without waiting for the store lock first.
-        if not any(_restartable(row, key) for row in _read()):
-            return 0
-    except (OSError, ValueError):
-        pass
+    # Decide under the store lock: a writer such as Stop Review can save the cap while this reply waits.
     with _lock:
         rows = _read()
         if key in _feedback_in_flight or any(_is_link(row) and _cap_key(row) == key for row in rows):

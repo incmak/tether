@@ -446,6 +446,32 @@ class EndpointTests(unittest.TestCase):
         self.assertIn('review store unavailable', stderr.getvalue())
         self.assert_cap_unchanged(cap)
 
+    def test_failed_restart_report_does_not_fail_accepted_send(self):
+        cap = self.save_cap()
+
+        class Broken(io.StringIO):
+            def flush(self):
+                raise OSError('stderr closed')
+
+        with patch.object(server.review_links, '_write', side_effect=OSError('review store unavailable')), \
+                patch('sys.stderr', Broken()):
+            self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+        self.assert_cap_unchanged(cap)
+
+    def test_reply_restarts_a_cap_that_a_store_writer_saves_meanwhile(self):
+        # Stop Review holds the store lock while it saves the cap. A reply in that window waits and restarts it.
+        result = []
+        with server.review_links._lock:
+            reply = threading.Thread(target=lambda: result.append(
+                server.review_links.mak_reply('%1', WORKER_THREAD, actor={'source': 'ui'})))
+            reply.start()
+            reply.join(.2)
+            self.save_cap()
+        reply.join(5)
+        self.assertEqual(result, [1])
+        self.assertEqual(json.loads(self.store.read_text())[0]['counts'], {})
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):

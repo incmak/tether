@@ -922,8 +922,11 @@ def _mak_reply(headers, text):
 def _restart_saved_review(entry, headers):
     try:
         review_links.mak_reply(entry['id'], helper_tabs.verified_thread(entry), actor=audit.actor_from_request(headers))
-    except Exception as exc:
-        print(f"Could not restart the saved review for {entry['id']}: {exc}", file=sys.stderr, flush=True)
+    except Exception as exc:  # the send is already delivered: a failed restart or report must not fail it
+        try:
+            print(f"Could not restart the saved review for {entry['id']}: {exc}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
 
 def task_answer(body, tree, *, resume_check=None, headers=None):
