@@ -313,20 +313,26 @@ def review_turn_open(entry):
 
 def review_turn_source(entry, *, include_running=False):
     """Return the source and transcript times of the latest turn for the review watcher."""
+    return _review_turn_source(entry, partial(review_links.prompt_source, entry), include_running=include_running)
+
+
+def _review_turn_source(entry, identify, *, include_running, strict=False):
     include_running = include_running and entry.get('agent') in ('claude', 'codex')
 
     def classify(records, **options):
-        identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
                                                  include_running=include_running, **options)
 
-    result = classify(notification_records(entry, with_offset=True, require_read=True), latest_turn=include_running)
+    read_options = {'with_offset': True, 'require_read': True}
+    if strict:
+        read_options['strict'] = True
+    result = classify(notification_records(entry, **read_options), latest_turn=include_running)
     if entry.get('agent') == 'antigravity':
-        if result[0] in ('user', 'unknown', 'unknown-background'):
+        if strict or result[0] in ('user', 'unknown', 'unknown-background'):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
-            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
+            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, **read_options)
             if whole:
                 result = classify(records, latest_turn=True)
             elif result[0] == 'user':
@@ -334,12 +340,27 @@ def review_turn_source(entry, *, include_running=False):
     elif result[0] in ('unknown', 'unknown-background'):
         # latest_turn: a prompt after the latest reply starts a turn with no reply yet.
         # The wider tail must not credit an earlier turn's prompt to it.
-        result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
+        result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, **read_options),
                           latest_turn=True)
     return result
 
 
-saved_review_turn_source = partial(review_turn_source, include_running=True)
+def saved_review_turn_source(entry):
+    """Require a recorded Mak delivery before a saved cap can credit the latest prompt."""
+    key = (entry['id'], helper_tabs._thread(entry))
+
+    def identify(record, text):
+        if source := review_links.prompt_source(entry, record, text):
+            return source
+        digest = _task_prompt_digest(text)
+        # Queued deliveries can reach the transcript long after their submit call.
+        if any(saved == digest for saved, _, _ in TASK_AUTOMATED.get(key, ())):
+            return 'tether'
+        if any(saved == digest for saved, _, _ in TASK_USER_PROMPTS.get(key, ())):
+            return None
+        return 'unconfirmed'
+
+    return _review_turn_source(entry, identify, include_running=True, strict=True)
 
 
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
@@ -792,6 +813,7 @@ TASK_CLOSER = task_tree_close.Closer()
 TASK_SEND_AT = {}
 TASK_USER_AT = {}
 TASK_AUTOMATED = {}
+TASK_USER_PROMPTS = {}
 TASK_VIEW_AT = {}
 
 
@@ -822,9 +844,10 @@ def task_close_sweep(entries):
             for activity in (TASK_SEND_AT, TASK_USER_AT):
                 for pane in activity.keys() - tree.options.keys():
                     activity.pop(pane, None)
-            for key in list(TASK_AUTOMATED):
-                if key[0] not in tree.options:
-                    TASK_AUTOMATED.pop(key, None)
+            for prompts in (TASK_AUTOMATED, TASK_USER_PROMPTS):
+                for key in list(prompts):
+                    if key[0] not in tree.options:
+                        prompts.pop(key, None)
         with WATCHING_LOCK:
             for pane in TASK_VIEW_AT.keys() - tree.options.keys():
                 TASK_VIEW_AT.pop(pane, None)
@@ -2016,12 +2039,13 @@ NOTIFICATION_TAIL_BYTES = 256 * 1024
 NOTIFICATION_TAIL_MAX_BYTES = 32 * 1024 * 1024
 
 
-def notification_records(entry, *, with_offset=False, require_read=False):
+def notification_records(entry, *, with_offset=False, require_read=False, strict=False):
     """Read a bounded tail without tmux or history cache locks."""
-    return _transcript_tail_records(entry, NOTIFICATION_TAIL_BYTES, with_offset=with_offset, require_read=require_read)
+    return _transcript_tail_records(entry, NOTIFICATION_TAIL_BYTES, with_offset=with_offset,
+                                    require_read=require_read, strict=strict)
 
 
-def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=False, require_read=False):
+def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=False, require_read=False, strict=False):
     """Read the last tail_bytes. With whole, also return whether the read started at the file start."""
     records, start = [], None
     if entry.get('agent') in ('claude', 'codex', 'antigravity') and not entry.get('ambiguous'):
@@ -2030,15 +2054,23 @@ def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=Fals
                 size = stream.seek(0, os.SEEK_END)
                 start = max(0, size - tail_bytes)
                 stream.seek(start)
+                clipped = start > 0
+                if strict and clipped:
+                    stream.seek(start - 1)
+                    clipped = stream.read(1) != b'\n'
                 tail = stream.read(tail_bytes)
             offset = start
-            if start:
-                prefix, newline, tail = tail.partition(b'\n')  # discard a record clipped by the byte limit
+            if clipped:
+                prefix, newline, tail = tail.partition(b'\n')
                 offset += len(prefix) + len(newline)
             for line in tail.splitlines(keepends=True):
                 try:
                     record = json.loads(line)
-                except (ValueError, UnicodeError):
+                except (ValueError, RecursionError) as exc:
+                    if strict:
+                        raise injected_prompts.ReceiptsUnreadable(f'Malformed transcript record at byte {offset}') from exc
+                    if isinstance(exc, RecursionError):
+                        raise
                     record = None
                 if isinstance(record, dict):
                     if with_offset and entry['agent'] == 'codex':
@@ -2052,6 +2084,11 @@ def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=Fals
     return (records, start == 0) if whole else records
 
 
+def _task_prompt_digest(text):
+    text = injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
+    return helper_tabs.digest(text.strip())
+
+
 def task_user_prompt_at(entry):
     """Distinguish a user prompt from a review or another Tether agent's delivery."""
     pane, thread = entry['id'], entry.get('thread')
@@ -2063,7 +2100,7 @@ def task_user_prompt_at(entry):
             return review
         timestamp = notification_priority._timestamp(record)
         if timestamp is not None and recent:
-            digest = helper_tabs.digest(continuations.unwrap(text).strip())
+            digest = _task_prompt_digest(text)
             if any(saved == digest and start <= timestamp <= end for saved, start, end in recent):
                 return 'tether'
 
@@ -2550,13 +2587,14 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             delivery = terminal_submit(config, wrapped)
     thread = helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
+    if thread:
+        key = (pane, thread)
+        # Task closing still uses the delivery window. Saved reviews match the prompt even after a queue delay.
+        task_delivery = (_task_prompt_digest(message), started, time.time() + 1)
+        prompts = TASK_USER_PROMPTS if user else TASK_AUTOMATED
+        prompts[key] = (*prompts.get(key, ())[-15:], task_delivery)
     if user:
         task_user_delivery(config)
-    elif thread:
-        key = (pane, thread)
-        # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
-        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
-        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
         continuations.sent(config, marker)
     return delivery

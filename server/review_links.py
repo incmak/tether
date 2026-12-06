@@ -471,8 +471,7 @@ def _is_saved_cap_restart(cap, turn):
         return False
     source, started_at, _ = turn
     return (source == 'user' and _is_time(started_at)
-            and started_at > cap['saved_at'] and started_at > cap.get('review_turn_at', float('-inf'))
-            and not _parent_sent(cap, started_at) and not _agent_prompt_fresh(cap))
+            and started_at > cap['saved_at'] and started_at > cap.get('review_turn_at', float('-inf')))
 
 
 def _audit_restart(cap):
@@ -1138,17 +1137,15 @@ def _parent_can_decide(cap):
 
 
 def mark_parent_send(worker, *, worker_thread=None):
-    """Stamp the worker's caps before a parent prompt is delivered: its turn can finish before the send
-    returns. An upgrade pause reads the stamp, and so does a saved cap bound to a conversation: a helper send has no receipt, so its turn
-    must not read as Mak's restart (B626). A failed send keeps it: the pause then holds for at most
+    """Stamp the worker's live caps before a parent prompt is delivered: its turn can finish before the send
+    returns. Only an upgrade pause reads the stamp. A failed send keeps it: the pause then holds for at most
     AGENT_PROMPT_TTL. agent_prompt() still runs after delivery (B189)."""
     with _lock:
         rows = _read()
         at = time.time()
         marked = False
         for cap in rows:
-            if _is_cap(cap) and _matches(cap, worker, worker_thread) and (
-                    not _saved(cap) or cap.get('worker_thread') is not None):
+            if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
                 cap['parent_send_at'] = at
                 marked = True
         if marked:
@@ -3157,16 +3154,14 @@ def _claim_upgrade_alerts(rows, entries, unavailable):
 
 def _restart_saved_caps(rows, links, entries, turn_source):
     if turn_source is None:
-        return set()
+        return
     live = {_cap_key(link) for link in links}
     candidates = {_cap_key(cap): cap for cap in rows if _is_cap(cap)
                   and _can_restart_saved_cap(cap, entries.get(cap['worker']), live)}
-    unavailable, restarts = set(), {}
+    restarts = {}
     for key, cap in candidates.items():
         turn = _read_saved_cap_turn(turn_source, entries[key[0]])
-        if turn is None:
-            unavailable.add(key)
-        elif _is_saved_cap_restart(cap, turn):
+        if _is_saved_cap_restart(cap, turn):
             restarts[key] = cap
     if restarts:
         with _lock:
@@ -3175,7 +3170,7 @@ def _restart_saved_caps(rows, links, entries, turn_source):
             restarted = []
             for key, snapshot in restarts.items():
                 cap = _cap_for(rows, key)
-                # A relink, grant or parent marker may have arrived during the transcript read.
+                # A relink or grant may have arrived during the transcript read.
                 if cap == snapshot and key not in live and key not in _feedback_in_flight:
                     _reset_cap(cap)
                     restarted.append(cap)
@@ -3183,7 +3178,6 @@ def _restart_saved_caps(rows, links, entries, turn_source):
                 _write(rows)
         for cap in restarted:
             _audit_restart(cap)
-    return unavailable
 
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
@@ -3223,8 +3217,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
         links = [row for row in rows if _is_link(row)]
         upgrade_paused = {_cap_key(row) for row in rows if _is_cap(row) and row.get('paused') == UPGRADE_PAUSE}
         awaiting = {link['reviewer'] for link in links if link.get('awaiting') and _cap_key(link) not in upgrade_paused}
-        unavailable = _restart_saved_caps(rows, links, by_pane,
-                                          turn_source if saved_turn_source is None else saved_turn_source)
+        _restart_saved_caps(rows, links, by_pane, turn_source if saved_turn_source is None else saved_turn_source)
 
         def clear(pane):
             return pane not in awaiting and time.monotonic() - _last_sent.get(pane, float('-inf')) >= SEND_GAP
@@ -3318,7 +3311,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                              f'“{name}”: Tether could not find the reviewer reply. '
                              f'Ask the reviewer again, or send its latest reply. Latest reply: “{preview}”'),
                        review={'worker': key[0], 'reviewer': reviewer, 'id': updated['stalled']})
-        unavailable.update(key for key, read in turn_reads.items() if read is None)
+        unavailable = {key for key, read in turn_reads.items() if read is None}
         with _lock:
             rows = _read()
             caps = [row for row in rows if _is_cap(row)]

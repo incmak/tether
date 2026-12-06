@@ -2749,12 +2749,50 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotEqual(cap['cap_reset'], previous['cap_reset'])
         review_links.check_cap('%13', WORKER_THREAD)
 
+    def isolate_saved_deliveries(self):
+        for name in ('TASK_AUTOMATED', 'TASK_USER_PROMPTS', 'TASK_SEND_AT'):
+            self.enterContext(patch.object(server, name, {}, create=True))
+        self.worker.update(codex_binding='open', registry=True)
+
+    def deliver_saved_prompt(self, prompt, *, user, at):
+        with own_time(server, time=lambda: at), server.SEND_LOCK, \
+                patch.object(server, 'terminal_submit'), patch.object(server, 'task_user_delivery'):
+            server.submit_locked(prompt, self.worker, user=user, exact=True)
+
+    def saved_turn(self, prompt, *, started=1002, finished=None):
+        record = claude if self.worker['agent'] == 'claude' else codex
+
+        def at(role, text, stamp):
+            return dict(record(role, text), timestamp=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+
+        records = [at('user', prompt, started)]
+        if finished is not None:
+            records.append(at('assistant', 'Done', finished))
+        write_records(Path(self.worker['transcript']), records)
+
+    def assert_saved_cap_refused(self, previous, path):
+        self.turn_source = Mock(wraps=server.saved_review_turn_source)
+        with patch.object(review_links, 'TURN_SOURCE', self.turn_source):
+            if path == 'watcher':
+                self.observe(**{'%13': 'Working'})
+            else:
+                with self.assertRaisesRegex(ValueError, re.escape(review_links.CAP_ERROR)):
+                    if path == 'check_cap':
+                        review_links.check_cap('%13', WORKER_THREAD, worker_entry=self.worker)
+                    else:
+                        self.add(worker_thread=WORKER_THREAD, worker_entry=self.worker, reset=False)
+        self.turn_source.assert_called_once_with(self.worker)
+        self.assertEqual(self.rows(), [previous])
+
     def test_linkless_mak_turn_restarts_cap_on_watcher_tick(self):
         self.enterContext(own_time(review_links, time=lambda: 1010))
+        self.isolate_saved_deliveries()
         for mak_grant, (state, finished) in product((False, True), (('Working', None), ('Idle', 1002))):
             with self.subTest(mak_grant=mak_grant, state=state):
                 previous = self.stopped_cap(mak_grant=mak_grant, pause_alert_pending=True)
-                self.turn_source = Mock(return_value=('user', 1001, finished))
+                self.deliver_saved_prompt('Continue the review', user=True, at=1001)
+                self.saved_turn('Continue the review', started=1001, finished=finished)
+                self.turn_source = Mock(wraps=server.saved_review_turn_source)
                 with patch.object(audit, 'record') as record:
                     self.observe(**{'%13': state})
                 self.assert_saved_cap_restarted(previous)
@@ -2770,6 +2808,8 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_linkless_watcher_reads_a_running_native_turn(self):
         self.enterContext(own_time(review_links, time=lambda: 1010))
+        self.isolate_saved_deliveries()
+        self.deliver_saved_prompt('More rounds', user=True, at=1001)
 
         def at(record, stamp):
             return dict(record, timestamp=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
@@ -2809,10 +2849,13 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_linkless_mak_turn_restarts_cap_when_validating_a_reviewer(self):
         self.enterContext(own_time(review_links, time=lambda: 1010))
+        self.isolate_saved_deliveries()
+        self.deliver_saved_prompt('Continue', user=True, at=1001)
+        self.saved_turn('Continue')
         for mak_grant in (False, True):
             with self.subTest(mak_grant=mak_grant):
                 previous = self.stopped_cap(mak_grant=mak_grant)
-                read = Mock(return_value=('user', 1001, None))
+                read = Mock(wraps=server.saved_review_turn_source)
                 request = dict(session='%13', thread=WORKER_THREAD, agent='claude', message='', review='new')
                 worker = dict(self.worker, writable=True)
                 with patch.object(review_links, 'TURN_SOURCE', read):
@@ -2824,10 +2867,13 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_linkless_mak_turn_restarts_cap_when_linking_a_reviewer(self):
         self.enterContext(own_time(review_links, time=lambda: 1010))
+        self.isolate_saved_deliveries()
+        self.deliver_saved_prompt('Try another review', user=True, at=1001)
+        self.saved_turn('Try another review', finished=1003)
         for mak_grant in (False, True):
             with self.subTest(mak_grant=mak_grant):
                 previous = self.stopped_cap(mak_grant=mak_grant)
-                read = Mock(return_value=('user', 1001, 1002))
+                read = Mock(wraps=server.saved_review_turn_source)
                 with patch.object(review_links, 'TURN_SOURCE', read), \
                         patch.object(agent_tabs, 'live_status', self.status):
                     linked = agent_tabs.link_pair({'worker': '%13', 'reviewer': '%12'}, self.entries, self.reply)
@@ -2848,8 +2894,6 @@ class ReviewLinksTests(unittest.TestCase):
             ('no start time', ('user', None, 1002), {}, self.worker),
             ('already judged', ('user', 1001, 1002), {'review_turn_at': 1001}, self.worker),
             ('unreadable', None, {}, self.worker),
-            ('parent send', ('user', 1001, None), {'parent_send_at': 1000}, self.worker),
-            ('fresh agent marker', ('user', 1001, None), {'agent_prompt': 1000}, self.worker),
             ('different thread', ('user', 1001, None), {}, dict(self.worker, thread=PARENT_THREAD)),
             ('upgrade pause', ('user', 1001, None), {'paused': review_links.UPGRADE_PAUSE, 'upgrade_alerted': True},
              self.worker),
@@ -2873,30 +2917,84 @@ class ReviewLinksTests(unittest.TestCase):
                     self.assertEqual(str(caught.exception), error)
                 self.assertEqual(self.rows(), [previous])
 
-    def test_owner_send_to_a_linkless_capped_worker_is_not_maks_reply(self):
-        # A helper send has no receipt, so its turn reads as 'user'. The stamp before delivery must refuse it.
-        clock = [1001]
-        self.enterContext(own_time(review_links, time=lambda: clock[0]))
-        previous = self.stopped_cap()
+    def test_linkless_cap_refuses_automated_delivery_even_after_queue_delay(self):
+        self.isolate_saved_deliveries()
+        self.enterContext(own_time(review_links, time=lambda: 2000))
+        for source, started, path in product(('broadcast', 'helper'), (1002, 1900), ('watcher', 'check_cap', 'add')):
+            with self.subTest(source=source, started=started, path=path):
+                previous = self.stopped_cap()
+                prompt = f'Continue the review ({source})'
+                if source == 'helper':
+                    with own_time(review_links, time=lambda: 1001):
+                        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+                    previous, = self.rows()
+                self.deliver_saved_prompt(prompt, user=False, at=1001)
+                self.saved_turn(prompt, started=started, finished=started + 1)
+                self.assertEqual(server.review_turn_source(self.worker)[0], 'user')
+                self.assert_saved_cap_refused(previous, path)
+
+    def test_linkless_cap_restarts_for_mak_right_after_an_owner_send(self):
+        self.isolate_saved_deliveries()
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        # Older saved rows can still have the timestamp and marker from earlier versions.
+        previous = self.stopped_cap(parent_send_at=1001, agent_prompt=1001)
         review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
-        stamped = self.rows()
-        self.assertEqual(stamped, [dict(previous, parent_send_at=1001)])
-        clock[0] = 1010
-        self.turn_source = Mock(return_value=('user', 1002, None))
-        self.observe(entries=[self.worker, self.reviewer])
-        self.assertEqual(self.rows(), stamped)
-        with patch.object(review_links, 'TURN_SOURCE', self.turn_source):
-            with self.assertRaises(ValueError) as caught:
-                review_links.check_cap('%13', WORKER_THREAD, worker_entry=self.worker)
-        self.assertEqual(str(caught.exception), review_links.CAP_ERROR)
-        # Mak's own reply after the stamp's window still restarts the review.
-        later = 1001 + review_links.AGENT_PROMPT_TTL + 1
-        clock[0] = later + 5
-        self.turn_source = Mock(return_value=('user', later, None))
-        self.observe(entries=[self.worker, self.reviewer])
+        self.deliver_saved_prompt('Owner update', user=False, at=1001)
+        self.deliver_saved_prompt('Mak asks for more rounds', user=True, at=1002)
+        self.saved_turn('Mak asks for more rounds', started=1002)
+        self.turn_source = server.saved_review_turn_source
+        self.observe(**{'%13': 'Working'})
+        self.assert_saved_cap_restarted(previous)
         cap, = self.rows()
-        self.assertNotIn('paused', cap)
-        self.assertEqual(cap['counts'], {})
+        self.assertEqual(cap['parent_send_at'], 1001)
+
+    def test_linkless_cap_refuses_unrecorded_user_turn(self):
+        self.isolate_saved_deliveries()
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        for path in ('watcher', 'check_cap', 'add'):
+            with self.subTest(path=path):
+                previous = self.stopped_cap()
+                self.saved_turn('Typed in the terminal', finished=1003)
+                self.assertEqual(server.review_turn_source(self.worker)[0], 'user')
+                self.assert_saved_cap_refused(previous, path)
+
+    def test_linkless_cap_refuses_an_earlier_mak_turn_with_a_malformed_tail(self):
+        self.isolate_saved_deliveries()
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        self.deliver_saved_prompt('Mak asks for a review', user=True, at=1001)
+        self.saved_turn('Mak asks for a review', finished=1003)
+        with Path(self.worker['transcript']).open('a') as transcript:
+            transcript.write('{"type":"event_msg","payload":')
+        for path in ('watcher', 'check_cap', 'add'):
+            with self.subTest(path=path):
+                previous = self.stopped_cap()
+                self.assert_saved_cap_refused(previous, path)
+        with self.assertRaises(injected_prompts.ReceiptsUnreadable):
+            server.saved_review_turn_source(self.worker)
+
+    def test_unreadable_linkless_turn_still_delivers_the_pending_round_limit_alert_once(self):
+        self.add(worker_thread=WORKER_THREAD)
+        self.add(reviewer='%21', worker_thread=WORKER_THREAD, reset=False)
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        self.set_counts(cap, '%12', rounds=2)
+        self.set_counts(cap, '%21', rounds=1)
+        self.file.write_text(json.dumps(rows))
+        self.assertTrue(review_links.remove('%13', '%12'))
+        self.assertTrue(review_links.remove('%13', '%21'))
+        cap, = self.rows()
+        self.assertTrue(cap['pause_alert_pending'])
+        self.turn_source = Mock(side_effect=injected_prompts.ReceiptsUnreadable('unavailable'))
+
+        self.observe(entries=[self.worker])
+        self.alert.assert_called_once_with(
+            'Review paused', '“Fix the bug” reached the round limit (3 rounds). '
+            'Tap Allow 2 more rounds in Tether or answer in that tab to restart reviews.', '%13')
+        self.turn_source.assert_called_once_with(self.worker)
+        self.observe(entries=[self.worker])
+        self.alert.assert_called_once()
+        saved, = self.rows()
+        self.assertEqual(saved, {key: value for key, value in cap.items() if key != 'pause_alert_pending'})
 
     def test_saved_counts_follow_the_reviewer_pane_and_thread_on_relink(self):
         for counts in ((3, 1), (1, 3)):
