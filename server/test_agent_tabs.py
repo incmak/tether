@@ -27,6 +27,46 @@ import terminal_input
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
 
+class LinkTargetTests(unittest.TestCase):
+    def test_resolves_names_and_ids_without_using_labels_or_the_caller(self):
+        caller = dict(id='%11', tmux_session='$1', pane_name='Caller')
+        target = dict(id='%12', tmux_session='$1', pane_name=' Review ', agent_name='Agent name', label='Claude')
+        other = dict(id='%13', tmux_session='$2', pane_name='%12')
+        entries = [caller, target, other]
+        for name, expected in (('Review', target), (' \ufeffrEVIEW\t', target), ('agent name', target),
+                               ('Caller', None), ('%11', None), ('%12', target), ('Claude', None), (' ', None)):
+            with self.subTest(name=name):
+                self.assertIs(agent_tabs.link_target(name, entries, caller), expected)
+
+    def test_picks_a_single_match_in_the_callers_session(self):
+        caller = dict(id='%11', tmux_session='$1', pane_name='Shared')
+        target = dict(id='%12', tmux_session='$2', pane_name='Shared')
+        other = dict(id='%13', tmux_session='$3', agent_name='shared')
+        entries = [caller, target, other]
+        self.assertIsNone(agent_tabs.link_target('shared', entries, caller))
+        other['tmux_session'] = '$1'
+        self.assertIs(agent_tabs.link_target('shared', entries, caller), other)
+
+    def test_trailing_tab_fallback_requires_no_exact_match(self):
+        caller = dict(id='%11', tmux_session='$1')
+        target = dict(id='%12', tmux_session='$2', pane_name='Review')
+        entries = [caller, target]
+        self.assertIs(agent_tabs.link_target('Review TAB', entries, caller), target)
+        self.assertIs(agent_tabs.link_target('%12 tab', entries, caller), target)
+        exact = dict(id='%13', tmux_session='$3', pane_name='Review tab')
+        entries.append(exact)
+        self.assertIs(agent_tabs.link_target('Review tab', entries, caller), exact)
+        entries.append(dict(id='%14', tmux_session='$4', agent_name='review tab'))
+        self.assertIsNone(agent_tabs.link_target('Review tab', entries, caller))
+
+    def test_length_limit_counts_utf16_code_units(self):
+        caller = dict(id='%11', tmux_session='$1')
+        for name, links in (('x' * 80, True), ('x' * 81, False), ('📌' * 40, True), ('📌' * 41, False)):
+            with self.subTest(name=name):
+                target = dict(id='%12', tmux_session='$1', agent_name=name)
+                self.assertIs(agent_tabs.link_target(name, [caller, target], caller), target if links else None)
+
+
 class AgentTabsTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -217,7 +257,8 @@ class AgentTabsTests(unittest.TestCase):
 
     def test_every_action_checks_the_caller_before_effects(self):
         requests = [dict(action=action) for action in
-                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list')]
+                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list',
+                     'working', 'name')]
         requests.append(dict(action='start', worktree='feature/other'))
         with contextlib.ExitStack() as stack:
             effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
@@ -868,6 +909,98 @@ class AgentTabsTests(unittest.TestCase):
 
         self.run.side_effect = run
 
+    def test_working_counts_other_awake_agents_in_the_callers_session(self):
+        self.entries[:] = [
+            dict(id='%12', agent='codex', tmux_session='$7'),
+            dict(id='%13', agent='claude', tmux_session='$7', pane_name='Claude worker', label='Old name'),
+            dict(id='%14', agent='codex', tmux_session='$7', agent_name='Codex worker'),
+            dict(id='%15', agent='antigravity', tmux_session='$7', label='Antigravity worker'),
+            dict(id='%16', agent='claude', tmux_session='$8'),
+            dict(id='%17', agent='shell', tmux_session='$7'),
+            dict(id='%18', agent='codex', tmux_session='$7', sleeping=True),
+            dict(id='%19', agent='claude', tmux_session='$7'),
+            dict(id='%20', agent='codex', tmux_session='$7'),
+            dict(id='%21', agent='antigravity', tmux_session='$7'),
+        ]
+        states = {'%13': 'Working', '%14': 'Working', '%15': 'Unknown', '%19': 'Idle',
+                  '%20': 'Approval', '%21': 'Input needed'}
+
+        def status(entry):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return {'state': states[entry['id']]}
+
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())  # discovery can wait on tmux: never under the write lock
+            return self.entries
+
+        with patch.object(server, 'shared_status', side_effect=status) as shared, \
+                patch.object(server, 'sessions', side_effect=discover) as sessions:
+            self.assertEqual(self.request({'action': 'working'}), (200, {
+                'session': '$7',
+                'working': [{'pane': '%13', 'name': 'Claude worker', 'agent': 'claude'},
+                            {'pane': '%14', 'name': 'Codex worker', 'agent': 'codex'}],
+                'unknown': [{'pane': '%15', 'name': 'Antigravity worker', 'agent': 'antigravity'}],
+            }))
+            self.assertEqual([call.args[0]['id'] for call in shared.call_args_list], list(states))
+            sessions.assert_called()
+        self.assertEqual(review_links.reviewed_by(), {})
+        self.run.assert_not_called()
+
+    def test_name_uses_the_discovered_pane_name_without_the_write_lock(self):
+        full = 'x' * 45
+        self.entries[1].update(pane_name=full[:40], full_pane_name=full, agent_name='Agent name')
+
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return self.entries
+
+        with patch.object(server, 'sessions', side_effect=discover) as sessions:
+            self.assertEqual(self.request({'action': 'name', 'pane': '%13'}), (200, {'pane': '%13', 'name': full[:40]}))
+            sessions.assert_called()
+        self.assertIsNone(agent_tabs.link_target(full, self.entries, self.entries[0]))
+        self.run.assert_not_called()
+
+    def test_name_falls_back_to_the_agent_name_and_reports_shared_names(self):
+        self.entries[0].update(tmux_session='$1', pane_name='Shared')
+        self.entries[1].update(tmux_session='$2', pane_name=' Shared ', agent_name=' Agent name ')
+        self.entries[2].update(tmux_session='$3', pane_name='Other', agent_name='shared')
+        payload = {'action': 'name', 'pane': '%13'}
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'Agent name'}))
+        self.entries[1]['agent_name'] = ' '
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None,
+                                                       'reason': '2 tabs share the name "Shared"'}))
+        self.entries[1]['agent_name'] = 'x' * 81
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None,
+                                                       'reason': 'the name is 81 characters, over 80'}))
+
+    def test_name_refuses_names_that_do_not_reach_the_linker_in_backticks(self):
+        payload = {'action': 'name', 'pane': '%13'}
+        for name, reason in (
+                ('README', '"README" in backticks may open as a file, not a tab'),
+                ('notes.md', '"notes.md" in backticks may open as a file, not a tab'),
+                ('B12 fix/review', '"B12 fix/review" in backticks may open as a file, not a tab'),
+                ('fix`now', 'the name has a backtick, so it cannot sit in backticks'),
+                ('%3', 'the name "%3" reads as a pane ID, which links to that pane')):
+            with self.subTest(name=name):
+                self.entries[1].update(pane_name=name, agent_name='')
+                self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': None, 'reason': reason}))
+        self.entries[1].update(pane_name='README', agent_name='Docs review')
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'Docs review'}))
+        self.entries[1].update(pane_name='B69 review v2.0 notes', agent_name='')  # a space: never a bare file name
+        self.assertEqual(self.request(payload), (200, {'pane': '%13', 'name': 'B69 review v2.0 notes'}))
+
+    def test_name_reports_unnamed_own_unknown_and_invalid_panes(self):
+        for pane, status, reply in (
+                ('%13', 200, {'pane': '%13', 'name': None, 'reason': 'the tab has no name'}),
+                ('%12', 200, {'pane': '%12', 'name': None,
+                              'reason': 'this is your own tab; Tether does not link a tab in its own chat'}),
+                ('%99', 400, {'error': 'No tab %99 in Tether.'}),
+                ('13', 400, {'error': 'Choose a pane ID such as %12.'}),
+                ('%١٣', 400, {'error': 'Choose a pane ID such as %12.'}),
+                (None, 400, {'error': 'Choose a pane ID such as %12.'})):
+            with self.subTest(pane=pane):
+                self.assertEqual(self.request({'action': 'name', 'pane': pane}), (status, reply))
+
     def close(self, target='%13', record=None, exists=True, state='Idle', **extra):
         self.status_shared.return_value = {'state': state}
         with patch.object(agent_tabs.helper_tabs, 'load', return_value=(exists, record)), \
@@ -978,6 +1111,7 @@ class AgentTabsTests(unittest.TestCase):
 
         import self_close
         import undo
+        self.enterContext(patch.object(self_close, 'FILE', self.root / 'self-close.json'))
         self.enterContext(patch.object(self_close.threading, 'Thread', Deferred))
         self.enterContext(patch.object(self_close, 'POLL', 0))
         self.enterContext(patch.object(self_close, 'STEADY', 0))
@@ -1126,6 +1260,20 @@ class CLITests(unittest.TestCase):
         self.assertEqual(cli.main(['escalate', '--pane', '%13']), 0)
         self.assertEqual(self.payload(), dict(action='escalate', session='%12', pane='%13'))
 
+    def test_name_prints_only_the_name_on_success(self):
+        self.assertEqual(cli.main(['name', '--pane', '%13']), 0)
+        self.assertEqual(self.payload(), dict(action='name', session='%12', pane='%13'))
+        self.assertEqual(self.stdout.getvalue(), 'task\n')
+        self.assertEqual(self.stderr.getvalue(), '')
+
+    def test_name_prints_explanation_to_stdout_when_no_name_links(self):
+        response = self.opener.open.return_value.__enter__.return_value
+        response.read.return_value = b'{"pane": "%13", "name": null, "reason": "the tab has no name"}'
+        self.assertEqual(cli.main(['name', '--pane', '%13']), 1)
+        self.assertEqual(self.stdout.getvalue(),
+                         'No linkable name for %13: the tab has no name. Describe the tab in words instead.\n')
+        self.assertEqual(self.stderr.getvalue(), '')
+
     def test_link_builds_pair_body(self):
         self.assertEqual(cli.main(['link', '--worker', '%13', '--reviewer', '%12']), 0)
         self.assertEqual(self.payload(), dict(action='link', session='%12', worker='%13', reviewer='%12'))
@@ -1140,7 +1288,7 @@ class CLITests(unittest.TestCase):
     def test_invalid_arguments_return_one_with_tab_error(self):
         for args in (['start'], ['start', '--review-it'], ['start', '--review-it', '--reviews-me'],
                      ['start', '--agent', 'shell', 'task'], ['stop'], ['link'],
-                     ['link', '--worker', '%12'], ['link', '--reviewer', '%13'], ['unknown']):
+                     ['link', '--worker', '%12'], ['link', '--reviewer', '%13'], ['name'], ['unknown']):
             with self.subTest(args=args):
                 self.stderr.seek(0)
                 self.stderr.truncate()

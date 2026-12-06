@@ -58,6 +58,8 @@ def arguments(argv):
         command.add_argument('--reviewer')
     escalate = actions.add_parser('escalate', help='hand a helper tab’s paused review to Mak')
     escalate.add_argument('--pane', required=True, help='pane of the helper tab with a review waiting on you')
+    name = actions.add_parser('name', help='the exact tab name to write in a reply so Tether links it')
+    name.add_argument('--pane', required=True)
     link = actions.add_parser('link')
     link.add_argument('--worker', required=True)
     link.add_argument('--reviewer', required=True)
@@ -92,7 +94,7 @@ def arguments(argv):
         body['worker'] = args.worker
         if args.reviewer is not None:
             body['reviewer'] = args.reviewer
-    elif args.action in ('escalate', 'dismiss'):
+    elif args.action in ('escalate', 'dismiss', 'name'):
         body['pane'] = args.pane
     elif args.action == 'send':
         message = sys.stdin.read() if args.text == '-' else args.text
@@ -157,6 +159,12 @@ def main(argv=None):
         if not waiting:
             with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' else 30) as response:
                 result = json.loads(response.read(262144))
+            if body['action'] == 'name':
+                if result['name'] is None:
+                    print(f"No linkable name for {body['pane']}: {result['reason']}. Describe the tab in words instead.")
+                    return ERROR
+                print(result['name'])
+                return FINISHED
             print(json.dumps(result))
             return FINISHED
         deadline = time.monotonic() + seconds

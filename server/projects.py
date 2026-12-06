@@ -719,13 +719,14 @@ def _render(pid, settings, home, group=None, backlog_project=None):
         content.extend(group_parts)
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
-    fixed.append('\n## Naming tabs\nIn replies, write a tab\'s visible name in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
+    tab_cli = paths.agent_cli('agent_tab_cli.py')
+    fixed.append('\n## Naming tabs\nWrite a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, '
+                 'not from memory, a title or a pane id. If none prints, describe the tab.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
                  'Re-arm it when it expires. Use CronCreate for scheduled work only, never to poll.\n')
-    tab_cli = paths.agent_cli('agent_tab_cli.py')
     fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for search, research and side work. '
                  'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
@@ -743,8 +744,8 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  'Only Tether sends review requests to a reviewer tab. '
                  '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
                  'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
-                 'Save work and findings in notes/. Use `close --pane %N` for idle, crashed or verified first-run tabs and '
-                 '`dismiss --pane %N` to choose Back in Codex app sign-in. '
+                 'Save work and findings in notes/. `close --pane %N` closes idle, crashed or verified first-run tabs; '
+                 '`dismiss --pane %N` picks Back in Codex app sign-in. '
                  'When asked, run `close --self` (0 schedules close after your reply). '
                  'After verified work, if your reply ends Needs you: no, run `done --self`. '
                  'A new user prompt reopens the tab. Helpers and reviewers skip Done. '

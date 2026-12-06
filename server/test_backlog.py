@@ -330,6 +330,61 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(backlog.list_brief('tether'), 'No open items.')
         self.assertEqual(backlog.list_open('tether'), 'No open items.')
 
+    def test_priority_change_uses_the_open_item_and_exact_mark(self):
+        detail = '  - Priority: high because it blocks other work'
+        original = f'## tether\n- [ ] Fix login #B1\n{detail}\n- [x] Old #B2\n'
+        version = backlog.save(original, backlog.read()['version'])['version']
+        self.assertEqual(backlog.set_priority('fix login', True, 'tether'), '- [ ] Fix login #B1')
+        marked = original.replace(detail, f'  - Priority: yes\n{detail}')
+        self.assertEqual(self.text(), marked)
+        self.assertNotEqual(backlog.read()['version'], version)
+        backlog.set_priority('B1', True)
+        self.assertEqual(self.text(), marked)
+        self.assertIn('  - Priority: yes\n', backlog.show('B1'))
+        duplicate = marked.replace(detail, f'{detail}\n\n  - Priority: yes   \n   - Priority: yes')
+        backlog.save(duplicate, backlog.read()['version'])
+        backlog.set_priority('B1', False)
+        self.assertEqual(self.text(), original.replace(detail, f'{detail}\n\n   - Priority: yes'))
+        for item, error in (('B2', 'B2 is already done'), ('B3', 'No item B3')):
+            with self.subTest(item=item), self.assertRaisesRegex(projects.ProjectError, error):
+                backlog.set_priority(item, True)
+
+    def test_priority_brief_orders_each_section_and_summary_orders_before_the_cut(self):
+        backlog.save('- [ ] Inbox first\n- [ ] Inbox marked\n\n  - Priority: yes   \n'
+                     '## tether\n- [ ] First\n  - Priority: high because it blocks work\n'
+                     '- [ ] Second\n- [ ] Third\n- [ ] Fourth\n'
+                     '- [ ] Marked\n  - Doing: codex\n  - Priority: yes\n- [ ] Also marked\n  - Priority: yes\n',
+                     backlog.read()['version'])
+        self.assertEqual(backlog.list_brief('tether'),
+                         'Inbox:\n- B2 Inbox marked [priority]\n- B1 Inbox first\n\n'
+                         'tether:\n- B7 Marked [priority] [doing: codex]\n- B8 Also marked [priority]\n'
+                         '- B3 First [1 detail line]\n- B4 Second\n- B5 Third\n- B6 Fourth\n\n'
+                         'The detail lines of an item: show B12.')
+        self.assertEqual(backlog.summary('tether'), ([
+            'B2 Inbox marked [priority]', 'B7 Marked [priority] [doing: codex]', 'B8 Also marked [priority]',
+            'B1 Inbox first', 'B3 First'], 8))
+
+    def test_next_items_gives_ids_to_items_typed_without_one(self):
+        backlog.folder().mkdir(parents=True, exist_ok=True)
+        backlog._path().write_text('## tether\n- [ ] Typed by hand\n- [ ] Also typed\n  - Priority: yes\n')
+        priority, candidates = backlog.next_items('tether')
+        self.assertRegex(priority[0], r'^B[0-9]+ Also typed$')
+        self.assertRegex(candidates[0], r'^B[0-9]+ Typed by hand$')
+        self.assertIn(f' #{candidates[0].split()[0]}\n', backlog._path().read_text())  # hand finds it by this ID
+
+    def test_next_items_only_returns_open_unclaimed_items_in_the_project(self):
+        state = backlog.save('- [ ] Inbox\n  - Priority: yes\n'
+                             '## tether\n- [ ] Claimed priority\n  - Priority: yes\n\n  - Doing: codex\n'
+                             '- [ ] Claimed regular\n  - Doing:\n- [x] Finished\n  - Priority: yes\n'
+                             '- [ ] Candidate\n  - Priority: high because it blocks work\n'
+                             '- [ ] Marked\n\n  - Priority: yes  \n- [ ] Second candidate\n'
+                             '## other\n- [ ] Outside project\n  - Priority: yes\n', backlog.read()['version'])
+        self.assertEqual(backlog.next_items('tether'), (['B6 Marked'], ['B5 Candidate', 'B7 Second candidate']))
+        self.assertEqual(backlog.next_items('other'), (['B8 Outside project'], []))
+        self.assertEqual(backlog.next_items(''), ([], []))
+        self.assertEqual(backlog.next_items('absent'), ([], []))
+        self.assertEqual(backlog.read(), state)
+
     def test_detail_and_done_find_one_item_in_scope(self):
         backlog.save('- [ ] Fix login (codex · chat a)\n  - first\n- [ ] Fix upload\n\n## other\n- [ ] Fix secret\n', backlog.read()['version'])
         with self.assertRaises(projects.ProjectError) as caught:

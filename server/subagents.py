@@ -18,6 +18,7 @@ from antigravity import process_start
 from agents import codex_database
 import procinfo
 import paths
+import subagents_store
 import task_process
 import tool_details
 
@@ -28,26 +29,109 @@ TAIL_BYTES = 256 * 1024
 CACHE_LIMIT = 4096
 _cache = OrderedDict()
 _lock = threading.Lock()
+_key_locks = {}
+BIG_READ = 8 * 1024 * 1024
+_big_read = threading.Lock()  # B1047: Serialize large reads across cache keys.
 _UNAVAILABLE = 'That agent is no longer available.'
 TASKS_TMP = Path(tempfile.gettempdir()) / f'claude-{os.getuid()}'
 PROJECTS = paths.CLAUDE / 'projects'
 _tasks_cache = OrderedDict()
 _MISSING = object()
+_store = None
+_STORE_VERSION = f'{sha256(Path(__file__).read_bytes()).hexdigest()}:{subagents_store.FORMAT}'
 
 
-def _cached(path, reader, *, incremental=False, namespace=None):
+def enable_store(path):
+    global _store
+    if _store is not None:
+        _store.close()
+    try:
+        _store = subagents_store.IndexStore(path, _STORE_VERSION)
+    except Exception:
+        _store = None
+
+
+def flush():
+    return _store is None or _store.flush()
+
+
+def _cached(path, reader, *, incremental=False, namespace=None, span=None, persist=None):
+    """span(path, previous, size) gives the bytes the reader will read (default: the whole file). Reads over
+    BIG_READ run one at a time (B1047), so each reader states its own resume point and fixed extra reads."""
     info = path.stat()
     key = str(path) if namespace is None else (str(path), namespace)
     stamp = (info.st_mtime_ns, info.st_size)
+    identity = (info.st_dev, info.st_ino) if persist else None
     with _lock:
         previous = _cache.get(key)
-        if previous is None or previous[0] != stamp:
-            value = reader(path, previous) if incremental else reader(path)
-            _cache[key] = (stamp, value)
-        _cache.move_to_end(key)
-        while len(_cache) > CACHE_LIMIT:
-            _cache.popitem(last=False)
-        return _cache[key][1], info
+        if previous is not None and previous[0] == stamp and previous[2] == identity:
+            _cache.move_to_end(key)
+            return previous[1], info
+        entry = _key_locks.get(key)
+        if entry is None:
+            entry = _key_locks[key] = [threading.Lock(), 0]
+        entry[1] += 1
+
+    try:
+        with entry[0]:
+            info = path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+            identity = (info.st_dev, info.st_ino) if persist else None
+            with _lock:
+                previous = _cache.get(key)
+                if previous is not None and previous[2] != identity:
+                    previous = None
+                if previous is not None and previous[0] == stamp:
+                    _cache.move_to_end(key)
+                    return previous[1], info
+
+            store = _store if persist else None
+            if store is not None:
+                root = namespace[1] if persist == 'tasks' else ''
+                store_key = f'{persist}\0{root}\0{path}'
+                if previous is None:
+                    saved = store.load(store_key, identity + stamp)
+                    if saved is not None:
+                        previous = (*saved, identity)
+
+            if previous is not None and previous[0] == stamp:
+                value = previous[1]
+            else:
+                resume = previous[:2] if previous is not None else None
+                read_bytes = stamp[1] if span is None else span(path, resume, stamp[1])
+                if read_bytes > BIG_READ:
+                    with _big_read:
+                        value = reader(path, resume) if incremental else reader(path)
+                else:
+                    value = reader(path, resume) if incremental else reader(path)
+                if store is not None:
+                    # A rewrite invalidates the saved offset for the old contents.
+                    reset = previous is None or previous[0][1] >= stamp[1]
+                    store.save(store_key, path, identity + stamp, value, reset)
+            with _lock:
+                _cache[key] = (stamp, value, identity)
+                _cache.move_to_end(key)
+                while len(_cache) > CACHE_LIMIT:
+                    _cache.popitem(last=False)
+            return value, info
+    finally:
+        with _lock:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _key_locks[key]
+
+
+def _resume_span(field, extra=lambda size: 0):
+    """Span of a reader that resumes at previous[1][field] when the file grew, else rescans the whole file."""
+    def span(path, previous, size):
+        if previous is not None and size > previous[0][1]:
+            return size - previous[1][field] + extra(size)
+        return size + extra(size)
+    return span
+
+
+_main_span = _resume_span('_offset', lambda size: min(size, TAIL_BYTES))
+_task_span = _resume_span('_offset')
 
 
 def _records(lines):
@@ -666,6 +750,10 @@ def _task_path(tasks_dir, identifier):
     return path
 
 
+def _monitor_span(path, previous, size):
+    return min(size, 200)
+
+
 def _monitor_footer(path):
     with path.open('rb') as stream:
         stream.seek(max(0, path.stat().st_size - 200))
@@ -686,6 +774,12 @@ _SHELL_FOOTER = re.compile(rb'\n\[(?:exited with code (-?\d+)|killed)\]\n')
 _FOOTER_OVERLAP, _FOOTER_CHUNK = 64, 1 << 16
 SHELL_KILLED = 'Stopped before it finished.'
 _ended_shells = OrderedDict()
+
+
+def _shell_span(path, previous, size):
+    if previous is not None and size >= previous[0][1]:
+        return size - max(0, previous[0][1] - _FOOTER_OVERLAP)
+    return size
 
 
 def _shell_footer(path, previous=None):
@@ -720,7 +814,7 @@ def _shell_end(config, path, info, pids):
     with _lock:
         if key in _ended_shells:
             return _ended_shells[key], pids
-    end, _ = _cached(path, _shell_footer, incremental=True, namespace='shell-footer')
+    end, _ = _cached(path, _shell_footer, incremental=True, namespace='shell-footer', span=_shell_span)
     if end is None:
         return None, pids
     if pids is None:
@@ -771,7 +865,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False, stri
             if watch:
                 watch(path)
             scan, _ = _cached(path, lambda p, old: _task_scan(p, old, root=root),
-                              incremental=True, namespace=('tasks', root))
+                              incremental=True, namespace=('tasks', root), span=_task_span, persist='tasks')
             if parent is None and path not in (main, first) and marker not in scan['refs']:
                 continue
             notifications.update(scan['notifications'])
@@ -814,7 +908,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False, stri
             stamp = _stamp(started)
             stop_record = ledger.get(task_process.key(tasks_dir, identifier))
             if kind == 'monitor':
-                (state, footer), _ = _cached(path, _monitor_footer)
+                (state, footer), _ = _cached(path, _monitor_footer, span=_monitor_span)
                 status, summary = notifications.get(identifier, (None, None))
                 state = state or _TASK_STATES.get(status, 'running')
                 ended = info.st_mtime if footer else None
@@ -954,7 +1048,7 @@ def _listing(config, *, limit=True, include_finished=False, strict=False, watch=
         return result
     notifications = {}
     try:
-        main, _ = _cached(Path(config['transcript']), _main, incremental=True)
+        main, _ = _cached(Path(config['transcript']), _main, incremental=True, span=_main_span, persist='main')
         result['main'] = {key: main[key] for key in ('model', 'context', 'title')}
         notifications = main['_notifications']
     except (OSError, ValueError):

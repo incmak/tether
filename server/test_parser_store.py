@@ -771,6 +771,43 @@ class ParserCheckpoints(unittest.TestCase):
                             self.assertEqual(consume.call_args_list[0].args[1], data[:cut].count(b'\n'))
                         self.assert_same_record(restart.records['%1'][1], baseline.records['%1'][1])
 
+    def test_claude_review_pending_after_queued_message_survives_restart(self):
+        queued = {'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': 'Continue the existing review.'}}
+        self.path.write_bytes(lines(claude('user', REQUEST), queued))
+        entry = {'id': '%1', 'agent': 'claude', 'transcript': self.path}
+        store = parser_store.ParserStore('review', server.REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
+        with patch.object(server, 'REVIEW_PARSERS', store):
+            self.assertIs(server.review_reply(entry, REQUEST_ID), review_links.REPLY_PENDING)
+        store.save()
+
+        restart = parser_store.ParserStore(store.name, store.version, pending=store.pending)
+        with patch.object(server, 'REVIEW_PARSERS', restart), \
+                patch.object(server, '_review_record', wraps=server._review_record) as consume:
+            self.assertIs(server.review_reply(entry, REQUEST_ID), review_links.REPLY_PENDING)
+            consume.assert_not_called()
+            verdict = f"APPROVED {'d' * 40}"
+            with self.path.open('ab') as stream:
+                stream.write(lines(claude('assistant', verdict, stop_reason='end_turn'), CLAUDE_END))
+            self.assertEqual(server.review_reply(entry, REQUEST_ID), verdict)
+
+    def test_review_parser_discards_version_two_checkpoint(self):
+        self.path.write_bytes(lines(claude('user', REQUEST), claude('assistant', 'APPROVED', stop_reason='end_turn'),
+                                    CLAUDE_END))
+        entry = {'id': '%1', 'agent': 'claude', 'transcript': self.path}
+        old_store = parser_store.ParserStore('review', 2, pending=review_links.REPLY_PENDING)
+        with patch.object(server, 'REVIEW_PARSERS', old_store):
+            self.assertEqual(server.review_reply(entry, REQUEST_ID), 'APPROVED')
+        old_store.save()
+        old_checkpoint = json.loads(old_store.path.read_text())
+        self.assertEqual(old_checkpoint['version'], 2)
+        self.assertIn(entry['id'], old_checkpoint['records'])
+
+        restart = parser_store.ParserStore(old_store.name, server.REVIEW_PARSER_VERSION, pending=old_store.pending)
+        with patch.object(server, 'REVIEW_PARSERS', restart):
+            self.assertEqual(restart.records, {})
+            self.assertEqual(server.review_reply(entry, REQUEST_ID), 'APPROVED')
+
     def test_antigravity_bypasses_both_parser_stores(self):
         entry = {'id': '%1', 'agent': 'antigravity', 'transcript': self.path}
         with patch.object(parser_store.ParserStore, 'advance', side_effect=AssertionError) as advance:

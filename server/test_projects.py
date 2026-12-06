@@ -104,6 +104,8 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## Naming tabs'))
+        self.assertIn('Write a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, not '
+                      'from memory, a title or a pane id. If none prints, describe the tab.', text)
         self.assertLess(text.index('## Naming tabs'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Notes'), text.index('## Tab icon'))
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
@@ -175,8 +177,8 @@ class ProjectTests(unittest.TestCase):
                 # The user's allow rule: `/usr/bin/python3 <server>/agent_tab_cli.py start *`, not python3.12.
                 self.assertRegex(handoff, '`' + re.escape(f'/usr/bin/python3 {server}/agent_tab_cli.py start ') + '[^`]*`')
                 self.assertIn(f'`{tab_cli} start ...` instead of tmux.', tabs)
-                self.assertIn('Use `close --pane %N` for idle, crashed or verified first-run tabs and '
-                              '`dismiss --pane %N` to choose Back in Codex app sign-in.', tabs)
+                self.assertIn('`close --pane %N` closes idle, crashed or verified first-run tabs; '
+                              '`dismiss --pane %N` picks Back in Codex app sign-in.', tabs)
                 self.assertIn(f'Coordinate tabs: `{coordinator_cli} claim`.', tabs)
                 # No backticked command may start with a bare script name.
                 self.assertEqual(re.findall(r'`agent_[a-z_]+_cli\.py', text), [])
