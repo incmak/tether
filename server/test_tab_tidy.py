@@ -194,11 +194,15 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(rows[0]['caller'], '%1')
         return rows[0]
 
-    def post_web_draft(self, text, at=1, live='%1\n', thread=TARGET_THREAD):
+    def post_web_draft(self, text, at=1, live='%1\n', thread=TARGET_THREAD, agent=None):
+        # The browser's chatDraftKey uses the agent only when there is no thread.
+        key = json.dumps(['%2', None, agent] if agent else ['%2', thread], separators=(',', ':'))
+        self.post_prefs({'drafts': {key: {'text': text, 'at': at}}}, live=live)
+
+    def post_prefs(self, changes, *, live='%1\n'):
         handler = object.__new__(server.Handler)
         handler.command, handler.path = 'POST', '/mobile/api/prefs'
-        key = json.dumps(['%2', thread], separators=(',', ':'))  # chatDraftKey in ui/src/chatDrafts.ts
-        body = json.dumps({'changes': {'drafts': {key: {'text': text, 'at': at}}}}).encode()
+        body = json.dumps({'changes': changes}).encode()
         handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': str(len(body)),
                            'X-Codex-Mobile': '1'}
         handler.rfile = io.BytesIO(body)
@@ -257,6 +261,54 @@ class TidyTests(unittest.TestCase):
             write.assert_not_called()
             self.post_web_draft('draft of the closed chat', at=2)
         write.assert_called_once()
+
+    def use_real_web_drafts(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(prefs_sync, 'FILE', folder / 'prefs.json'))
+        self.web_draft.side_effect = server._web_draft
+
+    def test_prefs_saves_late_draft_under_first_run_pending_thread(self):
+        self.use_real_web_drafts()
+        self.first_run('claude')
+        self.target.update(process_start='800', thread='pending-24-800')
+        self.assertEqual(self.act(), {'closed': '%2'})
+        with patch.object(tab_tidy.projects, 'write_note') as write:
+            self.post_web_draft('draft for a different process', thread='pending-24-801')
+            write.assert_not_called()
+            self.post_web_draft('draft from first run', at=2, thread='pending-24-800')
+        write.assert_called_once()
+        self.assertIn('draft from first run', write.call_args.args[2])
+
+    def test_prefs_saves_late_draft_under_crashed_helpers_launch_agent(self):
+        self.use_real_web_drafts()
+        self.shell()
+        self.record['agent'] = 'codex'
+        self.assertEqual(self.act(), {'closed': '%2'})
+        with patch.object(tab_tidy.projects, 'write_note') as write:
+            self.post_web_draft('draft from the wrong agent', agent='claude')
+            write.assert_not_called()
+            self.post_web_draft('draft from before the crash', at=2, agent='codex')
+        write.assert_called_once()
+        self.assertIn('draft from before the crash', write.call_args.args[2])
+
+    def test_prefs_ignores_unchanged_scoped_draft_when_close_note_used_other_key(self):
+        self.use_real_web_drafts()
+        self.post_web_draft('older draft of the closed chat')
+        self.post_web_draft('newer draft of another chat', at=3, thread=CALLER_THREAD)
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertIn('newer draft of another chat', self.events[0][3])
+        with patch.object(tab_tidy.projects, 'write_note') as write:
+            self.post_prefs({'theme': 'dark'})
+            write.assert_not_called()
+
+    def test_edit_of_scoped_draft_during_undo_capture_refuses_close(self):
+        self.use_real_web_drafts()
+        self.post_web_draft('older draft of the closed chat')
+        self.post_web_draft('newer draft of another chat', at=3, thread=CALLER_THREAD)
+        self.save_undo.side_effect = lambda *_: self.post_web_draft('edited draft of the closed chat', at=2)
+        with self.assertRaisesRegex(helper_tabs.Stale, 'drafts changed'):
+            self.act()
+        self.on_kill.assert_not_called()
 
     def test_prefs_ignores_a_late_draft_after_ten_minutes(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -597,7 +649,8 @@ class TidyTests(unittest.TestCase):
         self.assertIsNotNone(detail['digest'])
 
     def test_new_web_draft_after_capture_prevents_the_kill(self):
-        self.web_draft.side_effect = ('', 'new text')
+        unscoped = iter(('', 'new text'))
+        self.web_draft.side_effect = lambda pane, scope=None: '' if scope is not None else next(unscoped)
         with self.assertRaisesRegex(helper_tabs.Stale, 'drafts changed'):
             self.act()
         self.assertEqual(self.events, [])
@@ -612,14 +665,14 @@ class TidyTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             lock_checks = []
 
-            def web_draft(pane):
+            def web_draft(pane, scope=None):
                 lock_checks.append(pool.submit(can_save).result(timeout=2))
                 return ''
 
             self.web_draft.side_effect = web_draft
             self.on_kill.side_effect = lambda: lock_checks.append(pool.submit(can_save).result(timeout=2))
             self.assertEqual(self.act(), {'closed': '%2'})
-            self.assertEqual(lock_checks, [True, False, False])
+            self.assertEqual(lock_checks, [True, True, False, False, False])
             self.assertTrue(pool.submit(can_save).result(timeout=2))
 
     def test_prefs_lock_timeout_refuses_close(self):

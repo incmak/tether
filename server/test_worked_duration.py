@@ -12,6 +12,8 @@ import server
 START = '2026-12-04T13:21:17.479Z'
 END = '2026-12-04T13:21:19.034Z'
 TASK_NOTICE = '<task-notification><summary>Background job finished</summary></task-notification>'
+FAILED_TURNS = Path(__file__).parent / 'fixtures' / 'coordinator_failed'
+THREAD = '00000000-0000-4000-8000-000000000001'
 
 
 def codex_event(kind, turn='root', stamp=START, **fields):
@@ -64,6 +66,60 @@ class WorkedDurationTests(unittest.TestCase):
     def assert_worked(self, entry, expected):
         messages = server.snapshot(entry)['messages']
         self.assertEqual({row['text']: row['worked_ms'] for row in messages if 'worked_ms' in row}, expected)
+
+    def test_last_turn_rejects_codex_completion_with_error(self):
+        entry = self.entry('codex', THREAD)
+        entry['codex_binding'] = 'open'
+        fixture = FAILED_TURNS / 'codex_task_complete.jsonl'
+        start, done, next_start, failed = map(json.loads, fixture.read_text().splitlines())
+        done['payload']['error'] = None
+        self.append(entry, start, codex_text('user', 'First task'), codex_text('assistant', 'Done.'), done)
+        self.assertEqual(server.last_turn(entry), 'Done.')
+        self.append(entry, next_start, codex_text('user', 'Second task'),
+                    codex_text('assistant', 'Partial reply.', phase='final_answer'), failed)
+        self.assertEqual(server.last_turn(entry), '')
+        self.assert_worked(entry, {'Done.': 1000, 'Partial reply.': 3796})
+
+    def test_last_turn_rejects_claude_error_followed_by_duration(self):
+        entry = self.entry('claude', THREAD)
+        entry['registry'] = 'fixture'
+        for subtype, message in (('api_error', 'Overloaded'), ('error', 'Too many requests')):
+            with self.subTest(subtype=subtype):
+                self.append(entry, claude_msg('user', 'Check this'),
+                            claude_msg('assistant', 'Partial reply.'),
+                            dict(type='system', subtype=subtype, message=message), claude_end(20))
+                self.assertEqual(server.last_turn(entry), '')
+
+    def test_last_turn_accepts_claude_reply_before_trailing_system_notices(self):
+        entry = dict(self.entry('claude', THREAD), registry='fixture')
+        completed = (FAILED_TURNS / 'claude_idle_notice.jsonl').read_bytes().splitlines(keepends=True)[:3]
+        entry['transcript'].write_bytes(b''.join(completed))
+        for subtype in ('informational', 'away_summary'):
+            with self.subTest(subtype=subtype):
+                self.append(entry, dict(type='system', subtype=subtype, content=f'Trailing {subtype}.'))
+                self.assertEqual(server.last_turn(entry), 'First result.')
+
+        # A hook notice with the same text as an informational notice still blocks completion.
+        self.append(entry, claude_attachment('hook_blocking_error', hookName='Stop',
+                                             blockingError='Trailing away_summary.'))
+        self.assertEqual(server.last_turn(entry), '')
+
+    def test_last_turn_rejects_native_interrupt_records(self):
+        codex = dict(self.entry('codex', THREAD), codex_binding='open')
+        _, _, start, aborted = map(json.loads, (FAILED_TURNS / 'codex.jsonl').read_text().splitlines())
+        self.append(codex, start, codex_text('user', 'Check this'),
+                    codex_text('assistant', 'Partial reply.', phase='final_answer'), aborted)
+        notice = server.snapshot(codex)['messages'][-1]
+        self.assertEqual((notice['kind'], notice.get('title'), notice['text']), ('notice', None, 'Turn interrupted.'))
+        self.assertEqual(server.last_turn(codex), '')
+
+        claude = dict(self.entry('claude', THREAD), registry='fixture')
+        interrupted = (FAILED_TURNS / 'claude_interrupt_shell.jsonl').read_bytes().splitlines(keepends=True)[:7]
+        claude['transcript'].write_bytes(b''.join(interrupted))
+        row = server.snapshot(claude)['messages'][-1]
+        self.assertEqual((row['role'], row.get('kind'), row.get('title')), ('user', None, None))
+        self.assertEqual(row['text'], '[Request interrupted by user]')
+        self.assertEqual(server.last_turn(claude), '')
 
     def test_normal_turn_with_tools_marks_only_the_last_reply(self):
         codex = self.entry('codex')

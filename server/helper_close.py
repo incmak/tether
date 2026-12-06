@@ -36,6 +36,10 @@ CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
 
 
+class CloseUnconfirmed(RuntimeError):
+    """The bound kill may have run before tmux lost its server."""
+
+
 def close_pane(pane, run, *, guard=None, hold=None, server=None):
     """The shared close: forget the resume record, end the pane, drop its review links."""
     if guard is None:
@@ -51,7 +55,7 @@ def close_pane(pane, run, *, guard=None, hold=None, server=None):
                 if exc.may_have_run:
                     # tmux lost the server after the kill may have run: not a refusal. undo's CloseJournal then
                     # reads the outcome and keeps the pending Undo entry while it stays unknown.
-                    raise RuntimeError('tmux did not confirm the close.') from exc
+                    raise CloseUnconfirmed('tmux did not confirm the close.') from exc
                 raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)

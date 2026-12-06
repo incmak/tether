@@ -1228,7 +1228,7 @@ TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_ta
 
 def _web_draft(pane, *, bounded=False, scope=None):
     """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait.
-    scope: read only the draft of that one chat key ([pane, thread] or [pane, None, agent], chatDrafts.ts)."""
+    scope: read only the newest draft among these chat keys ([pane, thread] or [pane, None, agent], chatDrafts.ts)."""
     prefs = prefs_sync.load(bounded=True) if bounded else prefs_sync.load()
     drafts = prefs['prefs'].get('drafts') or {}
     latest_text, latest_at = '', 0
@@ -1246,7 +1246,7 @@ def _web_draft(pane, *, bounded=False, scope=None):
                     (len(found) == 2 and isinstance(found[1], str) or
                      len(found) == 3 and found[1] is None and isinstance(found[2], str))):
                 continue
-            if scope is not None and found != list(scope):
+            if scope is not None and found not in scope:
                 continue
         at = draft.get('at')
         at = at if isinstance(at, (int, float)) else 0
@@ -1798,7 +1798,8 @@ def codex_consume(state, index, entry, *, offset=None):
                         started, ended = state.get('turn_since'), transcript_time(entry.get('timestamp'))
                         if started is not None and ended is not None and ended >= started:
                             duration = round((ended - started) * 1000)
-                    activity.mark_worked(messages, duration, state.get('turn_start', 0))
+                    activity.mark_worked(messages, duration, state.get('turn_start', 0),
+                                         turn_error=payload.get('error') is not None)
                 state.pop('turn_id', None)
                 state.pop('turn_since', None)
                 state['turn_start'] = index + 1
@@ -2356,9 +2357,11 @@ def last_turn(entry):
         # worked_ms comes from the agent's own end record (Claude turn_duration, Codex task_complete). An interrupted
         # or aborted turn has none, and its notice or interrupt message comes after the prose.
         messages = (message for message in reversed(data['messages']) if message.get('phase') != 'commentary')
-        final = next(messages, {})
+        final = next((message for message in messages if not (
+            message.get('kind') == 'notice' and message.get('title') in agents.SYSTEM_NOTICES.values())), {})
         text = final.get('text')
-        if (final.get('role') == 'assistant' and not final.get('kind') and 'worked_ms' in final
+        if (final.get('role') == 'assistant' and not final.get('kind')
+                and 'worked_ms' in final and not final.get('turn_error')
                 and isinstance(text, str) and text.strip()):
             if any(message.get('role') == 'user' for message in messages):
                 return text

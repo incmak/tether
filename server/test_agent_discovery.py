@@ -154,7 +154,7 @@ class AgentDiscoveryTest(unittest.TestCase):
                     result = agent_tabs.close_tab(
                         dict(action='close', session='%12', pane='%13'), sessions=lambda: entries, fresh=lambda: entries,
                         run=run, status=status, send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=reply,
-                        user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _: '', screen_write=None)
+                        user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _, **__: '', screen_write=None)
                     self.assertEqual(result, {'closed': '%13'})
                 close.assert_called_once()
                 self.assertEqual(close.call_args.args, ('%13', run))

@@ -1130,6 +1130,14 @@ def claude_consume(messages, index, record, clean, *, state=None):
                 item['_record_id'] = record['uuid']
             messages.append(item)
         return
+    if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
+        # An error ends the preceding attempt even if there is no quota notice to display.
+        if state is not None:
+            state['turn_start'] = index + 1
+        text = error_message(record)
+        if text:
+            messages.append(activity.notice(index, record.get('timestamp'), text))
+        return
     message = record.get('message', {})
     role = message.get('role')
     # Debug records such as api-request-blob also carry a user/assistant message; they are copies, not turns.
@@ -1157,11 +1165,6 @@ def claude_consume(messages, index, record, clean, *, state=None):
             messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': notice,
                              'text': text, 'time': record.get('timestamp')})
             return
-        if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
-            text = error_message(record)
-            if text:
-                messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice',
-                                 'text': text, 'time': record.get('timestamp')})
         return
     content = message.get('content', '')
     text = content if isinstance(content, str) else '\n'.join(

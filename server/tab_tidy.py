@@ -9,6 +9,7 @@ import sys
 from threading import Lock
 import time
 
+import agents
 import attention
 import audit
 import auto_resume
@@ -48,7 +49,6 @@ class _DraftSource:
     pane: str
     title: str
     thread: str | None
-    agent: str
     caller: str
     caller_name: str
     role: str
@@ -59,6 +59,7 @@ class _RecentClose:
     at: float
     project: str | None
     source: _DraftSource
+    scope: list
     web: str
 
 
@@ -220,6 +221,34 @@ def _finished(target, info, run, timeline, last_turn, user_prompt_at):
     return bool(reply.strip()) and attention.reply_ask(reply)[0] != 'yes'
 
 
+def _draft_scope(target, record):
+    pane, agent = target['id'], target['agent']
+    scope = [[pane, None, agent]]
+    if thread := helper_tabs._thread(target):
+        scope.append([pane, thread])
+    pending = target.get('pending_thread')
+    if not pending and target.get('writable') and agent != 'shell':
+        owner, started = target.get('owner_pid'), target.get('process_start')
+        if owner and started:  # chat_payload exposes the process key even after the first thread arrives.
+            pending = agents.pending_thread(owner, started)
+    if pending:
+        scope.append([pane, pending])
+    launched = (record or {}).get('agent')
+    if agent == 'shell' and launched in helper_tabs.AGENTS:
+        scope.append([pane, None, launched])
+    return scope
+
+
+def _read_web_draft(pane, web_draft, **kwargs):
+    try:
+        web = web_draft(pane, **kwargs)
+        if not isinstance(web, str):
+            raise ValueError('Invalid message-box draft.')
+    except ERRORS as exc:
+        raise RuntimeError('Tether could not read the unsent drafts in the Tether message box.') from exc
+    return web
+
+
 def _drafts(target, case, styled, run, web_draft, version):
     try:
         rows = (terminal_input._captured_draft(target, run, styled, read_only=True, exact=True)
@@ -229,13 +258,7 @@ def _drafts(target, case, styled, run, web_draft, version):
                            'so the tab stays open.') from exc
     except ERRORS as exc:
         raise RuntimeError('Tether could not read the unsent drafts. ' + _screen_refusal(target, version)) from exc
-    try:
-        web = web_draft(target['id'])
-        if not isinstance(web, str):
-            raise ValueError('Invalid message-box draft.')
-    except ERRORS as exc:
-        raise RuntimeError('Tether could not read the unsent drafts in the Tether message box.') from exc
-    return '\n'.join(rows), web
+    return '\n'.join(rows), _read_web_draft(target['id'], web_draft)
 
 
 def _save_drafts(project, source, reason, drafts, write_note, clock, *, late=False):
@@ -263,14 +286,14 @@ def _expire_closes(now):
             del _recent_closes[pane]
 
 
-def _remember_close(project, source, web):
+def _remember_close(project, source, scope, web):
     with _recent_lock:
         now = time.monotonic()
         _expire_closes(now)
         _recent_closes.pop(source.pane, None)
         if len(_recent_closes) >= LATE_LIMIT:
             del _recent_closes[next(iter(_recent_closes))]
-        _recent_closes[source.pane] = _RecentClose(now, project, source, web)
+        _recent_closes[source.pane] = _RecentClose(now, project, source, scope, web)
 
 
 def late_drafts(*, read, run, clock=time.time):
@@ -297,10 +320,8 @@ def late_drafts(*, read, run, clock=time.time):
             if pane in live:
                 continue
             try:
-                # Only the closed chat's own draft key: a draft of another conversation in this pane is not this close's.
                 source = closed.source
-                scope = [pane, source.thread] if source.thread else [pane, None, source.agent]
-                web = read(pane, scope=scope)
+                web = read(pane, scope=closed.scope)
                 if not web.strip() or web == closed.web:
                     continue
                 with _recent_lock:
@@ -380,10 +401,12 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     case, styled = inspect(target, info, record)
     detail['case'] = case
     digest = detail['digest']
+    scope = _draft_scope(target, record)
+    scoped_web = _read_web_draft(pane, web_draft, scope=scope)
     drafts = _drafts(target, case, styled, run, web_draft, detail['version'])
     title = delegate.source_title(target, fallback=pane)
     who = helper_tabs.visible_name(caller) or caller['id']
-    source = _DraftSource(pane, ' '.join(title.splitlines()), helper_tabs._thread(target), target['agent'],
+    source = _DraftSource(pane, ' '.join(title.splitlines()), helper_tabs._thread(target),
                           caller['id'], ' '.join(who.splitlines()), role)
     have_draft = any(draft.strip() for draft in drafts)
     _audit_start(detail)
@@ -410,7 +433,9 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
                                   via='coordinator' if role == 'coordinator' else 'owner', action='close')
             live_case, live_styled = inspect(current, info, live_record)
             if (live_case != case or digest != detail['digest'] or live_role != role
-                    or _drafts(current, live_case, live_styled, run, web_draft, detail['version']) != drafts):
+                    or _draft_scope(current, live_record) != scope
+                    or _drafts(current, live_case, live_styled, run, web_draft, detail['version']) != drafts
+                    or _read_web_draft(pane, web_draft, scope=scope) != scoped_web):
                 raise helper_tabs.Stale('The tab or its drafts changed. Check the tab before closing it.')
         except ERRORS as exc:
             raise helper_tabs.Stale(str(exc)) from exc
@@ -420,7 +445,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     def remember_close():
         nonlocal remembered
         if not remembered:
-            _remember_close(project, source, drafts[1])
+            _remember_close(project, source, scope, scoped_web)
             remembered = True
 
     @contextmanager

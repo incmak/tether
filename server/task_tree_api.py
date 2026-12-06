@@ -368,9 +368,14 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             pass  # the staged kill already has a durable record when it can be undone
         stale = isinstance(exc, helper_tabs.Stale)
-        error = ((str(exc) if recheck else CLOSE_CHANGED) if stale else
-                 'The task close only partly completed. Reload the task tree.'
-                 if killed or detached or journal.pending else 'Tether could not close the task. Reload the task tree.')
+        if stale:
+            error = str(exc) if recheck else CLOSE_CHANGED
+        elif isinstance(exc, helper_close.CloseUnconfirmed) and not killed:
+            error = 'Tether could not confirm that the tabs closed. Reload the task tree.'
+        elif killed or detached or journal.pending:
+            error = 'The task close only partly completed. Reload the task tree.'
+        else:
+            error = 'Tether could not close the task. Reload the task tree.'
         raise interruption(error, stale=stale) from exc
     try:
         finish()

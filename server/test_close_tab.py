@@ -272,7 +272,7 @@ class CloseHelperTabTest(unittest.TestCase):
         return server.agent_tabs.close_tab(dict(action='close', session=caller['id'], pane='%13'), sessions=fresh,
                                            fresh=fresh, run=self.run_tmux, status=lambda _: {'state': 'Idle'},
                                            send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=lambda _: '',
-                                           user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _: '',
+                                           user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _, **__: '',
                                            screen_write=contextlib.nullcontext)
 
     def assert_killed(self):
