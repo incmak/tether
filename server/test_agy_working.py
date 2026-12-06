@@ -56,8 +56,9 @@ class AntigravityScreenWorkingTests(unittest.TestCase):
         self.assert_edited_screen(True, 'idle_reply_is_status_row', -6, -4, reply[2:])
 
     def test_queued_row_must_end_with_send_hint(self):
+        # B1039 review: the queue footer still proves a queue, so an unhinted row is unknown, never idle.
         queued = fixture_rows('working_queued')[-5]
-        self.assert_edited_screen(False, 'working_queued', -5, -4,
+        self.assert_edited_screen(None, 'working_queued', -5, -4,
                                   queued.removesuffix(' (alt+m to send immediately)'))
 
     def test_composer_and_task_panel_must_match(self):
@@ -257,7 +258,7 @@ class AntigravityQueue1525Tests(unittest.TestCase):
             'h20_queued24_w120': (None, None, (17, 18)),
             'h40_queued14_w120': (True, True, (27, 28)),
             'h40_queued14_w50': (True, True, (33, 34)),
-            'h40_queued10_no_hint_w120': (False, None, None),
+            'h40_queued10_no_hint_w120': (None, None, None),
         }
         self.assertCountEqual([path.stem for path in QUEUE_FIXTURES.glob('*.ansi')], expected)
         for name, (working, stop, busy_box) in expected.items():
@@ -270,6 +271,19 @@ class AntigravityQueue1525Tests(unittest.TestCase):
                 self.assertIsNone(terminal.antigravity_input_box(screen.splitlines()))
             with self.subTest(frame=name, reader='busy box'):
                 self.assertEqual(terminal.antigravity_input_box(screen.splitlines(), busy_ok=True), busy_box)
+
+    def test_queue_under_an_unknown_row_is_unknown(self):
+        # Review 1: a queue under a row that is not agy 1.5.25's status row must not read as idle.
+        for name in ('h20_queued15_w50', 'h40_queued14_w120'):
+            rows = plain(capture(name, QUEUE_FIXTURES)).splitlines()
+            status = next(i for i, row in enumerate(rows) if terminal.AGY_STATUS_ROW.match(row))
+            rows[status] = 'Thinking hard about it'
+            screen = '\n'.join(rows)
+            with self.subTest(frame=name):
+                self.assertIsNone(terminal.antigravity_screen_working(screen))
+                self.assertIsNone(terminal.antigravity_stop_state(screen))
+                self.assertIsNone(terminal.antigravity_input_box(rows))
+                self.assertIsNotNone(terminal.antigravity_input_box(rows, busy_ok=True))
 
     def test_clipped_tip_and_unverified_footers_refuse_input(self):
         screen = plain(capture('h40_queued14_w120', QUEUE_FIXTURES))

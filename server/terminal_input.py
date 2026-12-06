@@ -3302,13 +3302,19 @@ def _antigravity_footer_hint(footer):
 def _antigravity_working_above(rows, start):
     # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
     index = start - 2
+    # A send hint or the queue footer proves a queue. agy 1.5.25 showed one only under its status row, so without
+    # that row the screen is an unverified layout, not idle (B1039 review). A bare ▸ row can be a collapsed thought.
+    footer = next((row for row in reversed(rows) if row), '')
+    queued = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
     if _antigravity_has_queue_row(rows, start):
+        queued = True
         index -= len(_antigravity_queue_rows(rows, start))
     while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
         index -= 1
     if index < 0 and start >= 2:
         return None  # A queue or tip reached row zero and may hide the spinner.
-    return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+    working = index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+    return None if queued and not working else working
 
 
 def _antigravity_screen_activity(plain_screen):
