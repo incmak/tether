@@ -1,0 +1,79 @@
+{
+ "codex_version": "0.172.0",
+ "owner_pid": 2413212,
+ "captured_at": "2026-12-05T07:17:17.535Z",
+ "uptime_seconds": 768301.87,
+ "clock_ticks_per_second": 100,
+ "rollout_fds": [
+  {
+   "fd": "67",
+   "file": "rollout-root.jsonl",
+   "flags": "02102002"
+  },
+  {
+   "fd": "80",
+   "file": "rollout-subagent.jsonl",
+   "flags": "02102002"
+  }
+ ],
+ "processes": [
+  {
+   "pid": 2413212,
+   "ppid": 0,
+   "state": "S",
+   "comm": "codex",
+   "tags": {},
+   "sid": 2413212,
+   "start_ticks": 76815618,
+   "pgrp": 2413212
+  },
+  {
+   "pid": 2434933,
+   "ppid": 2413212,
+   "state": "S",
+   "comm": "MainThread",
+   "tags": {},
+   "pgid": 2434933,
+   "sid": 2413212,
+   "start_ticks": 76817656,
+   "argv": [
+    "node",
+    "./mcp/server.bundle.mjs"
+   ],
+   "pgrp": 2434933
+  },
+  {
+   "pid": 2434918,
+   "ppid": 2413212,
+   "state": "S",
+   "comm": "npm exec shadcn",
+   "tags": {},
+   "pgid": 2434918,
+   "sid": 2413212,
+   "start_ticks": 76817654,
+   "argv": [
+    "npm",
+    "exec",
+    "shadcn@latest",
+    "mcp"
+   ],
+   "pgrp": 2434918
+  },
+  {
+   "pid": 2474388,
+   "ppid": 2413212,
+   "state": "S",
+   "comm": "codex-code-mode",
+   "tags": {},
+   "pgid": 2474388,
+   "sid": 2413212,
+   "start_ticks": 76824376,
+   "argv": [
+    "/work/bin/codex-code-mode-host",
+    "--listen",
+    "grpc+stdio://"
+   ],
+   "pgrp": 2474388
+  }
+ ]
+}

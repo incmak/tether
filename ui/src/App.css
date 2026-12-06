@@ -2361,6 +2361,7 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
 .undo-effects { margin: 0 0 18px; padding-left: 20px; line-height: 1.5; overflow-wrap: anywhere; }
 .undo-effects li + li { margin-top: 6px; }
 .undo-confirm h2 { overflow-wrap: anywhere; }
+.restart-warning { margin: 0 0 18px; line-height: 1.5; }
 .undo-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; max-height: min(60dvh, 520px); }
 .undo-list li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .undo-list li.undone .undo-row-label { color: var(--muted); text-decoration: line-through; }

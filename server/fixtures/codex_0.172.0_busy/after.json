@@ -1,0 +1,37 @@
+{
+ "owner_pid": 2413212,
+ "captured_at": "2026-12-05T07:22:40.466Z",
+ "processes": [
+  {
+   "pid": 2413212,
+   "start_ticks": 76815618
+  },
+  {
+   "pid": 2434933,
+   "ppid": 2413212,
+   "state": "S",
+   "pgrp": 2434933,
+   "sid": 2413212,
+   "start_ticks": 76817656,
+   "comm": "MainThread"
+  },
+  {
+   "pid": 2434918,
+   "ppid": 2413212,
+   "state": "S",
+   "pgrp": 2434918,
+   "sid": 2413212,
+   "start_ticks": 76817654,
+   "comm": "npm exec shadcn"
+  },
+  {
+   "pid": 2474388,
+   "ppid": 2413212,
+   "state": "S",
+   "pgrp": 2474388,
+   "sid": 2413212,
+   "start_ticks": 76824376,
+   "comm": "codex-code-mode"
+  }
+ ]
+}

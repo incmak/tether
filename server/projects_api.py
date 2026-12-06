@@ -14,7 +14,7 @@ import projects
 
 PREFIX = '/mobile/api/projects/'
 BODY_LIMIT = 262144
-BACKLOG_BODY_LIMIT = 2 << 20  # the whole backlog text in one save (backlog.LIMIT)
+BACKLOG_BODY_LIMIT = 4 << 20  # the whole backlog text in one save (backlog.LIMIT)
 NOTE_BODY_LIMIT = 12 * projects.NOTE_LIMIT + 4096  # JSON can use two six-byte escapes per Unicode character
 # Who added an item from the browser: the chat where the text was selected (agent_backlog_cli.py source).
 SOURCE = re.compile(r"(claude|codex)(?: · (?:tmux \$[0-9]+|pane %[0-9]+|chat [A-Za-z0-9_-]{1,80}))*")
