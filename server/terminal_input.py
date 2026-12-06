@@ -4022,12 +4022,88 @@ def wait_for_draft(entry, run, *, present, budget):
         time.sleep(min(.05, remaining))
 
 
+AGY_MENU_HINT = '  ↑/↓ Navigate · enter Select'
+# B878: a slash command can open a list under the composer. Enter picks the list's highlighted row, not the typed text.
+AGY_MENU_ROW = re.compile(r'> (/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
+
+
+def _antigravity_choice_list(rows, command):
+    """True when agy 1.5.25 shows a list of argument choices (`/model gemini`) under a composer that starts with command."""
+    end = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'─{3,}', rows[i])), None)
+    if end is None:
+        return False
+    below = [row for row in rows[end + 1:] if row]
+    if not (len(below) >= 3 and below[0].startswith('> ') and not below[0].startswith('> /')
+            and below[-2].startswith(AGY_MENU_HINT) and below[-1].startswith(AGY_BUSY_HINT)):
+        return False
+    box = _antigravity_composer(rows[:end + 1])
+    return bool(box and box[1] == end and rows[box[0]].split()[1:2] == [command])
+
+
+def _antigravity_command_ready(entry, run, message):
+    """B878: read one screen right before Enter on a slash command. 'ours' when the composer holds exactly this
+    command and Enter runs it, 'hidden' when the composer is hidden or unknown, 'empty' when it is empty. Raises
+    when the composer holds other text, or when Enter would pick a different row from a list under the composer."""
+    styled = capture(entry, run, styled=True, join_wrapped=True)
+    screen = ANSI_SGR.sub('', styled)
+    if approval(screen):
+        raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+    lines = screen.splitlines()
+    rows = [line.rstrip() for line in lines]
+    command = message.split()[0]
+    box = antigravity_input_box(lines)
+    if box is None:
+        if _antigravity_choice_list(rows, command):
+            raise DraftError(f'Antigravity shows a list of choices for {command}. Enter would pick its highlighted '
+                             'row instead of your text, so Tether did not press Enter. Choose in the tab.')
+        return 'hidden'
+    start, end = box
+    # Compare without spaces: agy wraps a long word across rows (live 1.5.25 at 50 columns).
+    draft = ''.join(''.join(_prompt_draft_rows(entry, styled, lines, start, end)).split())
+    if not draft:
+        return 'empty'
+    if draft != ''.join(message.split()):
+        raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
+    if _antigravity_composer(rows) is None:
+        # Only the slash menu branch found the box. Enter runs the menu's highlighted row.
+        selected = [row for row in rows[end + 1:] if row.startswith('> ')]
+        match = AGY_MENU_ROW.fullmatch(selected[0]) if len(selected) == 1 else None
+        name = 'an unknown command'
+        if match:
+            name, aliases = match.groups()
+            if command in [name] + ['/' + alias.strip() for alias in (aliases or '').split(',') if alias.strip()]:
+                return 'ours'
+        raise DraftError(f'Antigravity’s command menu highlights {name}, not {command}, so Tether did not press Enter. '
+                         'Check the tab before you retry.' + ('' if match else AGY_SCREEN_CHANGED))
+    return 'ours'
+
+
+def _antigravity_wait_ready(entry, run, message, budget):
+    """Read until the command shows (a loaded host can draw the paste late). The last read decides."""
+    deadline = time.monotonic() + budget
+    while True:
+        verify(entry, run)
+        try:
+            ready = _antigravity_command_ready(entry, run, message)
+        except DraftError:
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if ready == 'ours' or time.monotonic() >= deadline:
+                return ready
+        time.sleep(.05)
+
+
+# B878: how long the first Enter on an Antigravity slash command waits for the paste to show after the pause.
+AGY_COMMAND_BUDGET = .8
+
+
 # Seconds between the checks after the paste and Enter. Claude keeps the old 0.2 s pause: on the first sends to a new tab,
 # 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
 # The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
-# Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
-# keep the old fixed waits and one read.
+# Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
+# waits and read once before and after each Enter.
 ENTER_POLL = ('claude', 'codex')
 
 
@@ -4083,6 +4159,16 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         sent = ''.join(message.split())
         for attempt in range(4):
+            if not poll:
+                # B878: every Enter follows a fresh read that shows this command; a retry reads once.
+                ready = _antigravity_wait_ready(entry, run, message, 0 if attempt else AGY_COMMAND_BUDGET)
+                if ready != 'ours':
+                    if attempt:
+                        return  # The earlier Enter took effect during the retry pause.
+                    if ready == 'hidden':
+                        raise RuntimeError(AGY_UNVERIFIED_BOX)
+                    raise DraftError('The command did not reach the Antigravity input box, '
+                                     'so Tether did not press Enter. Send it again.')
             enter_attempted = True
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
             if seen and poll:

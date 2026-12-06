@@ -191,6 +191,159 @@ class CodexImageSubmitTests(unittest.TestCase):
         self.assertEqual(enters, ['Enter'])
 
 
+class AntigravitySlashSubmitTests(unittest.TestCase):
+    """B878: an Antigravity slash command gets Enter only right after a read that shows this command (agy 1.5.25)."""
+    entry = {'id': '%45', 'agent': 'antigravity'}
+    slash = FIXTURES / 'antigravity_1.5.25_slash'
+    help_draft = slash / 'help_settled_w120.ansi'
+    help_panel = slash / 'help_after_enter_w120.ansi'
+    partial = slash / 'partial_settled_w120.ansi'
+    empty = FIXTURES / 'antigravity_1.5.25_stop' / 'idle_start_w120.ansi'
+    capture = call.capture(entry, ANY, styled=True, join_wrapped=True)
+    verify = call.verify(entry, ANY)
+    enter = call.run([paths.TMUX, 'send-keys', '-t', '%45', 'Enter'], check=True, capture_output=True, timeout=5)
+    poll = (call.sleep(.05), verify, capture)
+
+    def setUp(self):
+        self.tmux = Mock()
+        self.enterContext(patch.object(terminal, 'verify', self.tmux.verify))
+        self.enterContext(patch.object(terminal, 'capture', self.tmux.capture))
+        self.enterContext(patch.object(terminal, 'empty_prompt'))
+        self.now = 0.0
+
+        def sleep(seconds):
+            self.tmux.sleep(seconds)
+            self.now += seconds
+
+        self.enterContext(own_time(terminal, sleep=sleep, monotonic=lambda: self.now))
+
+    def submit(self, message, *screens):
+        """The capture mock serves screens in order, then keeps showing the last one."""
+        self.tmux.reset_mock()
+        self.now = 0.0
+        snapshots = list(screens)
+
+        def capture(entry, run, *, styled=False, join_wrapped=False):
+            screen = snapshots.pop(0) if len(snapshots) > 1 else snapshots[0]
+            if isinstance(screen, Path):
+                screen = screen.read_text()
+            return screen if styled else terminal.ANSI_SGR.sub('', screen)
+
+        self.tmux.capture.side_effect = capture
+        terminal.submit(self.entry, message, self.tmux.run)
+
+    def after_approval_read(self):
+        events = self.tmux.mock_calls
+        index = events.index(call.capture(self.entry, self.tmux.run))
+        self.assertNotIn(self.enter, events[:index])
+        return events[index + 1:]
+
+    def assert_delivery(self, *expected):
+        self.assertEqual(self.after_approval_read(), list(expected))
+
+    def assert_refused(self, error, message):
+        """No Enter, and the refusal came from a read at the end of the budget (a late paste gets its time)."""
+        self.assertIn(message, str(error.exception))
+        events = self.after_approval_read()
+        self.assertNotIn(self.enter, events)
+        reads = round(terminal.AGY_COMMAND_BUDGET / .05)
+        self.assertEqual(events, [call.sleep(.2), self.verify, self.capture, *self.poll * reads])
+
+    def test_reads_the_command_after_the_pause_before_enter(self):
+        for name, message in (
+            ('help_settled_w120', '/help'), ('help_settled_w50', '/help'),
+            ('args_settled_w50', '/rename b878 probe name'), ('new_settled_w120', '/new'),
+            ('cs_settled_w120', '/cs'), ('exitalias_settled_w120', '/quit'),
+            # A long word wraps across rows at 50 columns; a pasted newline makes a second row.
+            ('goal_settled_w50', '/goal ' + 'x' * 70 + ' finish the river essay with a long tail of words'),
+            ('multi_settled_w120', '/goal first line\nsecond line'),
+        ):
+            with self.subTest(name=name):
+                self.submit(message, self.empty, self.slash / f'{name}.ansi', self.help_panel)
+                self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                                     call.sleep(.3), self.capture)
+
+    def test_waits_for_a_late_paste_then_presses_enter_once(self):
+        # Right after the paste agy 1.5.25 can show an empty box, a hidden box, or part of the text.
+        self.submit('/help', self.empty, self.empty, self.help_panel, self.partial, self.help_draft, self.help_panel)
+        self.assert_delivery(call.sleep(.2), self.verify, self.capture, *self.poll * 3, self.enter,
+                             call.sleep(.3), self.capture)
+
+    def test_refuses_partial_command_when_the_menu_highlights_a_different_command(self):
+        for width in (120, 50):
+            with self.subTest(width=width):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/mo', self.empty, self.slash / f'partial_settled_w{width}.ansi')
+                self.assert_refused(error, 'highlights /model, not /mo,')
+                self.assertNotIn(terminal.AGY_SCREEN_CHANGED, str(error.exception))
+
+    def test_refuses_a_changed_draft(self):
+        with self.assertRaises(terminal.DraftError) as error:
+            self.submit('/help', self.empty, self.partial)
+        self.assert_refused(error, 'The agent input changed during delivery')
+
+    def test_refuses_an_unverified_menu_selection_with_the_version_hint(self):
+        screen = terminal.ANSI_SGR.sub('', self.help_draft.read_text())
+        for selection in ('  /help', '> /', '> /help\n> /model'):
+            with self.subTest(selection=selection):
+                menu = screen.replace('> /help  Show', f'{selection}  Show')
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/help', self.empty, menu)
+                self.assert_refused(error, 'Check the tab before you retry.')
+                self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+
+    def test_refuses_a_list_of_choices_under_the_composer(self):
+        # `/model gemini` and `/model ` open agy's model list; Enter would pick its highlighted model.
+        for message, name in (('/model gemini', 'modelarg_settled_w120'), ('/model ', 'modelsp_settled_w120')):
+            with self.subTest(name=name):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit(message, self.empty, self.slash / f'{name}.ansi')
+                self.assert_refused(error, 'Antigravity shows a list of choices for /model. Enter would pick')
+                self.assertNotIn(terminal.AGY_SCREEN_CHANGED, str(error.exception))
+
+    def test_refuses_a_hidden_composer(self):
+        with self.assertRaises(RuntimeError) as error:
+            self.submit('/help', self.empty, self.help_panel)
+        self.assertEqual(str(error.exception), terminal.AGY_UNVERIFIED_BOX)
+        self.assert_refused(error, terminal.AGY_UNVERIFIED_BOX)
+
+    def test_refuses_an_empty_composer_before_the_first_enter(self):
+        with self.assertRaises(terminal.DraftError) as error:
+            self.submit('/help', self.empty, self.empty)
+        self.assert_refused(error, 'The command did not reach the Antigravity input box')
+
+    def test_refuses_approval_that_appears_during_the_pause_at_once(self):
+        approval = FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi'
+        with self.assertRaisesRegex(RuntimeError, 'An approval appeared during delivery'):
+            self.submit('/help', self.help_draft, approval)
+        self.assert_delivery(call.sleep(.2), self.verify, self.capture)
+
+    def test_does_not_retry_if_the_composer_hides_or_empties_during_the_retry_pause(self):
+        for screen in (self.help_panel, self.empty):
+            with self.subTest(screen=screen.name):
+                self.submit('/help', self.empty, self.help_draft, self.help_draft, screen)
+                self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                                     call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
+
+    def test_retries_if_the_fresh_read_still_shows_the_same_command(self):
+        self.submit('/help', self.empty, *[self.help_draft] * 3, self.help_panel)
+        self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                             call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture, self.enter,
+                             call.sleep(.3), self.capture)
+
+    def test_a_retry_reads_once_and_refuses_a_changed_draft(self):
+        with self.assertRaisesRegex(terminal.DraftError, 'The agent input changed during delivery'):
+            self.submit('/help', self.empty, self.help_draft, self.help_draft, self.partial)
+        self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                             call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
+
+    def test_stops_after_four_enters_if_the_command_stays_in_the_composer(self):
+        with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
+            self.submit('/help', self.empty, self.help_draft)
+        attempt = [call.sleep(.2), self.verify, self.capture, self.enter, call.sleep(.3), self.capture]
+        self.assert_delivery(*(attempt * 4))
+
+
 class SubmitTimingTests(unittest.TestCase):
     entry = {'id': '%45', 'agent': 'claude'}
     message = 'Reply OK'
@@ -244,15 +397,23 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(terminal.ENTER_SETTLE.get('codex', .2), 0)
 
     def test_antigravity_slash_command_keeps_the_old_waits_and_one_read(self):
-        # Not live-tested with polls (B826 review): Enter at .2 s, then one read .3 s later, even if the box empties early.
+        # The capture takes time too. Keep the full pauses and one read after Enter.
         self.capture_cost = .05
-        with patch.object(terminal, 'empty_prompt'):  # the fake screen is Claude's; this test times the send
-            terminal.submit({'id': '%45', 'agent': 'antigravity'}, '/help', self.run_tmux)
+
+        def run(command, **options):
+            result = self.run_tmux(command, **options)
+            if command[1] == 'capture-pane':
+                screen = AntigravitySlashSubmitTests.help_panel if self.enters else AntigravitySlashSubmitTests.help_draft
+                result.stdout = screen.read_text()
+            return result
+
+        with patch.object(terminal, 'empty_prompt'):
+            terminal.submit({'id': '%45', 'agent': 'antigravity'}, '/help', run)
         self.assertEqual(len(self.enters), 1)
-        self.assertAlmostEqual(self.enters[0], .05 + .2)  # a full 0.2 s after the approval read
-        self.assertAlmostEqual(self.clock.now, .05 + .2 + .3 + .05)  # one read 0.3 s after Enter
-        before_enter = self.commands[:self.commands.index('send-keys')]
-        self.assertEqual(before_enter, ['load-buffer', 'paste-buffer', 'capture-pane'])  # one approval read, no polls
+        self.assertAlmostEqual(self.enters[0], .05 + .2 + .05)
+        self.assertAlmostEqual(self.clock.now, .05 + .2 + .05 + .3 + .05)
+        self.assertEqual(self.commands, ['load-buffer', 'paste-buffer', 'capture-pane', 'capture-pane',
+                                         'send-keys', 'capture-pane'])
 
     def test_polls_for_slow_paste_and_enter(self):
         self.paste_delay, self.enter_delay = .13, .18
