@@ -99,6 +99,7 @@ async function main() {
       if (asked === null || sessionStorage.getItem('kept') === asked) return
       sessionStorage.setItem('kept', asked)
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: false, voiceSound: false, ...JSON.parse(asked) }))
     })

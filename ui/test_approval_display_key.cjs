@@ -47,7 +47,7 @@ function approvalDock() {
   let key, mounted
   const voice = harness()
   const { VoiceField } = load('src/VoiceField.tsx', {
-    react: voice.hooks, './prefs': { usePrefs: () => [{ voiceOff: true }] },
+    react: voice.hooks, './prefs': { useStoredPrefs: () => ({ voiceOff: true }) },
     './useDictation': { useDictation: () => ({ listening: false, transcribing: false }) },
   })
   return {

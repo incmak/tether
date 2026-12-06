@@ -130,6 +130,8 @@ async function main() {
       return route.fulfill(await asset(url.pathname))
     })
     await page.addInitScript(ids => {
+      // Each load seeds its own tabFit and recent strip; IndexedDB would keep the first load's values.
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tether.openStacks.$1', JSON.stringify(['g0']))
       const query = new URL(location.href).searchParams, recent = query.has('recent')
