@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
@@ -490,6 +491,41 @@ class SessionsListingTests(unittest.TestCase):
             self.assertEqual(json.loads(previous.result(2)[0])['sessions'], old_rows)
             self.assertEqual(json.loads(reader.result(2)[0])['sessions'], self.rows)
             self.assertEqual(build.call_count, 2)
+
+    def test_reader_without_a_usable_list_gets_503_after_the_first_wait(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                if expired:
+                    server.sessions_listing()
+                    self.clock[0] += 61
+                with self.blocked_build() as (started, _, build), patch.object(server, 'LISTING_FIRST_WAIT', 0.2):
+                    before = time.perf_counter()
+                    status, _, body = self.route()
+                    self.assertTrue(started.is_set())
+                    self.assertLess(time.perf_counter() - before, 2)
+                self.assertEqual(status, 503)
+                self.assertIn('session list is slow', json.loads(body)['error'])
+                build.assert_called_once_with()
+
+    def test_reader_does_not_start_another_build_after_its_deadline(self):
+        first = server.sessions_listing()
+        self.clock[0] += 2
+        perf = [1000.0]
+        with ThreadPoolExecutor(1) as pool, self.blocked_build() as (started, release, build), \
+                own_time(server, perf_counter=lambda: perf[0]):
+            previous = pool.submit(server.sessions_listing)  # a build of the old generation
+            self.assertTrue(started.wait(2))
+            server.forget_sessions()
+
+            def obsolete_build_ends_late(futures, timeout):
+                release.set()
+                done = futures[0].exception(2) is None
+                perf[0] += server.LISTING_WAIT + 1  # the old build finished, but after this reader's deadline
+                return SimpleNamespace(done=done)
+            with patch.object(server, 'wait', side_effect=obsolete_build_ends_late):
+                self.assertEqual(server.sessions_listing(), first)
+            previous.result(2)
+            build.assert_called_once_with()
 
     def test_build_exception_propagates_and_a_later_reader_can_retry(self):
         server.sessions_listing()
