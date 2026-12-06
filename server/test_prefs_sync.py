@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
 import tempfile
 import time
 import unittest
@@ -15,6 +16,31 @@ class PrefsSyncTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.folder.cleanup)
+
+    def test_r11_drafts_report_all_invalid_ids_and_save_nothing(self):
+        valid = {'text': 'valid', 'at': 42}
+        drafts = {'z': {'text': 'x' * 20001, 'at': 42}, 'valid': valid,
+                  'a': {'text': 'invalid stamp', 'at': 43, 'stamp': [12, 'bad tab']}}
+        with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$') as result:
+            prefs_sync.save({'theme': 'dark', 'drafts': drafts})
+        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0})
+        self.assertFalse(prefs_sync.FILE.exists())
+        self.assertEqual(result.exception.invalid, {'drafts': ['a', 'z']})
+
+    def test_r11_draft_error_limits_the_sorted_ids(self):
+        drafts = {str(i): {'text': 3, 'at': 42} for i in reversed(range(201))}
+        with self.assertRaises(ValueError) as result:
+            prefs_sync.save({'drafts': drafts})
+        self.assertEqual(result.exception.invalid, {'drafts': sorted(drafts)[:200]})
+
+    def test_r11_draft_times_must_be_finite(self):
+        for value in ('NaN', 'Infinity', '-Infinity'):
+            with self.subTest(at=value):
+                body = json.loads('{"drafts": {"chat": {"text": "draft", "at": %s}}}' % value)
+                with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$') as result:
+                    prefs_sync.save(body)
+                self.assertEqual(result.exception.invalid, {'drafts': ['chat']})
+                self.assertFalse(prefs_sync.FILE.exists())
 
     def test_default_session_folder_round_trip_and_resolution(self):
         home = Path(self.folder.name)
@@ -232,6 +258,114 @@ class PrefsSyncTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prefs_sync.save(changes)
         self.assertEqual(prefs_sync.load()['version'], 0)
+
+
+class PrefsStampTests(unittest.TestCase):
+    setUp = PrefsSyncTests.setUp
+
+    def _post(self, key, value, at, browser='a', tab='tab'):
+        return prefs_sync.save({key: value}, stamps={key: [at, tab]}, browser=browser)
+
+    def test_equal_stamp_is_skipped(self):
+        self._post('theme', 'dark', 10)
+        reply = self._post('theme', 'light', 10)
+        self.assertEqual(reply['skipped'], ['theme'])
+        self.assertEqual(reply['prefs']['theme'], 'dark')
+
+    def test_older_stamp_is_skipped_and_newer_applies(self):
+        self._post('theme', 'dark', 10, tab='a')
+        self.assertEqual(self._post('theme', 'light', 9, tab='z')['skipped'], ['theme'])
+        self.assertEqual(self._post('theme', 'light', 10, tab='b')['prefs']['theme'], 'light')
+        self.assertEqual(self._post('theme', 'dark', 10, tab='a')['skipped'], ['theme'])
+        self.assertEqual(self._post('theme', 'system', 11, tab='a')['prefs']['theme'], 'system')
+
+    def test_other_browser_and_undo_keep_stamps(self):
+        self._post('order', ['a'], 10)
+        self._post('order', ['b'], 1, browser='b')
+        self.assertEqual(self._post('order', ['old'], 9)['prefs']['order'], ['b'])
+        prefs_sync.save({'order': ['undo']})
+        self.assertEqual(self._post('order', ['old'], 9)['skipped'], ['order'])
+        self.assertEqual(prefs_sync.load()['prefs']['order'], ['undo'])
+        prefs_sync.save({'paneOrder': {'unseen': ['undo']}})
+        self.assertEqual(self._post('paneOrder', {'unseen': ['first']}, 1)['prefs']['paneOrder'], {'unseen': ['first']})
+
+    def test_restart_keeps_stamps(self):
+        import importlib.util
+        self._post('theme', 'dark', 10)
+        spec = importlib.util.spec_from_file_location('reopened_prefs_sync', prefs_sync.__file__)
+        reopened = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reopened)
+        reopened.FILE = prefs_sync.FILE
+        self.assertEqual(reopened.save({'theme': 'light'}, {'theme': [9, 'tab']}, 'a')['skipped'], ['theme'])
+        self.assertEqual(reopened.load()['prefs']['theme'], 'dark')
+        self.assertNotIn('stamps', reopened.load())
+
+    def test_malformed_or_missing_context_is_unstamped(self):
+        for stamps, browser in [(None, None), ([], 'a'), ({'theme': [1, 'tab']}, []),
+                                ({'theme': [1, 'tab']}, None), ({'theme': [False, 'tab']}, 'a'),
+                                ({'theme': [1.5, 'tab']}, 'a'), ({'theme': [1, {}]}, 'a')]:
+            with self.subTest(stamps=stamps, browser=browser):
+                self._post('theme', 'dark', 11)
+                reply = prefs_sync.save({'theme': 'light'}, stamps, browser)
+                self.assertEqual(reply['prefs']['theme'], 'light')
+                self.assertEqual(reply.get('skipped', []), [])
+
+    def test_33rd_browser_drops_the_oldest_stamp(self):
+        import json
+        for i in range(33, 0, -1):
+            self._post('theme', 'dark', i, browser=f'b{i}')
+        stamps = json.loads(prefs_sync.FILE.read_text())['stamps']['theme']
+        self.assertEqual(len(stamps), 32)
+        self.assertNotIn('b1', stamps)
+        self.assertEqual(stamps['b2'], [2, 'tab'])
+
+    def test_drafts_and_seen_keep_their_per_item_merge(self):
+        entry = {'text': 'new', 'at': 10}
+        prefs_sync.save({'drafts': {'a': entry}, 'seen': {'a': 10}},
+                        {'drafts': [12, 'tab'], 'seen': [12, 'tab']}, 'a')
+        reply = prefs_sync.save({'drafts': {'a': {'text': 'old', 'at': 1}, 'b': entry}, 'seen': {'a': 1, 'b': 10}},
+                                {'drafts': [1, 'tab'], 'seen': [1, 'tab']}, 'a')
+        self.assertEqual(reply['prefs'], {'drafts': {'a': entry, 'b': entry}, 'seen': {'a': 10, 'b': 10}})
+        self.assertEqual(reply['skipped'], [])
+
+    def test_only_skipped_leaves_the_file_values_and_version_unchanged(self):
+        self._post('theme', 'dark', 10)
+        before = prefs_sync.FILE.read_bytes()
+        version = prefs_sync.load()['version']
+        reply = self._post('theme', 'light', 10)
+        self.assertEqual(reply['skipped'], ['theme'])
+        self.assertEqual(reply['version'], version)
+        self.assertEqual(prefs_sync.FILE.read_bytes(), before)
+
+    def test_equal_time_drafts_keep_the_later_stamp_in_either_arrival_order(self):
+        at = time.time()
+        earlier = {'text': 'earlier', 'at': at, 'stamp': [100, 'tab-a']}
+        for text in ('new edit', ''):
+            later = {'text': text, 'at': at, 'stamp': [101, 'tab-b']}
+            for first, second in ((earlier, later), (later, earlier)):
+                with self.subTest(text=text, first=first['stamp']):
+                    prefs_sync.FILE.unlink(missing_ok=True)
+                    saved = prefs_sync.save({'drafts': {'chat': first}}, {'drafts': first['stamp']}, 'browser')
+                    reply = prefs_sync.save({'drafts': {'chat': second}}, {'drafts': second['stamp']}, 'browser')
+                    self.assertEqual(reply['version'], saved['version'] + 1)
+                    self.assertEqual(reply['skipped'], [])
+                    self.assertEqual(reply['prefs']['drafts']['chat'], later)
+                    self.assertEqual(prefs_sync.load()['prefs']['drafts']['chat'], later)
+
+    def test_draft_refuses_an_invalid_per_item_stamp(self):
+        for stamp in ([False, 'tab-a'], [10, None], [10, 'tab-a', 1]):
+            with self.subTest(stamp=stamp):
+                draft = {'text': 'draft', 'at': 10, 'stamp': stamp}
+                with self.assertRaisesRegex(ValueError, r'^Invalid draft\.$'):
+                    prefs_sync.merge_drafts({}, {'chat': draft})
+                with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$'):
+                    prefs_sync.save({'drafts': {'chat': draft}})
+
+    def test_equal_time_stamped_draft_beats_legacy_draft(self):
+        prefs_sync.save({'drafts': {'chat': {'text': 'legacy', 'at': 10}}})
+        draft = {'text': 'current', 'at': 10, 'stamp': [1, 'tab']}
+        reply = prefs_sync.save({'drafts': {'chat': draft}})
+        self.assertEqual(reply['prefs']['drafts']['chat'], draft)
 
 
 if __name__ == '__main__':

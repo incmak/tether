@@ -226,6 +226,43 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
   }
 })
 
+test('the tablet shows recent chips at once in Tab row mode and opens them by touch', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { context, page, errors } = await fixture(browser, {
+    extraPlanningTabs: ['Review the draft'],
+    prefsOverrides: { recentTabs: ['%201', '%202', '%1'] },
+  })
+  t.after(() => context.close())
+  const row = rowOf(page)
+  const recent = row.getByRole('button', { name: 'Recent tabs', exact: true })
+  const modeMenu = page.getByRole('dialog', { name: 'Recent tabs mode' })
+  await recent.click({ button: 'right' })
+  await modeMenu.getByRole('menuitemradio', { name: 'Tab row', exact: true }).tap()
+  const toolbar = row.locator('.recent-inline').getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  await show(toolbar)
+  assert.equal(await page.locator('.recent-tabs-row').count(), 0)
+  const chip = toolbar.locator('.recent-chip').filter({ hasText: 'Draft the weekly plan' })
+  const remove = chip.getByRole('button', { name: 'Remove Draft the weekly plan from recent tabs' })
+  assert.equal((await chip.boundingBox()).height, 34)
+  assert.deepEqual(await remove.evaluate(node => {
+    const { opacity, pointerEvents } = getComputedStyle(node)
+    return { hoverNone: matchMedia('(hover: none)').matches, focused: node.parentElement.matches(':focus-within'), opacity, pointerEvents }
+  }), { hoverNone: true, focused: false, opacity: '1', pointerEvents: 'auto' })
+  const { width, height } = await remove.boundingBox()
+  assert.deepEqual([width, height], [28, 28])
+  await shot(page, 'recent-tab-row-tablet')
+  const chat = page.locator('.tablet-shell .chat-panel[data-pane="%1"]')
+  await show(chat)
+  await remove.tap()
+  await chip.waitFor({ state: 'detached' })
+  assert.equal(await chat.isVisible(), true)
+  assert.equal(await tab(row, '%1').getAttribute('aria-selected'), 'true')
+  await toolbar.getByRole('button', { name: 'Review the draft, Planning', exact: true }).tap()
+  await show(page.locator('.chat-panel[data-pane="%202"]'))
+  assert.deepEqual(errors, [])
+})
+
 test('portrait sessions cover the chat and keep the wide tablet preference', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())

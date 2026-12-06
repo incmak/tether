@@ -58,7 +58,7 @@ function readableSessions(count, bothChips, workspace = false) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {}, chatLines = 0 } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, extraPlanningTabs = [], prefsOverrides = {}, chatLines = 0 } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -92,6 +92,9 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
     if (readable === 'workspace') {
       const data = readableSessions(1, true, true)
       if (otherSession) data.sessions.push(pane(201, 'Draft the weekly plan', { tmux_session: '$20', label: 'Planning:0.0', pane_icon: 'calendar' }))
+      extraPlanningTabs.forEach((title, index) => {
+        data.sessions.push(pane(202 + index, title, { tmux_session: '$20', label: `Planning:0.${index + 1}` }))
+      })
       data.sessions.push(...createdTabs)
       return data
     }

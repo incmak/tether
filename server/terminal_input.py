@@ -23,6 +23,7 @@ from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, cap
 import antigravity
 import antigravity_provider
 import approval_identity
+from approval_labels import APPROVAL_ONCE, APPROVAL_REJECT, one_time_index, reject_index
 import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
@@ -550,8 +551,6 @@ def capture_screen(entry, lines=80, run=subprocess.run):
 COUNTDOWN = re.compile(r'(block\s+this\s+request\s+in\s+)(?:\d+[:hms.]?\s?)+', re.I)
 DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
-APPROVAL_REJECT = re.compile(r'(?:No\b|Reject\b|Cancel\b|Exit\b|Don.t trust\b|Do not trust\b)', re.I)
-APPROVAL_ONCE = re.compile(r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', re.I)
 # The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
 # paths and command names (its consent-row factory); a path prints bold and may be absolute, ~/ or relative.
 CLAUDE_PERMISSION_ALLOW = re.compile(
@@ -589,7 +588,33 @@ def joined_lines(lines):
 
 
 
-def approval(screen, claude=False, *, show_unknown=False):
+AGY_COMMAND_QUESTION = 'Run this command?'
+AGY_COMMAND_ROWS = (re.compile(r'Yes, run command'),
+                    re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
+                    re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
+                    re.compile(r'No, cancel'))
+AGY_COMMAND_FOOTER = (re.compile(r'  ↑/↓ Navigate · tab Amend · ctrl\+g\b'), re.compile(r'esc to cancel\b'))
+
+
+def _agy_command_chooser(lines, start, question_end, choices, options):
+    """The Antigravity CLI 1.5.25 "Run this command?" chooser exactly as captured (fixtures/antigravity_1.5.25_approval):
+    the one-line question, then four rows in their order, each starting "> N. " or "  N. ". Row 1 and row 4 take one line;
+    rows 2 and 3 may wrap. A blank line, the two footer lines and only blank lines follow. Anything else is unknown, so
+    the one-time label behind it never gets an Approve target."""
+    if (lines[start].strip() != AGY_COMMAND_QUESTION or question_end != start + 1 or len(options) != len(AGY_COMMAND_ROWS)
+            or choices[0][0] != start + 1 or choices[1][0] != start + 2):
+        return False
+    rows = [pattern.fullmatch(option['text']) for pattern, option in zip(AGY_COMMAND_ROWS, options)]
+    if not all(rows) or rows[1][1] != rows[2][1]:
+        return False
+    if not all(re.match(rf'(?:> |  ){number}\. \S', lines[choice[0]]) for number, choice in enumerate(choices, 1)):
+        return False
+    tail = lines[choices[-1][0] + 1:]
+    return (len(tail) >= 3 and not tail[0].strip() and AGY_COMMAND_FOOTER[0].match(tail[1]) is not None
+            and AGY_COMMAND_FOOTER[1].match(tail[2]) is not None and not any(line.strip() for line in tail[3:]))
+
+
+def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Expose the native chooser; every submitted choice requires an explicit
     # user selection tied to this exact request. Never auto-accept a default.
     claude = claude or show_unknown
@@ -626,10 +651,10 @@ def approval(screen, claude=False, *, show_unknown=False):
             choices.append((i, bool(match[1]), match[2]))
             choice_numbers.append(len(choices))
             columns.append(match.start(2))
-    reject = next((i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])), None)
+    reject = reject_index(c[2] for c in choices)
     if not choices or (reject is None and not (
             claude and (plan or CLAUDE_PERMISSION_QUESTION.fullmatch(question)
-                        and any(APPROVAL_ONCE.fullmatch(choice[2]) for choice in choices)))):
+                        and one_time_index(choice[2] for choice in choices) is not None))):
         return None
     selected = next((i for i, c in enumerate(choices) if c[1]), None)
     # Fingerprint includes the visible tool request, independent of cursor position.
@@ -650,6 +675,7 @@ def approval(screen, claude=False, *, show_unknown=False):
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
     options = []
     numbers = []
+    gap = False
     last = choices[-1][0] + 1
     for index, (line, _, label) in enumerate(choices):
         number = choice_numbers[index]
@@ -677,6 +703,8 @@ def approval(screen, claude=False, *, show_unknown=False):
                     complete = False  # A foreign row (including a new frame) interrupts the choice list.
                 break
             if not part.strip() or RULE_LINE.match(part) or INPUT_HINT.search(part) or re.match(r'^\s*(?:Enter|Esc)\b', part, re.I):
+                if index + 1 < len(choices):
+                    gap = True  # Rows between two choices were left out of the options.
                 break
             continuation.append(part.strip())
             if index == len(choices) - 1:
@@ -695,7 +723,10 @@ def approval(screen, claude=False, *, show_unknown=False):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    once = next((i for i, option in enumerate(options) if APPROVAL_ONCE.fullmatch(option['text'])), None)
+    # Antigravity's "Yes, run command" counts only in its own command chooser, matched row for row (B967 review 3).
+    agy_command = (agent == 'antigravity' and not claude and not gap
+                   and _agy_command_chooser(lines, start, question_end, choices, options))
+    once = one_time_index((option['text'] for option in options), agy_command=agy_command)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -710,12 +741,20 @@ def approval(screen, claude=False, *, show_unknown=False):
             'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': reject,
+            '_reject': reject, '_agy_command': agy_command,
+            # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
+            # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
+            'answers': {'approve': None if once is None else numbers[once],
+                        'reject': None if reject is None else numbers[reject]},
             # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
             # trust option. The question names files the agent chose, so its words alone never decide this.
             '_trust': trust and (claude or not any(
                 NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
                 re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
+
+
+def antigravity_approval(screen):
+    return approval(screen, agent='antigravity')
 
 
 def claude_approval_request(lines, question, tops, plan):
@@ -2839,7 +2878,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
-    pending = parse_screen(_claude_approval if entry['agent'] == 'claude' else approval, screen)
+    pending = parse_screen({'claude': _claude_approval, 'antigravity': antigravity_approval}.get(entry['agent'], approval), screen)
     if pending:
         if not read_only:
             prompt_actions.ledger.forget(entry['id'])
@@ -3580,7 +3619,6 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         if nonempty and (len(nonempty) != 1 or lines[start][1:2] not in separators
                          or lines[start][2:].rstrip() != nonempty[0]):
             raise DraftError('The terminal draft cannot be copied exactly.')
-        return rows
         return rows
 
     if read_only or agent == 'antigravity':
@@ -4768,6 +4806,10 @@ def rename_agent(entry, name, run=subprocess.run):
     return ''
 
 
+class OpenTabToAnswer(RuntimeError):
+    """A notification action Tether refuses on purpose: the service worker shows why and opens the tab (B967)."""
+
+
 def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
     claude = entry.get('agent') == 'claude'
 
@@ -4787,19 +4829,26 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         pending = None
         try:
             screen = capture(entry, run)
-            pending = approval(screen)
+            pending = approval(screen, agent=entry['agent'])
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
                                                  anchored=not (pending or {}).get('_trust'))
         return screen, dict(pending, id=instance) if pending else None
 
-    def look(error, *, selected=None, key=None):
+    def look(error, *, selected=None, key=None, same_as=None):
         _, current = capture_approval()
         if (not current or current['id'] != identifier or claude and not current['actionable']
                 or selected is not None and current['_selected'] != selected
+                # Before a key: the id leaves out the row marks and the footer, so the fresh screen must also pass the
+                # checks the first read passed and answer with the same rows (B967 review 4).
+                or same_as is not None and (not current['actionable'] or any(
+                    current.get(field) != same_as.get(field) for field in ('_once', '_reject', '_agy_command')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
+            if not current and entry['agent'] == 'antigravity':
+                # No chooser Tether knows: it was answered, or a renamed row hides it (B967).
+                raise RuntimeError(error + AGY_SCREEN_CHANGED)
             raise RuntimeError(error)
         return current
 
@@ -4808,7 +4857,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
             verify(entry, run)
             error = ('Could not confirm the selected approval choice. Review it in Termius.' if key == 'Enter'
                      else 'The approval changed. Review it again.')
-            look(error, selected=selected, key=key)
+            look(error, selected=selected, key=key, same_as=pending)
             try:
                 run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
             finally:
@@ -4817,6 +4866,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
 
     if choice is None and action not in ('approve', 'reject'):
         raise ValueError('Invalid approval action.')
+    if choice is None and action == 'reject' and entry.get('agent') == 'antigravity':
+        # Only an older notification sends this: Antigravity notifications offer Approve and Open (B967). Refuse before
+        # reading the screen, so no key reaches the pane; the app's Deny names its row (choice).
+        raise OpenTabToAnswer('Deny from a notification is off for Antigravity. Open the tab to answer.')
     verify(entry, run)
     pending = look('The approval changed. Reload and review it again.')
     if not pending['actionable']:
@@ -4834,6 +4887,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     if target is None:
         if claude:
             raise ScreenPromptChanged(entry)
+        if entry['agent'] == 'antigravity':
+            option = 'one-time' if action == 'approve' else 'reject'
+            raise RuntimeError(f'This approval has no {option} option Tether knows. Answer it in the app.'
+                               + AGY_SCREEN_CHANGED)
         raise RuntimeError('That approval choice is unavailable. Review it again.')
     if feedback is not None:
         if (entry.get('agent') != 'claude' or not plan_menu(pending)
