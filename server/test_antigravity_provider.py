@@ -6,10 +6,14 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shlex
+import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -21,6 +25,7 @@ import antigravity_provider as provider
 import server
 import terminal_input
 from test_agy_working import BUSY_FIXTURES, capture
+from test_gemini_proxy import wait_for_port_to_close
 
 
 FAKE_KEY = 'fake-key-for-antigravity-tests'
@@ -235,20 +240,54 @@ class AntigravityProviderTest(unittest.TestCase):
             self.assertEqual(self.request('POST', dict(body, agent='codex'), '/mobile/api/start')[0], 200)
             start.assert_called_once_with(entry, 'codex', profile='foundry', credential=None)
 
-    def test_shell_wrapper_passes_key_only_in_child_environment(self):
+    def test_shell_wrapper_passes_only_the_proxy_token_to_agy(self):
         provider.save_key(FAKE_KEY)
         agy = self.folder / 'agy'
-        agy.write_text('#!/bin/sh\n[ "$GEMINI_API_KEY" = ' + shlex.quote(FAKE_KEY) + ' ] || exit 2\n'
-                       'printf "%s\\n" GEMINI_API_KEY "$@"\n')
+        agy.write_text(f'#!{sys.executable}\nexpected_key = {FAKE_KEY!r}\n' + '''
+import http.client, json, os, re, sys
+
+token = os.environ['GEMINI_API_KEY']
+assert token != expected_key and re.fullmatch(r'[A-Za-z0-9_-]{43}', token)
+assert 'GOOGLE_API_KEY' not in os.environ
+match = re.fullmatch(r'http://127[.]0[.]0[.]1:([0-9]+)', os.environ['GOOGLE_GEMINI_BASE_URL'])
+assert match
+port = int(match[1])
+client = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+client.request('POST', '/v1beta/models/example:streamGenerateContent?alt=sse', body=b'',
+               headers={'X-Goog-Api-Key': 'wrong-token'})
+assert client.getresponse().status == 401
+client.close()
+print(json.dumps([port, sys.argv[1:]]), flush=True)
+sys.stdin.readline()
+''')
         agy.chmod(0o700)
-        script = Path(terminal_input.__file__).with_name('agy_gemini.sh')
+        source = Path(terminal_input.__file__).parent
+        launch_dir = self.folder / 'launcher with spaces'
+        launch_dir.mkdir()
+        script = shutil.copy(source / 'agy_gemini.sh', launch_dir)
         self.assertTrue(os.access(script, os.X_OK))
-        env = dict(os.environ, PATH=f'{self.folder}:/usr/bin:/bin')
-        env.pop('GEMINI_API_KEY', None)
-        command = ['sh', '-x', str(script), str(self.key), '--example', 'two words']
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=True)
-        self.assertEqual(result.stdout.splitlines(), ['GEMINI_API_KEY', '--settings', '{"modelProvider":"gemini"}', '--example', 'two words'])
-        self.assertNotIn(FAKE_KEY, result.stderr)
+        (launch_dir / 'gemini_proxy.py').symlink_to(source / 'gemini_proxy.py')
+        env = dict(os.environ, PATH=f'{self.folder}:/usr/bin:/bin', GOOGLE_API_KEY=SECOND_KEY,
+                   GEMINI_API_KEY=SECOND_KEY, GOOGLE_GEMINI_BASE_URL='http://invalid.example')
+        command = ['sh', '-x', script, str(self.key), '--example', 'two words']
+        with subprocess.Popen(command, env=env, cwd=self.folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0], 'Fake agy did not start.')
+                line = process.stdout.readline()
+                if not line:
+                    self.fail(process.communicate(timeout=5)[1])
+                port, arguments = json.loads(line)
+                self.assertEqual(arguments, ['--settings', '{"modelProvider":"gemini"}', '--example', 'two words'])
+                address = ('127.0.0.1', port)
+                with socket.create_connection(address, timeout=5) as client:
+                    stdout, stderr = process.communicate(input='\n', timeout=5)
+                    self.assertEqual(process.returncode, 0, stderr)
+                    self.assertNotIn(FAKE_KEY, line + stdout + stderr)
+                    wait_for_port_to_close(client, address)
+            finally:
+                if process.poll() is None:
+                    process.kill()
         self.key.unlink()
         for state in ('missing', 'symbolic link'):
             if state == 'symbolic link':
