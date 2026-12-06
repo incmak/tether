@@ -8,7 +8,8 @@ Both replacements are padded to the original width. Menu rows for installed skil
 - `args_settled_w50` shows `/rename b878 probe name` in the composer with no menu.
 - `cs_settled_w120` shows `/cs` with `/codesearch (cs)` highlighted.
 - `exitalias_settled_w120` shows `/quit` with `/exit (quit)` highlighted.
-- `goal_settled_w50` shows a long `/goal` command whose long word wraps across rows.
+- `goal_settled_w50` shows a long `/goal` command whose 70-letter word agy breaks on a full row. Tether refuses it.
+- `goal_settled_w120` shows the same command wrapped at a space, because the next word does not fit.
 - `help_after_enter_w120` shows the help panel, which hides the composer.
 - `help_settled_w120` shows `/help` with `/help` highlighted at 120 columns.
 - `help_settled_w50` shows `/help` with `/help` highlighted at 50 columns.

@@ -236,7 +236,8 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         events = self.tmux.mock_calls
         index = events.index(call.capture(self.entry, self.tmux.run))
         self.assertNotIn(self.enter, events[:index])
-        return events[index + 1:]
+        # The last pause before the deadline is the time left; round away float noise.
+        return [call.sleep(round(event.args[0], 6)) if event[0] == 'sleep' else event for event in events[index + 1:]]
 
     def assert_delivery(self, *expected):
         self.assertEqual(self.after_approval_read(), list(expected))
@@ -254,14 +255,67 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
             ('help_settled_w120', '/help'), ('help_settled_w50', '/help'),
             ('args_settled_w50', '/rename b878 probe name'), ('new_settled_w120', '/new'),
             ('cs_settled_w120', '/cs'), ('exitalias_settled_w120', '/quit'),
-            # A long word wraps across rows at 50 columns; a pasted newline makes a second row.
-            ('goal_settled_w50', '/goal ' + 'x' * 70 + ' finish the river essay with a long tail of words'),
+            # A wrap at a space where the next word does not fit; a pasted newline where it would fit.
+            ('goal_settled_w120', '/goal ' + 'x' * 70 + ' finish the river essay with a long tail of words'),
             ('multi_settled_w120', '/goal first line\nsecond line'),
         ):
             with self.subTest(name=name):
                 self.submit(message, self.empty, self.slash / f'{name}.ansi', self.help_panel)
                 self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                                      call.sleep(.3), self.capture)
+
+    def test_refuses_a_draft_that_differs_only_in_spaces_or_line_breaks(self):
+        # Review 1: the old compact compare took these as the same command.
+        for message, name in (('/rename b878probename', 'args_settled_w50'),
+                              ('/rename b878 probe  name', 'args_settled_w50'),
+                              ('/goal first line second line', 'multi_settled_w120'),
+                              ('/goal ' + 'x' * 70 + ' finish the river essay with a long tail\nof words',
+                               'goal_settled_w120')):
+            with self.subTest(message=message):
+                expected = ('cannot tell a line break' if message.endswith('\nof words')
+                            else 'The agent input changed during delivery')
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit(message, self.empty, self.slash / f'{name}.ansi')
+                self.assert_refused(error, expected)
+
+    def test_refuses_a_long_word_that_fills_a_row(self):
+        # At 50 columns agy breaks the 70-letter word on a full row: a space there would look the same.
+        with self.assertRaises(terminal.DraftError) as error:
+            self.submit('/goal ' + 'x' * 70 + ' finish the river essay with a long tail of words', self.empty, self.slash / 'goal_settled_w50.ansi')
+        self.assert_refused(error, 'cannot tell a line break from a space or a long word')
+
+    def test_refuses_a_menu_with_an_unknown_row_or_legend(self):
+        # Review 1: only the exact agy 1.5.25 menu layout may get Enter.
+        screen = terminal.ANSI_SGR.sub('', self.help_draft.read_text())
+        legend = '  ↑/↓ Navigate · enter Select · tab Complete'
+        self.assertIn(legend, screen)
+        for changed in (screen.replace(legend, '  ↑/↓ Navigate · enter Select workspace'),
+                        screen.replace(legend, '  Run in a new workspace?\n' + legend),
+                        screen.replace(legend, legend + '\n  /model'),
+                        screen.replace('esc to cancel', 'esc to cancel · enter to confirm')):
+            with self.subTest(changed=changed.splitlines()[-6:]):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/help', self.empty, changed)
+                self.assert_refused(error, 'Tether cannot verify the Antigravity command menu')
+                self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+
+    def test_no_read_starts_after_the_read_budget(self):
+        # Review 1: each read takes 0.04 s here; a read that would start after the deadline must not happen.
+        starts = []
+        original = self.tmux.capture
+
+        def slow(entry, run, **options):
+            starts.append(self.now)
+            self.now += .04
+            return original.side_effect(entry, run, **options)
+
+        with patch.object(terminal, 'capture', slow):
+            with self.assertRaises(terminal.DraftError):
+                self.submit('/help', self.empty, self.empty)
+        deadline = .04 + .2 + terminal.AGY_COMMAND_BUDGET
+        self.assertNotIn(self.enter, self.tmux.mock_calls)
+        self.assertLessEqual(max(starts), deadline + 1e-9)
+        self.assertAlmostEqual(max(starts), deadline)  # the last read starts at the deadline, not before
 
     def test_waits_for_a_late_paste_then_presses_enter_once(self):
         # Right after the paste agy 1.5.25 can show an empty box, a hidden box, or part of the text.
