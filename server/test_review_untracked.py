@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import review_links
 import review_scope
+import server
 from test_review_links import ApprovalTurnFixture
 
 
@@ -41,6 +42,11 @@ class ReviewUntrackedTests(ApprovalTurnFixture):
 
     def scope(self, entry):
         return review_scope.scope(entry['cwd'])
+
+    def folder(self, entry):
+        # B524: production's review_location gives the folder with its Git directory identity.
+        key = server.commit_gate.live_git_dir_key(entry['cwd'])
+        return entry['cwd'], dict(zip(('path', 'dev', 'ino'), key)) if key is not None else None
 
     def commit(self, entry):
         return review_scope.head(entry['cwd'])
