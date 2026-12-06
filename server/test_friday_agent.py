@@ -4679,9 +4679,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_think_say_ticket_binds_verified_identity_and_spoken_words(self):
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
-        args = dict(id='T4', pane='%10', thread='wrong', text='Discuss the switch.', skill='/grilling',
+        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss the switch.', skill='/grilling',
                     ticket='model-say', chat='Other')
-        expected = dict(id='T1', pane='%12', thread='actual-thread', text='Discuss the SWITCH!', skill='/grilling')
+        expected = dict(id='T1', pane='%12', thread='actual-thread', text='Use GRILLING to discuss the SWITCH!',
+                        skill='/grilling')
         opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-say"}'))
         result = dict(ok=True, id='T1', n=2, state='thinking')
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
@@ -4693,6 +4694,29 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(opener.call_args.args[0].data), dict(expected, action='say'))
         self.assertIn(('dispatch', 'think_say'), frames)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='server-say'))
+
+    async def test_think_say_delivers_skill_only_when_the_spoken_words_name_it(self):
+        for skill, words, expected_skill in (
+                ('/to-spec', 'I want the review shorter.', {}),
+                ('/wayfinder', 'Keep the rollout simple.', {}),
+                ('/grill-me', 'Grill me on the rollout plan.', {'skill': '/grill-me'})):
+            with self.subTest(skill=skill, words=words):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                result = dict(ok=True, id='T1', n=2, state='thinking')
+                action = ('think_say', dict(text=words, skill=skill), result)
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                      redirect_stderr(io.StringIO()) as log):
+                    session, frames = await self.tool_flow(words, [('', 1, [action])], think_grant=grant)
+                expected = dict(id='T1', pane='%12', thread='actual-thread', text=words, **expected_skill)
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+                mint.assert_called_once_with('say', expected)
+                dropped = [line for line in log.getvalue().splitlines()
+                           if line.startswith('Friday dropped an unrequested think skill')]
+                expected_log = [] if expected_skill else [f'Friday dropped an unrequested think skill {skill}']
+                self.assertEqual(dropped, expected_log)
 
     async def test_think_say_relays_both_utterances_after_an_interruption(self):
         first, current = 'Keep the NORTH window!', 'Use the south window too.'
@@ -5673,23 +5697,24 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(friday, 'mint_think_ticket', return_value='test-ticket'))
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
-        args = dict(id='T4', pane='%10', thread='wrong', text='Try a standing desk!', skill='/grilling')
+        words = 'Use grilling to discuss a STANDING desk.'
+        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss a standing desk!', skill='/grilling')
         target_result = {'ok': True, 'id': 'T1', 'n': 2, 'state': 'thinking'}
         action = ('think_say', args, target_result)
         with patch.object(friday, 'resolve_think_grant', return_value=live) as resolve:
-            session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [action, action])], think_grant=grant)
+            session, frames = await self.tool_flow(words, [('', 1, [action, action])], think_grant=grant)
         resolve.assert_called_once_with('T1')
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread',
-                                                    text='Try a STANDING desk.', skill='/grilling', ticket='test-ticket'))
+                                                    text=words, skill='/grilling', ticket='test-ticket'))
         with patch.object(friday, 'resolve_think_grant', return_value=dict(live, pane='%99')):
-            session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [action])], think_grant=grant)
+            session, frames = await self.tool_flow(words, [('', 1, [action])], think_grant=grant)
         self.assertNotIn(('dispatch', 'think_say'), frames)
         self.assertIn(('page', {'t': 'thinking', 'd': None}), frames)
         self.assertIn(friday.friday_think.GONE, [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'resolve_think_ticket', return_value=('failed', None)):
-            session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [
+            session, frames = await self.tool_flow(words, [('', 1, [
                 ('think_say', args, {'error': friday.friday_think.GONE})])], think_grant=grant)
         self.assertIsNone(session.think_grant)
         self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), 1)

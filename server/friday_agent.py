@@ -2307,7 +2307,9 @@ def tool_schemas():
         ('think_resume', 'Offer to pick up the open thinking chat in this call. On yes, call again.',
          {}, []),
         ('think_say', "Relay the user's words verbatim to the open thinking chat.",
-         {'text': string, 'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS)}}, ['text']),
+         {'text': string, 'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS),
+                                   'description': "Only when the user's words name this skill, for example grill me or to spec. "
+                                                  'Otherwise leave it out.'}}, ['text']),
         ('think_close', 'Close the thinking chat when the user asks.', {}, []),
         ('think_read', "Read Claude's last thinking reply aloud.",
          {'which': {'type': 'string', 'enum': ['short', 'all']}}, ['which']),
@@ -4798,7 +4800,12 @@ def runtime_types():
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        args = dict(text=text, **({'skill': args['skill']} if args.get('skill') else {}))
+                        skill = args.get('skill')
+                        args = dict(text=text)
+                        if skill and friday_think.skill_named(skill, text):
+                            args['skill'] = skill
+                        elif skill:
+                            print(f'Friday dropped an unrequested think skill {skill}', file=sys.stderr, flush=True)
                         params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
                         relay = grant['relay_inflight'] = ThinkRelay(params.tool_call_id, unsent[-1])
                         grant['relay_speech'] = unsent

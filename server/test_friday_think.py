@@ -29,6 +29,29 @@ PANE = '%12'
 STAMP = ['900:1000', PANE, '$3', '112']
 
 
+class SkillNamedTests(unittest.TestCase):
+    def test_matches_skill_phrases_and_compact_names(self):
+        for skill, words in (
+                ('/grill-me', 'Grill me on the rollout plan.'),
+                ('/grill-me', 'Please GRILL--ME on the plan.'),
+                ('/wayfinder', 'Use way finder for this'),
+                ('/wayfinder', 'use wayfinder'),
+                ('/to-spec', 'turn it into a spec with to spec'),
+                ('/to-spec', 'Use tospec here.')):
+            with self.subTest(skill=skill, words=words):
+                self.assertTrue(think.skill_named(skill, words))
+
+    def test_requires_whole_words_that_name_the_skill(self):
+        for skill, words in (
+                *((skill, 'I want the review shorter.') for skill in think.PLANNING_SKILLS),
+                ('/to-spec', 'Can you specify the scope'),
+                ('/to-spec', 'I want to specify the scope.'),
+                ('/to-spec', 'Use tospecify here.'),
+                ('/grill-me', 'grilling')):
+            with self.subTest(skill=skill, words=words):
+                self.assertFalse(think.skill_named(skill, words))
+
+
 class ThinkingTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))

@@ -217,6 +217,12 @@ def _turn(number, text, skill, now):
     return dict(n=number, said=text, skill=skill, at=now, reply=None, short=None, short_cut=False, replied_at=None)
 
 
+def skill_named(skill, words):
+    phrase = 'way finder' if skill == '/wayfinder' else skill.removeprefix('/').replace('-', ' ')
+    normalized = ' ' + re.sub(r'[\W_]+', ' ', words.lower()).strip() + ' '
+    return f' {phrase} ' in normalized or f" {phrase.replace(' ', '')} " in normalized
+
+
 def _check_text(text, skill):
     if not _text(text, TEXT_LIMIT):
         raise notes.NotesError('Use 1 to 4000 characters of text.')
