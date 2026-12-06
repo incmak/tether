@@ -700,11 +700,18 @@ class SendProposal:
                        target=(args['agent'], args.get('project') or ''))
         if name == 'think_start':
             return cls(name, friday_notes._title(args['topic']), args['first'], turn,
-                       target=(args.get('chat'),), requested_chat=requested_chat)
+                       target=target or (None, None, None), requested_chat=requested_chat)
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
                    requested_chat=requested_chat)
+
+    def think_start_args(self):
+        args = {'topic': self.chat, 'first': self.payload}
+        chat, pane, thread = self.target
+        if chat is not None:
+            args.update(chat=chat, chat_pane=pane, chat_thread=thread)
+        return args
 
     @property
     def key(self):
@@ -4618,11 +4625,11 @@ def runtime_types():
                             chat = params.arguments['chat']
                             try:
                                 dest = await asyncio.to_thread(resolve_friday_target, chat)
-                                context_chat = dest['name']
                             except friday_notes.NotesError as exc:
-                                context_chat = None if exc.status == 404 else chat
-                                if exc.status == 409:
+                                dest = None
+                                if exc.status != 404:
                                     failure = str(exc)
+                                    status_code = exc.status
                             if (run is not self.tool_run or run.readback_spoken
                                     or (response and response.turn != self.session.turn)
                                     or getattr(self.session, 'close_task', None) is not None):
@@ -4630,14 +4637,15 @@ def runtime_types():
                                 return
                             if failure:
                                 run.failed_reason = failure
-                                await answer({'error': failure, 'status': 409},
+                                await answer({'error': failure, 'status': status_code},
                                              properties=FridaySpokenToolResult(run_llm=False, text=failure))
                                 return
-                            if context_chat is None:
+                            if dest is None:
                                 print(f"Friday dropped an unknown think chat {' '.join(chat.splitlines())}",
                                       file=sys.stderr, flush=True)
-                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=context_chat),
-                                                              run.user_turn, requested_chat=chat)
+                            target = (dest['name'], dest['pane'], dest['thread']) if dest else ()
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn,
+                                                              requested_chat=chat, target=target)
                         elif name == 'think_resume':
                             try:
                                 chat = await asyncio.to_thread(friday_think.latest)
@@ -4750,10 +4758,7 @@ def runtime_types():
             if name in ('think_start', 'think_resume', 'think_say', 'think_close', 'think_read'):
                 try:
                     if name == 'think_start':
-                        args = {'topic': proposal.chat, 'first': proposal.payload}
-                        if proposal.target[0] is not None:
-                            args['chat'] = proposal.target[0]
-                        params.arguments = args
+                        params.arguments = proposal.think_start_args()
                     elif name == 'think_resume':
                         target = await asyncio.to_thread(resolve_think_grant, proposal.target[0])
                     elif name == 'think_close':
@@ -4838,7 +4843,7 @@ def runtime_types():
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
                         skill = args.get('skill')
                         args = dict(text=text)
-                        if skill and friday_think.skill_named(skill, text):
+                        if skill and friday_think.skill_requested(skill, text):
                             args['skill'] = skill
                         elif skill:
                             print(f'Friday dropped an unrequested think skill {skill}', file=sys.stderr, flush=True)

@@ -2691,7 +2691,7 @@ class FridayRulesTests(unittest.TestCase):
     def test_thinking_start_consent_binds_the_heard_offer_and_keeps_other_yeses_separate(self):
         args = dict(topic='Launch review', chat='Docs', first='Keep my original words')
         pending = replace(friday.SendProposal('think_start', 'Launch review', args['first'], 0,
-                                             target=('Docs',)), heard=True)
+                                             target=('Docs', *SEND_TARGET)), heard=True)
         question = friday.send_readback(pending)
         self.assertEqual(question, 'Open a thinking chat with Claude Opus about Launch review? '
                                    'It can read files from the folder for Docs. '
@@ -4605,7 +4605,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             for repeated in (offer['chat'], chat, '  DOCS\t Site  ', None):
                 with self.subTest(repeated=repeated):
                     opener.reset_mock()
-                    yes = dict(topic=offer['topic'], first=words, ticket='model-yes')
+                    yes = dict(topic=offer['topic'], first=words, ticket='model-yes',
+                               chat_pane='%99', chat_thread='model-thread')
                     if repeated is not None:
                         yes['chat'] = repeated
                     session, frames = await self.tool_flow(history, [('', 1, [('think_start', yes, result)])],
@@ -4615,9 +4616,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((request.get_method(), request.full_url),
                                      ('POST', friday.friday_server_url() + '/mobile/api/friday-think/friday-ticket'))
                     self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
-                    self.assertEqual(json.loads(request.data), dict(action='start', title='Office', first=words, chat=chat))
+                    context = dict(chat=chat, chat_pane=dest['pane'], chat_thread=dest['thread'])
+                    self.assertEqual(json.loads(request.data), dict(action='start', title='Office', first=words, **context))
                     self.assertIn(('dispatch', 'think_start'), frames)
-                    expected = dict(topic='Office', first=words, chat=chat, ticket='server-start')
+                    expected = dict(topic='Office', first=words, ticket='server-start', **context)
                     self.assertEqual(session.last_dispatch, expected)
         resolve.assert_called_once_with('Docs Site')
 
@@ -4657,15 +4659,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(session.pending_proposal)
         self.assertNotIn(('dispatch', 'think_start'), frames)
 
-    async def test_thinking_start_preserves_context_when_lookup_is_unavailable(self):
+    async def test_thinking_start_refuses_context_when_lookup_is_unavailable(self):
         action = ('think_start', dict(topic='Office', first='Keep the window.', chat='Layout'), {})
+        refusal = 'The destination chat could not be checked.'
         with patch.object(friday, 'resolve_friday_target',
-                          side_effect=friday.friday_notes.NotesError('The destination chat could not be checked.', 503)):
-            _, frames = await self.tool_flow('Use the Layout chat for context.', [('', 1, [action])])
-        self.assertIn('Open a thinking chat with Claude Opus about Office? '
-                      'It can read files from the folder for Layout. It can edit files in its own scratch folder. '
-                      'I will send: Keep the window. Yes or no?',
-                      [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+                          side_effect=friday.friday_notes.NotesError(refusal, 503)):
+            session, frames = await self.tool_flow('Use the Layout chat for context.', [('', 1, [action])])
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [refusal])
+        self.assertIsNone(session.pending_proposal)
         self.assertNotIn(('dispatch', 'think_start'), frames)
 
     async def test_thinking_start_leaves_earlier_speech_out_of_the_readback_and_ticket(self):
@@ -4757,6 +4758,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         for skill, words, expected_skill in (
                 ('/to-spec', 'I want the review shorter.', {}),
                 ('/wayfinder', 'Keep the rollout simple.', {}),
+                ('/wayfinder', 'Do not use wayfinder for this review', {}),
                 ('/grill-me', 'Grill me on the rollout plan.', {'skill': '/grill-me'})):
             with self.subTest(skill=skill, words=words):
                 grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -5296,7 +5298,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         live = dict(target, state='ready', role_ok=True)
         for name, args, result, binding, speech in (
                 ('think_start', {'topic': 'Office', 'first': 'Keep the north window.'}, {'ok': True, 'id': 'T1'},
-                 (None,), 'Use the south window.'),
+                 (None, None, None), 'Use the south window.'),
                 ('think_resume', {}, None, ('T1', '%12', 'actual-thread'), 'Yes.')):
             with self.subTest(name=name), patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                     friday, 'mint_think_ticket', return_value='test-ticket') as mint:
@@ -5315,7 +5317,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
 
     async def test_thinking_ticket_failure_is_spoken_without_browser_dispatch(self):
-        proposal = friday.SendProposal('think_start', 'Office', 'Keep the north window.', 0, heard=True, target=(None,))
+        proposal = friday.SendProposal('think_start', 'Office', 'Keep the north window.', 0, heard=True,
+                                       target=(None, None, None))
         history = [{'role': 'assistant', 'content': friday.send_readback(proposal)}, {'role': 'user', 'content': 'Yes.'}]
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)

@@ -42,6 +42,21 @@ class IntentEvalTests(unittest.TestCase):
         result = evaluation.run_case(example, kwargs.pop('data', fixture(example)), complete, **kwargs)
         return result, [invocation.args[0] for invocation in complete.call_args_list]
 
+    def test_thinking_confirmation_replays_the_saved_context_identity(self):
+        words = 'Keep the north window.'
+        readback = ('Open a thinking chat with Claude Opus about Office? '
+                    'It can read files from the folder for Docs Site. '
+                    f'It can edit files in its own scratch folder. I will send: {words} Yes or no?')
+        example = case('think_start', user='Yes.', history=[assistant(readback)],
+                       pending=dict(name='think_start', chat='Office', payload=words,
+                                    target=['Docs Site', '%42', 'docs-thread']))
+        result, _ = self.run_script(example, assistant(tool_calls=[
+            call('think_start', topic='Office', first=words, chat='docs site',
+                 chat_pane='%99', chat_thread='model-thread')]))
+        self.assertEqual(result['samples'][0]['action'],
+                         dict(name='think_start', args=dict(topic='Office', first=words, chat='Docs Site',
+                                                           chat_pane='%42', chat_thread='docs-thread')))
+
     def test_thinking_rows_replay_both_splits_and_check_refusals(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         cases = {item['id']: item for item in data['cases'] if item['group'] == 'thinking'}

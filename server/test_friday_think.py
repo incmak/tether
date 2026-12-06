@@ -29,17 +29,18 @@ PANE = '%12'
 STAMP = ['900:1000', PANE, '$3', '112']
 
 
-class SkillNamedTests(unittest.TestCase):
+class SkillRequestedTests(unittest.TestCase):
     def test_matches_skill_phrases_and_compact_names(self):
         for skill, words in (
                 ('/grill-me', 'Grill me on the rollout plan.'),
+                ('/grill-me', 'Grill me on the notification notes.'),
                 ('/grill-me', 'Please GRILL--ME on the plan.'),
                 ('/wayfinder', 'Use way finder for this'),
                 ('/wayfinder', 'use wayfinder'),
                 ('/to-spec', 'turn it into a spec with to spec'),
                 ('/to-spec', 'Use tospec here.')):
             with self.subTest(skill=skill, words=words):
-                self.assertTrue(think.skill_named(skill, words))
+                self.assertTrue(think.skill_requested(skill, words))
 
     def test_requires_whole_words_that_name_the_skill(self):
         for skill, words in (
@@ -49,7 +50,20 @@ class SkillNamedTests(unittest.TestCase):
                 ('/to-spec', 'Use tospecify here.'),
                 ('/grill-me', 'grilling')):
             with self.subTest(skill=skill, words=words):
-                self.assertFalse(think.skill_named(skill, words))
+                self.assertFalse(think.skill_requested(skill, words))
+
+    def test_negation_anywhere_drops_a_named_skill(self):
+        for skill, words in (
+                ('/wayfinder', 'Do not use wayfinder for this review'),
+                ('/grill-me', 'Grill me, but without the docs'),
+                ('/to-spec', 'No to spec yet'),
+                ('/wayfinder', "Don't use wayfinder"),
+                ('/wayfinder', 'Don’t use wayfinder'),
+                ('/wayfinder', 'Dont use wayfinder'),
+                ('/wayfinder', 'Never use wayfinder'),
+                ('/wayfinder', 'Use wayfinder, not the old map')):
+            with self.subTest(words=words):
+                self.assertFalse(think.skill_requested(skill, words))
 
 
 class ThinkingTests(unittest.TestCase):
@@ -147,7 +161,8 @@ class ThinkingTests(unittest.TestCase):
     def test_profile_scratch_context_and_first_turn(self):
         self.panes['%42'] = agent('%42', TARGET, 'Docs Site', cwd='/srv/user/Docs Site')
         words = 'Keep my words.\nEven this spacing. '
-        result = self.start('  An 🪴 office  layout ' + 'x' * 50, words, chat=' docs  SITE ')
+        result = self.start('  An 🪴 office  layout ' + 'x' * 50, words, chat=' docs  SITE ',
+                            chat_pane='%42', chat_thread=TARGET)
         chat = self.saved()
         path = paths.friday_think() / 'T1'
         self.assertEqual(result, dict(id='T1', state='starting', chat=('Think An office layout ' + 'x' * 50)[:40]))
@@ -670,6 +685,55 @@ class ThinkingTests(unittest.TestCase):
         status, body = self.ticket(action, fields)
         self.assertEqual(status, 200, body)
         return body['ticket']
+
+    def context_start(self):
+        self.panes['%42'] = agent('%42', TARGET, 'Docs Site', cwd='/srv/user/Docs Site')
+        return dict(title='Office', first='Keep the window.', chat='Docs Site', chat_pane='%42', chat_thread=TARGET)
+
+    def test_start_refuses_replaced_context_pane(self):
+        fields = self.context_start()
+        ticket = self.mint('start', fields)
+        del self.panes['%42']
+        self.panes['%43'] = agent('%43', TARGET, 'Docs Site', cwd='/another/folder')
+        result = self.request('POST', '/start', dict(fields, ticket=ticket))
+        self.assertEqual((result, self.run.call_count, self.jobs),
+                         ((409, {'error': 'The named chat changed. Say it again.'}), 0, []))
+
+    def test_start_refuses_replaced_context_conversation_in_the_same_pane(self):
+        fields = self.context_start()
+        ticket = self.mint('start', fields)
+        self.panes['%42'] = agent('%42', REUSED, 'Docs Site', cwd='/another/folder')
+        result = self.request('POST', '/start', dict(fields, ticket=ticket))
+        self.assertEqual((result, self.run.call_count, self.jobs),
+                         ((409, {'error': 'The named chat changed. Say it again.'}), 0, []))
+
+    def test_start_uses_the_unchanged_context_folder(self):
+        fields = self.context_start()
+        ticket = self.mint('start', fields)
+        self.assertEqual(self.request('POST', '/start', dict(fields, ticket=ticket))[0], 200)
+        self.jobs.pop(0)()
+        self.send.assert_called_once_with(self.panes[PANE], fields['first'] + "\n\nContext: Mak's chat Docs Site works in "
+                                          '/srv/user/Docs Site. You may read files there; do not edit them.')
+
+    def test_start_ticket_requires_both_context_fields_only_for_a_named_chat(self):
+        fields = self.context_start()
+        for missing in ('chat_pane', 'chat_thread', 'chat'):
+            with self.subTest(missing=missing):
+                incomplete = dict(fields)
+                del incomplete[missing]
+                self.assertEqual(self.ticket('start', incomplete)[0], 400)
+        unnamed = dict(title=fields['title'], first=fields['first'])
+        for key in ('chat_pane', 'chat_thread'):
+            with self.subTest(extra=key):
+                self.assertEqual(self.ticket('start', dict(unnamed, **{key: None}))[0], 400)
+
+    def test_start_ticket_refuses_changed_context_fields(self):
+        fields = self.context_start()
+        for changed in (dict(chat_pane='%43'), dict(chat_thread=REUSED)):
+            with self.subTest(changed=changed):
+                approved = dict(fields, ticket=self.mint('start', fields))
+                self.assert_ticket_refused('start', dict(approved, **changed))
+        self.run.assert_not_called()
 
     def test_ticket_mint_requires_friday_and_valid_fields_and_chat_identity(self):
         self.ready()

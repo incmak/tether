@@ -40,8 +40,9 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   assert.deepStrictEqual(await think.thinkStart(api, { topic: 'Review', first: 'Shorter.' }, () => undefined),
     { error: 'Friday did not approve this message.' })
   assert.strictEqual(calls.length, 0)
-  const started = await think.thinkStart(api, { topic: ' Weekly review ', first: ' Shorter. ', chat: 'API Server', ticket: 'start-ticket' }, id => watched.push(id))
-  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/start', body: { title: 'Weekly review', first: ' Shorter. ', chat: 'API Server', ticket: 'start-ticket' } })
+  const context = { chat: 'API Server', chat_pane: '%42', chat_thread: 'docs-thread' }
+  const started = await think.thinkStart(api, { topic: ' Weekly review ', first: ' Shorter. ', ...context, ticket: 'start-ticket' }, id => watched.push(id))
+  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/start', body: { title: 'Weekly review', first: ' Shorter. ', ...context, ticket: 'start-ticket' } })
   assert.strictEqual(started.ok, true)
   assert.deepStrictEqual(watched, ['T3'])
   await think.thinkStart(api, { topic: 'A', first: 'B', ticket: 'other-ticket' }, () => undefined)

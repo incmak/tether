@@ -52,13 +52,13 @@ async function openChat(api: Api) {
 type Watch = (id: string, from?: number) => void
 
 export async function thinkStart(api: Api, args: Record<string, unknown>, watch: Watch) {
-  const { first, chat, skill, ticket } = args
+  const { first, chat, chat_pane, chat_thread, skill, ticket } = args
   const title = text(args.topic)
   if (!title || typeof first !== 'string' || !first.trim()) return { error: 'Give a topic and your first words.' }
   if (typeof ticket !== 'string' || !ticket) return { error: APPROVAL_REQUIRED }
   try {
     const started = await api<{ id: string; state: ThinkState; chat: string }>(`${PATH}/start`, {
-      title, first, ...(text(chat) && { chat }), ...(text(skill) && { skill }), ticket,
+      title, first, ...(text(chat) && { chat, chat_pane, chat_thread }), ...(text(skill) && { skill }), ticket,
     })
     watch(started.id)
     return { ok: true, topic: title, ...started }

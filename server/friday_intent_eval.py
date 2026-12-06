@@ -341,6 +341,16 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                             proposal = replace(proposal, ask_plain_yes=True)
                     elif name == 'send_prompt':
                         proposal = draft_proposal
+                    elif name == 'think_start' and 'chat' in args:
+                        try:
+                            dest = resolve(args['chat'])
+                        except friday.friday_notes.NotesError as exc:
+                            if exc.status != 404:
+                                raise
+                            dest = None
+                        target = (dest['name'], dest['pane'], dest['thread']) if dest else ()
+                        proposal = friday.SendProposal.from_args(name, args, user_turn, target=target,
+                                                                 requested_chat=args['chat'])
                     elif name == 'think_resume':
                         proposal = friday.think_resume_proposal(think_target, think_grant, user_turn)
                     elif name == 'answer_approval':
@@ -388,6 +398,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 prompted_chat = name == 'new_chat' and friday.new_chat_has_prompt(args)
                 if name != 'new_chat' or prompted_chat:
                     used.add(name)
+                if name == 'think_start':
+                    args = pending.think_start_args()
                 if name in ('send_prompt', 'think_start', 'think_resume', friday.CLOSE_TOOL) or prompted_chat:
                     pending = None
                 if name == 'read_last_reply':
@@ -511,9 +523,12 @@ def load_fixture(path):
                         or not all(isinstance(pending[key], str) for key in ('topic', 'requested_topic', 'summary'))
                         or (pending['skill'] is not None and not isinstance(pending['skill'], str))):
                     raise ValueError(f'{label}: invalid pending draft proposal')
-            if pending['name'] == 'think_start' and (not isinstance(pending['target'], list) or len(pending['target']) != 1
-                    or pending['target'][0] is not None and not isinstance(pending['target'][0], str)):
-                raise ValueError(f'{label}: invalid pending thinking proposal')
+            if pending['name'] == 'think_start':
+                target = pending['target']
+                if (not isinstance(target, list) or len(target) != 3
+                        or (target != [None, None, None] and not all(isinstance(value, str) and value.strip()
+                                                                   for value in target))):
+                    raise ValueError(f'{label}: invalid pending thinking proposal')
             if pending['name'] == 'think_resume' and (not isinstance(pending['target'], list)
                     or len(pending['target']) != 3 or not all(isinstance(value, str) for value in pending['target'])):
                 raise ValueError(f'{label}: invalid pending resume proposal')

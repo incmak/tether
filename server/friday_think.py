@@ -40,6 +40,7 @@ REPLY_LIMIT = 60000
 SHORT_LIMIT = 400
 STOPPED = 'Thinking stopped. Say it again.'
 GONE = 'The thinking chat changed. Say open a thinking chat to start again.'
+CONTEXT_CHANGED = 'The named chat changed. Say it again.'
 THINK_CLOSE_QUESTION = 'Should I close the thinking chat?'
 UNVERIFIED_CLOSE = 'The pane was left open because its thinking chat could not be verified.'
 BUSY = 'Claude is still thinking about the last point.'
@@ -217,9 +218,11 @@ def _turn(number, text, skill, now):
     return dict(n=number, said=text, skill=skill, at=now, reply=None, short=None, short_cut=False, replied_at=None)
 
 
-def skill_named(skill, words):
+def skill_requested(skill, words):
     phrase = 'way finder' if skill == '/wayfinder' else skill.removeprefix('/').replace('-', ' ')
     normalized = ' ' + re.sub(r'[\W_]+', ' ', words.lower()).strip() + ' '
+    if re.search(r'\b(?:don t|dont|not|no|without|never)\b', normalized):
+        return False
     return f' {phrase} ' in normalized or f" {phrase.replace(' ', '')} " in normalized
 
 
@@ -430,7 +433,7 @@ def _spawn(folder, expected, runtime, *, profile=None, context=None):
               failed=profile is not None, cleanup=profile is not None)
 
 
-def start(title, first, chat=None, skill=None, now=None, *, runtime):
+def start(title, first, chat=None, skill=None, now=None, *, runtime, chat_pane=None, chat_thread=None):
     title = _start_title(title)
     _check_text(first, skill)
     now, folder = drafts._clock(now, runtime), paths.friday_notes()
@@ -457,7 +460,9 @@ def start(title, first, chat=None, skill=None, now=None, *, runtime):
             with runtime.lock:
                 if chat is not None:
                     target = drafts.resolve(chat, runtime=runtime)
-                    entry = drafts._bound(runtime.entries(), target['pane'], target['thread'], GONE)
+                    if (target['pane'], target['thread']) != (chat_pane, chat_thread):
+                        raise notes.NotesError(CONTEXT_CHANGED, 409)
+                    entry = drafts._bound(runtime.entries(), chat_pane, chat_thread, CONTEXT_CHANGED)
                     cwd = runtime.folder(entry)
                     if not cwd:
                         raise notes.NotesError('The named chat has no current folder.', 409)
@@ -680,8 +685,18 @@ def _check_pane_thread(pane, thread, *, closing=False):
 def _ticket_fields(action, body):
     if action == 'start':
         # The tool names the field topic. The store and page call it title.
-        return body.get('title', body.get('topic')), body.get('first'), body.get('chat'), body.get('skill')
+        return (body.get('title', body.get('topic')), body.get('first'), body.get('chat'), body.get('skill'),
+                body.get('chat_pane'), body.get('chat_thread'))
     return body.get('id'), body.get('pane'), body.get('thread'), body.get('text'), body.get('skill')
+
+
+def _check_start_context(body, chat, pane, thread):
+    if chat is not None:
+        if not _text(chat, TEXT_LIMIT):
+            raise notes.NotesError('Use a chat name.')
+        _check_pane_thread(pane, thread)
+    elif 'chat_pane' in body or 'chat_thread' in body:
+        raise notes.NotesError('Use a chat name.')
 
 
 def _prune_tickets(now):
@@ -764,11 +779,10 @@ def friday_ticket(handler, *, runtime_factory):
             return
         fields = _ticket_fields(action, body)
         if action == 'start':
-            title, first, chat, skill = fields
+            title, first, chat, skill, chat_pane, chat_thread = fields
             _start_title(title)
             _check_text(first, skill)
-            if chat is not None and not _text(chat, TEXT_LIMIT):
-                raise notes.NotesError('Use a chat name.')
+            _check_start_context(body, chat, chat_pane, chat_thread)
         else:
             ident, pane, thread, text, skill = fields
             _identifier(ident)
@@ -830,7 +844,9 @@ def serve(handler, body, *, runtime):
             ticket = body.get('ticket')
             _consume_ticket(ticket, action, fields, runtime)
             if action == 'start':
-                result = start(*fields, runtime=runtime)
+                title, first, chat, skill, chat_pane, chat_thread = fields
+                _check_start_context(body, chat, chat_pane, chat_thread)
+                result = start(title, first, chat, skill, runtime=runtime, chat_pane=chat_pane, chat_thread=chat_thread)
             else:
                 try:
                     result = say(*fields, runtime=runtime, ticket=ticket)
