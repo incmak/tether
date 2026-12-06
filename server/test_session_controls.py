@@ -215,7 +215,20 @@ class ReviewDraftTests(unittest.TestCase):
                         server.review_send(entry, self.message, 'Working')
                 self.assertEqual(str(caught.exception), ' '.join(
                     filter(None, ('Could not deliver the review message.', note))))
-                clear.assert_called_once_with(dict(entry, _review=True), self.message)
+                clear.assert_not_called()
+
+    def test_review_send_sends_no_cleanup_key_to_antigravity(self):
+        entry = dict(self.entry, agent='antigravity')
+        for failure in (terminal.DraftError('The message reached the agent input but was not submitted.'),
+                        RuntimeError('failed')):
+            with self.subTest(failure=failure):
+                with patch.object(server, 'send_text', side_effect=failure), \
+                        patch.object(server, 'terminal_clear_draft') as clear_draft, \
+                        patch.object(server, 'clear_unsent') as clear_unsent:
+                    with self.assertRaises(type(failure)):
+                        server.review_send(entry, self.message, 'Working')
+                clear_draft.assert_not_called()
+                clear_unsent.assert_not_called()
 
     def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
         for review, expected_enters in ((True, 1), (False, 2)):

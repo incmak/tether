@@ -3123,7 +3123,8 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
         return
 
 
-UNSENT_KEPT = "Tether's text is still in the Antigravity input box. Clear it in the terminal."
+UNSENT_KEPT = ('There is text in the Antigravity input box after the failed send. It may be Tether\'s message. '
+               'Check it in the terminal before you send again.')
 UNSENT_UNCHECKED = ('Tether could not check the Antigravity input box after the failed send. '
                     'Open the terminal: its text may still be there.')
 

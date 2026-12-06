@@ -355,6 +355,23 @@ sys.stdin.readline()
         self.assertEqual(clear.called, delivered.called)
         return status, body
 
+    def test_message_errors_keep_the_unsent_note(self):
+        # B1038: a failure after the paste and before Enter says the text may still be in the box.
+        entry = self.agy_entry()
+        changed = terminal_input.ConversationChanged('The Antigravity conversation changed. Reload its tab.')
+        broken = OSError(5, 'pipe')
+        for failure, code in ((changed, 409), (broken, 503)):
+            for note in (terminal_input.UNSENT_KEPT, terminal_input.UNSENT_UNCHECKED):
+                with self.subTest(failure=type(failure).__name__, note=note):
+                    failure.unsent_note = note
+                    with patch.object(server, 'choose', return_value=entry), \
+                            patch.object(server, 'live_status', return_value={'state': 'Working'}), \
+                            patch.object(server, 'send_text', side_effect=failure):
+                        status, body = self.request('POST', {'session': entry['id'], 'thread': entry['thread'],
+                                                             'message': 'hello'}, '/mobile/api/message')
+                    self.assertEqual(status, code)
+                    self.assertTrue(body['error'].endswith(' ' + note), body)
+
     @staticmethod
     def agy_prompt(step, text, at=1800000000):
         return {'type': 'USER_INPUT', 'step_index': step, 'content': text,

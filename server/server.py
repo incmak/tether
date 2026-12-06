@@ -2904,6 +2904,12 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
+def with_unsent_note(text, exc):
+    """Add the note that submit puts on an Antigravity failure after its paste (B1038), when the text lacks it."""
+    note = getattr(exc, 'unsent_note', '')
+    return f'{text} {note}' if note and note not in text else text
+
+
 def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
@@ -2923,7 +2929,9 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                 result = send_text(config, delivery, state, held=locked or held)
             except Exception as exc:
                 try:
-                    if 'reached the agent input' in str(exc):
+                    if config.get('agent') == 'antigravity':
+                        pass  # No key: Tether cannot prove which draft is in the box; the error says so (B1038).
+                    elif 'reached the agent input' in str(exc):
                         terminal_clear_draft(config)
                     else:
                         clear_unsent(config, message)
@@ -2938,8 +2946,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                     except (RuntimeError, OSError, subprocess.SubprocessError):
                         pass
                 if isinstance(exc, (OSError, subprocess.SubprocessError)):
-                    note = getattr(exc, 'unsent_note', '')  # B1038: an Antigravity paste may have stayed
-                    raise RuntimeError('Could not deliver the review message.' + (' ' + note if note else '')) from exc
+                    raise RuntimeError(with_unsent_note('Could not deliver the review message.', exc)) from exc
                 raise
         # After the lock and the receipt, as before; still inside the reservation.
         if stashed:
@@ -5261,10 +5268,10 @@ class Handler(BaseHTTPRequestHandler):
                     resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                 try:
                     delivery = send_text(config, message, user=True, **resume)
-                except ConversationChanged:
+                except ConversationChanged as exc:
                     if self.path != '/mobile/api/message':
                         raise
-                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc)})
                     return
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
@@ -5286,8 +5293,8 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
-            self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError)
-                               else 'Could not confirm delivery. Check the terminal before retrying.',
+            self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError) else with_unsent_note(
+                                   'Could not confirm delivery. Check the terminal before retrying.', exc),
                                'draft': isinstance(exc, DraftError)})
 
     def do_PUT(self):
