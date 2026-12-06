@@ -42,6 +42,7 @@ KINDS = {
     'lesson.add': 'lessons', 'lesson.remove': 'lessons', 'lesson.dispute': 'lessons',
     'advisor.ask': 'advisor', 'approval.approve': 'approvals', 'approval.deny': 'approvals',
     'auto.stale_ask': 'automation', 'auto.undo': 'automation',
+    'resource.action': 'resources',
 }
 MISSING = object()
 _SECRET_KEYS = ('token', 'secret', 'password', 'credential', 'assertion', 'approval',

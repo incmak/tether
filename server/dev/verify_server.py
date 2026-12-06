@@ -83,7 +83,7 @@ REFUSED = {
         # These inspect host services, credentials, processes, or live account data.
         'accounts', 'antigravity-provider', 'browser/extension/devices', 'browser/extension/download',
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
-        'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'live/agent', 'live/brief',
+        'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'host-stats/group', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
@@ -125,7 +125,7 @@ REFUSED = {
         'browser/extension/revoke', 'browser/history', 'browser/input', 'browser/navigate',
         'browser/new', 'browser/show', 'browser/signed/allow', 'browser/signed/deny',
         'browser/signed/dismiss', 'browser/signed/end', 'browser/signed/policy', 'browser/window-view',
-        'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'live/offer', 'login/cancel',
+        'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'host-stats/action', 'live/offer', 'login/cancel',
         'login/code', 'login/start', 'preview', 'push/level', 'push/settings', 'push/subscribe',
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
         # These act on files, uploads, or generated assets with no fixture.
