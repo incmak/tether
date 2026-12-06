@@ -9,6 +9,7 @@ import time
 import unicodedata
 from uuid import uuid4
 
+import antigravity_models
 import antigravity_provider
 import codex_provider
 import helper_close
@@ -41,25 +42,41 @@ def task_models(home=None):
     claude += [{'id': row['slug'], 'label': row['name']} for row in model_catalog.claude()['models']]
     models = {'claude': claude, 'codex': codex}
     if antigravity_provider.status()['agy_installed']:
-        models['antigravity'] = []
+        models['antigravity'] = antigravity_models.models()
+        if antigravity_models.loading():
+            models['antigravity_loading'] = True
+        elif not models['antigravity']:
+            # The worker can publish the first list between the two reads.
+            models['antigravity'] = antigravity_models.models()
     return models
 
 
 def _check_model(agent, model, models):
-    if model is None and agent != 'antigravity':
-        return
-    if models is None and model is None:
-        # The install check alone: the full list can scan the Claude binary after an update (model_catalog.claude).
-        models = {'antigravity': []} if antigravity_provider.status()['agy_installed'] else {}
-    models = task_models() if models is None else models
-    if agent == 'antigravity' and agent not in models:
-        raise ValueError('Antigravity is not installed on this server.')
-    if model is not None:
+    if agent == 'antigravity':
+        installed = antigravity_provider.status()['agy_installed'] if models is None else agent in models
+        if not installed:
+            raise ValueError('Antigravity is not installed on this server.')
+        if model is None:
+            return
+        rows = antigravity_models.models() if models is None else models[agent]
+        allowed = [row['id'] for row in rows]
+    else:
+        if model is None:
+            return
+        models = task_models() if models is None else models
         allowed = [row['id'] for row in models.get(agent, [])]
         if agent == 'claude':
             allowed += [slug for slug, _ in CLAUDE_MODELS]
-        if not isinstance(model, str) or model not in allowed:
-            raise ValueError('Choose a model from the list.')
+    if not isinstance(model, str) or model not in allowed:
+        raise ValueError('Choose a model from the list.')
+
+
+def _check_effort(agent, model, effort):
+    if agent == 'antigravity' and model is not None and effort is not None:
+        raise ValueError('An Antigravity model sets its own effort. Send the model or the effort, not both.')
+    efforts = (*EFFORTS, 'ultra') if agent == 'codex' else EFFORTS
+    if effort is not None and effort not in efforts:
+        raise ValueError('Choose an effort from the list.')
 
 
 def _launch_credential(agent, entry):
@@ -94,10 +111,8 @@ def validate(body, entries, models=None):
     agent = body.get('agent')
     if agent not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
+    _check_effort(agent, body.get('model'), body.get('effort'))
     _check_model(agent, body.get('model'), models)
-    efforts = (*EFFORTS, 'ultra') if agent == 'codex' else EFFORTS
-    if body.get('effort') is not None and body['effort'] not in efforts:
-        raise ValueError('Choose an effort from the list.')
     review = normalize_review(body.get('review', False))
     if agent == 'antigravity' and review:
         raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
@@ -346,8 +361,7 @@ def check_place(body):
 
 
 def first_task(value, models=None):
-    """The optional first task of a new session (POST tmux-sessions "task"): {agent, message, model?}. Returns a clean
-    dict or raises ValueError. Check it before the session is made, so a bad task makes no session."""
+    """Check the optional first task and return a clean dict before creating a session."""
     if not isinstance(value, dict) or value.get('agent') not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the first task.')
     agent = value['agent']
@@ -357,9 +371,16 @@ def first_task(value, models=None):
     if any(unicodedata.category(char) == 'Cc' and char not in '\n\t' for char in message):
         raise ValueError('The task contains terminal control characters.')
     model = value.get('model')
+    effort = value.get('effort') if agent == 'antigravity' else None
+    _check_effort(agent, model, effort)
     _check_model(agent, model, models)
     _launch_credential(agent, None)
-    return {'agent': agent, 'message': message, **({'model': model} if model is not None else {})}
+    task = {'agent': agent, 'message': message}
+    if model is not None:
+        task['model'] = model
+    if effort is not None:
+        task['effort'] = effort
+    return task
 
 
 def launch_in(pane, task, run=subprocess.run):
@@ -373,7 +394,8 @@ def launch_in(pane, task, run=subprocess.run):
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],
         check=True, capture_output=True, timeout=5)
     path = write_prompt(task['message'].strip())
-    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'), credential=credential)
+    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
+                             effort=task.get('effort'), credential=credential)
     run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
     run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
     return name

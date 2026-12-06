@@ -34,7 +34,8 @@ const REVIEWS: [Review, string][] = [['off', 'Off'], ['source', 'This tab review
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 interface TaskModel { id: string; label: string }
 // No antigravity key: agy is not installed, or the list came from an older server.
-type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[] }
+// antigravity_loading: the server is reading `agy models` for the current sign-in; the list may grow soon.
+type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
 const cachedTaskModels = (): TaskModels | null => { try { return JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null } catch { return null } }
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
@@ -139,11 +140,15 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   useEffect(() => () => controller.current?.abort(), [])
   useEffect(() => {
     const abort = new AbortController()
-    api<TaskModels>('task-models', {}, abort.signal).then(result => {
+    let timer = 0
+    // `agy models` is a network call: the server fills its list in the background and says so. Ask again a few times.
+    const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
       try { localStorage.setItem('tether.newTask.models', JSON.stringify(result)) } catch { /* private mode */ }
+      if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })
-    return () => abort.abort()
+    load(4)
+    return () => { abort.abort(); window.clearTimeout(timer) }
   }, [api])
   // A new session starts in the default folder from Settings, or in the home folder.
   useEffect(() => {

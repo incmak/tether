@@ -7,10 +7,15 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+import agent_tab_cli
+import agent_tabs
+import antigravity_models
+import antigravity_provider
 import delegate
 import helper_close
 import paths
@@ -100,6 +105,27 @@ class ValidationTests(unittest.TestCase):
             launch.assert_not_called()
             models = {'antigravity': [{'id': 'gemini-test'}]}
             self.assertIs(delegate.validate(body(agent='antigravity', model='gemini-test'), [source], models), source)
+
+    def test_antigravity_model_and_effort_are_mutually_exclusive(self):
+        source = entry()
+        error = r'^An Antigravity model sets its own effort\. Send the model or the effort, not both\.$'
+        with patch.object(antigravity_models, 'models') as listing:
+            for model, effort in (('gemini-4-hydrogen-low', 'high'), ('gemini-4-hydrogen-medium', 'medium')):
+                request = body(agent='antigravity', model=model, effort=effort)
+                with self.subTest(model=model):
+                    with self.assertRaisesRegex(ValueError, error):
+                        delegate.validate(request, [source])
+                    with self.assertRaisesRegex(ValueError, error):
+                        delegate.first_task(request)
+            listing.assert_not_called()
+
+    def test_agent_tab_entry_points_allow_only_claude_or_codex_targets(self):
+        with self.assertRaisesRegex(ValueError, 'invalid choice'):
+            agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-test', 'Task'])
+        with self.assertRaisesRegex(ValueError, 'Choose Claude or Codex'):
+            agent_tabs._start_request(body(agent='antigravity', model='gemini-test'), entry())
+        request = agent_tabs._start_request({'message': 'Task', 'effort': 'high'}, entry(agent='antigravity'))
+        self.assertEqual((request['agent'], request['effort']), ('claude', 'high'))
 
     def test_worktree_refuses_new_reviewer_but_accepts_source_reviewer(self):
         source = entry()
@@ -247,6 +273,17 @@ class FirstTaskTests(unittest.TestCase):
         command = f'sh {shlex.quote(str(script))} {shlex.quote(str(key))} -i "$(cat {shlex.quote(str(prompt))})"'
         self.assertEqual(run.call_args_list[1].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
 
+    def test_antigravity_first_task_passes_effort_alone(self):
+        request = {'agent': 'antigravity', 'message': 'Task', 'effort': 'medium'}
+        run = Mock()
+        with patch.object(antigravity_provider, 'launch', return_value=None), \
+                patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
+            task = delegate.first_task(request, {'antigravity': []})
+            self.assertEqual(task, request)
+            delegate.launch_in('%40', task, run=run)
+        self.assertEqual(run.call_args_list[-2].args[0][1:],
+                         ['send-keys', '-t', '%40', '-l', 'agy --effort medium -i "$(cat /prompt.md)"'])
+
     def test_launch_in_names_tab_writes_prompt_and_types_command(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -265,11 +302,23 @@ class FirstTaskTests(unittest.TestCase):
 
 class TaskModelsTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(paths, 'CACHE', root))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(paths, HOME=self.root, CACHE=self.root / 'cache',
+                                         CONFIG=self.root / 'config'))
+        self.enterContext(patch.multiple(antigravity_provider, FILE=paths.CACHE / 'antigravity_provider.json',
+                                         KEY_FILE=paths.CONFIG / 'gemini-api-key'))
         self.enterContext(patch.object(model_catalog.shutil, 'which', return_value=None))
         self.status = self.enterContext(patch.object(delegate.antigravity_provider, 'status',
                                                     return_value={'agy_installed': False}))
+
+    def sign_in_antigravity(self):
+        binary = self.root / '.local/bin/agy'
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o700)
+        token = self.root / '.gemini/antigravity-cli/antigravity-oauth-token'
+        token.parent.mkdir(parents=True)
+        token.write_text(json.dumps({'id_token_email': 'delegate@example.test'}))
+        self.status.return_value = {'agy_installed': True}
 
     def test_task_models_lists_antigravity_default_only_when_installed(self):
         with patch.object(delegate.codex_provider, 'chosen', return_value='foundry'):
@@ -277,6 +326,69 @@ class TaskModelsTests(unittest.TestCase):
             self.assertNotIn('antigravity', without)
             self.status.return_value = {'agy_installed': True}
             self.assertEqual(delegate.task_models(), dict(without, antigravity=[]))
+
+    def test_cached_antigravity_models_are_listed_and_drive_launch_validation(self):
+        self.sign_in_antigravity()
+        model = 'gemini-4-hydrogen-low'
+        rows = [{'id': model, 'label': 'Gemini 4 Hydrogen (Low)'}]
+        paths.CACHE.mkdir()
+        (paths.CACHE / 'antigravity_models.json').write_text(json.dumps({
+            antigravity_models.identity(): {'models': rows, 'at': time.time()},
+        }))
+        request = body(agent='antigravity', model=model)
+        source = entry()
+        run = Mock()
+        with patch.object(antigravity_models, '_run') as refresh, \
+                patch.object(delegate, 'new_window_after', return_value='%13'), \
+                patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
+            listing = delegate.task_models()
+            self.assertEqual(listing['antigravity'], rows)
+            self.assertNotIn('antigravity_loading', listing)
+            self.assertIs(delegate.validate(request, [source]), source)
+            delegate.start(source, request, str(self.root), run=run)
+            with self.assertRaisesRegex(ValueError, 'Choose a model from the list'):
+                delegate.validate(dict(request, model='gemini-4-bogus'), [source])
+            refresh.assert_not_called()
+        self.assertEqual(run.call_args_list[-2].args[0][1:],
+                         ['send-keys', '-t', '%13', '-l', f'agy --model {model} -i "$(cat /prompt.md)"'])
+
+    def test_task_models_returns_loading_while_runner_is_in_background(self):
+        self.sign_in_antigravity()
+        started, release = threading.Event(), threading.Event()
+        callers = []
+
+        def refresh(argv, **kwargs):
+            callers.append(threading.current_thread())
+            started.set()
+            if not release.wait(timeout=5):
+                raise subprocess.TimeoutExpired(argv, 5)
+            return subprocess.CompletedProcess(argv, 0, b'gemini-test\tGemini Test\n')
+
+        with patch.object(antigravity_models, '_run', side_effect=refresh):
+            try:
+                listing = delegate.task_models()
+                self.assertEqual(listing['antigravity'], [])
+                self.assertIs(listing.get('antigravity_loading'), True)
+                self.assertTrue(started.wait(timeout=5))
+                self.assertIsNot(callers[0], threading.current_thread())
+            finally:
+                release.set()
+                worker = antigravity_models._worker
+                if worker is not None:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
+            listing = delegate.task_models()
+            self.assertEqual(listing['antigravity'], [{'id': 'gemini-test', 'label': 'Gemini Test'}])
+            self.assertNotIn('antigravity_loading', listing)
+
+    def test_task_models_sees_a_list_published_before_loading_is_read(self):
+        self.status.return_value = {'agy_installed': True}
+        rows = [{'id': 'gemini-test', 'label': 'Gemini Test'}]
+        with patch.object(antigravity_models, 'models', side_effect=[[], rows]), \
+                patch.object(antigravity_models, 'loading', return_value=False):
+            listing = delegate.task_models()
+        self.assertEqual(listing['antigravity'], rows)
+        self.assertNotIn('antigravity_loading', listing)
 
     def test_cache_filters_hidden_models_sorts_priority_and_falls_back_to_slug(self):
         with tempfile.TemporaryDirectory() as home, \
