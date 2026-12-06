@@ -277,6 +277,25 @@ class BacklogTests(unittest.TestCase):
             self.assertLessEqual(len(body), projects_api.BACKLOG_BODY_LIMIT)
         self.assertGreater(backlog.LIMIT, 60000)  # the list held 60,000 characters on 15 Nov 2026
 
+    def test_a_list_past_the_old_limit_still_takes_new_items(self):
+        # 7 Dec 2026: 480 open items filled the old 400,000-character limit, and every add failed.
+        filler = 'w' * 800
+        text = ''.join(f'- [ ] Open {n} {filler} #B{n}\n' for n in range(1, 521))
+        self.assertGreater(len(text), 410000)
+        backlog.save(text, backlog.read()['version'])
+        self.assertEqual(backlog.add('One more'), '- [ ] One more #B521')
+        self.assertIn('- [ ] One more #B521\n', self.text())
+
+    def test_a_list_near_the_limit_saves_through_the_api(self):
+        path = '/mobile/api/projects/backlog'
+        text = ''.join(f'- [ ] Item {n} ' + 'v' * 750 + '\n' for n in range(1, 1025))
+        self.assertGreater(len(text), 780000)  # with item IDs, just under LIMIT
+        self.assertLess(len(text), backlog.LIMIT)
+        saved = Handler(path, {'text': text, 'version': backlog.read()['version']})
+        projects_api.post(saved)
+        self.assertEqual(saved.status, 200)
+        self.assertEqual(self.text().count(' #B'), 1024)
+
     def test_links_are_refused(self):
         backlog.folder().mkdir(parents=True)
         target = Path(self.home) / 'outside.md'

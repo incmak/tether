@@ -14,7 +14,7 @@ import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
 import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability } from './backNav'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
-import { usePrefs } from './prefs'
+import { recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
 import { chatDraftKey, editDraft, restoreDraft } from './chatDrafts'
 import type { DraftEdit } from './chatDrafts'
@@ -1315,7 +1315,7 @@ function App() {
         swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
         onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
-          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} onHold={onHold} /> : undefined }}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} onHold={onHold} /> : undefined }}
       pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} colors={prefs.colors} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()

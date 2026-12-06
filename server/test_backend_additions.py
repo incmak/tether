@@ -1,6 +1,7 @@
 """Backend routes use in-memory requests and mocked tmux, never live panes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from functools import partial
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -116,7 +117,7 @@ class BackendTests(unittest.TestCase):
         for key in ('Escape', 'C-c'):
             with self.subTest(key=key):
                 self.run.reset_mock()
-                body = {'session': '%12', 'thread': CHAT, 'key': key,
+                body = {'session': '%12', 'thread': CHAT, 'key': key, 'escape': 'key',
                         'holdEpoch': server.ask_bridge.pending.epoch('%12')}
                 self.assertEqual(self.request('/mobile/api/key', body), (409, {
                     'error': 'Antigravity is asking whether to trust this folder. Answer with Yes or No in the chat; '
@@ -128,7 +129,7 @@ class BackendTests(unittest.TestCase):
         self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
         fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
         self.run.return_value.stdout = (fixtures / 'after_yes_120.txt').read_text()
-        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape',
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key',
                 'holdEpoch': server.ask_bridge.pending.epoch('%12')}
         self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
         self.assertEqual([call.args[0] for call in self.run.call_args_list], [
@@ -153,7 +154,7 @@ class BackendTests(unittest.TestCase):
             ('blank', rows[1:2]),
         ):
             self.run.return_value.stdout = '\n'.join(window)
-            for route, fields in (('key', {'key': 'Escape'}), ('type', {'text': 'hello', 'enter': True})):
+            for route, fields in (('key', {'key': 'Escape', 'escape': 'key'}), ('type', {'text': 'hello', 'enter': True})):
                 with self.subTest(fragment=fragment, route=route):
                     self.run.reset_mock()
                     result = self.request('/mobile/api/' + route, {'session': '%12', 'thread': CHAT, **fields})
@@ -177,7 +178,7 @@ class BackendTests(unittest.TestCase):
             with self.subTest(frame=name):
                 self.run.reset_mock()
                 self.run.return_value.stdout = frame
-                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape'})
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key'})
                 self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
                                  (409, ['capture-pane']))
 
@@ -187,7 +188,7 @@ class BackendTests(unittest.TestCase):
             with self.subTest(frame=frame):
                 self.run.reset_mock()
                 self.run.return_value.stdout = frame
-                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape'})
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key'})
                 self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
                                  (409, ['capture-pane']))
 
@@ -200,7 +201,7 @@ class BackendTests(unittest.TestCase):
             '\n>\n', '\n> Explain the prompt "Do you trust the contents of this project?"\n')
         body = {'session': '%12', 'thread': CHAT}
         for route, fields, keys in (
-            ('key', {'key': 'Escape'}, [['%12', 'Escape']]),
+            ('key', {'key': 'Escape', 'escape': 'key'}, [['%12', 'Escape']]),
             ('type', {'text': 'hello', 'enter': True}, [['%12', '-l', '--', 'hello'], ['%12', 'Enter']]),
         ):
             with self.subTest(route=route):
@@ -216,7 +217,7 @@ class BackendTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
         version = self.enterContext(patch.object(terminal_input, '_agent_version', return_value='1.5.25'))
         self.run.return_value.stdout = 'Unexpected terminal output\n'
-        for route, fields in (('key', {'key': 'Escape'}), ('type', {'text': 'hello', 'enter': True})):
+        for route, fields in (('key', {'key': 'Escape', 'escape': 'key'}), ('type', {'text': 'hello', 'enter': True})):
             with self.subTest(route=route):
                 version.reset_mock()
                 self.run.reset_mock()
@@ -281,7 +282,7 @@ class BackendTests(unittest.TestCase):
             ('model-options', {}, 503, 'waiting for you'),
             ('model', {'model': '0', 'label': 'Gemini 4 Hydrogen'}, 503, 'waiting for you'),
             ('mode', {'mode': 'plan'}, 400, 'Modes are for Claude sessions'),
-            ('key', {'key': 'Escape'}, 409, 'Answer with Yes or No in the chat'),
+            ('key', {'key': 'Escape', 'escape': 'key'}, 409, 'Answer with Yes or No in the chat'),
             ('clear-draft', {}, 503, 'Respond to the pending approval'),
             ('unqueue', {}, 400, 'Invalid message'),
         ):
@@ -318,9 +319,12 @@ class BackendTests(unittest.TestCase):
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
         hold_epoch = server.ask_bridge.pending.epoch('%12')
-        with patch.object(terminal_input, 'stop_turn') as restore:
+        with (patch.object(terminal_input, 'stop_turn') as restore,
+              patch.object(terminal_input, 'stop_antigravity', return_value={}) as stop_agy):
             for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
                                              ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
+                                             ('antigravity', 'Escape', 1, 409), ('antigravity', 'Escape', False, 409),
+                                             ('antigravity', 'Escape', None, 409), ('antigravity', 'C-c', True, 200),
                                              ('antigravity', 'Escape', True, 200)):
                 with self.subTest(agent=agent, key=key, stop=flag):
                     entry['agent'] = agent
@@ -332,12 +336,66 @@ class BackendTests(unittest.TestCase):
                     code, payload = self.request('/mobile/api/key', body)
                     self.assertEqual(code, status)
                     if status == 409:
-                        self.assertIn('The terminal prompt changed', payload['error'])
+                        # B911: Claude's prompt check, or an Antigravity Escape from a page older than the Stop check.
+                        self.assertIn('The terminal prompt changed' if agent == 'claude' else 'This page is out of date',
+                                      payload['error'])
                         self.run.assert_not_called()
+                        stop_agy.assert_not_called()
                     else:
                         self.assertEqual(payload, {'accepted': True})
-                        self.assertEqual(self.run.call_args.args[0], [paths.TMUX, 'send-keys', '-t', '%12', key])
+                        if agent == 'antigravity' and key == 'Escape' and flag is True:
+                            stop_agy.assert_called_once_with(entry)
+                            self.run.assert_not_called()
+                        else:
+                            stop_agy.assert_not_called()
+                            self.assertEqual(self.run.call_args.args[0][-1], key)
             restore.assert_not_called()
+
+    def test_antigravity_stop_refusal_uses_screen_guard_under_send_lock(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape'}
+        path = Path(__file__).parent / 'fixtures/antigravity_1.5.22_working/idle_after_escape_draft.ansi'
+        screen = terminal_input.ANSI_SGR.sub('', path.read_text())
+        guard = server.screen_write
+        guarded = False
+
+        @contextmanager
+        def screen_write(config, payload):
+            nonlocal guarded
+            with guard(config, payload):
+                guarded = True
+                try:
+                    yield
+                finally:
+                    guarded = False
+
+        def capture(config, run, *, join_wrapped=False, styled=False):
+            self.assertIs(config, entry)
+            self.assertTrue(join_wrapped or styled)  # Stop joins wrapped rows; B811's key check reads styled rows
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(guarded)
+            return screen
+
+        with (patch.object(server, 'screen_write', screen_write),
+              patch.object(terminal_input, 'verify'),
+              patch.object(terminal_input, 'capture', side_effect=capture) as read):
+            self.assertEqual(self.request('/mobile/api/key', {**body, 'stop': True}),
+                             (409, {'error': 'Antigravity already finished this turn, so Tether did not send Escape.'}))
+            read.assert_called_once()
+            self.run.assert_not_called()
+            read.reset_mock()
+            # A page from before the Stop check sends Stop as a bare Escape (React) or with stop false (legacy).
+            for old in (body, {**body, 'stop': False}, {**body, 'escape': 'Escape'}):
+                with self.subTest(old=old):
+                    self.assertEqual(self.request('/mobile/api/key', old),
+                                     (409, {'error': server.AGY_ESCAPE_OLD_PAGE}))
+            read.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(self.request('/mobile/api/key', {**body, 'escape': 'key'}), (200, {'accepted': True}))
+            read.assert_called_once()  # B811: the marked Escape key checks the screen it goes to
+            self.run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+                                            check=True, capture_output=True, timeout=5)
 
     def test_double_escape_guard_uses_a_fake_clock(self):
         entry = {'id': '%esc-guard', 'agent': 'claude', 'thread': CHAT, 'writable': True}

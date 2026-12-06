@@ -52,7 +52,9 @@ def fingerprints():
                                                    # B811's live captures: test_agent_notices and test_terminal_input check them.
                                                    'antigravity_1.5.25_trust',
                                                    # B811's live captures: test_terminal_input checks them.
-                                                   'antigravity_1.5.25_panels'))
+                                                   'antigravity_1.5.25_panels',
+                                                   # B911's agy 1.5.25 Stop captures: test_terminal_input checks them.
+                                                   'antigravity_1.5.25_stop'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
