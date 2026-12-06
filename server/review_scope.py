@@ -166,7 +166,16 @@ def worktree_git_dirs(git_dir):
             entry = os.stat(admin, follow_symlinks=False)
             if not stat_module.S_ISDIR(entry.st_mode):
                 continue
-            target = os.fsdecode((admin / 'gitdir').read_bytes().rstrip(b'\r\n'))
+            fd = os.open(admin / 'gitdir', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                data = os.read(fd, 4096 + 1)
+            finally:
+                os.close(fd)
+            if len(data) > 4096:
+                continue
+            target = os.fsdecode(data.rstrip(b'\r\n'))
         except (OSError, ValueError):
             continue
         if os.path.isabs(target) and os.path.basename(target) == '.git':

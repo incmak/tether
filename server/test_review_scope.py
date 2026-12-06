@@ -331,6 +331,34 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.assertEqual(review_scope.worktree_git_dirs(common), expected)
         self.assertIsNone(review_scope.worktree_git_dirs(str(self.root / 'missing' / '.git')))
 
+    def test_worktree_git_dirs_skips_a_fifo_without_blocking(self):
+        common = self.start / '.git'
+        fifo = common / 'worktrees' / 'fifo' / 'gitdir'
+        fifo.parent.mkdir()
+        os.mkfifo(fifo)
+
+        result = subprocess.run(
+            [sys.executable, '-c',
+             'import json, sys, review_scope; print(json.dumps(review_scope.worktree_git_dirs(sys.argv[1])))',
+             str(common)],
+            cwd=Path(__file__).resolve().parent, capture_output=True, check=True, text=True, timeout=5,
+        )
+
+        self.assertEqual(set(json.loads(result.stdout)), {str(self.start), str(self.work)})
+
+    def test_worktree_git_dirs_skips_an_oversized_record_and_a_symlink(self):
+        common = self.start / '.git'
+        expected = {str(self.start), str(self.work)}
+        for name in ('oversized', 'symlink'):
+            (common / 'worktrees' / name).mkdir()
+        target = os.fsencode(self.root / 'unregistered' / '.git')
+        (common / 'worktrees' / 'oversized' / 'gitdir').write_bytes(target + b'\n' * 4096)
+        elsewhere = self.root / 'not-a-gitdir-record'
+        elsewhere.write_bytes(target + b'\n')
+        (common / 'worktrees' / 'symlink' / 'gitdir').symlink_to(elsewhere)
+
+        self.assertEqual(set(review_scope.worktree_git_dirs(str(common))), expected)
+
     def test_worktrees_preserves_non_utf8_path_bytes(self):
         invalid = os.path.join(os.fsencode(self.root), b'wt-\xff')
         replacement = self.root / 'wt-\N{REPLACEMENT CHARACTER}'

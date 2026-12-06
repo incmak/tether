@@ -87,7 +87,8 @@ NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`
 DEFERRED = re.compile(r'DEFERRED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
 FULL = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # a short hash can match two commits; only a full one names a commit
-FULL_IN_REPLY = re.compile(rf'\b(?:{FULL.pattern})\b')
+FULL_IN_REPLY = re.compile(r'\b[0-9a-f]{40}\b')
+PLAIN_PATH = re.compile(r'[ -~]+')
 GRACE = 30
 LOSS_TICKS = 30
 START_WAIT = 300
@@ -2055,74 +2056,50 @@ def _expected_repository(link, worker):
     return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
 
 
-def _named_scope(link, worker, scope, turn_reply, finished_at, target=None, *, once=True):
-    """A completed turn can establish a review target by naming its repository's clean HEAD. once: a paused review
-    tries each turn once. A request that waits for its scope checks again on each retry, until the wait ends."""
-    if not _is_time(finished_at) or once and link.get('scope_retry_seen') == finished_at:
+def _named_scope(link, worker, scope, turn_reply, finished_at):
+    """Check once per completion for a single named clean HEAD in the expected repository."""
+    if not _is_time(finished_at) or link.get('scope_retry_seen') == finished_at:
         return None
     link['scope_retry_seen'] = finished_at
     reply = _call(turn_reply, worker)
     named = set(FULL_IN_REPLY.findall(reply.lower())) if isinstance(reply, str) else set()
-    if not named:
+    if len(named) != 1:
         return None
-    def names_head(candidate):
-        return (isinstance(candidate, dict) and isinstance(candidate.get('commit'), str)
-                and candidate['commit'] in named)
-
-    if target is None:
-        target = _call(scope, worker)
-    first_folder = None
-    if isinstance(target, ScopeUnconfirmed):
-        first_folder = target.folder
-        if first_folder:
-            target = _call(scope, _review_entry(worker, first_folder, target.git_dir))
-    elif isinstance(target, dict):
-        first_folder = target.get('folder')
+    commit, = named
+    deferred = link.get('deferred')
+    if isinstance(deferred, dict) and deferred.get('commit') == commit:
+        return None
     expected = _expected_repository(link, worker)
     if expected is None:
         return None
-    listed = None
-    # A first candidate at the named HEAD must pass verification in its own folder.
-    if not names_head(target):
-        # Read Git's worktree records before the listing: a worktree that replaces the listed one at its path after
-        # this read has another Git directory, and the scope read below refuses it.
-        records = _call(review_scope.worktree_git_dirs, expected['path'])
-        listed = _call(review_scope.worktrees, expected['path'])
-        if listed is None or records is None:
-            return None
-        # Exactly one listed worktree may hold a named HEAD. When it is the first folder, that folder already failed.
-        folders = {folder for folder, oid in listed if oid in named}
-        if len(folders) != 1 or first_folder in folders:
-            return None
-        folder, = folders
-        listed_head = next(oid for path, oid in listed if path == folder and oid in named)
-        # Bind the scope read to the Git directory that Git records for the listed path and to the listed HEAD: a
-        # worktree that moves, is replaced or changes HEAD after the listing is not the one selected.
-        selected = commit_gate.git_dir_key(records.get(folder))
-        if selected is None:
-            return None
-        target = _call(scope, _review_entry(worker, folder, records[folder]))
-        if (not isinstance(target, dict) or target.get('commit') != listed_head or target.get('folder') != folder
-                or commit_gate.git_dir_key(target.get('git_dir')) != selected):
-            return None
-    if (not names_head(target) or target.get('dirty') is not False or not isinstance(target.get('folder'), str)):
+
+    # Read the records first so a worktree that replaces a listed folder cannot supply its Git directory.
+    records = _call(review_scope.worktree_git_dirs, expected['path'])
+    listed = _call(review_scope.worktrees, expected['path'])
+    if records is None or listed is None:
         return None
-    repo = review_scope.repo_identity(target['folder'])
-    git_dir = commit_gate.git_dir_key(target.get('git_dir'))
-    if not (repo is not None and repo == expected and git_dir is not None
-            and commit_gate.live_git_dir_key(target['folder']) == git_dir):
+    folders = {folder for folder, oid in listed if oid == commit}
+    if len(folders) != 1:
         return None
-    if first_folder != target['folder'] and listed is not None:
-        # The listing and the records must still select the same worktree at the same HEAD after the scope read.
-        again = _call(review_scope.worktrees, expected['path'])
-        if again is None or {(path, oid) for path, oid in again if oid in named} != {(folder, listed_head)}:
-            return None
-        records = _call(review_scope.worktree_git_dirs, expected['path'])
-        if records is None or commit_gate.git_dir_key(records.get(folder)) != git_dir:
-            return None
-    try:
-        target['folder'].encode('utf-8')  # The request names the folder to the reviewer: it must be exact text.
-    except UnicodeEncodeError:
+    folder, = folders
+    if not PLAIN_PATH.fullmatch(folder):
+        return None
+    selected = commit_gate.git_dir_key(records.get(folder))
+    if selected is None:
+        return None
+    target = _call(scope, _review_entry(worker, folder, records[folder]))
+    if (not isinstance(target, dict) or target.get('commit') != commit
+            or target.get('dirty') is not False or target.get('folder') != folder
+            or commit_gate.git_dir_key(target.get('git_dir')) != selected):
+        return None
+    repo = review_scope.repo_identity(folder)
+    if repo != expected or commit_gate.live_git_dir_key(folder) != selected:
+        return None
+
+    again = _call(review_scope.worktrees, expected['path'])
+    records = _call(review_scope.worktree_git_dirs, expected['path'])
+    if (again is None or {(path, oid) for path, oid in again if oid == commit} != {(folder, commit)}
+            or records is None or commit_gate.git_dir_key(records.get(folder)) != selected):
         return None
     return {**target, 'repo': repo}
 
@@ -2792,7 +2769,8 @@ def _turn_ended_on_limit(worker):
 
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
-          scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None):
+          scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None,
+          *, peer_named_retry=False):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -3345,14 +3323,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                 return link
         follow_up = turn_trigger and link.get('approved_turn')
-        retry_named_scope = turn_trigger and not probe_only and cap.get('unreadable') and _is_time(finished_at)
+        # A peer may have cleared the shared pause in this tick. Verify this link's target the same way.
+        named_pause = cap.get('unreadable') or (
+            peer_named_retry and cap.get('cap_reset') == snapshot.get('cap_reset'))
+        retry_named_scope = turn_trigger and not probe_only and named_pause and _is_time(finished_at)
 
         def read_follow_up():
             found = _named_scope(link, worker, scope, turn_reply, finished_at)
             return (True, found) if found is not None else (None, SCOPE_UNREADABLE)
 
         if follow_up and recovery is None:
-            if cap.get('unreadable') and not retry_named_scope:
+            if named_pause and not retry_named_scope:
                 return link
             if resumed_work:
                 link['seen_working'] = True  # Hold can preserve the turn after a later notice clears this flag.
@@ -3380,18 +3361,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return link
             if retry_named_scope and not follow_up:
                 target = _named_scope(link, worker, scope, turn_reply, finished_at)
-        if cap.get('unreadable'):
+        if named_pause:
             if target is None:
                 if turn_trigger and not turn_unavailable:
                     link['seen_working'] = False
                 return link
             _clear_unreadable_scope(cap)
-            recovery = cap['scope_recovery'] = dict(token=secrets.token_hex(8), commit=target['commit'],
-                                                   folder=target['folder'], repo=target['repo'],
-                                                   git_dir=dict(target['git_dir']),
-                                                   turn=link.pop('scope_retry_seen'), created=time.time())
             for key in SCOPE_RETRY_FIELDS:
                 link.pop(key, None)
+            link['named_paused'] = True
         if not turn_trigger and recovery is None and (not resend or probe_only):
             # Probe path. The end of a deferral wait depends on the work state only: a commit or a file change that
             # Git shows releases it, however the last turn ended. Add no check of the turn here.
@@ -3412,7 +3390,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             return link
         reviewer_state = status(reviewer)['state']
         ready = reviewer_state == 'Idle' or (
-            recovery is None and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
+            recovery is None and not link.get('named_paused')
+            and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
         if not ready or not clear(link['reviewer']) or recovery is not None and not reviewer.get('writable'):
             if recovery is not None and _scope_recovery_expired(cap):
                 _drop_scope_recovery(cap)
@@ -3440,28 +3419,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else:
                     entry = _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir'))
                 target = _call(scope, entry)
-            if (isinstance(target, ScopeUnconfirmed) and recovery is None and turn_trigger and not probe_only
-                    and _is_time(finished_at) and probe_folder is None):
-                found = _named_scope(link, worker, scope, turn_reply, finished_at, target=target, once=False)
+            unconfirmed = target if isinstance(target, ScopeUnconfirmed) else None
+            named = False
+            if unconfirmed is not None and recovery is None and turn_trigger and not probe_only and probe_folder is None:
+                found = _named_scope(link, worker, scope, turn_reply, finished_at)
                 if found is not None:
-                    # Keep this verified target for the completion, as a paused review does: each delivery retry
-                    # rechecks the same commit, folder, Git directory and repository, and never selects again.
-                    unconfirmed = target
-                    link.pop('scope_retry_seen', None)
-                    recovery = cap['scope_recovery'] = dict(
-                        token=secrets.token_hex(8), commit=found['commit'], folder=found['folder'],
-                        repo=found['repo'], git_dir=dict(found['git_dir']), turn=finished_at, created=time.time())
-                    target = _read_scope_recovery(link, worker, scope, recovery)
-                    if not isinstance(target, dict):
-                        _drop_scope_recovery(cap)
-                        recovery = None
-                        if 'resend_ticks' in link:
-                            return link
-                        return _wait_for_scope(link, cap, reply_effect, unconfirmed=True,
-                                               settle=not turn_unavailable, attempt=unconfirmed.attempt,
-                                               reason=unconfirmed.reason)
-                    for key in SCOPE_RETRY_FIELDS:
-                        link.pop(key, None)
+                    target = found
+                    named = True
             if isinstance(target, ScopeUnconfirmed):
                 if 'resend_ticks' in link:
                     return link
@@ -3485,12 +3449,20 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 target = None  # A resend of the saved request cannot bind a replacement at its path.
             if recovery is None and target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
-                target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
-                if _is_git_dir(target.get('git_dir')):
-                    expected = commit_gate.git_dir_key(target['git_dir'])
-                    if commit_gate.live_git_dir_key(target['folder']) != expected:
-                        # No delivery intent exists yet. Treat this as an unreadable scope, as for a failed Git read.
-                        target = None
+                repo = review_scope.repo_identity(target['folder'])
+                expected = commit_gate.git_dir_key(target.get('git_dir'))
+                if ((named or link.get('named_paused')) and repo != target['repo']
+                        or expected is not None and commit_gate.live_git_dir_key(target['folder']) != expected):
+                    target = None
+                else:
+                    target = {**target, 'repo': repo}
+            if target is None and link.get('named_paused'):
+                return link
+            if target is None and named:
+                if 'resend_ticks' in link:
+                    return link
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
+                                       attempt=unconfirmed.attempt, reason=unconfirmed.reason)
             if target is None and was_bound:
                 if 'resend_ticks' in link:
                     return link
@@ -3518,8 +3490,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     f'Your approval of {stale[:12]} was not forwarded: this tab is not at that commit. ' if stale
                     else 'Your approval was not forwarded: it did not name the full commit hash right after APPROVED. ')
             if target is not None:
-                for key in SCOPE_RETRY_FIELDS:
-                    link.pop(key, None)
+                if not named:
+                    for key in SCOPE_RETRY_FIELDS:
+                        link.pop(key, None)
                 folder = shlex.quote(_request_text(str(target.get('folder') or '')))
                 untracked = target.get('untracked')
                 untracked_note = ''
@@ -3646,7 +3619,8 @@ def _record_request(link, request):
     for field in ('deferred', 'request_scope', 'stall_resent', 'pending_idle_ticks', 'send_reply', 'stale_commit',
                   'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
-                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', *SCOPE_RETRY_FIELDS):
+                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused',
+                  *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
     if ('review_commit' in request and isinstance(correction := link.get('stale_correction'), dict)
@@ -3847,6 +3821,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
 
         turn_reads = {}
         sources = {}
+        unreadable_caps = set()
         for original in links:
             key = _cap_key(original)
             delivery = object()
@@ -3865,10 +3840,22 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     continue
                 link = dict(current)
                 cap = dict(snapshot)
+                cap_version = key, snapshot.get('cap_reset')
+                if snapshot.get('unreadable'):
+                    unreadable_caps.add(cap_version)
                 updated = _step(link, cap, snapshot, by_pane, status, send, last_reply, awaiting, clear,
                                 delivery, work_mark, review_reply, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
-                                request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply)
+                                request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
+                                peer_named_retry=cap_version in unreadable_caps)
+                if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
+                    if snapshot.get('unreadable'):
+                        _pause_unreadable_scope(updated, cap)
+                        if 'scope_reset' in snapshot:
+                            cap['scope_reset'] = snapshot['scope_reset']
+                        else:
+                            cap.pop('scope_reset', None)
+                    updated['seen_working'] = False
                 if updated is not None and 'resend_ticks' in current and 'resend_ticks' in updated:
                     updated['resend_ticks'] += 1
                     if updated['resend_ticks'] >= RESEND_TICKS:
