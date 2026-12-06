@@ -54,7 +54,9 @@ def fingerprints():
                                                    # B811's live captures: test_terminal_input checks them.
                                                    'antigravity_1.5.25_panels',
                                                    # B911's agy 1.5.25 Stop captures: test_terminal_input checks them.
-                                                   'antigravity_1.5.25_stop'))
+                                                   'antigravity_1.5.25_stop',
+                                                   # B967's agy 1.5.25 command approvals: test_approval_identity checks them.
+                                                   'antigravity_1.5.25_approval'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
@@ -105,6 +107,10 @@ def fingerprints():
                     # The baseline masks it and compares the rest of the parser output with origin/main.
                     if (card := status.get('approval')) and card.pop('text_id', None):
                         card['id'] = 'masked'
+                    # B967: the approve and reject rows that push and respond_approval share. test_approval_identity
+                    # and test_push check them; the baseline compares the rest with origin/main.
+                    if card := status.get('approval'):
+                        card.pop('answers', None)
                     if agent == 'claude':
                         for card in (status.get('approval'), status.get('attention')):
                             if card:
