@@ -1,4 +1,5 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
+from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -15,7 +16,6 @@ import stat
 import subprocess
 import threading
 import time
-import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
@@ -23,6 +23,7 @@ import antigravity
 import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
+import codex_width_tables
 import detection_rules
 import groups
 import login_flow
@@ -2487,8 +2488,9 @@ def _pending_draft(draft, message):
             if not word or cells + 1 + _terminal_columns(word) <= width:
                 return False
             offset += 1
+        # A wide character that does not fit moves to the next row and leaves the last cell empty.
         elif (not separator or row[-1].isspace() or following[0].isspace()
-              or cells != width):
+              or cells > width or cells + _terminal_columns(following[0]) <= width):
             return False
     return False
 
@@ -2502,23 +2504,66 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
-def _codex_minimum_cells(line):
-    """A lower bound on the cells a Codex row needs: at most one per grapheme cluster. Marks (Mn, Mc, Me),
-    format characters, joined emoji, the second flag letter, conjoining jamo and skin tones join the cluster before them."""
-    cells = 0
-    joined = False
+_CODEX_WIDTH_STARTS = [first for first, _, _ in codex_width_tables.WIDTHS]
+_CODEX_JOIN_STARTS = [first for first, _ in codex_width_tables.JOINS]
+_CODEX_JAMO_STARTS = [first for first, _, _ in codex_width_tables.JAMO]
+_CODEX_JAMO_FOLLOW = {'L': 'LVS', 'V': 'VT', 'S': 'VT', 'T': 'T', '': ''}
+
+
+def _codex_width(code):
+    index = bisect_right(_CODEX_WIDTH_STARTS, code) - 1
+    return codex_width_tables.WIDTHS[index][2] if index >= 0 and code <= codex_width_tables.WIDTHS[index][1] else 1
+
+
+def _codex_joins(code):
+    index = bisect_right(_CODEX_JOIN_STARTS, code) - 1
+    return index >= 0 and code <= codex_width_tables.JOINS[index][1]
+
+
+def _codex_jamo(code):
+    index = bisect_right(_CODEX_JAMO_STARTS, code) - 1
+    return codex_width_tables.JAMO[index][2] if index >= 0 and code <= codex_width_tables.JAMO[index][1] else ''
+
+
+def _codex_minimum_cells(line, limit):
+    """Lower bound on cells Codex 0.172.0 gives non-whitespace clusters, capped at limit per cluster."""
+    total = cluster = 0
+    previous = 0
+    linked = False
     odd_indicator = False
-    for char in line:
+    prepended = False
+    for index, char in enumerate(line):
         code = ord(char)
         indicator = 0x1F1E6 <= code <= 0x1F1FF
-        if not (joined or (indicator and odd_indicator) or char.isspace()
-                or unicodedata.category(char) in ('Mn', 'Mc', 'Me', 'Cf')
-                or 0x1160 <= code <= 0x11FF or 0xD7B0 <= code <= 0xD7FF
-                or 0x1F3FB <= code <= 0x1F3FF):
-            cells += 1
-        joined = char == '\u200d'
+        joins = _codex_joins(code)
+        jamo = _codex_jamo(code)
+        if char.isspace():
+            # Whitespace ends the cluster and counts zero.
+            total += min(cluster, limit)
+            cluster = 0
+            width = 0
+        elif previous == 0x200D or (jamo and jamo in _CODEX_JAMO_FOLLOW[_codex_jamo(previous)]):
+            # Joined emoji and Hangul-style jamo add nothing.
+            width = 0
+        elif joins or (indicator and odd_indicator) or linked:
+            # Spacing marks, the second flag letter and conjunct consonants add one if their width is one.
+            # A skin tone is two cells alone and adds nothing here.
+            width = int(_codex_width(code) == 1)
+        else:
+            # After a Prepend character, the next character joins its cluster.
+            if not prepended:
+                total += min(cluster, limit)
+                cluster = 0
+            width = _codex_width(code)
+        if width and line[index + 1:index + 2] == '\ufe0e':
+            # The text presentation selector caps the base at one cell.
+            width = min(width, 1)
+        cluster += width
+        linked = code in codex_width_tables.LINKERS or (linked and joins)
         odd_indicator = indicator and not odd_indicator
-    return cells
+        previous = code
+        prepended = code in codex_width_tables.PREPENDS
+    return total + min(cluster, limit)
 
 
 def _codex_draft_exceeds_rows(message, width, visible):
@@ -2537,9 +2582,8 @@ def _codex_draft_exceeds_rows(message, width, visible):
                     columns = next_columns
                 visible -= 1
                 continue
-        # With other text, count only the cells we can prove. Codex can split at punctuation,
-        # hang whitespace beyond the margin, and give a Unicode grapheme a single cell width.
-        cells = _codex_minimum_cells(line)
+        # Ignore hanging whitespace and cap every cluster at the row width to prove a minimum row count.
+        cells = _codex_minimum_cells(line, width)
         visible -= 1 + max(0, cells - 1) // width
     return visible < 0
 

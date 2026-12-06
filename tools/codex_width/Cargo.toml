@@ -1,0 +1,10 @@
+[package]
+name = "codex-width-table"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Match the versions in the Codex CLI Cargo.lock for the release you target.
+[dependencies]
+unicode-segmentation = "=1.12.0"
+unicode-width = "=0.2.1"

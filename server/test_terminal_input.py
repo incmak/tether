@@ -23,6 +23,12 @@ def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
 
 
+def codex_width_vectors():
+    with (FIXTURES / 'codex_0.172.0_widths' / 'vectors.jsonl').open(encoding='utf-8') as fixture:
+        for line in fixture:
+            yield json.loads(line)
+
+
 class Clock:
     def __init__(self):
         self.now = 0
@@ -518,6 +524,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertFalse(draft.complete)
         self.assertTrue(draft.scrolled)
         self.assertEqual(draft, visible)
+        self.assertEqual(draft.width, 117)
 
         below = screen.replace('  filler line 23\n', '  filler line 23'.ljust(119) + '\x1b[2m↓\n')
         draft = terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=below)))
@@ -541,6 +548,17 @@ class SubmitTimingTests(unittest.TestCase):
                  frame_with_first_row(accent), True),
                 ('CJK wrap', '\n'.join(['a' * 117 + ' ' + cjk, *visible[1:]]),
                  frame_with_first_row(cjk), True),
+                # 19 + 40 wide characters give 118 cells at a composer width of 117.
+                ('wide CJK wrap', '\n'.join(['漢' * 19 + ' ' + cjk, *visible[1:]]),
+                 frame_with_first_row(cjk), True),
+                ('zero-width U+A8FA', '\n'.join(['꣺' * 300 + 'x ' + top, *visible[1:]]),
+                 screen, False),
+                ('zero-width U+3164', '\n'.join(['ㅤ' * 300 + 'x ' + top, *visible[1:]]),
+                 screen, False),
+                ('Prepend U+0600', '\n'.join(['\u0600' * 300 + 'x', *visible[1:]]),
+                 frame_with_first_row('x'), False),
+                ('Prepend U+110BD', '\n'.join(['\U000110BD' * 300 + 'x', *visible[1:]]),
+                 frame_with_first_row('x'), False),
                 ('changed row', message.replace('filler line 12', 'different line 12'), screen, False),
                 ('unknown mark', message, screen.replace('↑', '⇧'), False),
                 ('unknown lower mark', message, below.replace('↓', '⇩'), False),
@@ -580,15 +598,91 @@ class SubmitTimingTests(unittest.TestCase):
             terminal.submit(self.entry, message, run)
         self.assertNotIn('paste-buffer', [call.args[0][1] for call in run.call_args_list])
 
-    def test_codex_overflow_counts_at_most_one_cell_per_cluster(self):
+    def test_live_codex_scrolled_drafts_at_width_120(self):
+        ask = 'Do not run tools. Reply with only the one word {w}.'
+        messages = (
+            ('cjk', ask.format(w='CJKW120') + '\n' + '\n'.join(
+                '漢字のテスト文です' * 6 + '漢字のテスト文' for _ in range(13))),
+            ('emoji', ask.format(w='EMOJIW120') + '\n' + '\n'.join('👍' * 59 + '🎉' for _ in range(13))),
+            ('accented', ask.format(w='ACCENTEDW120') + '\n' + '\n'.join(f'Café déjà vu {i}' for i in range(25))),
+        )
+        self.reset_pane('codex')
+        self.entry['agent_version'] = '0.172.0'
+        for name, message in messages:
+            with self.subTest(name=name):
+                screen = (FIXTURES / 'codex_0.172.0_widths' / f'scrolled-w120-{name}.ansi').read_text(encoding='utf-8')
+                draft = terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=screen)))
+                self.assertTrue(draft.scrolled)
+                self.assertEqual(draft.width, 117)
+                self.assertTrue(terminal._long_draft('codex', draft, message))
+                if name == 'cjk':
+                    # The last character of the message is visible in the last captured row.
+                    self.assertEqual(draft[-1][-1], '文')
+                    self.assertFalse(terminal._long_draft('codex', draft, message[:-1] + '字'))
+
+    def test_pending_draft_checks_whether_the_next_character_fits(self):
+        for first, following, matches in (
+                ('漢' * 58, '漢', True),
+                ('漢' * 57, '漢' * 2, False),
+                ('a' * 116, 'ab', False),
+                ('a' * 117, 'a', True)):
+            with self.subTest(first=first[0], length=len(first), following=following):
+                draft = terminal._DraftRows([first, following], complete=True, height=2, width=117)
+                self.assertEqual(terminal._pending_draft(draft, first + following), matches)
+
+    def test_codex_short_cjk_draft_can_wrap_with_one_cell_left(self):
+        self.reset_pane('codex', '漢' * 58 + '\n  漢')
+        self.entry['agent_version'] = '0.172.0'
+
+        def run(command, **kwargs):
+            result = self.run_tmux(command, **kwargs)
+            if command[1] == 'capture-pane':
+                result.stdout += 'tether-width=120\n'
+            return result
+
+        terminal.submit(self.entry, '漢' * 59, run)
+        self.assertEqual(self.enters, [0])
+
+    def test_codex_cells_match_codex_for_mixed_scripts(self):
         for line, cells in (
-                ('👨\u200d👩\u200d👧\u200d👦 🇮🇳🇺🇸 cafe\u0301', 7),
-                ('🇮🇳🇺\t👍🏽 한\u200b', 4),
-                # Devanagari vowel signs (Mc) join the consonant before them: two clusters.
-                ('\u0915\u093e \u0915\u093f', 2)):
+                ('👨\u200d👩\u200d👧\u200d👦 🇮🇳🇺🇸 cafe\u0301', 10),
+                ('🇮🇳🇺\t👍🏽 한\u200b', 7),
+                ('का कि', 4),
+                ('꣺ㅤﾠᅠ', 0),
+                ('ᅟ', 2)):
             with self.subTest(line=line):
-                self.assertFalse(terminal._codex_draft_exceeds_rows(line, cells, 1))
-                self.assertTrue(terminal._codex_draft_exceeds_rows(line, cells - 1, 1))
+                self.assertEqual(terminal._codex_minimum_cells(line, 10**9), cells)
+                if cells:
+                    self.assertFalse(terminal._codex_draft_exceeds_rows(line, cells, 1))
+                    # A single cluster occupies at most one row, even when it is wider.
+                    self.assertEqual(terminal._codex_draft_exceeds_rows(line, cells - 1, 1), line != 'ᅟ')
+
+    def test_codex_cell_bound_never_exceeds_the_real_codex_widths(self):
+        for index, vector in enumerate(codex_width_vectors(), start=1):
+            text = vector['text']
+            with self.subTest(vector=index):
+                cells = sum(terminal._codex_minimum_cells(line, 10**9) for line in text.split('\n'))
+                self.assertLessEqual(cells, vector['cells'])
+            for width in (43, 120):
+                with self.subTest(vector=index, width=width):
+                    self.assertFalse(terminal._codex_draft_exceeds_rows(text, width, vector['rows'][str(width)]))
+
+    def test_codex_prepend_runs_do_not_prove_overflow(self):
+        for prepend in ('\u0600', '\U000110BD'):
+            with self.subTest(code_point=f'U+{ord(prepend):04X}'):
+                self.assertFalse(terminal._codex_draft_exceeds_rows(prepend * 300 + 'x', 117, 2))
+
+    def test_codex_cell_bound_proves_wide_text_overflow(self):
+        curated = {vector['text']: vector for vector in codex_width_vectors() if vector.get('curated')}
+        for text in ('漢' * 90, '👍🏽' * 70, '🇺🇸' * 70, '☺︎' * 100):
+            for width in (43, 120):
+                with self.subTest(cluster=text[:2], width=width):
+                    self.assertTrue(terminal._codex_draft_exceeds_rows(
+                        text, width, curated[text]['rows'][str(width)] - 1))
+        for text in ('漢' * 90, '👍🏽' * 70, '🇺🇸' * 70, 'Café déjà vu naïve résumé ' * 12,
+                     '한국어 문장입니다 ' * 30, 'क्षत्रिय ' * 40):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(terminal._codex_minimum_cells(text, 10**9), curated[text]['cells'])
 
     def test_collapsed_codex_paste_uses_the_character_count_and_trims_only_the_outer_whitespace(self):
         self.reset_pane('codex', '[Pasted Content 1005 chars]')
