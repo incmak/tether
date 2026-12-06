@@ -97,14 +97,18 @@ def _agent_exited(target, run):
         return False
 
 
+def self_close_fresh_status(entry):
+    """Skip the status cache for the last check before a self close."""
+    return auto_resume.overlay(entry, live_status(entry))
+
+
 @backlog_release.budget()
 def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
     # lock: a Lock that self_close.watch takes later, from its own thread (server.SEND_LOCK).
     """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
     if body.get('self') is True:
-        # The user asked this tab to close. fresh skips the status cache for the last check before the close.
         return self_close.schedule(caller, run, status, sessions=sessions, lock=lock,
-                                   fresh=lambda entry: auto_resume.overlay(entry, live_status(entry)))
+                                   fresh=self_close_fresh_status)
     pane = helper_tabs._pane(body)
     if pane == caller['id']:
         raise ValueError('To close this tab when the user asks, run `close --self`.')

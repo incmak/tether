@@ -1,4 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import redirect_stderr
+import io
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -17,6 +20,9 @@ class Clock:
     def now(self):
         return self.t
 
+    def wall(self):
+        return 10000.0 + self.t
+
     def sleep(self, seconds):
         self.t += seconds
 
@@ -31,7 +37,8 @@ class WatchTests(unittest.TestCase):
         self.entry = dict(self.entry, thread='T1')
         with patch.object(self_close.helper_close, 'close_pane') as close:
             result = self_close.watch(self.entry, 'run', status, sessions=sessions, lock=threading.Lock(),
-                                      fresh=fresh or (lambda entry: {'state': 'Idle'}), sleep=clock.sleep, now=clock.now)
+                                      fresh=fresh or (lambda entry: {'state': 'Idle'}), sleep=clock.sleep, now=clock.now,
+                                      wall=clock.wall)
         return result, close, clock
 
     def test_closes_after_the_reply_ends_and_stays_quiet(self):
@@ -78,35 +85,204 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(result, 'timeout')
         close.assert_not_called()
 
+
+class DurableCloseTests(unittest.TestCase):
+    entry = {'id': '%12', 'agent': 'claude', 'thread': 'T1', 'writable': True}
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.file = Path(folder) / 'self-close.json'
+        self.enterContext(patch.object(self_close, 'FILE', self.file))
+        self.enterContext(patch.object(self_close, '_pending', set()))
+        self.close = self.enterContext(patch.object(self_close.helper_close, 'close_pane'))
+        self.clock = Clock()
+        self.jobs = []
+
+    def records(self):
+        return json.loads(self.file.read_text())
+
+    def callbacks(self):
+        return dict(sessions=Mock(return_value=[dict(self.entry)]), lock=threading.Lock(),
+                    fresh=Mock(return_value={'state': 'Idle'}), start=self.jobs.append,
+                    sleep=self.clock.sleep, now=self.clock.now, wall=self.clock.wall)
+
+    def schedule(self, status=None, **overrides):
+        return self_close.schedule(self.entry, Mock(), status or Mock(return_value={'state': 'Idle'}),
+                                   **(self.callbacks() | overrides))
+
+    def restart(self, status=None, **overrides):
+        self_close._pending.clear()
+        self.jobs.clear()
+        run = Mock()
+        self_close.resume(run, status or Mock(return_value={'state': 'Idle'}), **(self.callbacks() | overrides))
+        return run
+
     def test_one_watch_per_tab(self):
-        jobs = []
-        kwargs = dict(sessions=list, lock=threading.Lock(), fresh=Mock(), start=jobs.append)
-        first = self_close.schedule(self.entry, 'run', Mock(), **kwargs)
-        second = self_close.schedule(self.entry, 'run', Mock(), **kwargs)
+        first = self.schedule()
+        saved = self.records()
+        self.clock.sleep(5)
+        second = self.schedule()
         self.assertEqual(first, second)
-        self.assertEqual(len(jobs), 1)
-        self_close._pending.discard('%12')
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual(self.records(), saved)
 
     def test_scheduled_close_records_the_request_actor_after_the_pane_closes(self):
-        clock, jobs = Clock(), []
         current = dict(self.entry, pane_name='Audit Log')
-        with tempfile.TemporaryDirectory() as folder, patch.object(audit.paths, 'CONFIG', Path(folder)), \
-                patch.object(audit, '_tab_name', return_value=('Audit Log', 'codex')) as tab_name, \
-                patch.object(self_close.helper_close, 'close_pane') as close:
+        with patch.object(audit.paths, 'CONFIG', self.file.parent), \
+                patch.object(audit, '_tab_name', return_value=('Audit Log', 'codex')) as tab_name:
             with audit.acting('agent-cli', pane='%12'):
                 for _ in range(2):
-                    self_close.schedule(current, 'run', lambda entry: {'state': 'Idle'}, sessions=lambda: [current],
-                                        lock=threading.Lock(), fresh=lambda entry: {'state': 'Idle'}, start=jobs.append,
-                                        sleep=clock.sleep, now=clock.now)
-            self.addCleanup(self_close._pending.discard, '%12')
-            job, = jobs
+                    self_close.schedule(current, 'run', lambda entry: {'state': 'Idle'},
+                                        **(self.callbacks() | dict(sessions=lambda: [current])))
+            job, = self.jobs
             self.assertEqual(audit.query()['entries'], [])
             self.assertEqual(job(), 'closed')
-            close.assert_called_once_with('%12', 'run')
+            self.close.assert_called_once_with('%12', 'run')
             tab_name.assert_called_once_with('%12')
             entry, = audit.query()['entries']
             self.assertEqual((entry['kind'], entry['summary']), ('tab.close', 'Closed tab Audit Log'))
             self.assertEqual(entry['actor'], {'source': 'agent-cli', 'pane': '%12', 'tab': 'Audit Log', 'agent': 'codex'})
+
+    def test_resumes_with_live_entry_and_saved_actor(self):
+        actor = {'source': 'agent-cli', 'pane': '%12', 'tab': 'Audit Log'}
+
+        def start(job):
+            self.assertEqual(self.records(), {'%12': dict(agent='claude', thread='T1', at=self.clock.wall(), actor=actor)})
+            self.jobs.append(job)
+
+        with patch.object(audit, 'capture_actor', return_value=actor):
+            self.schedule(start=start)
+        live = dict(self.entry, pane_name='Live name')
+        status = Mock(return_value={'state': 'Idle'})
+        sessions = Mock(return_value=[live])
+        run = self.restart(status, sessions=sessions)
+        self.assertTrue(self_close.pending('%12'))
+        sessions.assert_not_called()
+        status.assert_not_called()
+        job, = self.jobs
+        with patch.object(audit, 'record') as record:
+            self.assertEqual(job(), 'closed')
+        self.close.assert_called_once_with('%12', run)
+        self.assertTrue(all(call.args[0] is live for call in status.call_args_list))
+        record.assert_called_once_with('tab.close', 'Closed tab Live name', actor=actor, pane='%12')
+        self.assertEqual(self.records(), {})
+        self.assertFalse(self_close.pending('%12'))
+
+    def test_two_restarts_close_once(self):
+        self.schedule()
+        saved = self.records()
+        for _ in range(2):
+            run = self.restart()
+            self.assertTrue(self_close.pending('%12'))
+            self.assertEqual(self.records(), saved)
+            self.close.assert_not_called()
+        job, = self.jobs
+        self.assertEqual(job(), 'closed')
+        self.close.assert_called_once_with('%12', run)
+        self.assertEqual(self.records(), {})
+
+    def test_changed_thread_after_restart_is_gone(self):
+        self.schedule()
+        self.restart(sessions=lambda: [dict(self.entry, thread='T2')])
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(job(), 'gone')
+        self.assertIn('self close %12: the tab ended or changed first, left open', errors.getvalue())
+        self.close.assert_not_called()
+        self.assertEqual(self.records(), {})
+
+    def test_expired_record_at_resume_starts_no_watch(self):
+        self.schedule()
+        self.clock.sleep(self_close.WAIT)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.restart()
+        self.assertIn('self close %12: the server was down past the wait, left open', errors.getvalue())
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.records(), {})
+        self.assertFalse(self_close.pending('%12'))
+        self.close.assert_not_called()
+
+    def test_waits_for_cold_discovery_and_status(self):
+        self.schedule()
+        entries = iter([[], [], [], [self.entry]])
+        states = iter(['Unavailable', 'Unknown', 'Unavailable', 'Idle'])
+        run = self.restart(lambda entry: {'state': next(states, 'Idle')}, sessions=lambda: next(entries, [self.entry]))
+        job, = self.jobs
+        self.assertEqual(job(), 'closed')
+        self.assertGreaterEqual(self.clock.t, 6 + self_close.STEADY)
+        self.close.assert_called_once_with('%12', run)
+        self.assertEqual(self.records(), {})
+
+    def test_a_discovery_error_at_start_keeps_the_close(self):
+        self.schedule()
+        calls = iter([RuntimeError('tmux not ready'), RuntimeError('tmux not ready')])
+
+        def sessions():
+            failure = next(calls, None)
+            if failure is not None:
+                raise failure
+            return [self.entry]
+
+        run = self.restart(sessions=sessions)
+        job, = self.jobs
+        self.assertEqual(job(), 'closed')
+        self.close.assert_called_once_with('%12', run)
+        self.assertEqual(self.records(), {})
+
+    def test_invalid_store_starts_nothing(self):
+        for content in ('not json', '[]', '{"%12": {"agent": "claude", "at": "bad"}}'):
+            with self.subTest(content=content), redirect_stderr(io.StringIO()) as errors:
+                self.file.write_text(content)
+                self.restart()
+                self.assertEqual(self.jobs, [])
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+
+    def test_write_failure_leaves_no_pending_watch(self):
+        with patch.object(self_close, '_write', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(RuntimeError, r'Tether could not save the close for this tab\. Try again\.'):
+                self.schedule()
+        self.assertFalse(self_close.pending('%12'))
+        self.assertEqual(self.jobs, [])
+
+    def test_record_stays_until_watch_times_out(self):
+        self.schedule(lambda entry: {'state': 'Working'})
+        self.assertIn('%12', self.records())
+        job, = self.jobs
+        self.assertEqual(job(), 'timeout')
+        self.close.assert_not_called()
+        self.assertEqual(self.records(), {})
+
+    def test_missing_pane_times_out_at_original_deadline(self):
+        self.schedule()
+        self.clock.sleep(self_close.WAIT - 2)
+        self.restart(sessions=list)
+        job, = self.jobs
+        self.assertEqual(job(), 'timeout')
+        self.assertEqual(self.clock.t, self_close.WAIT)
+        self.close.assert_not_called()
+        self.assertEqual(self.records(), {})
+
+    def test_expiry_during_fresh_check_keeps_the_tab_open(self):
+        self.schedule()
+
+        def fresh(entry):
+            self.clock.sleep(self_close.WAIT)
+            return {'state': 'Idle'}
+
+        self.restart(fresh=fresh)
+        job, = self.jobs
+        self.assertEqual(job(), 'timeout')
+        self.close.assert_not_called()
+        self.assertEqual(self.records(), {})
+
+    def test_failed_watch_removes_the_record(self):
+        self.schedule(Mock(side_effect=RuntimeError('status failed')))
+        job, = self.jobs
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(job(), 'failed')
+        self.assertIn('self close %12 failed: RuntimeError', errors.getvalue())
+        self.assertEqual(self.records(), {})
+        self.assertFalse(self_close.pending('%12'))
 
 
 class CliTests(unittest.TestCase):

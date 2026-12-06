@@ -921,6 +921,7 @@ class AgentTabsTests(unittest.TestCase):
 
         import self_close
         import undo
+        self.enterContext(patch.object(self_close, 'FILE', self.root / 'self-close.json'))
         self.enterContext(patch.object(self_close.threading, 'Thread', Deferred))
         self.enterContext(patch.object(self_close, 'POLL', 0))
         self.enterContext(patch.object(self_close, 'STEADY', 0))
