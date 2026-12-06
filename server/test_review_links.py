@@ -1616,7 +1616,10 @@ class ReviewLinksTests(unittest.TestCase):
                                ({'worker': '%14'}, 'This review is no longer stalled.'),
                                ({'worker': '%13;pwd'}, 'This review is no longer stalled.'),
                                ({'id': None}, 'This review is no longer stalled.'),
-                               ({'action': 'stop'}, 'Choose resend or latest.')]:
+                               ({'action': 'stop'}, 'Choose resend or latest.'),
+                               ({'worker': ['%13']}, 'This review is no longer stalled.'),
+                               ({'reviewer': {'id': '%12'}}, 'This review is no longer stalled.'),
+                               ({'worker': None}, 'This review is no longer stalled.')]:
             with self.subTest(changes=changes), \
                     patch.object(server, 'sessions', return_value=[self.worker, self.reviewer]):
                 self.stalled_request({**payload, **changes}).assert_called_once_with(400, {'error': error})
@@ -1630,6 +1633,19 @@ class ReviewLinksTests(unittest.TestCase):
                     self.stalled_request({**payload, 'action': action}).assert_called_once_with(
                         400, {'error': 'This review is no longer stalled.'})
                     self.assertEqual(self.file.read_bytes(), before)
+
+    def test_review_stalled_endpoint_reads_fresh_conversations_not_the_cache(self):
+        request_id = self.stall_review()
+        payload = {'worker': '%13', 'reviewer': '%12', 'id': request_id, 'action': 'resend'}
+        before = self.file.read_bytes()
+        for switched in (dict(self.worker, thread='another-thread'), dict(self.reviewer, thread='another-thread')):
+            fresh = [switched if pane['id'] == switched['id'] else pane for pane in (self.worker, self.reviewer)]
+            with self.subTest(switched=switched['id']), \
+                    patch.object(server, 'SESSIONS_CACHE', [time.monotonic(), [self.worker, self.reviewer]]), \
+                    patch.object(server, 'fresh_sessions', return_value=fresh), \
+                    patch.object(server.window_size, 'apply'):
+                self.stalled_request(payload).assert_called_once_with(400, {'error': 'This review is no longer stalled.'})
+                self.assertEqual(self.file.read_bytes(), before)
 
     def test_old_link_without_request_id_uses_last_reply(self):
         self.request_review()

@@ -4688,9 +4688,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'stopped': review_links.remove(worker, reviewer)})
                 return
             if self.path == '/mobile/api/review-stalled':
-                # Both tabs must still show the conversations of the stalled review (B1051).
-                by_id = {entry['id']: entry for entry in current_sessions()}
-                worker, reviewer = by_id.get(body.get('worker')), by_id.get(body.get('reviewer'))
+                # Both tabs must still show the conversations of the stalled review (B1051). A new scan, not the
+                # one-second cache: a conversation switch just before the click must refuse.
+                if not all(isinstance(body.get(key), str) and re.fullmatch(r'%[0-9]+', body[key])
+                           for key in ('worker', 'reviewer')):
+                    raise ValueError('This review is no longer stalled.')
+                by_id = {entry['id']: entry for entry in sessions(refresh=True)}
+                worker, reviewer = by_id.get(body['worker']), by_id.get(body['reviewer'])
                 if worker is None or reviewer is None:
                     raise ValueError('This review is no longer stalled.')
                 review_links.resume_stalled(body.get('worker'), body.get('reviewer'), body.get('id'),
