@@ -55,6 +55,8 @@ class FakeTerminal:
             self.buffer = kwargs['input'].decode()
         if argv[1] == 'paste-buffer':
             self.screen = self.screen.replace('Type something.', self.buffer)
+        if argv[1] == 'send-keys' and argv[-1] == 'Enter':
+            self.screen = 'done\n'  # Enter answered the question and closed it
         if argv[1] == 'send-keys' and argv[-1] == 'Down':
             cursor = self.screen.index('❯')
             rest = self.screen[cursor + 1:].replace('\n  ', '\n❯ ', 1)

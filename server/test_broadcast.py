@@ -462,13 +462,30 @@ class EndpointTests(unittest.TestCase):
     def test_reply_restarts_a_cap_that_a_store_writer_saves_meanwhile(self):
         # Stop Review holds the store lock while it saves the cap. A reply in that window waits and restarts it.
         result = []
-        with server.review_links._lock:
-            reply = threading.Thread(target=lambda: result.append(
-                server.review_links.mak_reply('%1', WORKER_THREAD, actor={'source': 'ui'})))
-            reply.start()
-            reply.join(.2)
+        store_lock = server.review_links._lock
+        waiting = threading.Event()
+
+        class Gate:  # marks the moment the reply asks for the store lock, before it can read the store
+            def __enter__(self):
+                waiting.set()
+                store_lock.acquire()
+
+            def __exit__(self, *exc):
+                store_lock.release()
+
+        def reply():
+            try:
+                result.append(server.review_links.mak_reply('%1', WORKER_THREAD, actor={'source': 'ui'}))
+            finally:
+                waiting.set()  # a reply that decides without the lock ends here: the test sees it at once
+
+        with patch.object(server.review_links, '_lock', Gate()), store_lock:
+            worker = threading.Thread(target=reply)
+            worker.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertEqual(result, [], 'the reply decided before the store writer released the lock')
             self.save_cap()
-        reply.join(5)
+        worker.join(5)
         self.assertEqual(result, [1])
         self.assertEqual(json.loads(self.store.read_text())[0]['counts'], {})
 

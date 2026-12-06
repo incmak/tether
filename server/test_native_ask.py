@@ -447,6 +447,30 @@ class FreeRowAskTests(unittest.TestCase):
             terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=lambda _: None, revision=revision)
         self.assertEqual(sent, ['Down', 'Down', 'Down', ('paste', self.typed.encode()), 'Enter'])
 
+    def test_menu_choose_refuses_when_the_typed_answer_stays_after_enter(self):
+        # Live B1071 repro: Claude kept the typed answer in its row after Enter. That is not a delivered answer.
+        draft = self.frame('freerow-text-120')
+        empty = self.frame('freerow-empty-120')
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(self.entry, draft))
+        sent = []
+        waited = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+            elif argv[1] == 'paste-buffer':
+                sent.append('paste')
+            return subprocess.CompletedProcess(argv, 0)
+
+        def capture(*args, **kwargs):
+            return empty if 'End' in sent and 'paste' not in sent else draft
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture), \
+                self.assertRaisesRegex(terminal.UnconfirmedDelivery, 'still in the question'):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=waited.append, revision=revision)
+        self.assertEqual(sent.count('Enter'), 1)
+        self.assertAlmostEqual(sum(waited[-30:]), 3)
+
     def replay_own_answer_clear(self, sent, *, stale_reads):
         draft = self.frame('freerow-text-120')
         empty = self.frame('freerow-empty-120')
@@ -468,6 +492,8 @@ class FreeRowAskTests(unittest.TestCase):
 
         def capture(*args, **kwargs):
             nonlocal reads_after_clear
+            if 'Enter' in sent:
+                return ''  # the question closed
             if 'End' not in sent or ('paste', loaded) in sent:
                 return draft
             reads_after_clear += 1

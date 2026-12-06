@@ -1566,6 +1566,17 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
         sleep(.3)
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
+    if answer is None:
+        return
+    # A typed answer can stay in its row after Enter. It counts as sent only once that row with the answer is gone.
+    for _ in range(30):  # up to 3 s for the redraw
+        sleep(.1)
+        menu = verified_numbered_menu(entry, capture(entry, run, styled=True))
+        row = menu and not menu.get('multi') and menu_digest(menu) == expected and next(
+            (option for option in menu['options'] if option['id'] == choice), None)
+        if not row or ' '.join((row['text'] + ' ' + row['detail']).split()) != typed:
+            return
+    raise UnconfirmedDelivery('The typed answer is still in the question after Enter. Open the terminal to check it.')
 
 
 PROMPT_MARKERS = {'claude': ('❯',), 'codex': ('›', '»'), 'antigravity': ('>',)}
