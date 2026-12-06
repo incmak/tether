@@ -53,6 +53,7 @@ SOURCE = re.compile(r'(?<!\s)\s*\((?:claude|codex)(?: · [^()·]+)*\)\s*$')
 ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, like #B12. The UI gives IDs the same way (backlogItems.ts).
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
+PRIORITY = re.compile(r'  - Priority: yes *')
 HANDOFF = 'handoff to a new tab'
 CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
@@ -779,8 +780,10 @@ def has_id(ref):
         return number in _ids(read()['text']) or number in _ids(_read(folder() / 'DONE.md'))
 
 
-def _open_items(lines, project):
-    spans = [_section(lines, '')] + ([_section(lines, project)] if project else [])
+def _open_items(lines, project, *, include_inbox=True):
+    spans = [_section(lines, '')] if include_inbox else []
+    if project:
+        spans.append(_section(lines, project))
     for start, end in spans:
         for at in range(start or 0, end if start is not None else 0):
             found = ITEM.fullmatch(lines[at])
@@ -1007,6 +1010,21 @@ def add_detail(query, text, project=''):
     _change(change, audit_action=False)
 
 
+def set_priority(query, on, project=''):
+    """Set or clear the priority mark on an open item."""
+    def change(lines):
+        at = _match(lines, query, project)
+        end = _item_end(lines, at)
+        details = lines[at + 1:end]
+        if on:
+            if not any(map(PRIORITY.fullmatch, details)):
+                lines.insert(at + 1, '  - Priority: yes')
+        else:
+            lines[at + 1:end] = [line for line in details if not PRIORITY.fullmatch(line)]
+        return lines[at]
+    return _change(change, audit_action=False)
+
+
 def reword(query, text, project=''):
     """Give an item new words. Its ID and the record of who added it stay."""
     text = _one_line(text)
@@ -1197,22 +1215,25 @@ def _worker(who):
 
 def _brief_block(lines, start, end):
     """One line for each open item in these lines: its ID and title, who works on it, and how many detail lines it has."""
-    out = []
+    priority, others = [], []
     for at in range(start, end):
         found = ITEM.fullmatch(lines[at])
         if not found or found[1] != ' ':
             continue
-        doing, more = '', 0
+        marked, doing, more = False, '', 0
         for row in lines[at + 1:min(_item_end(lines, at), end)]:
             if not row.strip():
                 continue
-            if STATUS.match(row):
+            if PRIORITY.fullmatch(row):
+                marked = True
+            elif STATUS.match(row):
                 doing = _worker(row.split(':', 1)[1].strip()) if row.lstrip().startswith('- Doing:') else doing
             else:
                 more += 1
-        out.append(f'- {brief(lines[at])}' + (f' [doing: {doing}]' if doing else '')
-                   + (f' [{more} detail line{"s" if more > 1 else ""}]' if more else ''))
-    return out
+        (priority if marked else others).append(
+            f'- {brief(lines[at])}' + (' [priority]' if marked else '') + (f' [doing: {doing}]' if doing else '')
+            + (f' [{more} detail line{"s" if more > 1 else ""}]' if more else ''))
+    return priority + others
 
 
 def list_brief(project=''):
@@ -1242,24 +1263,39 @@ def show(query, project=''):
     return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
 
 
+def next_items(project=''):
+    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID."""
+    lines = _lines(numbered()['text'])
+    priority, candidates = [], []
+    for at, _ in _open_items(lines, project, include_inbox=False):
+        details = lines[at + 1:_item_end(lines, at)]
+        if not _last_status(details, '- Doing:'):
+            (priority if any(map(PRIORITY.fullmatch, details)) else candidates).append(brief(lines[at]))
+    return priority, candidates
+
+
 SUMMARY_TITLE, SUMMARY_WORKER = 100, 40  # the start text's item line: the title, then who works on it
 
 
 def summary(project, limit=5):
-    """Open items for an agent's start text: the inbox, then its own project, in list order. Returns (first items, count)."""
+    """Open items from the inbox and the project for an agent's start text, marked items first."""
     try:
         lines = _lines(numbered()['text'])
     except (ProjectError, OSError):
         return [], 0
-    items = []
+    priority, others = [], []
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
         item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:SUMMARY_TITLE]
-        doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+        details = lines[at + 1:_item_end(lines, at)]
+        marked = any(map(PRIORITY.fullmatch, details))
+        if marked:
+            item += ' [priority]'
+        doing = _last_status(details, '- Doing:')
         if doing:  # after the cut, so a long title never hides it
             item += f' [doing: {_worker(doing.split(":", 1)[1].strip())[:SUMMARY_WORKER]}]'
-        items.append(item)
-    return items[:limit], len(items)
+        (priority if marked else others).append(item)
+    return (priority + others)[:limit], len(priority) + len(others)
 
 
 def _clean(name):

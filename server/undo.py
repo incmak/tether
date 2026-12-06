@@ -420,6 +420,7 @@ class CloseInterrupted(RuntimeError):
     def __init__(self, error, members, identifier, label, *, stale=False, without_undo=(), unknown=()):
         super().__init__(error)
         self.status = 409 if stale else 503
+        self.stale = stale
         self.members = members
         self.undo = identifier
         self.label = label

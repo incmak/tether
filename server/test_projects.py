@@ -104,6 +104,8 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## Naming tabs'))
+        self.assertIn('Write a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, not '
+                      'from memory, a title or a pane id. If none prints, describe the tab.', text)
         self.assertLess(text.index('## Naming tabs'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Notes'), text.index('## Tab icon'))
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])

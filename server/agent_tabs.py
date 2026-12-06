@@ -28,6 +28,92 @@ import worktrees
 from terminal_input import UUID, live_status
 
 PATH = '/mobile/api/agent-tab'
+# ECMAScript whitespace used by trim() and \s in the tab linker.
+_LINK_SPACE = ('\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a'
+               '\u2028\u2029\u202f\u205f\u3000\ufeff')
+_TAB_SUFFIX = re.compile(f'[{_LINK_SPACE}]+tab$', re.IGNORECASE | re.ASCII)
+
+
+def _link_length(text):
+    return len(text.encode('utf-16-le', errors='surrogatepass')) // 2
+
+
+def _link_names(entry):
+    return [(entry.get(key) or '').strip(_LINK_SPACE) for key in ('pane_name', 'agent_name')]
+
+
+def _tabs_named(text, entries):
+    wanted = text.lower()
+    return [entry for entry in entries if any(name.lower() == wanted for name in _link_names(entry))]
+
+
+def _link_matches(text, entries):
+    if helper_tabs.PANE.fullmatch(text):
+        return [entry for entry in entries if entry['id'] == text]
+    return _tabs_named(text, entries)
+
+
+def link_target(text, entries, current):
+    """Resolve reply text like tabTarget in ui/src/tabLinks.ts."""
+    exact = text.strip(_LINK_SPACE)
+    if not exact or _link_length(exact) > 80:
+        return None
+    others = [entry for entry in entries if current is None or entry['id'] != current['id']]
+    found = _link_matches(exact, others)
+    if not found:
+        stripped = _TAB_SUFFIX.sub('', exact)
+        if stripped and stripped != exact:
+            found = _link_matches(stripped, others)
+    if len(found) == 1:
+        return found[0]
+    here = [entry for entry in found if current is not None and entry.get('tmux_session') == current.get('tmux_session')]
+    return here[0] if len(here) == 1 else None
+
+
+# Inline code that reads as a file opens the file, not a tab (mediaPath in ui/src/MediaLink.tsx). This check is wider
+# than mediaPath on purpose: a name it refuses is described in words, and a name it passes never opens a file.
+_FILE_NAMES = {'Makefile', 'Dockerfile', 'README', 'LICENSE', 'Procfile', 'Gemfile', 'Justfile', 'CODEOWNERS'}
+_FILE_SUFFIX = re.compile(r'\.[A-Za-z0-9]{0,9}[A-Za-z][A-Za-z0-9]{0,9}$')
+
+
+def _code_trouble(name):
+    """Why `name` in backticks would not reach the tab linker, or ''."""
+    if '`' in name:
+        return 'the name has a backtick, so it cannot sit in backticks'
+    if '/' in name or (not any(char.isspace() for char in name)
+                       and (name in _FILE_NAMES or _FILE_SUFFIX.search(name))):
+        return f'"{name}" in backticks may open as a file, not a tab'
+    if helper_tabs.PANE.fullmatch(name):
+        return f'the name "{name}" reads as a pane ID, which links to that pane'
+    return ''
+
+
+def _tab_name(pane, caller, entries):
+    if not isinstance(pane, str) or not helper_tabs.PANE.fullmatch(pane):
+        raise ValueError('Choose a pane ID such as %12.')
+    target = next((entry for entry in entries if entry['id'] == pane), None)
+    if target is None:
+        raise ValueError(f'No tab {pane} in Tether.')
+    if pane == caller['id']:
+        return {'pane': pane, 'name': None,
+                'reason': 'this is your own tab; Tether does not link a tab in its own chat'}
+
+    names = [name for name in _link_names(target) if name]
+    for name in names:
+        if not _code_trouble(name) and link_target(name, entries, caller) is target:
+            return {'pane': pane, 'name': name}
+
+    if not names:
+        reason = 'the tab has no name'
+    elif trouble := next(filter(None, map(_code_trouble, names)), ''):
+        reason = trouble
+    elif (length := next((length for length in map(_link_length, names) if length > 80), None)) is not None:
+        reason = f'the name is {length} characters, over 80'
+    else:
+        others = [entry for entry in entries if entry['id'] != caller['id']]
+        count = len(_tabs_named(names[0], others))
+        reason = f'{count} tabs share the name "{names[0]}"'
+    return {'pane': pane, 'name': None, 'reason': reason}
 
 
 def review_pair(body):
@@ -97,14 +183,18 @@ def _agent_exited(target, run):
         return False
 
 
+def self_close_fresh_status(entry):
+    """Skip the status cache for the last check before a self close."""
+    return auto_resume.overlay(entry, live_status(entry))
+
+
 @backlog_release.budget()
 def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
     # lock: a Lock that self_close.watch takes later, from its own thread (server.SEND_LOCK).
     """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
     if body.get('self') is True:
-        # The user asked this tab to close. fresh skips the status cache for the last check before the close.
         return self_close.schedule(caller, run, status, sessions=sessions, lock=lock,
-                                   fresh=lambda entry: auto_resume.overlay(entry, live_status(entry)))
+                                   fresh=self_close_fresh_status)
     pane = helper_tabs._pane(body)
     if pane == caller['id']:
         raise ValueError('To close this tab when the user asks, run `close --self`.')
@@ -273,6 +363,22 @@ def _before_helper_send(helper, run):
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
+def _working_tabs(caller, entries, status):
+    session = caller.get('tmux_session')
+    working, unknown = [], []
+    for entry in entries:
+        if (entry['id'] == caller['id'] or entry.get('tmux_session') != session or entry.get('sleeping')
+                or entry.get('agent') not in ('claude', 'codex', 'antigravity')):
+            continue
+        state = (status(entry) or {}).get('state')
+        if state in ('Idle', 'Approval', 'Input needed'):
+            continue
+        (working if state == 'Working' else unknown).append({
+            'pane': entry['id'], 'agent': entry['agent'],
+            'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''})
+    return {'session': session, 'working': working, 'unknown': unknown}
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
@@ -328,6 +434,17 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
         undo.record_tab_start(pane, run)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
+        return
+    if body.get('action') in ('working', 'name'):
+        # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.keep_sessions = True
+        result = (_tab_name(body.get('pane'), caller, entries) if body['action'] == 'name'
+                  else _working_tabs(caller, entries, status))
+        handler.respond(200, result)
         return
     with lock:
         action = body.get('action')

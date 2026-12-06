@@ -80,6 +80,7 @@ import codex_provider
 import delegate
 import worktrees
 import agent_tabs
+import self_close
 import review_links
 import review_scope
 import foundry_spend
@@ -5253,6 +5254,8 @@ if __name__ == '__main__':
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()
     groups.HOLD = auto_resume.restoring  # no auto stack dissolves while saved tabs come back
+    self_close.resume(subprocess.run, shared_status, sessions=current_sessions, lock=SEND_LOCK,
+                      fresh=agent_tabs.self_close_fresh_status)
     threading.Thread(target=auto_stacks.watch, kwargs={'restoring': auto_resume.restoring}, daemon=True).start()  # empty and root-only auto stacks go
     threading.Thread(target=window_size.watch, daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
