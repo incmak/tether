@@ -19,6 +19,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -47,6 +48,10 @@ class ProjectError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+class _InvalidSettingsJournal(Exception):
+    pass
 
 
 def invalid(message):
@@ -179,39 +184,107 @@ def _clear_settings_journal(folder):
     (folder / SETTINGS_NEXT).unlink(missing_ok=True)
 
 
+def _read_settings_journal(folder):
+    journal = folder / SETTINGS_JOURNAL
+    try:
+        # Some special files cannot be opened even with O_NONBLOCK.
+        if not stat.S_ISREG(journal.lstat().st_mode):
+            raise _InvalidSettingsJournal('Journal is not a regular file')
+        fd = os.open(journal, files.READ_FLAGS)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise _InvalidSettingsJournal('Journal is not a regular file') from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _InvalidSettingsJournal('Journal is not a regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            raw = source.read(4096)
+    finally:
+        os.close(fd)
+    try:
+        change = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidSettingsJournal('Invalid project settings journal') from exc
+    if not isinstance(change, dict):
+        raise _InvalidSettingsJournal('Invalid project settings journal')
+    return change
+
+
+def _quarantine_settings_journal(folder, reason):
+    quarantine = folder / '.settings-quarantine'
+    quarantine.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(quarantine.lstat().st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, 'Invalid settings quarantine directory', quarantine)
+    entry = quarantine / str(time.time_ns())
+    entry.mkdir(mode=0o700)
+    moved = []
+    try:
+        # Keep the journal available for a retry until the scratch files have moved.
+        for name in (SETTINGS_PREVIOUS, SETTINGS_NEXT, SETTINGS_JOURNAL):
+            if _file_id(folder / name) is not None:
+                os.replace(folder / name, entry / name)
+                moved.append(name)
+    except OSError:
+        for name in reversed(moved):
+            with suppress(OSError):
+                os.replace(entry / name, folder / name)
+        with suppress(OSError):
+            entry.rmdir()
+        raise
+
+    print(f'tether: project {folder.name}: quarantined an unreadable settings recovery record '
+          f'({reason}) in {entry}', file=sys.stderr)
+    with suppress(OSError):
+        entries = sorted((path for path in quarantine.iterdir()
+                          if path.name.isdecimal() and not path.is_symlink() and path.is_dir()),
+                         key=lambda path: int(path.name), reverse=True)
+        for old in entries[3:]:
+            shutil.rmtree(old, ignore_errors=True)
+
+
 def _recover_settings(folder, revision, *, writing):
     """Resolve an interrupted side-file update using project.json as the commit record."""
     try:
-        with os.fdopen(os.open(folder / SETTINGS_JOURNAL, files.READ_FLAGS), 'rb') as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise OSError('Invalid project settings journal')
-            change = json.loads(source.read(4096))
-    except FileNotFoundError:
-        return
-    except (ValueError, UnicodeError) as exc:
-        raise OSError('Invalid project settings journal') from exc
-    if not isinstance(change, dict) or not isinstance(change.get('path'), str):
-        raise OSError('Invalid project settings journal')
-    parts = Path(change['path']).parts
-    if parts not in (('INSTRUCTIONS.md',), ('links.json',)) and not (
-        len(parts) == 2 and parts[0] == 'files' and parts[1] != '..'
-    ):
-        raise OSError('Invalid project settings journal path')
-    base = change.get('revision')
-    if not isinstance(base, int) or revision not in (base, base + 1) or not {'previous', 'next'} <= change.keys():
-        raise OSError('Invalid project settings journal revision')
+        change = _read_settings_journal(folder)
+        if change is None:
+            return
+        path = change.get('path')
+        try:
+            valid_path = isinstance(path, str) and b'\0' not in os.fsencode(path)
+        except UnicodeError:
+            valid_path = False
+        if not valid_path:
+            raise _InvalidSettingsJournal('Invalid project settings journal path')
+        parts = Path(path).parts
+        if parts not in (('INSTRUCTIONS.md',), ('links.json',)) and not (
+            len(parts) == 2 and parts[0] == 'files' and parts[1] != '..'
+        ):
+            raise _InvalidSettingsJournal('Invalid project settings journal path')
+        base = change.get('revision')
+        if not isinstance(base, int) or revision not in (base, base + 1) or not {'previous', 'next'} <= change.keys():
+            raise _InvalidSettingsJournal('Invalid project settings journal revision')
 
-    target = folder.joinpath(*parts)
-    if revision == base and _file_id(target) == change['next']:
-        # Only undo this transaction's publication. If it never landed or a different
-        # file now occupies the name, leave that file alone.
-        if change['previous'] is None:
-            target.unlink(missing_ok=True)
-        else:
-            previous = folder / SETTINGS_PREVIOUS
-            if _file_id(previous) != change['previous']:
-                raise OSError('Missing project settings backup')
-            os.replace(previous, target)
+        target = folder.joinpath(*parts)
+        if revision == base and _file_id(target) == change['next']:
+            # Only undo this transaction's publication. If it never landed or a different
+            # file now occupies the name, leave that file alone.
+            if change['previous'] is None:
+                target.unlink(missing_ok=True)
+            else:
+                previous = folder / SETTINGS_PREVIOUS
+                if _file_id(previous) != change['previous']:
+                    raise _InvalidSettingsJournal('Missing project settings backup')
+                os.replace(previous, target)
+    except _InvalidSettingsJournal as exc:
+        try:
+            _quarantine_settings_journal(folder, str(exc))
+        except OSError:
+            if writing:
+                raise
+        return
     try:
         _clear_settings_journal(folder)
     except OSError:
@@ -278,7 +351,7 @@ def _save_settings_file(pid, updated, target, body, *, create=False):
                 out.write(body)
         change = {'revision': updated['revision'] - 1, 'path': str(target.relative_to(folder)),
                   'previous': before, 'next': _file_id(staged)}
-        _write(folder / SETTINGS_JOURNAL, json.dumps(change) + '\n')
+        _write(folder / SETTINGS_JOURNAL, json.dumps(change) + '\n', durable=True)
         if _file_id(target) != before:
             raise ProjectError(409, 'The project file changed. Reload it and try again.')
         if body is None:
@@ -839,16 +912,24 @@ def marks(run=subprocess.run, home=None):
     if shown.returncode:
         return {}
     out, revisions = {}, {}
+    failed = set()
     for line in shown.stdout.splitlines():
         fields = line.split('\t', 5)
         if len(fields) not in (4, 6) or not ID.fullmatch(fields[1]):
             continue
         session_id, pid, pane, started = fields[:4]
+        if session_id in failed:
+            continue
         label, raw = fields[4:] if len(fields) == 6 else ('', '')
         if session_id not in out:
-            data, instructions_text, pinned = _settings_snapshot(pid, home)
+            try:  # One project's unreadable folder must not hide the marks of every other session (B741).
+                data, instructions_text, pinned = _settings_snapshot(pid, home)
+                context = bool(instructions_text.strip() or pinned or notes(pid))
+            except (OSError, ProjectError):
+                failed.add(session_id)
+                continue
             out[session_id] = {'project': pid, 'revision': data['revision'], 'stale': [], 'moved': [],
-                               'context': bool(instructions_text.strip() or pinned or notes(pid))}
+                               'context': context}
         mark = out[session_id]
         expected = f'{pid}:{mark["revision"]}'
         gpid = next((g['project'] for g in groups.parse(raw) if g['id'] == label), '') if label else ''
