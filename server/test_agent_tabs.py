@@ -848,11 +848,12 @@ class AgentTabsTests(unittest.TestCase):
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': []}))
 
     def mock_close_probes(self):
+        self.enterContext(patch.object(tab_tidy, '_recent_closes', {}))
         for entry in self.entries:
             entry.setdefault('tmux_session', '$1')
             entry.setdefault('pane_pid', 22)
         self.capture = self.enterContext(patch.object(terminal_input, 'capture', return_value='idle'))
-        self.draft = self.enterContext(patch.object(terminal_input, 'prompt_draft', return_value=[]))
+        self.draft = self.enterContext(patch.object(terminal_input, '_captured_draft', return_value=[]))
         self.enterContext(patch.object(server, '_web_draft', return_value=''))
 
         def run(args, **kwargs):
@@ -886,6 +887,7 @@ class AgentTabsTests(unittest.TestCase):
         with patch.object(tab_tidy, 'act', wraps=tab_tidy.act) as tidy:
             result, forget = self.close(record=record)
         self.assertIs(tidy.call_args.kwargs['user_prompt_at'], server.task_user_prompt_at)
+        self.assertIs(tidy.call_args.kwargs['last_turn'], server.last_turn)
         self.assertEqual(result, (200, {'closed': '%13'}))
         forget.assert_called_once_with('%13', run=self.run)
         self.assertEqual([args[3:] for args in self.kills()], [[

@@ -146,12 +146,14 @@ class AgentDiscoveryTest(unittest.TestCase):
                 send.assert_called_once_with(helper, 'Follow up', 'Idle')
                 with patch.object(agent_tabs.tab_tidy.helper_close, 'close_pane') as close, \
                         patch.object(agent_tabs.tab_tidy.terminal_input, 'capture', return_value='idle'), \
-                        patch.object(agent_tabs.tab_tidy.terminal_input, 'prompt_draft', return_value=[]), \
+                        patch.object(agent_tabs.tab_tidy.terminal_input, '_captured_draft', return_value=[]), \
+                        patch.object(agent_tabs.tab_tidy.projects, 'session_project', return_value=(None, 'work')), \
+                        patch.object(agent_tabs.tab_tidy, '_recent_closes', {}), \
                         patch.object(agent_tabs.undo, 'capture_safe', return_value=None), \
                         patch.object(agent_tabs.audit, 'record'):
                     result = agent_tabs.close_tab(
                         dict(action='close', session='%12', pane='%13'), sessions=lambda: entries, fresh=lambda: entries,
-                        run=run, status=status, send_lock=threading.Lock(), timeline=lambda _: {}, last_reply=reply,
+                        run=run, status=status, send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=reply,
                         user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _: '', screen_write=None)
                     self.assertEqual(result, {'closed': '%13'})
                 close.assert_called_once()

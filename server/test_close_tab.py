@@ -254,7 +254,8 @@ class CloseHelperTabTest(unittest.TestCase):
         self.capture = self.enterContext(patch.object(server.undo, 'capture_safe', return_value=None))
         self.enterContext(patch.object(server.auto_resume, 'pending_for_pane', return_value=False))
         self.enterContext(patch.object(terminal_input, 'capture', return_value='idle'))
-        self.enterContext(patch.object(terminal_input, 'prompt_draft', return_value=[]))
+        self.enterContext(patch.object(terminal_input, '_captured_draft', return_value=[]))
+        self.enterContext(patch.object(server.tab_tidy, '_recent_closes', {}))
         self.enterContext(patch.object(server.audit, 'record'))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
@@ -270,7 +271,7 @@ class CloseHelperTabTest(unittest.TestCase):
         fresh = lambda: self.entries if entries is None else entries
         return server.agent_tabs.close_tab(dict(action='close', session=caller['id'], pane='%13'), sessions=fresh,
                                            fresh=fresh, run=self.run_tmux, status=lambda _: {'state': 'Idle'},
-                                           send_lock=threading.Lock(), timeline=lambda _: {}, last_reply=lambda _: '',
+                                           send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=lambda _: '',
                                            user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _: '',
                                            screen_write=contextlib.nullcontext)
 

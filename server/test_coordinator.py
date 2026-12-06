@@ -2010,11 +2010,12 @@ class HookRouteTests(unittest.TestCase):
                     self.assertFalse(server.SEND_LOCK.locked())
             self.assertEqual(record.call_count, 2)
 
-    def test_tidy_routes_pass_user_prompt_lookup(self):
+    def test_tidy_routes_pass_current_turn_proof_lookups(self):
         for action, reply in (('close', {'closed': '%2'}), ('dismiss', {'accepted': True})):
             with self.subTest(action=action), patch.object(self.server.tab_tidy, 'act', return_value=reply) as act:
                 self.assertEqual(self.request(action), (200, reply))
                 self.assertIs(act.call_args.kwargs['user_prompt_at'], self.server.task_user_prompt_at)
+                self.assertIs(act.call_args.kwargs['last_turn'], self.server.last_turn)
 
     def test_coordinator_dismisses_the_verified_dialog_through_the_hook(self):
         server = self.server
@@ -2028,6 +2029,7 @@ class HookRouteTests(unittest.TestCase):
             self.assertEqual(details['revision'], terminal.menu_digest(menu))
 
         with patch.object(server, 'fresh_sessions', self.world.fresh), \
+                patch.object(server.auto_resume, 'server_id', return_value=('up', '17:30')), \
                 patch.object(helper_tabs, 'load', return_value=(True, None)), \
                 patch.object(audit, 'record'), \
                 patch.object(terminal, 'capture', return_value=frame), \

@@ -2235,6 +2235,27 @@ def last_reply(entry):
     return ''
 
 
+def last_turn(entry):
+    """Return final prose only when it follows a user message in the current conversation."""
+    try:
+        thread = helper_tabs.verified_thread(entry)
+        if not thread:
+            return ''
+        data = snapshot(entry)
+        if data.get('thread') != thread:
+            return ''
+        messages = (message for message in reversed(data['messages'])
+                    if not message.get('kind') and message.get('phase') != 'commentary')
+        final = next(messages, {})
+        text = final.get('text')
+        if final.get('role') == 'assistant' and isinstance(text, str) and text.strip():
+            if any(message.get('role') == 'user' for message in messages):
+                return text
+    except Exception:
+        pass
+    return ''
+
+
 def _end_review_turn(state, text=''):
     current = state.pop('current', None)
     if current is not None:
@@ -4043,7 +4064,7 @@ class Handler(BaseHTTPRequestHandler):
                                  status=shared_status, send=partial(review_send, held=True), timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
-                                 user_prompt_at=task_user_prompt_at)
+                                 user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -4087,7 +4108,7 @@ class Handler(BaseHTTPRequestHandler):
                                   send=partial(send_text, held=True, resume_check=resume_check),
                                   last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
                                   screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
-                                  user_prompt_at=task_user_prompt_at)
+                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/preview':
                 try:
@@ -4170,6 +4191,7 @@ class Handler(BaseHTTPRequestHandler):
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
                             if isinstance(body.get('changes'), dict) and key in body['changes']:
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))
+                    tab_tidy.late_drafts(read=partial(_web_draft, bounded=True), run=subprocess.run)
                     if before.get('task_auto_close', False) != saved['prefs'].get('task_auto_close', False):
                         TASK_CLOSER.reset()
                     saved['prefs'].setdefault('task_auto_close', False)

@@ -3208,6 +3208,9 @@ class UnverifiedBox(RuntimeError):
     """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
 
 
+DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Pasted Content [^\]\n]+|Image #\d+)\]')
+
+
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
                  busy_ok=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
@@ -3218,7 +3221,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
 
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
-                    busy_ok=False, _size_retry=True):
+                    busy_ok=False, _size_retry=True, exact=False):
     screen = ANSI_SGR.sub('', styled)
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
@@ -3276,7 +3279,18 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                     if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
     if read_only and agent == 'codex' and not codex_input_box(lines, start, end):
         raise _unverified_restart_prompt(entry)
-    return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+    if exact and DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
+        raise DraftError('The terminal draft cannot be copied exactly.')
+    rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+    if not exact:
+        return rows
+    nonempty = [row for row in rows if row]
+    # Claude uses a nonbreaking space after the marker. Keep any whitespace after that separator.
+    separators = (' ', '\xa0') if agent == 'claude' else (' ',)
+    if nonempty and (len(nonempty) != 1 or lines[start][1:2] not in separators
+                     or lines[start][2:].rstrip() != nonempty[0]):
+        raise DraftError('The terminal draft cannot be copied exactly.')
+    return rows
 
 
 def codex_draft_rows(entry, styled, lines, start, *, raw=False):
