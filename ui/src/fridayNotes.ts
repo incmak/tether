@@ -59,7 +59,7 @@ export interface HeldTopic {
   id: string
   title: string
   chat: string
-  notes: { text: string; at: number }[]
+  notes: { id: string; text: string; at: number }[]
   state: 'open' | 'sent'
   draft: {
     state: 'drafting' | 'ready' | 'failed' | 'closed'

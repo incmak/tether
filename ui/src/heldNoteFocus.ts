@@ -1,9 +1,8 @@
 // The server only removes old notes or appends new ones. Fit the longest refreshed prefix
-// onto the old list to follow a note through those changes. When twins allow several fits,
-// prefer one that keeps the wanted note nearest its old place.
-export type FitNote = { at: number; text: string }
+// onto the old list to follow a note through those changes. Each id fits at one position.
+export type FitNote = { id: string; at: number; text: string }
 
-const sameNote = (first: FitNote, second: FitNote) => first.at === second.at && first.text === second.text
+const sameNote = (first: FitNote, second: FitNote) => first.id === second.id
 
 // The length of the longest refreshed prefix that fits onto the old list.
 function fitLength(before: FitNote[], after: FitNote[]) {
@@ -42,23 +41,13 @@ export function followNote(before: FitNote[], after: FitNote[], wanted: number[]
 }
 
 // Where focus goes after a drop of the note at `tapped`: its place in `after`, or -1.
-// Focus the tapped note if it is still there, else the nearest later note, else the nearest earlier one.
+// After a refusal, try the tapped note first. Then try the nearest later note, then the nearest earlier one.
 export function placeAfterDrop(before: FitNote[], after: FitNote[], tapped: number, dropped: boolean): number {
-  const order: number[] = [tapped]
+  // A stale list can still show the tapped id after a successful drop. Skip it as a focus target.
+  const order = dropped ? [] : [tapped]
   for (let k = tapped + 1; k < before.length; k++) order.push(k)
   for (let k = tapped - 1; k >= 0; k--) order.push(k)
-  if (!dropped) return followNote(before, after, order)
-  // The server removed the note at the tapped place. Unless another client removed an earlier
-  // note first, that is the tapped note, so fit without it.
-  const rest = before.filter((_, k) => k !== tapped)
-  if (fitLength(rest, after) < fitLength(before, after)) {
-    // The list needs the tapped note to fit as far. If an earlier note is gone, a later twin went
-    // instead and the tapped note is still there. If every earlier note can still be in place, the
-    // list is older than the drop (a failed refresh keeps the old list): skip the tapped note.
-    if (followNote(before, after, [tapped]) < tapped) return followNote(before, after, order)
-    return followNote(before, after, order.slice(1))
-  }
-  return followNote(rest, after, order.slice(1).map(k => k > tapped ? k - 1 : k))
+  return followNote(before, after, order)
 }
 
 export function otherTopics(ids: string[], id: string, old: string[] = []): string[] {

@@ -1,10 +1,12 @@
 """Subagent reads use isolated transcripts and never write to real terminals."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -52,6 +54,8 @@ class SubagentTests(unittest.TestCase):
         self.addCleanup(subagents._tasks_cache.clear)
         subagents._cache.clear()
         self.addCleanup(subagents._cache.clear)
+        subagents._key_locks.clear()
+        self.addCleanup(subagents._key_locks.clear)
         subagents._ended_shells.clear()
         self.addCleanup(subagents._ended_shells.clear)
         self.write(self.main, [self.record('assistant', 'main', model='main-model', usage={
@@ -274,6 +278,329 @@ class SubagentTests(unittest.TestCase):
                 stream.write(json.dumps(self.record('assistant', str(index))) + '\n')
             subagents._cached(path, subagents._parse)
         self.assertEqual(len(subagents._cache), 1)
+
+    def test_parse_resumes_with_the_same_bounded_steps_and_tool_results(self):
+        def call(identifier, command):
+            return {'type': 'tool_use', 'id': identifier, 'name': 'Bash', 'input': {'command': command}}
+
+        def result(identifier, error=False):
+            return {'type': 'tool_result', 'tool_use_id': identifier, 'is_error': error}
+
+        path = self.agent(records=[self.record('assistant', [
+            call('dropped', 'old command'),
+            *({'type': 'text', 'text': str(index)} for index in range(399)),
+            call('duplicate', 'first command'),
+            call('cross', 'crosses the offset'),
+            call('duplicate', 'last command'),
+        ], model='initial-model', usage={'input_tokens': 10})])
+        info = path.stat()
+        first = subagents._parse(path)
+        snapshot = deepcopy(first)
+        self.assertFalse(first['_has_prompt'])
+        self.assertEqual(len(first['steps']), 400)
+        self.assertTrue(first['steps_cut'])
+        self.assertFalse(any(step.get('id') == 'dropped' for step in first['steps']))
+
+        with path.open('a') as stream:
+            stream.write(json.dumps(self.record('user', [
+                {'type': 'text', 'text': 'Late prompt'},
+                result('dropped'), result('cross', True), result('duplicate', True),
+            ])) + '\n')
+        second = subagents._parse(path, ((info.st_mtime_ns, info.st_size), first))
+        self.assertEqual(second, subagents._parse(path))
+        self.assertEqual(first, snapshot)
+        self.assertEqual(second['prompt'], 'Late prompt')
+        self.assertIn('dropped', second['tool_ids'])
+        self.assertIs(second['_results']['dropped'], False)
+        self.assertEqual([(step['title'], step['status'], step['is_error'])
+                          for step in second['steps'] if step['kind'] == 'tool'], [
+            ('first command', 'pending', False),
+            ('crosses the offset', 'complete', True),
+            ('last command', 'complete', True),
+        ])
+
+        info = path.stat()
+        with path.open('a') as stream:
+            stream.write(json.dumps(self.record('assistant', 'Final report', model='last-model')) + '\n')
+        last = subagents._parse(path, ((info.st_mtime_ns, info.st_size), second))
+        self.assertEqual(last, subagents._parse(path))
+        self.assertEqual(last['_offset'], path.stat().st_size)
+
+    def test_parse_reads_a_line_only_after_its_newline(self):
+        path = self.agent(records=[self.record('user', 'Prompt')])
+        offset = path.stat().st_size
+        line = json.dumps(self.record('assistant', 'Complete report', seconds=-90)).encode()
+        with path.open('ab') as stream:
+            stream.write(line[:30])
+        info = path.stat()
+        partial = subagents._parse(path)
+        self.assertEqual(partial['_offset'], offset)
+        self.assertIsNone(partial['report'])
+
+        # A complete JSON object without its newline can still grow into a longer, malformed line.
+        with path.open('ab') as stream:
+            stream.write(line[30:])
+        whole = subagents._parse(path, ((info.st_mtime_ns, info.st_size), partial))
+        self.assertEqual(whole['_offset'], offset)
+        self.assertIsNone(whole['report'])
+        info = path.stat()
+        with path.open('ab') as stream:
+            stream.write(json.dumps(self.record('assistant', 'Glued report', model='next-model')).encode() + b'\n')
+        glued = subagents._parse(path, ((info.st_mtime_ns, info.st_size), whole))
+        self.assertEqual(glued, subagents._parse(path))
+        self.assertIsNone(glued['report'])
+        self.assertNotEqual(glued['model'], 'next-model')
+        self.assertEqual(glued['_offset'], path.stat().st_size)
+
+        info = path.stat()
+        with path.open('ab') as stream:
+            stream.write(b'{malformed}\n' + json.dumps(self.record('assistant', 'Next report')).encode() + b'\n')
+        resumed = subagents._parse(path, ((info.st_mtime_ns, info.st_size), glued))
+        self.assertEqual(resumed, subagents._parse(path))
+        self.assertEqual([step['text'] for step in resumed['steps']], ['Next report'])
+        self.assertEqual(resumed['_offset'], path.stat().st_size)
+
+    def test_parse_reads_from_start_after_a_growing_rewrite_on_the_same_inode(self):
+        path = self.agent(records=[self.record('user', 'Prompt'),
+                                   self.record('assistant', 'Old report', model='old-model')])
+        info = path.stat()
+        first = subagents._parse(path)
+        replacement = b''.join(json.dumps(record).encode() + b'\n' for record in [
+            self.record('user', 'New prompt ' + 'x' * 400),
+            self.record('assistant', 'New report', model='new-model')])
+        self.assertGreater(len(replacement), info.st_size)
+        with path.open('r+b') as stream:  # Same inode.
+            stream.write(replacement)
+            stream.truncate()
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+        second = subagents._parse(path, ((info.st_mtime_ns, info.st_size), first))
+        self.assertEqual(second, subagents._parse(path))
+        self.assertEqual(second['model'], 'new-model')
+        self.assertEqual(second['report'], 'New report')
+
+    def test_parse_cache_reads_from_start_after_a_shrinking_rewrite(self):
+        path = self.agent()
+        self.assertEqual(subagents.detail(self.config, 'abc')['tools'], 3)
+        old_size = path.stat().st_size
+        self.write(path, [self.record('user', 'Replacement prompt')])
+        self.assertLess(path.stat().st_size, old_size)
+        data = subagents.detail(self.config, 'abc')
+        self.assertEqual((data['prompt'], data['tools'], data['steps']), ('Replacement prompt', 0, []))
+
+    def test_cached_read_does_not_block_another_file(self):
+        first_path, second_path = self.agent('first'), self.agent('second')
+        entered, release = threading.Event(), threading.Event()
+        results = {}
+
+        def slow_reader(path):
+            entered.set()
+            release.wait()
+            return path.name
+
+        def read(path, reader):
+            results[path] = subagents._cached(path, reader)
+
+        first = threading.Thread(target=read, args=(first_path, slow_reader), daemon=True)
+        second = threading.Thread(target=read, args=(second_path, lambda path: path.name), daemon=True)
+        first.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            second.start()
+            second.join(timeout=5)
+            self.assertFalse(second.is_alive())
+            self.assertEqual(results[second_path], (second_path.name, second_path.stat()))
+        finally:
+            release.set()
+            first.join(timeout=5)
+            if second.is_alive():
+                second.join(timeout=5)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+        self.assertEqual(results[first_path], (first_path.name, first_path.stat()))
+        self.assertFalse(subagents._key_locks)
+
+    def test_cached_concurrent_reads_of_one_file_share_the_result(self):
+        path = self.agent()
+        first_started, second_started = threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        value = object()
+
+        def slow_reader(_):
+            entered.set()
+            release.wait()
+            return value
+
+        reader = Mock(side_effect=slow_reader)
+
+        def read(started):
+            started.set()
+            results.append(subagents._cached(path, reader))
+
+        threads = [threading.Thread(target=read, args=(started,), daemon=True)
+                   for started in (first_started, second_started)]
+        for thread in threads:
+            thread.start()
+        try:
+            self.assertTrue(first_started.wait(5))
+            self.assertTrue(second_started.wait(5))
+            self.assertTrue(entered.wait(5))
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(timeout=5)
+            for thread in threads:
+                self.assertFalse(thread.is_alive())
+        reader.assert_called_once_with(path)
+        self.assertEqual(results, [(value, path.stat())] * 2)
+        self.assertFalse(subagents._key_locks)
+
+    def test_cached_reader_failure_cleans_up_and_can_retry(self):
+        path = self.agent()
+        failure = OSError('read failed')
+        reader = Mock(side_effect=[failure, 'success'])
+
+        with self.assertRaises(OSError) as raised:
+            subagents._cached(path, reader)
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(subagents._cache)
+        self.assertFalse(subagents._key_locks)
+
+        self.assertEqual(subagents._cached(path, reader), ('success', path.stat()))
+        self.assertEqual(reader.call_count, 2)
+        self.assertFalse(subagents._key_locks)
+
+    def start_blocked_big_read(self):
+        path = self.root / 'big'
+        path.write_bytes(b'a' * 11 if subagents.BIG_READ < 11 else b'a' * (subagents.BIG_READ + 1))
+        entered, release = threading.Event(), threading.Event()
+
+        def reader(path):
+            entered.set()
+            release.wait()
+            return path.read_bytes()
+
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(path, reader)), daemon=True)
+        thread.start()
+
+        def finish():
+            release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [(path.read_bytes(), path.stat())])
+
+        self.addCleanup(finish)
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(subagents._big_read.locked())
+        return release
+
+    def test_cached_small_read_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
+        path = self.root / 'small'
+        path.write_bytes(b'small')
+        release = self.start_blocked_big_read()
+        self.assert_cached_read_finishes_before_release(path, Path.read_bytes, b'small', release)
+
+    def test_cached_big_reads_of_different_files_run_in_turn(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
+        path = self.root / 'other-big'
+        path.write_bytes(b'b' * 12)
+        reader_entered, progressed = threading.Event(), threading.Event()
+        lock = subagents._big_read
+
+        def acquire():
+            if not lock.acquire(blocking=False):
+                # Wake the test when the second read has reached the held lock.
+                progressed.set()
+                lock.acquire()
+
+        def reader(path):
+            reader_entered.set()
+            progressed.set()
+            return path.read_bytes()
+
+        guard = self.enterContext(patch.object(subagents, '_big_read'))
+        guard.__enter__.side_effect = acquire
+        guard.__exit__.side_effect = lambda *_: lock.release()
+
+        release = self.start_blocked_big_read()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(path, reader)), daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(progressed.wait(5))
+            self.assertFalse(reader_entered.is_set())
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(reader_entered.is_set())
+        self.assertEqual(results, [(b'b' * 12, path.stat())])
+
+    def test_cached_small_task_scan_append_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 300))
+        path = self.root / 'growing.jsonl'
+        path.write_bytes(b'{"type":"system","text":"' + b'c' * 400 + b'"}\n')
+        reader = lambda p, old: subagents._task_scan(p, old, root='/tmp/claude-test')
+        first, _ = subagents._cached(path, reader, incremental=True, span=subagents._task_span)
+        with path.open('ab') as stream:
+            stream.write(b'{"type":"system"}\n')
+        release = self.start_blocked_big_read()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(
+            path, reader, incremental=True, span=subagents._task_span)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results[0][0]['_offset'], path.stat().st_size)
+        finally:
+            release.set()
+
+    def test_cached_monitor_footer_of_big_file_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 300))
+        path = self.root / 'monitor.output'
+        path.write_bytes(b'x' * 1000 + b'\n[exited with code 0]')
+        release = self.start_blocked_big_read()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(
+            path, subagents._monitor_footer, span=subagents._monitor_span)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results[0][0], ('finished', '[exited with code 0]'))
+        finally:
+            release.set()
+
+    def test_read_spans_count_each_reader_resume_point_and_extra_reads(self):
+        path = self.root / 'span.jsonl'
+        path.write_bytes(b'h' * 10 + b'\n' + b'p' * 1000)
+        size = path.stat().st_size
+        # A partial last line is read again from its start: one new byte can mean a big read.
+        task = ((0, size - 1), {'_offset': 11})
+        self.assertEqual(subagents._task_span(path, task, size), size - 11)
+        self.assertEqual(subagents._task_span(path, None, size), size)
+        self.assertEqual(subagents._task_span(path, ((0, size), {'_offset': 11}), size), size)
+        # _main also reads a tail of up to TAIL_BYTES.
+        self.assertEqual(subagents._main_span(path, ((0, size - 1), {'_offset': size - 1}), size), 1 + size)
+        # The shell footer resumes 64 bytes before the old end; the monitor footer reads 200 bytes at most.
+        self.assertEqual(subagents._shell_span(path, ((0, size - 1), None), size), 1 + subagents._FOOTER_OVERLAP)
+        self.assertEqual(subagents._monitor_span(path, None, size), 200)
+
+    def assert_cached_read_finishes_before_release(self, path, reader, expected, release, *, incremental=False):
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            subagents._cached(path, reader, incremental=incremental)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [(expected, path.stat())])
+        finally:
+            release.set()
+            thread.join(timeout=5)
 
     def test_listing_model_tokens_metadata_and_shape(self):
         self.agent(meta={'description': 'Check files', 'agentType': 'general-purpose', 'model': 'fallback',

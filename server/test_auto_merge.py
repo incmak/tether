@@ -10,12 +10,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 import auto_merge
+import review_links
 import review_scope
 import paths
+from own_time import own_time
 
 RULES = {'version': 1, 'areas': [
     {'name': 'tests', 'label': 'Tests', 'paths': ['server/test_*.py', 'server/fixtures/**', 'ui/test_*.cjs']},
@@ -24,8 +27,10 @@ STAMP = 'Verified: tests(server 12 ok) screenshots(2)'
 GIT_SETTINGS = [('core.fsmonitor', 'false'), ('core.untrackedCache', 'false'), ('fetch.prune', 'false'),
                 ('fetch.pruneTags', 'false'), ('fetch.recurseSubmodules', 'false'), ('push.recurseSubmodules', 'no'),
                 ('push.followTags', 'false'), ('submodule.recurse', 'false'), ('core.attributesFile', os.devnull)]
+OBJECT_SETTINGS = GIT_SETTINGS + [('gc.autoDetach', 'false'), ('maintenance.autoDetach', 'false')]
 
 CHECKLIST_ROWS = auto_merge.checklist_rows  # the real function: Base replaces it with a fixed answer
+NETWORK_URL = auto_merge._network_url
 
 
 def git_settings(env):
@@ -75,6 +80,9 @@ class Base(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         for name, value in (('CONFIG', self.root / 'config'), ('CACHE', self.root / 'cache')):
             self.enterContext(mock.patch.object(paths, name, value))
+        self.enterContext(mock.patch.multiple(review_links, FILE=paths.CACHE / 'review-links.json',
+                                             USED_FILE=paths.CACHE / 'review-links-used.json'))
+        self.enterContext(mock.patch.object(auto_merge, '_network_url', return_value=True))
         self.enterContext(mock.patch.object(auto_merge, '_grant', None))
         if self.enforce_available:
             self.enterContext(mock.patch.object(auto_merge, 'ENFORCE_AVAILABLE', True))
@@ -122,17 +130,22 @@ class Base(unittest.TestCase):
         """The repository identity a review of `folder` saves (review_scope.repo_identity)."""
         return review_scope.repo_identity(str(folder or self.work))
 
-    def job(self, head, at='now'):
+    def job(self, head, at='now', *, folder=None, peers=()):
         at = int(auto_merge.time.time()) + 5 if at == 'now' else at
-        self.review_store(head)
         repo = self.repo_of()
-        return {'folder': str(self.work), 'repo': repo, 'tab': str(self.work), 'commit': head, 'approved_at': at,
+        request = 'abcdef12'
+        folder = str(self.work if folder is None else folder)
+        self.review_store(head, *peers, at=at if auto_merge._number(at) else None, folder=folder, repo=repo,
+                          request=request)
+        return {'folder': folder, 'repo': repo, 'tab': str(self.work), 'commit': head, 'approved_at': at,
                 'worker': '%1', 'name': 'Worker', 'reviewer': '%2', 'reviewer_agent': 'codex',
-                'current': lambda: {'%1': {'%2': {'commit': head, 'at': at, 'folder': str(self.work), 'repo': repo}}}}
+                'request': request, 'used': False, 'current': review_links.approved_commits,
+                'claim': review_links.claim_approval}
 
-    def review_store(self, head, *others):
+    def review_store(self, head, *others, **approval):
         self.write(paths.CACHE, 'review-links.json', json.dumps([
-            {'worker': '%1', 'reviewer': '%2', 'approved_commit': head}, *others,
+            {'worker': '%1', 'reviewer': '%2', 'approved_commit': head,
+             **{f'approved_{key}': value for key, value in approval.items()}}, *others,
         ]))
 
     def origin_main(self):
@@ -647,7 +660,9 @@ class Decision(Base):
 
     def test_scope_fails_if_either_diff_cannot_be_read(self):
         head = self.change()
-        tree = auto_merge._trial_merge(auto_merge._scratch(self.repo), self.origin_main(), head)
+        decision, plan = auto_merge.evaluate(self.work, head)
+        self.assertIsNotNone(plan, decision)
+        tree = plan['tree']
         real = auto_merge.changed
         for unreadable, failed_checks in ((head, ['scope']), (tree, ['scope', 'merge'])):
             with self.subTest(failed_checks=failed_checks):
@@ -729,6 +744,26 @@ class Decision(Base):
             self.assertEqual(self.failed(auto_merge.process(self.job(head))), ['git'])
             self.assertEqual(self.refs(), refs)
             self.git(self.repo, 'config', '--unset', key)
+
+    def test_local_config_includes_refuse_the_target_fetch(self):
+        root = str(self.repo)
+        scratch = auto_merge._scratch(root)
+        identity = self.repo_of(self.repo)
+        included = self.repo / '.git' / 'rewrite.conf'
+        self.git(self.repo, 'config', '--file', str(included),
+                 f'url.{self.root / "different.git"}.pushInsteadOf', str(self.origin))
+        for key in ('include.path', f'includeIf.gitdir:{self.repo}/.git.path'):
+            with self.subTest(key=key):
+                self.git(self.repo, 'config', '--local', key, included.name)
+                try:
+                    with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run, \
+                            self.assertRaisesRegex(auto_merge.GitError, 'local Git config includes another file'):
+                        auto_merge._fetch_target(root, scratch, None, identity)
+                    self.assertEqual(len(run.call_args_list), 3)
+                    for call in run.call_args_list:
+                        self.assertEqual(call.args[0][:3], ['git', 'config', '--file'])
+                finally:
+                    self.git(self.repo, 'config', '--local', '--unset', key)
 
     def test_origin_must_supply_one_literal_push_url(self):
         head = self.change()
@@ -991,9 +1026,11 @@ class Modes(Base):
                 want = GIT_SETTINGS
                 if is_shadow_status(argv):
                     want = GIT_SETTINGS[:-1]
-                if command[0] in ('fetch', 'ls-remote'):
+                if 'GIT_ATTR_SOURCE' in env:
+                    want = OBJECT_SETTINGS
+                if command[0] in ('fetch', 'ls-remote') and str(self.origin) in command:
                     # Only the user's credential settings come from the global config, host settings included.
-                    want = GIT_SETTINGS + [('credential.helper', 'cache'), ('credential.helper', 'store --file /srv/credentials'),
+                    want = OBJECT_SETTINGS + [('credential.helper', 'cache'), ('credential.helper', 'store --file /srv/credentials'),
                                            ('credential.https://git.example.helper', ''),
                                            ('credential.https://git.example.helper', '!/usr/bin/tool get'),
                                            ('credential.https://git.example.username', 'someone'),
@@ -1011,7 +1048,10 @@ class Modes(Base):
         self.assertEqual(self.origin_main(), before)
         self.assertEqual(self.refs(), refs)
         self.assertFalse(fetch_head.exists())
-        self.assertIn(['fetch', '--no-tags', '--no-write-fetch-head', str(self.origin), 'refs/heads/main'], seen)
+        head_fetch = ['fetch', '--no-tags', '--no-write-fetch-head', str(self.work), f'+{head}:refs/auto-merge/head']
+        target_fetch = ['fetch', '--no-tags', '--no-write-fetch-head', str(self.origin),
+                        '+refs/heads/main:refs/auto-merge/target']
+        self.assertLess(seen.index(head_fetch), seen.index(target_fetch))
         self.assertFalse(any(command[0] == 'fetch' and 'origin' in command[1:] for command in seen))
         self.assertFalse(any(command[0] == 'diff' for command in seen))
         self.assertFalse({'push', 'commit-tree', 'update-ref', 'merge', 'commit', 'reset', 'checkout', 'rebase',
@@ -1033,6 +1073,7 @@ class Modes(Base):
                 seen = set()
                 shadows = set()
                 configs = set()
+                snapshots = {}
                 active_copies = []
                 for call in run.call_args_list:
                     argv = call.args[0]
@@ -1046,6 +1087,9 @@ class Modes(Base):
                         continue
                     if argv[:3] == ['git', 'config', '--file']:
                         config = Path(argv[3])
+                        if config.parent == paths.CACHE / 'auto-merge-config':
+                            snapshots.setdefault(config, []).append(argv[4:])
+                            continue
                         self.assertEqual(config.name, 'config')
                         self.assertEqual(argv[4:6], ['--add', '--'])
                         configs.add(config.parent)
@@ -1069,19 +1113,41 @@ class Modes(Base):
                 self.assertEqual(len(shadows), 1)
                 self.assertEqual(configs, shadows)
                 self.assertEqual(active_copies, active)
+                self.assertEqual(len(snapshots), 1)
+                snapshot, reads = next(iter(snapshots.items()))
+                self.assertEqual(reads[:2], [['--null', '--get-all', 'remote.origin.pushurl'],
+                                            ['--null', '--get-all', 'remote.origin.url']])
+                self.assertEqual(len(reads), 3)
+                self.assertEqual(reads[2][:2], ['--null', '--get-regexp'])
+                self.assertEqual(len(reads[2]), 3)
+                self.assertFalse(snapshot.exists())
                 self.assertEqual(list(cache.iterdir()), [])
         self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
-        self.assertEqual((scratch / 'objects/info/alternates').read_bytes(),
-                         os.fsencode(self.repo / '.git/objects') + b'\n')
+        self.assertFalse((scratch / 'objects/info/alternates').exists())
 
-    def test_scratch_rewrites_alternates_and_removes_attributes_and_hooks(self):
+    def test_scratch_rebuilds_for_an_alternates_file_or_symlink(self):
+        scratch = auto_merge._scratch(self.repo)
+        alternates = scratch / 'objects/info/alternates'
+        marker = scratch / 'stale-file'
+        self.assertFalse(alternates.exists())
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                marker.touch()
+                if symlink:
+                    alternates.symlink_to(self.root / 'no-alternates')
+                else:
+                    alternates.write_text('/wrong/objects\n')
+                self.assertEqual(auto_merge._scratch(self.repo), scratch)
+                self.assertFalse(marker.exists())
+                self.assertFalse(os.path.lexists(alternates))
+
+    def test_scratch_removes_attributes_and_hooks(self):
         head = self.change()
         scratch = auto_merge._scratch(self.repo)
         sample = scratch / 'hooks/pre-push.sample'
         sample.write_text('sample\n')
         for name in ('pre-push', 'post-merge'):
             with self.subTest(name=name):
-                (scratch / 'objects/info/alternates').write_text('/wrong/objects\n')
                 attributes = scratch / 'info/attributes'
                 attributes.write_text('* merge=evil\n')
                 hook = scratch / 'hooks' / name
@@ -1090,8 +1156,6 @@ class Modes(Base):
                 self.assertFalse(attributes.exists())
                 self.assertFalse(hook.exists())
                 self.assertTrue(sample.is_file())
-                self.assertEqual((scratch / 'objects/info/alternates').read_bytes(),
-                                 os.fsencode(self.repo / '.git/objects') + b'\n')
 
     def test_scratch_recreates_any_config_other_than_the_bare_init_config(self):
         head = self.change()
@@ -1106,14 +1170,6 @@ class Modes(Base):
                 self.assertEqual(auto_merge.process(self.job(head))['outcome'], 'would_merge')
                 self.assertEqual(config.read_bytes(), initial)
                 self.assertFalse(stale.exists())
-
-    def test_scratch_rejects_a_multiline_alternates_path(self):
-        for name in ('repo\nwith newline', 'repo\rwith carriage return'):
-            with self.subTest(name=name):
-                repo = self.root / name
-                self.git(self.root, 'init', '-b', 'main', str(repo))
-                with self.assertRaisesRegex(auto_merge.GitError, 'one absolute repository path'):
-                    auto_merge._scratch(repo)
 
     def assert_merge_driver_is_ignored(self, tracked):
         name = 'ui/src/App.tsx'
@@ -1338,7 +1394,9 @@ class Modes(Base):
 
         def run(argv, **kwargs):
             if argv[0] == 'git' and argv[3] == 'push':
-                pushes.append(argv[4:])
+                result = real(argv, **kwargs)
+                pushes.append((argv[4:], result.stdout))
+                return result
             return real(argv, **kwargs)
 
         alerts = []
@@ -1347,10 +1405,11 @@ class Modes(Base):
         self.assertEqual(decision['outcome'], 'failed')
         self.assertEqual(self.origin_main(), before)
         self.assertEqual(alerts[0][0], 'Auto-merge failed')
-        self.assertTrue(pushes)
         self.assertEqual(len(pushes), 1)  # one plain attempt, no retry
-        for args in pushes:
-            self.assertFalse([item for item in args if item.startswith(('-', '+'))], args)
+        (flag, url, refspec), status = pushes[0]
+        self.assertEqual((flag, url), ('--porcelain', str(self.origin)))
+        self.assertRegex(refspec, r'^[0-9a-f]{40}:refs/heads/main$')
+        self.assertIn(f'!\t{refspec}\t[remote rejected] (pre-receive hook declined)', status)
         self.assertIn('Nothing is forced', decision['error'])
 
     def pushes_of(self, run):
@@ -1374,9 +1433,13 @@ class Modes(Base):
                     self.git(self.origin, 'update-ref', '-d', 'refs/heads/main')
                 else:
                     self.git(self.origin, 'update-ref', 'refs/heads/main', remote)
+                job = self.job(head)
+                job['claim'] = mock.Mock(wraps=job['claim'])
                 with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run, \
                         self.assertRaisesRegex(auto_merge.MainMoved, 'moved after the checks'):
-                    auto_merge.merge(plan, 'codex', self.job(head))
+                    auto_merge.merge(plan, 'codex', job)
+                job['claim'].assert_not_called()
+                self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
                 self.assertEqual(self.pushes_of(run), [])
                 self.assertEqual(self.git(self.origin, 'for-each-ref', '--format=%(objectname)', 'refs/heads/main'),
                                  remote or '')
@@ -1411,15 +1474,16 @@ class Modes(Base):
                 self.assertEqual(self.origin_main(), moved)  # the other session's commit stays
                 pushes = [command for command in seen if command[0] == 'push']
                 self.assertEqual(len(pushes), 1)
-                self.assertEqual(pushes[0][1], str(self.origin))
-                self.assertRegex(pushes[0][2], r'^[0-9a-f]{40}:refs/heads/main$')
-                self.assertEqual(len(pushes[0]), 3)
+                self.assertEqual(pushes[0][1:3], ['--porcelain', str(self.origin)])
+                self.assertRegex(pushes[0][3], r'^[0-9a-f]{40}:refs/heads/main$')
+                self.assertEqual(len(pushes[0]), 4)
                 self.assertEqual(alerts[0][0], 'Auto-merge failed')
                 self.assertEqual(self.git(self.work, 'rev-parse', 'HEAD'), head)  # the branch waits, unchanged
 
     def test_no_auto_merge_command_can_force(self):
-        # The built push command, for any input, has no option and no forced refspec.
-        self.assertEqual(auto_merge._push_argv('/srv/origin.git', 'a' * 40), ['push', '/srv/origin.git', 'a' * 40 + ':refs/heads/main'])
+        # Porcelain is the only push option; the refspec is never forced.
+        self.assertEqual(auto_merge._push_argv('/srv/origin.git', 'a' * 40),
+                         ['push', '--porcelain', '/srv/origin.git', 'a' * 40 + ':refs/heads/main'])
         for url, made in (('--force', 'a' * 40), ('+refs/heads/x', 'a' * 40), ('/srv/origin.git', '+' + 'a' * 39),
                           ('-f', 'a' * 40), ('--force-with-lease=main:' + 'a' * 40, 'a' * 40)):
             with self.assertRaises(auto_merge.GitError):
@@ -1435,10 +1499,11 @@ class Modes(Base):
         head = self.change()
         with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run:
             self.assertEqual(auto_merge.process(self.job(head))['outcome'], 'merged')
-        for call in run.call_args_list:
-            for item in call.args[0]:
-                self.assertFalse(item.startswith(('--force', '+')) or item == '-f', call.args[0])
-        self.assertEqual(len(self.pushes_of(run)), 1)
+        pushes = self.pushes_of(run)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(pushes[0][4], '--porcelain')
+        for item in pushes[0][5:]:
+            self.assertFalse(item.startswith(('-', '+')), pushes[0])
 
     def test_push_is_never_called_for_an_unchecked_first_parent(self):
         self.enforce()
@@ -1446,6 +1511,7 @@ class Modes(Base):
         checked = self.origin_main()
         _, plan = auto_merge.evaluate(self.work, head)
         unrelated = self.git(self.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'Unrelated commit')
+        auto_merge._fetch_head(self.work, plan['scratch'], unrelated)
         seen = []
 
         def run(argv, **kwargs):
@@ -1471,7 +1537,7 @@ class Modes(Base):
                 with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run:
                     decision = auto_merge.process(self.job(head))
                 self.assertEqual(decision['outcome'], 'merged', decision)
-                self.assertEqual(self.pushes_of(run), [['git', '-C', str(scratch), 'push', str(self.origin),
+                self.assertEqual(self.pushes_of(run), [['git', '-C', str(scratch), 'push', '--porcelain', str(self.origin),
                                                        f"{decision['merge']}:refs/heads/main"]])
                 self.assertEqual(self.origin_main(), decision['merge'])
 
@@ -1487,8 +1553,7 @@ class Modes(Base):
 
     def test_observe_waits_for_every_live_reviewer(self):
         head = self.change()
-        job = self.job(head)
-        self.review_store(head, {'worker': '%1', 'reviewer': '%3'})
+        job = self.job(head, peers=({'worker': '%1', 'reviewer': '%3'},))
         decision = auto_merge.process(job)
         self.assertEqual(decision['outcome'], 'wait')
         self.assertEqual(self.failed(decision), ['review'])
@@ -1635,6 +1700,325 @@ class Modes(Base):
         self.assertEqual(self.git(self.origin, 'log', '-1', '--format=%s', 'main'), 'Race')
 
 
+class PushSnapshot(Base):
+    def test_scratch_builds_and_pushes_after_the_user_objects_move(self):
+        head = self.change()
+        job = self.job(head)
+        self.enforce()
+        decision, plan = auto_merge.evaluate(self.work, head)
+        self.assertIsNotNone(plan, decision)
+        objects = self.repo / '.git/objects'
+        moved = objects.rename(self.root / 'moved-objects')
+        objects.mkdir()
+        # Only worktree policy reads can find the moved objects through this environment variable.
+        with mock.patch.dict(os.environ, GIT_OBJECT_DIRECTORY=str(moved)), \
+                mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run:
+            made = auto_merge.merge(plan, 'codex', job)
+        self.assertEqual(self.origin_main(), made)
+        self.assertEqual(self.git(self.origin, 'log', '-1', '--format=%P', 'main').split(), [plan['target_sha'], head])
+        for call in run.call_args_list:
+            if call.args[0][1:3] == ['-C', plan['scratch']]:
+                self.assertNotIn('GIT_OBJECT_DIRECTORY', call.kwargs['env'])
+
+    def test_changed_config_cannot_change_the_pinned_url_env_or_identity(self):
+        head = self.change()
+        job = self.job(head)
+        self.enforce()
+        self.git(self.repo, 'config', 'user.name', 'Pinned User')
+        self.git(self.repo, 'config', 'user.email', 'pinned@example.invalid')
+        global_config = self.root / 'global.conf'
+        self.git(self.root, 'config', '--file', str(global_config), 'credential.helper', 'cache')
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(global_config)):
+            decision, plan = auto_merge.evaluate(self.work, head)
+            self.assertIsNotNone(plan, decision)
+            self.assertIn(('credential.helper', 'cache'), git_settings(plan['env']))
+            other = self.root / 'other.git'
+            self.git(self.root, 'clone', '--bare', str(self.origin), str(other))
+            self.git(self.repo, 'remote', 'set-url', 'origin', str(other))
+            self.git(self.root, 'config', '--file', str(global_config), 'credential.helper', 'store')
+            self.git(self.repo, 'config', 'credential.helper', 'store')
+            self.git(self.repo, 'config', 'user.name', 'Changed User')
+            after_claim = []
+            claimed = False
+
+            def claim(*args):
+                nonlocal claimed
+                claimed = review_links.claim_approval(*args)
+                return claimed
+
+            def run(argv, **kwargs):
+                if claimed or argv[3:4] == ['ls-remote']:
+                    self.assertEqual(argv[:3], ['git', '-C', plan['scratch']])
+                    if claimed:
+                        self.assertEqual(argv[3:6], ['push', '--porcelain', plan['url']])
+                    else:
+                        self.assertEqual(argv[4], plan['url'])
+                    self.assertEqual(kwargs['env'], plan['env'])
+                    self.assertNotIn(kwargs.get('cwd'), (self.repo, self.work, str(self.repo), str(self.work)))
+                if claimed:
+                    after_claim.append(argv[3])
+                self.assertNotEqual(argv, credential_lookup(self.repo))
+                return subprocess.run(argv, **kwargs)
+
+            with mock.patch.dict(os.environ, GIT_AUTHOR_NAME='Changed Author', GIT_COMMITTER_NAME='Changed Committer'), \
+                    mock.patch.object(auto_merge, 'RUN', run):
+                made = auto_merge.merge(plan, 'codex', {**job, 'claim': claim})
+        self.assertEqual(after_claim, ['push'])
+        self.assertEqual(self.git(other, 'rev-parse', 'main'), plan['target_sha'])
+        self.assertEqual(self.origin_main(), made)
+        self.assertEqual(self.git(self.origin, 'log', '-1', '--format=%an <%ae>%n%cn <%ce>', 'main'),
+                         f"{plan['identity']['GIT_AUTHOR_NAME']} <{plan['identity']['GIT_AUTHOR_EMAIL']}>\n"
+                         f"{plan['identity']['GIT_COMMITTER_NAME']} <{plan['identity']['GIT_COMMITTER_EMAIL']}>")
+
+    def test_revoking_approval_during_push_does_not_undo_the_claim(self):
+        self.enforce()
+        head = self.change()
+        job = self.job(head)
+
+        def run(argv, **kwargs):
+            if argv[3:4] == ['push']:
+                rows = json.loads(review_links.FILE.read_text())
+                self.assertEqual(json.loads(review_links.USED_FILE.read_text()), [entry])
+                rows[0].pop('approved_commit')
+                review_links.FILE.write_text(json.dumps(rows))
+            return subprocess.run(argv, **kwargs)
+
+        claimed_at = auto_merge.read_setting()['since'] + 10
+        entry = [head, job['request'], claimed_at]
+        with own_time(review_links, time=lambda: claimed_at), mock.patch.object(auto_merge, 'RUN', run):
+            decision = auto_merge.process(job)
+        self.assertEqual(decision['outcome'], 'merged', decision)
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'main^2'), head)
+        row = json.loads(review_links.FILE.read_text())[0]
+        self.assertNotIn('approved_commit', row)
+        self.assertEqual(json.loads(review_links.USED_FILE.read_text()), [entry])
+
+    def test_used_jobs_skip_evaluation_even_if_the_folder_is_gone(self):
+        job = self.job(self.change())
+        alert = mock.Mock()
+        for folder in (self.work, self.work.with_name('gone')):
+            with self.subTest(folder=folder), mock.patch.object(auto_merge, 'evaluate') as evaluate, \
+                    mock.patch.object(auto_merge, 'record') as record:
+                self.assertIsNone(auto_merge.process({**job, 'used': True, 'folder': str(folder)}, alert))
+                evaluate.assert_not_called()
+                record.assert_not_called()
+        alert.assert_not_called()
+
+    def test_queued_jobs_skip_evaluation_if_the_live_approval_is_used_or_the_request_changed(self):
+        job = self.job(self.change())
+        expected = {k: v for k, v in review_links.approved_commits()['%1']['%2'].items() if k != 'used'}
+        self.assertFalse(job['used'])
+        self.assertTrue(review_links.claim_approval('%1', '%2', expected, auto_merge.APPROVAL_HOURS * 3600))
+        alert = mock.Mock()
+        with mock.patch.object(auto_merge, 'evaluate') as evaluate, mock.patch.object(auto_merge, 'record') as record:
+            self.assertIsNone(auto_merge.process(job, alert))
+            self.review_store(job['commit'], at=job['approved_at'], folder=job['folder'], repo=job['repo'],
+                              request='12345678')
+            replacement = review_links.approved_commits()['%1']['%2']
+            self.assertFalse(replacement['used'])
+            self.assertNotEqual(replacement['request'], job['request'])
+            self.assertIsNone(auto_merge.process(job, alert))
+        evaluate.assert_not_called()
+        record.assert_not_called()
+        alert.assert_not_called()
+        self.assertEqual(auto_merge.records(), [])
+
+    def test_push_attempt_log_survives_a_crash_and_shows_only_the_final_row_on_completion(self):
+        self.enforce()
+        for crash in (True, False):
+            with self.subTest(crash=crash):
+                head = self.change(text=f'export const app = {2 + int(crash)}\n')
+                checked = self.origin_main()
+                job = self.job(head)
+                alert = mock.Mock()
+
+                def run(argv, **kwargs):
+                    if argv[3:4] == ['push']:
+                        row = auto_merge.records()[-1]
+                        self.assertEqual((row['head'], row['outcome']), (head, 'unknown'))
+                        self.assertTrue(row['attempt'])
+                        self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
+                        if crash:
+                            raise RuntimeError('process interrupted inside push')
+                    return subprocess.run(argv, **kwargs)
+
+                with mock.patch.object(auto_merge, 'RUN', run):
+                    if crash:
+                        with self.assertRaisesRegex(RuntimeError, 'process interrupted inside push'):
+                            auto_merge.process(job, alert)
+                        alert.assert_not_called()
+                        self.assertEqual(self.origin_main(), checked)
+                    else:
+                        result = auto_merge.process(job, alert)
+                        self.assertEqual(result['outcome'], 'merged')
+                        self.assertEqual(self.origin_main(), result['merge'])
+                rows = [row for row in auto_merge.records() if row['head'] == head]
+                self.assertEqual([row['outcome'] for row in rows], ['unknown'] if crash else ['unknown', 'merged'])
+                self.assertRegex(rows[0]['attempt'], r'^[0-9a-f]{16}$')
+                self.assertEqual({row['attempt'] for row in rows}, {rows[0]['attempt']})
+                shown = [row['outcome'] for row in auto_merge.state()['decisions'] if row['head'] == head]
+                self.assertEqual(shown, ['unknown'] if crash else ['merged'])
+
+    def test_network_url_transports(self):
+        for url, allowed in (('https://example.invalid/o/r.git', True), ('http://example.invalid/o/r.git', True),
+                             ('ssh://git@example.invalid/o/r.git', True), ('git@github.com:o/r.git', True),
+                             ('host:repo', True), ('git://example.invalid/r.git', True),
+                             ('/srv/repos/a.git', False), ('./path:repo', False), ('file:///x', False),
+                             ('file:repo', False), ('ext::x', False), ('ftp://example.invalid/r.git', False)):
+            with self.subTest(url=url):
+                self.assertIs(NETWORK_URL(url), allowed)
+
+    def test_local_remotes_can_be_evaluated_but_are_refused_before_commit_tree(self):
+        head = self.change()
+        checked = self.origin_main()
+        job = self.job(head)
+        self.enforce()
+        for url in (str(self.origin), self.origin.as_uri()):
+            with self.subTest(url=url):
+                self.git(self.repo, 'remote', 'set-url', 'origin', url)
+                decision, plan = auto_merge.evaluate(self.work, head)
+                self.assertIsNotNone(plan, decision)
+                with mock.patch.object(auto_merge, '_network_url', NETWORK_URL), \
+                        mock.patch.object(auto_merge, 'RUN') as run, \
+                        self.assertRaisesRegex(auto_merge.NotAuthorized, 'origin is a local path'):
+                    auto_merge.merge(plan, 'codex', job)
+                run.assert_not_called()
+                self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
+                self.assertEqual(self.origin_main(), checked)
+
+    def test_a_missing_object_or_timeout_refuses_before_the_claim(self):
+        self.enforce()
+        head = self.change()
+        checked = self.origin_main()
+        job = {**self.job(head), 'claim': mock.Mock()}
+        decision, plan = auto_merge.evaluate(self.work, head)
+        self.assertIsNotNone(plan, decision)
+
+        def timeout(argv, **kwargs):
+            if argv[3] == 'rev-list':
+                raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+            self.fail(f'Unexpected command after completeness timeout: {argv}')
+
+        message = f'holds every object of the merge within {auto_merge.GIT_TIMEOUT} s, so it pushed nothing'
+        with mock.patch.object(auto_merge, 'RUN', timeout), self.assertRaisesRegex(auto_merge.GitError, message):
+            auto_merge.merge(plan, 'codex', job)
+        blob = self.git(self.work, 'rev-parse', 'HEAD:ui/src/App.tsx')
+        (Path(plan['scratch']) / 'objects' / blob[:2] / blob[2:]).unlink()
+        with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run, \
+                self.assertRaisesRegex(auto_merge.GitError, message):
+            auto_merge.merge(plan, 'codex', job)
+        self.assertEqual([call.args[0][3] for call in run.call_args_list], ['rev-list'])
+        job['claim'].assert_not_called()
+        self.assertEqual(self.origin_main(), checked)
+
+    def test_final_confirm_refuses_a_missing_false_or_raising_claim(self):
+        self.enforce()
+        head = self.change()
+        checked = self.origin_main()
+        decision, plan = auto_merge.evaluate(self.work, head)
+        self.assertIsNotNone(plan, decision)
+        for options in ({}, {'claim': 'not callable'}, {'claim': mock.Mock(return_value=False)},
+                        {'claim': mock.Mock(side_effect=OSError('write failed'))}):
+            with self.subTest(options=options):
+                job = self.job(head)
+                job.pop('claim')
+                with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run, \
+                        self.assertRaisesRegex(auto_merge.NotAuthorized, 'attempt already used it'):
+                    auto_merge.merge(plan, 'codex', {**job, **options})
+                self.assertNotIn('push', [call.args[0][3] for call in run.call_args_list])
+        self.assertEqual(self.origin_main(), checked)
+
+    def test_ambiguous_push_checks_remote_once_and_keeps_approval_consumed(self):
+        self.enforce()
+        for case in ('connection lost after push', 'timeout after push', 'remote failure after push',
+                     'connection lost before update', 'remote failure before update', 'look failed'):
+            with self.subTest(case=case):
+                checked = self.origin_main()
+                head = self.change(text=f'{case}\n')
+                job = self.job(head)
+                decision, plan = auto_merge.evaluate(self.work, head)
+                self.assertIsNotNone(plan, decision)
+                after_claim = []
+                made = None
+                alert = mock.Mock()
+
+                def run(argv, **kwargs):
+                    nonlocal made
+                    if argv[3:4] == ['push']:
+                        self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
+                        self.assertIsNone(made, 'the push must not be retried')
+                        refspec = argv[6]
+                        made = refspec.split(':')[0]
+                        if case.endswith('after push'):
+                            self.assertEqual(subprocess.run(argv, **kwargs).returncode, 0)
+                        if case.startswith('timeout'):
+                            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+                        if case.startswith('remote failure'):
+                            return subprocess.CompletedProcess(
+                                argv, 1, f'!\t{refspec}\t[remote failure] (remote failed to report status)\n', '')
+                        return subprocess.CompletedProcess(argv, 1, '', 'fatal: connection reset')
+                    if made is not None:
+                        after_claim.append(argv)
+                        self.assertEqual(argv, ['git', '-C', plan['scratch'], 'ls-remote', plan['url'], 'refs/heads/main'])
+                        self.assertEqual(kwargs['env'], plan['env'])
+                        if case == 'look failed':
+                            raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+                    return subprocess.run(argv, **kwargs)
+
+                with mock.patch.object(auto_merge, 'RUN', run), \
+                        mock.patch.object(auto_merge, 'evaluate', return_value=(decision, plan)):
+                    result = auto_merge.process(job, alert)
+                self.assertEqual(len(after_claim), 1)
+                self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
+                if case.endswith('after push'):
+                    self.assertEqual((result['outcome'], result['merge'], self.origin_main()), ('merged', made, made))
+                else:
+                    self.assertEqual((result['outcome'], self.origin_main()), ('unknown', checked))
+                    self.assertIn(made[:12], result['error'])
+                    self.assertIn('origin/main is at ' + ('unknown' if case == 'look failed' else checked[:12]), result['error'])
+                    title, message, pane = alert.call_args.args
+                    self.assertEqual((title, pane), ('Auto-merge result unknown', '%1'))
+                    self.assertIn(head[:12], message)
+                    self.assertIn('Check origin/main.', message)
+                    self.assertEqual(auto_merge.records()[-1], result)
+                    self.assertTrue(auto_merge.record(result))  # Unknown outcomes are never deduped.
+
+    def test_porcelain_rejections_are_definite_without_a_second_remote_look(self):
+        self.enforce()
+        for summary in ('[rejected] (non-fast-forward)', '[remote rejected] (pre-receive hook declined)'):
+            with self.subTest(summary=summary):
+                head = self.change(text=f'{summary}\n')
+                checked = self.origin_main()
+                job = self.job(head)
+                decision, plan = auto_merge.evaluate(self.work, head)
+                self.assertIsNotNone(plan, decision)
+                commands = []
+
+                def run(argv, **kwargs):
+                    if argv[3:4] in (['ls-remote'], ['push']):
+                        commands.append(argv[3])
+                    if argv[3:4] == ['push']:
+                        return subprocess.CompletedProcess(argv, 1, f'!\t{argv[6]}\t{summary}\n', '')
+                    return subprocess.run(argv, **kwargs)
+
+                real_merge = auto_merge.merge
+
+                def merge(*args):
+                    with self.assertRaises(auto_merge.MainMoved) as failure:
+                        real_merge(*args)
+                    raise failure.exception
+
+                with mock.patch.object(auto_merge, 'RUN', run), \
+                        mock.patch.object(auto_merge, 'evaluate', return_value=(decision, plan)), \
+                        mock.patch.object(auto_merge, 'merge', merge):
+                    result = auto_merge.process(job)
+                self.assertEqual(result['outcome'], 'failed')
+                self.assertIn('did not accept a plain push', result['error'])
+                self.assertEqual(commands, ['ls-remote', 'push'])
+                self.assertEqual(self.origin_main(), checked)
+                self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
+
+
 class Credentials(Base):
     """The lookup of the user's credential settings, with real Git and a home folder of its own."""
 
@@ -1694,11 +2078,64 @@ class Credentials(Base):
             self.lookup({'.gitconfig': '[credential\n'})
 
 
+class LocalObjectCopies(Base):
+    seed_refspec = '+refs/remotes/origin/main:refs/auto-merge/seed'
+
+    def test_target_fetch_seeds_a_new_scratch_once_before_the_network_look(self):
+        root = str(self.repo)
+        scratch = auto_merge._scratch(root)
+        with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run:
+            auto_merge._fetch_target(root, scratch)
+            auto_merge._fetch_target(root, scratch)
+        commands = [call.args[0] for call in run.call_args_list]
+        seed = ['git', '-C', str(scratch), 'fetch', '--no-tags', '--no-write-fetch-head', root, self.seed_refspec]
+        look = ['git', '-C', str(scratch), 'ls-remote', str(self.origin), 'refs/heads/main']
+        self.assertEqual(commands.count(seed), 1)
+        self.assertEqual(commands.count(look), 2)
+        self.assertLess(commands.index(seed), commands.index(look))
+        seed_call = run.call_args_list[commands.index(seed)]
+        self.assertEqual(seed_call.kwargs['timeout'], auto_merge.LOCAL_COPY_TIMEOUT)
+        self.assertEqual(git_settings(seed_call.kwargs['env']), OBJECT_SETTINGS)
+        self.assertEqual(self.git(scratch, 'rev-parse', 'refs/auto-merge/seed'), self.origin_main())
+
+    def test_seed_failure_falls_back_to_the_network_fetch(self):
+        root = str(self.repo)
+        for failure in ('missing ref', 'timed out'):
+            with self.subTest(failure=failure):
+                scratch = self.root / (failure + '.git')
+                self.git(self.root, 'init', '--bare', str(scratch))
+                if failure == 'missing ref':
+                    self.git(self.repo, 'update-ref', '-d', 'refs/remotes/origin/main')
+                else:
+                    self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.origin_main())
+
+                def run(argv, **kwargs):
+                    if failure == 'timed out' and argv[-1] == self.seed_refspec:
+                        raise subprocess.TimeoutExpired(argv, kwargs['timeout'])
+                    return subprocess.run(argv, **kwargs)
+
+                with mock.patch.object(auto_merge, 'RUN', side_effect=run) as git:
+                    _, target, _ = auto_merge._fetch_target(root, scratch)
+                self.assertEqual(sum(call.args[0][-1] == self.seed_refspec for call in git.call_args_list), 1)
+                self.assertEqual(self.git(scratch, 'rev-parse', 'refs/auto-merge/target'), self.origin_main())
+                self.assertEqual(target, self.origin_main())
+
+    def test_head_fetch_uses_the_long_local_copy_timeout(self):
+        head = self.change()
+        scratch = auto_merge._scratch(str(self.repo))
+        with mock.patch.object(auto_merge, 'RUN', wraps=subprocess.run) as run:
+            auto_merge._fetch_head(self.work, scratch, head)
+        fetch, verify = run.call_args_list
+        self.assertEqual(fetch.args[0][-2:], [str(self.work), f'+{head}:refs/auto-merge/head'])
+        self.assertEqual(fetch.kwargs['timeout'], auto_merge.LOCAL_COPY_TIMEOUT)
+        self.assertEqual(verify.kwargs['timeout'], auto_merge.GIT_TIMEOUT)
+
+
 class Ladder(Base):
     def levels(self):
         root = str(self.repo)
         scratch = auto_merge._scratch(root)
-        _, target = auto_merge._fetch_target(root, scratch)
+        _, target, _ = auto_merge._fetch_target(root, scratch)
         return auto_merge.ladder(root, scratch, auto_merge.rules_at(scratch, target), target)
 
     def merge_one(self, number, name='ui/src/App.tsx'):
@@ -2121,13 +2558,13 @@ class CrossWorktree(Base):
 
                 def object_git(scratch, *args, **kwargs):
                     result = real_git(scratch, *args, **kwargs)
-                    steps.append(args[0])
+                    steps.append((args[0], kwargs.get('network', False)))
                     if moment == 'ls-remote' and args[0] == 'ls-remote':
                         swap()
                     return result
 
                 def helpers(root):
-                    if moment == 'credentials' and 'ls-remote' not in steps:
+                    if moment == 'credentials' and ('ls-remote', True) not in steps:
                         swap()
                     return real_helpers(root)
 
@@ -2136,8 +2573,9 @@ class CrossWorktree(Base):
                     decision = auto_merge.process(job)
                 self.assertEqual((decision['outcome'], self.failed(decision)), ('wait', ['git']))
                 self.assertIn('in another repository than the one the review saw', decision['checks'][0]['text'])
-                self.assertNotIn('fetch', steps)
-                self.assertEqual('ls-remote' in steps, moment == 'ls-remote')
+                self.assertIn(('fetch', False), steps)
+                self.assertNotIn(('fetch', True), steps)
+                self.assertEqual(('ls-remote', True) in steps, moment == 'ls-remote')
                 self.assertIsNone(decision['root'])
 
     def test_a_repository_replaced_after_the_decision_stops_the_push(self):
@@ -2165,6 +2603,52 @@ class CrossWorktree(Base):
         self.assertNotIn('push', steps)
         self.assertEqual(self.origin_main(), before)
         self.assertNoTrustRoot(decision, self.repo)
+
+    def test_a_repository_replaced_during_the_remote_look_stops_the_claim(self):
+        self.enforce()
+        head = self.change()
+        checked = self.origin_main()
+        job = {**self.job(head), 'tab': str(self.repo)}
+        decision, plan = auto_merge.evaluate(self.work, head, tab=job['tab'], repo=job['repo'])
+        self.assertIsNotNone(plan, decision)
+        job['claim'] = mock.Mock(wraps=job['claim'])
+
+        def run(argv, **kwargs):
+            self.assertNotEqual(argv[3], 'push')
+            result = subprocess.run(argv, **kwargs)
+            if argv[3] == 'ls-remote':
+                moved = self.repo.rename(self.root / 'old-project')
+                shutil.copytree(moved, self.repo, symlinks=True)
+            return result
+
+        with mock.patch.object(auto_merge, 'RUN', run), \
+                self.assertRaisesRegex(auto_merge.RepositoryChanged, 'in another repository than the one the review saw'):
+            auto_merge.merge(plan, 'codex', job)
+        job['claim'].assert_not_called()
+        self.assertFalse(review_links.approved_commits()['%1']['%2']['used'])
+        self.assertEqual(self.origin_main(), checked)
+
+    def test_a_worktree_replaced_during_push_cannot_change_the_merge(self):
+        self.enforce()
+        head = self.change()
+        checked = self.origin_main()
+        clone = self.clone_at(head, self.root / 'replacing-checkout')
+        self.write(clone, 'ui/src/App.tsx', 'replacement\n')
+        replacement = self.commit(clone, 'Replacement head')
+        job = self.job(head)
+
+        def run(argv, **kwargs):
+            if argv[3:4] == ['push']:
+                self.assertTrue(review_links.approved_commits()['%1']['%2']['used'])
+                self.work.rename(self.work.with_name('work-aside'))
+                clone.rename(self.work)
+            return subprocess.run(argv, **kwargs)
+
+        with mock.patch.object(auto_merge, 'RUN', run):
+            decision = auto_merge.process(job)
+        self.assertEqual(decision['outcome'], 'merged', decision)
+        self.assertEqual(self.git(self.work, 'rev-parse', 'HEAD'), replacement)
+        self.assertEqual(self.git(self.origin, 'log', '-1', '--format=%P', 'main').split(), [checked, head])
 
     def test_a_repository_replaced_during_the_last_clean_read_stops_the_push(self):
         # The binding check is the last step of confirm(), after its Git reads (here the clean-tree read).
@@ -2254,7 +2738,7 @@ class CrossWorktree(Base):
 
                 def object_env(*args, **kwargs):  # the last step before the check
                     env = real_env(*args, **kwargs)
-                    if case == 'repository absent':
+                    if case == 'repository absent' and args and args[0] == str(self.repo):
                         (self.repo / '.git').rename(aside)
                     return env
 
@@ -2263,7 +2747,8 @@ class CrossWorktree(Base):
                         mock.patch.object(auto_merge, '_object_git', wraps=auto_merge._object_git) as git:
                     decision = auto_merge.process(job)
                 self.assertEqual((decision['outcome'], self.failed(decision)), ('wait', ['git']))
-                self.assertFalse({'ls-remote', 'fetch'} & {call.args[1] for call in git.call_args_list})
+                network = [call.args[1] for call in git.call_args_list if call.kwargs.get('network')]
+                self.assertEqual(network, [])
                 self.assertNoTrustRoot(decision, self.repo)
                 if case == 'worktree from B':
                     self.assertIn('in another repository than the one the review saw', decision['checks'][0]['text'])
@@ -2303,10 +2788,7 @@ class CrossWorktree(Base):
         # A second worktree with the same branch and commit: only the folder differs.
         twin = self.root / 'project-wt' / 'twin'
         self.git(self.repo, 'worktree', 'add', '-f', str(twin), 'work')
-        saved = str(link)
-        job = {**self.job(head), 'folder': saved, 'tab': str(self.repo),
-               'current': lambda: {'%1': {'%2': {'commit': head, 'at': job['approved_at'], 'folder': saved,
-                                                 'repo': job['repo']}}}}
+        job = {**self.job(head, folder=link), 'tab': str(self.repo)}
         real = auto_merge.evaluate
 
         def evaluate(*args, **kwargs):
@@ -2323,38 +2805,35 @@ class CrossWorktree(Base):
         self.assertEqual(self.origin_main(), before)
 
     def test_an_approval_that_changes_during_the_remote_check_stops_the_push(self):
-        # The approval moves during the look at the remote main, during the push's credential lookup before it, or
-        # during the binding check's Git reads (the approval read comes after them).
-        for moment in ('ls-remote', 'credentials', 'binding'):
+        # The approval changes during the look at remote main or during the binding check before the look.
+        for moment in ('ls-remote', 'binding'):
             with self.subTest(moment=moment):
                 self.enforce()
                 head = self.change(text=f'{moment}\n')
                 before = self.origin_main()
-                live = {'commit': head, 'at': None, 'folder': str(self.work), 'repo': self.repo_of()}
-                job = {**self.job(head), 'tab': str(self.repo), 'current': lambda: {'%1': {'%2': dict(live)}}}
-                live['at'] = job['approved_at']
-                real, real_helpers, real_bound = auto_merge._object_git, auto_merge._credential_helpers, auto_merge._check_bound
+                job = {**self.job(head), 'tab': str(self.repo)}
+                real_bound = auto_merge._check_bound
                 steps = []
+
+                def change_approval():
+                    rows = json.loads(review_links.FILE.read_text())
+                    rows[0]['approved_request'] = '01234567'
+                    review_links.FILE.write_text(json.dumps(rows))
 
                 def check_bound(*args):
                     real_bound(*args)
                     if moment == 'binding' and 'commit-tree' in steps:
-                        live.clear()
+                        change_approval()
 
-                def object_git(scratch, *args, **kwargs):
-                    result = real(scratch, *args, **kwargs)
-                    steps.append(args[0])
-                    if moment == 'ls-remote' and args[0] == 'ls-remote' and 'commit-tree' in steps:
-                        live['folder'] = str(self.repo)
+                def run(argv, **kwargs):
+                    result = subprocess.run(argv, **kwargs)
+                    if argv[:2] == ['git', '-C']:
+                        steps.append(argv[3])
+                        if moment == 'ls-remote' and argv[3] == 'ls-remote' and 'commit-tree' in steps:
+                            change_approval()
                     return result
 
-                def helpers(root):
-                    if moment == 'credentials' and 'commit-tree' in steps:
-                        live.clear()
-                    return real_helpers(root)
-
-                with mock.patch.object(auto_merge, '_object_git', side_effect=object_git), \
-                        mock.patch.object(auto_merge, '_credential_helpers', side_effect=helpers), \
+                with mock.patch.object(auto_merge, 'RUN', side_effect=run), \
                         mock.patch.object(auto_merge, '_check_bound', side_effect=check_bound):
                     decision = auto_merge.process(job)
                 self.assertEqual(decision['outcome'], 'failed')
@@ -2370,20 +2849,25 @@ class Watcher(Base):
     def test_each_approval_is_queued_once_with_the_reviewer_agent(self):
         entries = [{'id': '%1', 'name': 'Worker', 'agent': 'claude'}, {'id': '%2', 'agent': 'codex'}]
         repo = self.repo_of()
-        approvals = {'%1': {'%2': {'commit': 'a' * 40, 'at': 5, 'folder': str(self.work), 'repo': repo}},
+        approvals = {'%1': {'%2': {'commit': 'a' * 40, 'at': 5, 'folder': str(self.work), 'repo': repo,
+                                   'request': 'abcd1234', 'used': True}},
                      '%9': {'%2': {'commit': 'b' * 40, 'at': 5}},
                      '%2': {'%1': {'commit': 'short', 'at': 5}}}
         def current():
             return approvals
 
-        jobs = auto_merge.observe(entries, approvals, lambda entry: str(self.repo), start=False, current=current)
+        claim = mock.Mock()
+        jobs = auto_merge.observe(entries, approvals, lambda entry: str(self.repo), start=False, current=current,
+                                  claim=claim)
         self.assertEqual(jobs, [{'folder': str(self.work), 'repo': repo, 'tab': str(self.repo), 'commit': 'a' * 40,
                                  'approved_at': 5, 'worker': '%1', 'name': 'Worker', 'reviewer': '%2',
-                                 'reviewer_agent': 'codex', 'current': current}])
+                                 'reviewer_agent': 'codex', 'current': current, 'claim': claim,
+                                 'request': 'abcd1234', 'used': True}])
         self.assertEqual(auto_merge.observe(entries, approvals, lambda entry: str(self.work), start=False), [])
-        approvals['%1']['%2']['at'] = 6
-        renewed = auto_merge.observe(entries, approvals, lambda entry: str(self.repo), start=False, current=current)
-        self.assertEqual(renewed, [dict(jobs[0], approved_at=6)])
+        approvals['%1']['%2'].update(request='abcd1235', used=False)
+        renewed = auto_merge.observe(entries, approvals, lambda entry: str(self.repo), start=False, current=current,
+                                     claim=claim)
+        self.assertEqual(renewed, [dict(jobs[0], request='abcd1235', used=False)])
         self.assertEqual(auto_merge.observe(entries, approvals, lambda entry: str(self.work), start=False), [])
         approvals['%1']['%2'] = {'commit': 'c' * 40, 'at': 6}
         self.assertEqual(len(auto_merge.observe(entries, approvals, lambda entry: str(self.work), start=False)), 1)
@@ -2475,7 +2959,9 @@ class Http(Base):
                 self.assertEqual(commands.count('ls-remote'), 0 if moment == 'scratch' else 1)
                 self.assertNotIn('fetch', commands)
                 self.assertEqual([item['areas'] for item in trust], [[]])
-                self.assertIn('another repository than the one in the decision log', trust[0]['error'])
+                error = ('The common Git directory changed before Tether read its config.' if moment == 'scratch'
+                         else 'another repository than the one in the decision log')
+                self.assertIn(error, trust[0]['error'])
                 # The next case starts from a log entry for the repository now at the path.
                 auto_merge.record({**decision, 'root_id': self.repo_of(self.repo), 'head': moment[0] * 40})
 
@@ -2490,7 +2976,8 @@ class Http(Base):
                 auto_merge.record({**decision, 'head': ('c' if case == 'no identity' else 'd') * 40})
                 with mock.patch.object(auto_merge, '_trust', return_value=None) as trust:
                     auto_merge.state()
-                self.assertEqual(trust.call_args_list, [mock.call(str(self.repo), True, decision['root_id'])])
+                self.assertEqual(trust.call_args_list, [mock.call(str(self.repo), True, decision['root_id'],
+                                                               deadline=mock.ANY)])
                 if case == 'another repository':
                     common = self.repo / '.git'
                     common.rename(self.repo / '.git-aside')
@@ -2504,7 +2991,7 @@ class Http(Base):
         # A live tab in that repository is still listed: it is the user's open repository, not a logged path.
         with mock.patch.object(auto_merge, '_trust', return_value=None) as trust:
             auto_merge.state([str(self.repo)])
-        self.assertEqual(trust.call_args_list, [mock.call(str(self.repo), False, None)])
+        self.assertEqual(trust.call_args_list, [mock.call(str(self.repo), False, None, deadline=mock.ANY)])
 
     def test_a_repository_without_rules_is_listed_only_when_it_has_decisions(self):
         other = self.root / 'other'
@@ -2520,8 +3007,10 @@ class Http(Base):
     def test_settings_fetches_the_push_target_then_reuses_it_for_five_minutes(self):
         root = str(self.repo)
         scratch = auto_merge._scratch(root)
+        identity = self.repo_of(self.repo)
+        settings_fetch = mock.call(root, scratch, None, identity)
         with mock.patch.object(auto_merge, '_fetch_target', wraps=auto_merge._fetch_target) as fetch, \
-                mock.patch.object(auto_merge.time, 'monotonic', return_value=100) as now:
+                own_time(auto_merge, monotonic=mock.Mock(return_value=100)) as now:
             self.assertEqual(auto_merge.state([root])['trust'][0]['areas'][1]['label'], 'UI')
             changed_rules = json.loads(json.dumps(RULES))
             changed_rules['areas'][1]['label'] = 'Browser'
@@ -2530,7 +3019,7 @@ class Http(Base):
             self.git(self.repo, 'push', 'origin', 'main')
             now.return_value = 399
             self.assertEqual(auto_merge.state([root])['trust'][0]['areas'][1]['label'], 'UI')
-            fetch.assert_called_once_with(root, scratch)
+            self.assertEqual(fetch.call_args_list, [settings_fetch])
             now.return_value = 400
             self.assertEqual(auto_merge.state([root])['trust'][0]['areas'][1]['label'], 'Browser')
             self.assertEqual(fetch.call_count, 2)
@@ -2543,7 +3032,49 @@ class Http(Base):
             self.assertEqual(self.failed(decision), [])
             self.assertEqual(plan['target_sha'], self.origin_main())
             self.assertEqual(auto_merge.state([root])['trust'][0]['areas'][1]['label'], 'Frontend')
-            self.assertEqual(fetch.call_args_list, [mock.call(root, scratch)] * 3)
+            self.assertEqual(fetch.call_args_list, [settings_fetch] * 3)
+
+    def test_overlapping_settings_calls_share_the_refresh_and_show_pending_only_for_logged_roots(self):
+        root = str(self.repo)
+        identity = self.repo_of(self.repo)
+        scratch = auto_merge._scratch(root)
+        started, release = threading.Event(), threading.Event()
+        real_fetch = auto_merge._fetch_target
+
+        def fetch(*args):
+            started.set()
+            release.wait()
+            return real_fetch(*args)
+
+        first = []
+        refreshes = []
+
+        def new_refresh(*args, **kwargs):
+            refresh = threading.Thread(*args, **kwargs)
+            refreshes.append(refresh)
+            return refresh
+
+        with own_time(auto_merge, monotonic=lambda: 100), \
+                mock.patch.object(auto_merge, '_fetch_target', side_effect=fetch) as fetch_target, \
+                mock.patch.object(auto_merge, 'threading', mock.Mock(Thread=new_refresh, Lock=threading.Lock)):
+            request = threading.Thread(target=lambda: first.append(auto_merge._trust(root, True, identity)),
+                                       daemon=True)
+            request.start()
+            try:
+                self.assertTrue(started.wait(auto_merge.SETTINGS_WAIT), 'the first fetch never started')
+                self.assertTrue(request.is_alive())
+                logged = auto_merge._trust(root, True, identity, deadline=99)
+                self.assertEqual(logged['error'], auto_merge.TARGET_PENDING)
+                self.assertEqual(logged['areas'], [])
+                self.assertIsNone(auto_merge._trust(root, False, deadline=99))
+                self.assertEqual(len(refreshes), 1)
+            finally:
+                release.set()
+                request.join()
+                for refresh in refreshes:
+                    refresh.join()
+            fetch_target.assert_called_once_with(root, scratch, mock.ANY, identity)
+        self.assertEqual(first[0]['error'], '')
 
     def test_settings_shows_a_target_error_only_for_a_repository_with_decisions(self):
         root = str(self.repo)

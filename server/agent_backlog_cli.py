@@ -1,11 +1,15 @@
 """Read and change the shared backlog from an agent's tab. An added item records which tab and chat added it.
-It works on the file directly: Codex's sandbox blocks the Tether port and the tmux socket, but not the backlog folder."""
+It works on the file directly. The next command also asks Tether for a working tab count when needed."""
 import argparse
+from http.client import HTTPException
+import json
 import os
 import re
 import subprocess
 import sys
+from urllib.error import HTTPError
 
+import agent_tab_cli
 import backlog
 import paths
 from projects import ProjectError
@@ -14,6 +18,7 @@ CHAT_ENV = {'claude': 'CLAUDE_CODE_SESSION_ID', 'codex': 'CODEX_THREAD_ID'}
 CHAT = re.compile(backlog.CHAT_ID)
 TMUX_ENV = re.compile(r'.*,[0-9]+,([0-9]+)')
 TITLE = 100  # an item's line is its title: the Backlog sheet shows it in full. The why and how go in --detail lines.
+WORKING_LIMIT = 5
 
 
 def tmux_session(pane):
@@ -58,6 +63,59 @@ def guess_agent():
     return 'codex' if CHAT.fullmatch(os.environ.get('CODEX_THREAD_ID', '')) else 'claude'
 
 
+def _working_tabs():
+    pane = os.environ.get('TMUX_PANE')
+    if not pane:
+        raise ValueError('Run this inside a Tether tab.')
+    try:
+        opener, request = agent_tab_cli.connection({'action': 'working', 'session': pane})
+        with opener.open(request, timeout=30) as response:
+            raw = response.read(262144)
+    except HTTPError as exc:
+        raise ValueError(agent_tab_cli.http_error(exc)) from exc
+    except KeyError as exc:
+        raise ValueError('The local Tether port is not configured.') from exc
+    try:
+        result = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError('Invalid working tab reply.') from exc
+    if not isinstance(result, dict) or not isinstance(result.get('session'), str) or not result['session']:
+        raise ValueError('Invalid working tab reply.')
+    for key in ('working', 'unknown'):
+        rows = result.get(key)
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not all(isinstance(row.get(field), str) for field in ('pane', 'name', 'agent'))
+                for row in rows):
+            raise ValueError('Invalid working tab reply.')
+    return result['working'], result['unknown']
+
+
+def _next(project):
+    priority, candidates = backlog.next_items(project)
+    if priority:
+        print(f'priority: {len(priority)} open priority item(s). Take one of these first:')
+        print('\n'.join(f'- {item}' for item in priority))
+        return
+    if not candidates:
+        print(f'none: no open item is left in {project or "this project"}. Stop.')
+        return
+    try:
+        working, unknown = _working_tabs()
+    except (OSError, HTTPException, ValueError) as exc:
+        print(f'hold: Tether could not count the working agent tabs ({exc}). Do not start a new backlog tab.')
+        return
+    busy = len(working) + len(unknown)
+    count = f'{busy} other agent tabs are working in this session (limit {WORKING_LIMIT})'
+    if busy >= WORKING_LIMIT:
+        names = [row['name'] or row['pane'] for row in working]
+        names += [f'{row["name"] or row["pane"]} (state unknown)' for row in unknown]
+        print(f'hold: {count}: {", ".join(names)}. Do not start a new backlog tab.')
+        return
+    print(f'pick: {count}. Pick the open item you judge most valuable, not simply the oldest. '
+          'Skip items that need a product, business or safety decision from the user.')
+    print('\n'.join(f'- {item}' for item in candidates))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -78,6 +136,11 @@ def main(argv=None):
     detail = commands.add_parser('detail', help='add a line under an item')
     detail.add_argument('item', help='the item ID, like B12, or part of the item text')
     detail.add_argument('text')
+    priority_help = 'mark an open item as priority, or clear it with --off; run it only when the user asks'
+    priority = commands.add_parser('priority', help=priority_help, description=priority_help)
+    priority.add_argument('item', help='the item ID, like B12, or part of the item text')
+    priority.add_argument('--off', action='store_true')
+    next_item = commands.add_parser('next', help='check whether to pick an open item in this project')
     begin = commands.add_parser('start', help='mark an open item as in progress by this tab')
     begin.add_argument('item', help='the item ID, like B12, or part of the item text')
     begin.add_argument('--agent', choices=sorted(CHAT_ENV))
@@ -93,7 +156,7 @@ def main(argv=None):
     done.add_argument('item', help='the item ID, like B12, or part of the item text')
     done.add_argument('result', nargs='?', default='', help='what was done: the commit, PR, or outcome')
     done.add_argument('--agent', choices=sorted(CHAT_ENV))
-    for command in (shown, add):
+    for command in (shown, add, next_item):
         command.add_argument('--project', help="the project, by its repository folder name; this tab's project when left out")
     args = parser.parse_args(argv)
     project = project_name() if getattr(args, 'project', None) is None else backlog._clean(args.project)
@@ -115,6 +178,11 @@ def main(argv=None):
         elif args.command == 'detail':
             backlog.add_detail(args.item, args.text, project)
             print('Added the detail.')
+        elif args.command == 'priority':
+            line = backlog.set_priority(args.item, not args.off, project)
+            print(f'Priority {"off" if args.off else "on"}: {backlog.brief(line)}')
+        elif args.command == 'next':
+            _next(project)
         elif args.command == 'start':
             notes = []  # the tab works on this item now: its detail lines, once, so it needs no second command
             print(f'Started: {backlog.brief(backlog.start(args.item, source(args.agent or guess_agent()), project, notes))}')

@@ -2,7 +2,7 @@
 // thumbs up and thumbs down under the last reply; the one-row phone composer; the "Add to message" sheet.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures, overlaysClosed } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const pane = (id, name) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null })
@@ -207,7 +207,7 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     check('a late "Tell the agent" sends nothing to a new conversation in the same tab', !posts.some(p => p.ep === 'message'), JSON.stringify(posts.filter(p => p.ep === 'message')))
     check('it says the message was not sent', /not sent/.test(await sheet3.locator('.error').textContent().catch(() => '')))
     fixture.chat.thread = oldThread
-    await page.keyboard.press('Escape')
+    await page.keyboard.press('Escape'); await sheet3.waitFor({ state: 'detached' }); await overlaysClosed(page)
 
     // Two changes to one reply overlap and both fail: the reply shows what the server holds, not the first unsaved change.
     const overlap = async (name, start) => {
@@ -220,7 +220,7 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
       await page.waitForTimeout(200)
       gateNow.release(500); await page.waitForTimeout(600)
       check(`${name}: the sheet says the rating was not saved`, (await dialog.locator('.error').textContent().catch(() => '')).length > 0)
-      await page.keyboard.press('Escape'); await page.waitForTimeout(200)
+      await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' }); await overlaysClosed(page)
       const pressed = async label => await live().getByRole('button', { name: label }).getAttribute('aria-pressed') === 'true'
       check(`${name}: the reply goes back to ${start || 'no rating'}`, await pressed('Good response') === (start === 'thumbs up') && !(await pressed('Bad response')))
       failing = false

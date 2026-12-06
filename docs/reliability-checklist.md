@@ -101,8 +101,8 @@ diff is ignored.
 ## R15: Files claims the final name without replacing it
 - Paths: `^server/files\.py$`
 - Text: `\bos\.(rename|replace)\(|\b(rename_noreplace|copy_item|copy_tree)\(`
-- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. Copy works across filesystems and a cross-filesystem Move preserves the source.
-- Incident: B710
+- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. A stop before the lease record is written leaves an empty lease: opening the folder removes it with an empty stage and keeps a stage that is not empty. Copy works across filesystems and a cross-filesystem Move preserves the source.
+- Incident: B710, B736
 
 ## R16: Runtime theme styles win by specificity, not by their place in the page
 - Paths: `^ui/(vite\.config\.ts|index\.html|src/.*\.tsx?)$`

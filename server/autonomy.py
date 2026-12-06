@@ -57,10 +57,14 @@ RULES = (
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
     'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
     'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
-    'placement choices. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
+    'placement choices. Split large work with your own subagents and start reviewers with '
+    f'`{paths.agent_cli("agent_tab_cli.py")} start`, run as its own command. When the task '
     'is done, hand the next open backlog item of this project to a new tab (see Backlog): skip items marked doing, items in the Inbox, and items '
-    'that need a product, business or safety decision from the user. Take the oldest item that is left. If none is left, '
-    'stop. Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
+    'that need a product, business or safety decision from the user. Take the items the user marked as priority '
+    'first. If none is open and under 5 other agent tabs are working in this tmux session, take the open item '
+    'you judge most valuable, not just the oldest; else start no new backlog tab. '
+    f'`{paths.agent_cli("agent_backlog_cli.py")} next` checks this. If none is left, stop. '
+    'Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
 )
 EVIDENCE = ('Never guess. Before you decide or ask, check the evidence in this order: the request and this '
             'conversation; the project notes and saved answers; the code, tests and git history; the primary docs and '
@@ -396,6 +400,11 @@ REVIEWER_CHOICES = (
     'medium effort.',
     'Light: docs, copy, styles and small fixes. Do not start a reviewer tab. Review the change yourself.',
 )
+REVIEWER_LIMITS = (
+    'Claude reviewers use high effort, never xhigh or max. Fable only when the user asks or for a critical '
+    'review; Sonnet only for side jobs. Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, '
+    'security, deploy); later findings to the backlog.'
+)
 
 
 def codex_standing_rules(resolved, codex_resolved):
@@ -416,8 +425,9 @@ def reviewer_rules(reviewers):
     lines = [
         REVIEWER_HEADING,
         *(f'- {choice}' for choice in REVIEWER_CHOICES),
-        f'Start a reviewer with `python3 {HERE / "agent_tab_cli.py"} start --reviews-me --agent AGENT '
-        '[--model MODEL] [--effort EFFORT]`.',
+        REVIEWER_LIMITS,
+        f'Start a reviewer with `{paths.agent_cli("agent_tab_cli.py")} start --reviews-me --agent AGENT '
+        '[--model MODEL] [--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.',
     ]
     for name in TIERS:
         tier = reviewers[name]

@@ -509,8 +509,9 @@ class HelperAnswerTests(unittest.TestCase):
                 self.transcript_records(*records)
                 run = FakeTerminal(frame)
                 for key in ('Space', 'Enter'):
-                    self.assertEqual(self.multi_pick(run, row=1, then=key, **body),
-                                     (409, {'error': terminal_input.menu_refusal(self.entry)}))
+                    refusal = (terminal_input.menu_refusal(self.entry) if body else
+                               str(terminal_input.ScreenPromptChanged(self.entry)))
+                    self.assertEqual(self.multi_pick(run, row=1, then=key, **body), (409, {'error': refusal}))
                 self.assertEqual(run.writes, [])
 
     def test_multi_pick_rechecks_the_transcript_after_cursor_moves(self):

@@ -10,6 +10,7 @@ A task helper stays until its owner is gone: its result can matter to the user.
 A tab that works, waits on a prompt, or that someone views stays open. Timers start fresh after a server restart.
 Each close writes a tab.close audit record with its reason.
 """
+from contextlib import nullcontext
 import re
 import subprocess
 import sys
@@ -35,14 +36,27 @@ CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
 
 
-def close_pane(pane, run, *, guard=None):
+class CloseUnconfirmed(RuntimeError):
+    """The bound kill may have run before tmux lost its server."""
+
+
+def close_pane(pane, run, *, guard=None, hold=None, server=None):
     """The shared close: forget the resume record, end the pane, drop its review links."""
     if guard is None:
         auto_resume.forget_pane(pane, run=run)
+    kill = auto_resume._bound(run, server) if server is not None else run
     with groups.closing(pane, run):  # its auto stack goes when empty or root-only
-        if guard is not None:
-            guard()
-        run([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+        with (hold() if hold is not None else nullcontext()):
+            if guard is not None:
+                guard()
+            try:
+                kill([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+            except auto_resume.ServerChanged as exc:
+                if exc.may_have_run:
+                    # tmux lost the server after the kill may have run: not a refusal. undo's CloseJournal then
+                    # reads the outcome and keeps the pending Undo entry while it stays unknown.
+                    raise CloseUnconfirmed('tmux did not confirm the close.') from exc
+                raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)
     release_reviews(pane)
@@ -63,14 +77,18 @@ def close_bucket(status):
     return 'idle' if task_tree.state(status) == 'idle' else 'working'
 
 
-def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None):
+def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None, hold=None):
     """Read the conversation and its state after Undo is ready, immediately before the kill."""
     def guard():
-        current = next((entry for entry in fresh() if entry['id'] == pane), None)
-        if current is None or expected != close_identity(current) or bucket != close_bucket(status(current)):
+        entries = fresh()
+        current = next((entry for entry in entries if entry['id'] == pane), None)
+        if current is None or expected != close_identity(current):
+            raise helper_tabs.Stale(CLOSE_CHANGED)
+        info = status(current)
+        if bucket != close_bucket(info):
             raise helper_tabs.Stale(CLOSE_CHANGED)
         if recheck is not None:
-            recheck()
+            recheck(entries, current, info)
         result = run([paths.TMUX, 'display-message', '-p', '-t', pane, CLOSE_FORMAT],
                      capture_output=True, text=True, timeout=5)
         identity = result.stdout.rstrip('\n').split('\t')
@@ -78,7 +96,7 @@ def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, r
                 or current.get('pane_pid') is not None and identity[3] != str(current['pane_pid'])):
             raise helper_tabs.Stale(CLOSE_CHANGED)
 
-    close_pane(pane, run, guard=guard)
+    close_pane(pane, run, guard=guard, hold=hold, server=server)
 
 
 def release_reviews(pane):

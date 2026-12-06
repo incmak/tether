@@ -7,6 +7,7 @@ paths.TETHER/backlog/
   last-id      the highest ID ever saved, so no ID is given twice
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
   ops.json     outbox intents, receipts and discards, written under .lock
+  saves.json   recent backlog save keys, written under .lock
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.
@@ -42,6 +43,8 @@ LIMIT = 400000
 ARCHIVE_AT, ARCHIVE_TO = 48000, 36000
 ARCHIVE_READ = 32 * 1024 * 1024  # the server compares DONE.md up to this size (B303); it is about 220 KB in 2026
 VERSIONS = 50
+SAVE_KEY_AGE = 3600
+SAVE_KEYS = 256
 # The patterns below run on every line of a text the browser sends. Each runs in linear time: no match can start
 # inside a run of spaces, and nothing lazy meets a trailing \s*. Long runs of spaces took seconds before (15 Nov 2026).
 HEADING = re.compile(r'#{1,6}\s+(\S(?:.*\S)?|)\s*$')
@@ -50,6 +53,7 @@ SOURCE = re.compile(r'(?<!\s)\s*\((?:claude|codex)(?: · [^()·]+)*\)\s*$')
 ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, like #B12. The UI gives IDs the same way (backlogItems.ts).
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
+PRIORITY = re.compile(r'  - Priority: yes *')
 HANDOFF = 'handoff to a new tab'
 CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
@@ -599,19 +603,52 @@ def numbered():
         return read()
 
 
-def save(text, version):
-    """Save only over the version the person last saw. Items written as text get their IDs here."""
+def _save_receipts(path, now):
+    try:
+        data = json.loads(op_log.read_regular(path))
+        receipts = data.get('saves') if isinstance(data, dict) else None
+        if not isinstance(receipts, dict) or any(
+            not op_log.UUID.fullmatch(key) or type(at) not in (int, float) or not 0 <= at < float('inf')
+            for key, at in receipts.items()
+        ):
+            raise ValueError('Invalid save receipts.')
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        LOG.warning('Ignoring unreadable backlog saves.json (%s).', type(exc).__name__)
+        return {}
+    return {key: at for key, at in receipts.items() if at > now - SAVE_KEY_AGE}
+
+
+def save(text, version, key=None):
+    """Replay a known save, or save over the version the person last saw and assign item IDs."""
     if not isinstance(text, str):
         raise invalid('Invalid backlog text.')
     if not isinstance(version, str):
         raise invalid('Reload the backlog and try again.')
+    if key is not None and (not isinstance(key, str) or not op_log.UUID.fullmatch(key)):
+        raise invalid('Invalid backlog save key.')
     if len(text) > LIMIT and _kept(text) > LIMIT:  # before the lock and the ID pass; finished items can move to DONE.md
         raise invalid(f'The backlog is full ({LIMIT:,} characters). Delete some items first.')
     with _locked():
+        if key is not None:
+            path = folder() / 'saves.json'
+            now = time.time()
+            receipts = _save_receipts(path, now)
+            if key in receipts:
+                return dict(read(), replayed=True)
         current = read()
         if current['version'] != version:
             raise ProjectError(409, 'The backlog changed while you were editing.')
-        return _replace(current['text'], with_ids(text, current['text']), audit_before=current['text'])
+        saved = _replace(current['text'], with_ids(text, current['text']), audit_before=current['text'])
+        if key is not None:
+            receipts[key] = now
+            newest = sorted(receipts, key=receipts.__getitem__)[-SAVE_KEYS:]
+            try:
+                op_log.save(path, {'saves': {key: receipts[key] for key in newest}})
+            except OSError as exc:
+                LOG.warning('Could not write backlog saves.json (%s).', type(exc).__name__)
+        return saved
 
 
 def archive_done(dry_run=False):
@@ -743,8 +780,24 @@ def has_id(ref):
         return number in _ids(read()['text']) or number in _ids(_read(folder() / 'DONE.md'))
 
 
-def _open_items(lines, project):
-    spans = [_section(lines, '')] + ([_section(lines, project)] if project else [])
+def is_open(ref):
+    """Check whether the item is still open in any project or the Inbox."""
+    match = ID_QUERY.fullmatch(ref)
+    if not match:
+        return False
+    with _locked():
+        lines = read()['text'].split('\n')
+        try:
+            _by_id(lines, int(match[1]), need_open=True)
+        except ProjectError:
+            return False
+    return True
+
+
+def _open_items(lines, project, *, include_inbox=True):
+    spans = [_section(lines, '')] if include_inbox else []
+    if project:
+        spans.append(_section(lines, project))
     for start, end in spans:
         for at in range(start or 0, end if start is not None else 0):
             found = ITEM.fullmatch(lines[at])
@@ -971,6 +1024,21 @@ def add_detail(query, text, project=''):
     _change(change, audit_action=False)
 
 
+def set_priority(query, on, project=''):
+    """Set or clear the priority mark on an open item."""
+    def change(lines):
+        at = _match(lines, query, project)
+        end = _item_end(lines, at)
+        details = lines[at + 1:end]
+        if on:
+            if not any(map(PRIORITY.fullmatch, details)):
+                lines.insert(at + 1, '  - Priority: yes')
+        else:
+            lines[at + 1:end] = [line for line in details if not PRIORITY.fullmatch(line)]
+        return lines[at]
+    return _change(change, audit_action=False)
+
+
 def reword(query, text, project=''):
     """Give an item new words. Its ID and the record of who added it stay."""
     text = _one_line(text)
@@ -1161,22 +1229,25 @@ def _worker(who):
 
 def _brief_block(lines, start, end):
     """One line for each open item in these lines: its ID and title, who works on it, and how many detail lines it has."""
-    out = []
+    priority, others = [], []
     for at in range(start, end):
         found = ITEM.fullmatch(lines[at])
         if not found or found[1] != ' ':
             continue
-        doing, more = '', 0
+        marked, doing, more = False, '', 0
         for row in lines[at + 1:min(_item_end(lines, at), end)]:
             if not row.strip():
                 continue
-            if STATUS.match(row):
+            if PRIORITY.fullmatch(row):
+                marked = True
+            elif STATUS.match(row):
                 doing = _worker(row.split(':', 1)[1].strip()) if row.lstrip().startswith('- Doing:') else doing
             else:
                 more += 1
-        out.append(f'- {brief(lines[at])}' + (f' [doing: {doing}]' if doing else '')
-                   + (f' [{more} detail line{"s" if more > 1 else ""}]' if more else ''))
-    return out
+        (priority if marked else others).append(
+            f'- {brief(lines[at])}' + (' [priority]' if marked else '') + (f' [doing: {doing}]' if doing else '')
+            + (f' [{more} detail line{"s" if more > 1 else ""}]' if more else ''))
+    return priority + others
 
 
 def list_brief(project=''):
@@ -1206,24 +1277,39 @@ def show(query, project=''):
     return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
 
 
+def next_items(project=''):
+    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID."""
+    lines = _lines(numbered()['text'])
+    priority, candidates = [], []
+    for at, _ in _open_items(lines, project, include_inbox=False):
+        details = lines[at + 1:_item_end(lines, at)]
+        if not _last_status(details, '- Doing:'):
+            (priority if any(map(PRIORITY.fullmatch, details)) else candidates).append(brief(lines[at]))
+    return priority, candidates
+
+
 SUMMARY_TITLE, SUMMARY_WORKER = 100, 40  # the start text's item line: the title, then who works on it
 
 
 def summary(project, limit=5):
-    """Open items for an agent's start text: the inbox, then its own project, in list order. Returns (first items, count)."""
+    """Open items from the inbox and the project for an agent's start text, marked items first."""
     try:
         lines = _lines(numbered()['text'])
     except (ProjectError, OSError):
         return [], 0
-    items = []
+    priority, others = [], []
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
         item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:SUMMARY_TITLE]
-        doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+        details = lines[at + 1:_item_end(lines, at)]
+        marked = any(map(PRIORITY.fullmatch, details))
+        if marked:
+            item += ' [priority]'
+        doing = _last_status(details, '- Doing:')
         if doing:  # after the cut, so a long title never hides it
             item += f' [doing: {_worker(doing.split(":", 1)[1].strip())[:SUMMARY_WORKER]}]'
-        items.append(item)
-    return items[:limit], len(items)
+        (priority if marked else others).append(item)
+    return (priority + others)[:limit], len(priority) + len(others)
 
 
 def _clean(name):

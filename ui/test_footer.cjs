@@ -24,7 +24,7 @@ async function main() {
     document: { visibilityState: 'visible' }, footerId: '',
     readFooter: { current: () => {} }, footerReads: { current: { requested: 0, applied: 0 } }, footerReread: { current: null }, cardError: { current: false },
     api: path => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
-    sendKey: async (key, card) => { writes.push({ key, card }); return pendingKey ? await pendingKey : !failKey },
+    sendKey: async (key, options) => { writes.push({ key, ...options }); return pendingKey ? await pendingKey : !failKey },
     useEffect: fn => { cleanup = fn() }, setFooter: result => { shown = result.value },
     setInterval: fn => { intervals.set(++nextTimer, fn); return nextTimer }, clearInterval: id => intervals.delete(id),
     setTimeout: (fn, delay) => {
@@ -58,8 +58,9 @@ async function main() {
   assert.equal(shown, blank); assert.equal(context.cache.get(context.footerId), blank)
   console.log('UI B2: unobserved and rejected reads preserve state; observed absence clears it')
 
-  await context.press('1')
-  assert.equal(writes[0].card, true); assert.equal(timers.size, 1)
+  await context.press('1', 'shown-heads-up', 'footer:5')
+  assert.equal(JSON.stringify(writes[0]), JSON.stringify({ key: '1', screenPrompt: 'shown-heads-up', card: true, holdEpoch: 'footer:5' }))
+  assert.equal(timers.size, 1)
   const retry = timers.values().next().value
   timers.clear(); retry()
   assert.equal(calls.length, 7)

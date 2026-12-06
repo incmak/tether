@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -87,9 +88,10 @@ class StackCloseTests(unittest.TestCase):
         def failed_kill(command, **kwargs):
             if command[1] == 'list-panes' and outcome == 'unknown' and attempt:
                 raise subprocess.TimeoutExpired(command, 5)
-            if command[1] != 'kill-pane':
+            if command[1] != 'if-shell' or not command[4].startswith("'kill-pane' "):
                 return self.run(command, **kwargs)
-            attempt.append(command[-1])
+            kill = shlex.split(command[4].partition(' ; ')[0])
+            attempt.append(kill[-1])
             staged.extend(undo_store.entries())
             if outcome == 'open':
                 raise subprocess.CalledProcessError(1, command)

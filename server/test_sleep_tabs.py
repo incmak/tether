@@ -1632,10 +1632,20 @@ cwd = "worker"
             attention = (status.get('attention') or {}).get('reason')
             working = status['state'] == 'Working' or file.stem.startswith('working') or file.stem in (
                 'claude_stream_spinner', 'claude_stream_no_spinner')
-            if working or status.get('approval') or attention not in (None, 'no-input-box'):
+            # B695's live 2.1.337 idle captures end with '⏸ manual mode on', which Sleep does not know yet (B1010):
+            # it must refuse them, never read them as Idle.
+            manual_mode = source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle')
+            facts = None
+            if source == 'claude_2.1.337_modes':
+                # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
+                # mode), plan mode, and the 60-column status line clipped to '| probe-repo |…'.
+                facts = ('~/workspace/probe-00/probe-repo', 'probe-repo', 'master', 60 if '60col' in file.stem else 120)
+                manual_mode = '_manual_' in file.stem or '_plan_' in file.stem or '60col' in file.stem
+            if working or manual_mode or status.get('approval') or attention not in (None, 'no-input-box'):
                 blocked.append(file)
                 for case, variant in enumerate(variants(frame)):
                     with self.subTest(file=file.relative_to(FIXTURES), case=case), \
+                            (self.idle_screen_facts(*facts) if facts else nullcontext()), \
                             patch.object(terminal_input, 'capture', return_value=variant):
                         self.assertNotEqual(STATUS_AND_DRAFT(entry, self.run)[0]['state'], 'Idle')
             elif file.stem.startswith('idle') or '_named_rule' in source or file.stem == 'claude_stream_done':
@@ -1653,9 +1663,10 @@ cwd = "worker"
                     cwd = '/tmp/b479'  # The idle capture's folder, as its footer shows.
                 elif source.startswith('codex') and 'working' in source:
                     cwd = '~/.cache/b559p' if 'tip_kept' in file.stem else '~/proj'
+                facts = facts or (cwd, repo, 'main', width)
                 for case, variant in enumerate(variants(frame)):
                     with self.subTest(file=file.relative_to(FIXTURES), case=case), \
-                            self.idle_screen_facts(cwd, repo, width=width), \
+                            self.idle_screen_facts(*facts), \
                             patch.object(terminal_input, 'capture', return_value=variant):
                         self.assertEqual(STATUS_AND_DRAFT(entry, self.run)[0]['state'], 'Idle')
         self.assertGreater(len(blocked), 100)
@@ -3645,10 +3656,11 @@ class SleepReadTests(unittest.TestCase):
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'verify'), \
                 patch.object(server.subprocess, 'run') as run, patch.object(server, 'type_text') as type_text, \
-                patch.object(server, 'menu_choose') as menu_choose, patch.object(server.attention.STORE, 'clear'):
+                patch.object(server, 'menu_choose') as menu_choose, patch.object(server.attention.STORE, 'clear'), \
+                patch.object(server, 'verify_screen_key'):
             for route, fields, write in (
-                ('key', {'key': 'Up'}, run),
-                ('type', {'text': 'draft'}, type_text),
+                ('key', {'key': 'Up', 'screenPrompt': 'a' * 64}, run),  # B695: a Claude key names the card it answers
+                ('type', {'text': 'draft', 'login_url': 'https://claude.example/code'}, type_text),  # B695: Claude types only a sign-in code
                 ('menu', {'choice': 1, 'revision': 'a' * 64}, menu_choose),
             ):
                 with self.subTest(route=route):
