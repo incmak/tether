@@ -153,12 +153,15 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   useEffect(() => {
     if (!menu) return
     // The click that opened the menu can end on this composer's old +, which the move took out of the page (attachFirst).
-    const dismiss = (event: MouseEvent) => {
+    // Focus that lands outside the menu and its + closes it too (APG menu button), for example a typed letter that App sends
+    // to the message box, also after a shortcut such as Alt+1 left focus on the page (B745).
+    const dismiss = (event: Event) => {
       const target = event.target as Node
       if (!menuRef.current?.contains(target) && !movedAttach.current?.contains(target)) setMenu(false)
     }
     document.addEventListener('click', dismiss)
-    return () => document.removeEventListener('click', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => { document.removeEventListener('click', dismiss); document.removeEventListener('focusin', dismiss) }
   }, [menu])
   // The sheet sits in the top layer, above every chat overlay on every layout (attachLayer.ts).
   const layer = useRef<HTMLDivElement>(null)
@@ -188,12 +191,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
       : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
     items[next].focus()
-  }
-  // Focus that moves outside the open menu closes it (APG menu button), for example a typed letter that App sends to the message box (B745).
-  // No relatedTarget: the window lost focus or a tap hit no focusable element; the click handler above decides those.
-  function menuBlur(event: React.FocusEvent<HTMLDivElement>) {
-    const next = event.relatedTarget as Node | null
-    if (next && !event.currentTarget.contains(next)) setMenu(false)
   }
   // Start a "/" or "@" suggestion from the menu: "/" only works at the start, "@" goes after the text.
   function insertTrigger(mark: '@' | '/') {
@@ -493,7 +490,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
           event.preventDefault()
           setMenu(event.key === 'ArrowDown' ? 'first' : 'last')
         }}><Plus size={21} /></button>
-      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey} onBlur={menuBlur}>
+      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
         <span className="attach-grip" aria-hidden="true" />
         <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
         <div className="attach-tiles" role="group" aria-label="Photos and files">
