@@ -2331,12 +2331,16 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
             continue
         text = message['text']
         if message['role'] == 'user':
-            _end_review_turn(state)
             if request_key is None:
                 match = review_links.REQUEST_PATTERN.search(text)
                 request = match[1] if match else None
             else:
                 request = request_key(text)
+            # An unkeyed Claude queued message joins the running request.
+            if (request is None and 'current' in state and agent == 'claude'
+                    and message.get('delivery') == 'queued'):
+                continue
+            _end_review_turn(state)
             if request is not None:
                 # A queued request may occur twice. The last delivery with the same id owns the reply.
                 current = state['current'] = request
@@ -2349,7 +2353,7 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
             state['draft'] = text
 
 
-REVIEW_PARSER_VERSION = 2  # Bump when the review parser state or transcript interpretation changes.
+REVIEW_PARSER_VERSION = 3  # Bump when the review parser state or transcript interpretation changes.
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
