@@ -1054,6 +1054,52 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
+class AntigravityTrustRequired(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'Antigravity is asking whether to trust this folder. '
+                              'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
+
+
+class AntigravityScreenUnreadable(ScreenPromptChanged):
+    def __init__(self, entry):
+        version = _agent_version(entry)
+        update = f'Antigravity {version}' if version else 'An Antigravity update'
+        RuntimeError.__init__(self, 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                              f'Open the terminal to check. {update} may have changed its screen.')
+
+
+class AntigravityPanelKeyRefused(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'This Antigravity panel does not offer that key. Open the terminal to use it.')
+
+
+def require_antigravity_key_screen(entry, key, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    card = approval(screen)
+    if card and card.get('_trust'):
+        raise AntigravityTrustRequired()
+    rows = [row.rstrip() for row in screen.splitlines()]
+    if panel := antigravity_panel(rows):
+        if key not in panel['keys']:
+            raise AntigravityPanelKeyRefused()
+        return
+    if (box := _antigravity_composer(rows)) and not AGY_PANEL_HEADER.fullmatch(' '.join(box[2].split())):
+        # A clipped panel header can look like an indented composer footer.
+        return
+    if card and card['actionable']:
+        return
+    raise AntigravityScreenUnreadable(entry)
+
+
+def require_antigravity_type_screen(entry, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    if antigravity_input_box(screen.splitlines(), busy_ok=True):
+        return
+    if (approval(screen) or {}).get('_trust'):
+        raise AntigravityTrustRequired()
+    raise AntigravityScreenUnreadable(entry)
+
+
 class AntigravityStopRefused(ScreenPromptChanged):
     def __init__(self, working):
         if working is False:
@@ -2393,6 +2439,8 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
     if text_id and entry['agent'] != 'claude':
         status['approval']['id'] = identifier
         status['approval']['text_id'] = text_id
+        if entry['agent'] == 'antigravity' and trust:
+            status['approval']['screenKeys'] = []
     if status.get('attention'):
         status['attention'] = deepcopy(status['attention'])
     if not read_only and (status.get('attention') or {}).get('reason') != 'command-center':
@@ -3121,6 +3169,15 @@ AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+AGY_PANEL_HEADER = detection_rules.pattern('antigravity', 'AGY_PANEL_HEADER')
+AGY_PANEL_FOOTER = detection_rules.pattern('antigravity', 'AGY_PANEL_FOOTER')
+AGY_PANEL_MODEL_STATUS = detection_rules.pattern('antigravity', 'AGY_PANEL_MODEL_STATUS')
+AGY_PANEL_KEYS = {
+    'help': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape'),
+    'usage': ('Up', 'Down', 'Escape'),
+}
+
+
 AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
 # B911: the same footer as AGY_FOOTER (agy 1.5.25), with the hint captured as its own field.
 AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER)
@@ -3154,6 +3211,33 @@ def _antigravity_composer(rows):
     if index < 1 or not re.match(r'^>(?: |$)', rows[index]) or rows[index - 1] != rule:
         return None
     return index, end, footer
+
+
+def antigravity_panel(rows):
+    """Verify a captured 1.5.25 panel layout in plain, right-trimmed rows."""
+    status = len(rows) - 1
+    while status >= 0 and not rows[status]:
+        status -= 1
+    if status < 0 or not AGY_PANEL_MODEL_STATUS.fullmatch(rows[status]):
+        return None
+
+    for index in range(3, status):
+        if not (header := AGY_PANEL_HEADER.fullmatch(' '.join(rows[index].split()))):
+            continue
+        # The right-aligned status ends in the same column as the composer rules.
+        if len(rows[index - 1]) != len(rows[status]):
+            continue
+        if not (box := _antigravity_composer(rows[:index])) or box[1] != index - 1:
+            continue
+        name = header.lastgroup
+        tail = [' '.join(row.split()) for row in rows[index + 1:status] if row][-3:]
+        for start in range(len(tail)):
+            # The narrow usage footer drops a separator at the physical row break.
+            for separator in (' ', '\n'):
+                footer = AGY_PANEL_FOOTER.fullmatch(separator.join(tail[start:]))
+                if footer and footer.lastgroup == name:
+                    return {'name': name, 'keys': AGY_PANEL_KEYS[name]}
+    return None
 
 
 def _antigravity_queue_rows(rows, start):
@@ -3745,6 +3829,8 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         if entry['agent'] == 'claude':
             raise ScreenPromptChanged(entry)  # Unbound text on a Claude screen can answer a prompt (B695).
         verify(entry, run)
+        if entry['agent'] == 'antigravity':
+            require_antigravity_type_screen(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)

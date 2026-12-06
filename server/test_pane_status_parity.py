@@ -49,6 +49,10 @@ def fingerprints():
                                                    'claude_2.1.337_modes',
                                                    # B738's agy 1.5.25 busy captures: test_agy_working checks them.
                                                    'antigravity_1.5.25_busy',
+                                                   # B811's live captures: test_agent_notices and test_terminal_input check them.
+                                                   'antigravity_1.5.25_trust',
+                                                   # B811's live captures: test_terminal_input checks them.
+                                                   'antigravity_1.5.25_panels',
                                                    # B911's agy 1.5.25 Stop captures: test_terminal_input checks them.
                                                    'antigravity_1.5.25_stop'))
     for path in fixtures:
