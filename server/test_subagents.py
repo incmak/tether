@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -52,6 +53,8 @@ class SubagentTests(unittest.TestCase):
         self.addCleanup(subagents._tasks_cache.clear)
         subagents._cache.clear()
         self.addCleanup(subagents._cache.clear)
+        subagents._key_locks.clear()
+        self.addCleanup(subagents._key_locks.clear)
         subagents._ended_shells.clear()
         self.addCleanup(subagents._ended_shells.clear)
         self.write(self.main, [self.record('assistant', 'main', model='main-model', usage={
@@ -274,6 +277,186 @@ class SubagentTests(unittest.TestCase):
                 stream.write(json.dumps(self.record('assistant', str(index))) + '\n')
             subagents._cached(path, subagents._parse)
         self.assertEqual(len(subagents._cache), 1)
+
+    def test_cached_read_does_not_block_another_file(self):
+        first_path, second_path = self.agent('first'), self.agent('second')
+        entered, release = threading.Event(), threading.Event()
+        results = {}
+
+        def slow_reader(path):
+            entered.set()
+            release.wait()
+            return path.name
+
+        def read(path, reader):
+            results[path] = subagents._cached(path, reader)
+
+        first = threading.Thread(target=read, args=(first_path, slow_reader), daemon=True)
+        second = threading.Thread(target=read, args=(second_path, lambda path: path.name), daemon=True)
+        first.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            second.start()
+            second.join(timeout=5)
+            self.assertFalse(second.is_alive())
+            self.assertEqual(results[second_path], (second_path.name, second_path.stat()))
+        finally:
+            release.set()
+            first.join(timeout=5)
+            if second.is_alive():
+                second.join(timeout=5)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+        self.assertEqual(results[first_path], (first_path.name, first_path.stat()))
+        self.assertFalse(subagents._key_locks)
+
+    def test_cached_concurrent_reads_of_one_file_share_the_result(self):
+        path = self.agent()
+        first_started, second_started = threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        value = object()
+
+        def slow_reader(_):
+            entered.set()
+            release.wait()
+            return value
+
+        reader = Mock(side_effect=slow_reader)
+
+        def read(started):
+            started.set()
+            results.append(subagents._cached(path, reader))
+
+        threads = [threading.Thread(target=read, args=(started,), daemon=True)
+                   for started in (first_started, second_started)]
+        for thread in threads:
+            thread.start()
+        try:
+            self.assertTrue(first_started.wait(5))
+            self.assertTrue(second_started.wait(5))
+            self.assertTrue(entered.wait(5))
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(timeout=5)
+            for thread in threads:
+                self.assertFalse(thread.is_alive())
+        reader.assert_called_once_with(path)
+        self.assertEqual(results, [(value, path.stat())] * 2)
+        self.assertFalse(subagents._key_locks)
+
+    def test_cached_reader_failure_cleans_up_and_can_retry(self):
+        path = self.agent()
+        failure = OSError('read failed')
+        reader = Mock(side_effect=[failure, 'success'])
+
+        with self.assertRaises(OSError) as raised:
+            subagents._cached(path, reader)
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(subagents._cache)
+        self.assertFalse(subagents._key_locks)
+
+        self.assertEqual(subagents._cached(path, reader), ('success', path.stat()))
+        self.assertEqual(reader.call_count, 2)
+        self.assertFalse(subagents._key_locks)
+
+    def start_blocked_big_read(self):
+        path = self.root / 'big'
+        path.write_bytes(b'a' * 11)
+        entered, release = threading.Event(), threading.Event()
+
+        def reader(path):
+            entered.set()
+            release.wait()
+            return path.read_bytes()
+
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(path, reader)), daemon=True)
+        thread.start()
+
+        def finish():
+            release.set()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [(b'a' * 11, path.stat())])
+
+        self.addCleanup(finish)
+        self.assertTrue(entered.wait(5))
+        return release
+
+    def test_cached_small_read_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
+        path = self.root / 'small'
+        path.write_bytes(b'small')
+        release = self.start_blocked_big_read()
+        self.assert_cached_read_finishes_before_release(path, Path.read_bytes, b'small', release)
+
+    def test_cached_big_reads_of_different_files_run_in_turn(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
+        path = self.root / 'other-big'
+        path.write_bytes(b'b' * 12)
+        reader_entered, progressed = threading.Event(), threading.Event()
+        lock = subagents._big_read
+
+        def acquire():
+            if not lock.acquire(blocking=False):
+                # Wake the test when the second read has reached the held lock.
+                progressed.set()
+                lock.acquire()
+
+        def reader(path):
+            reader_entered.set()
+            progressed.set()
+            return path.read_bytes()
+
+        guard = self.enterContext(patch.object(subagents, '_big_read'))
+        guard.__enter__.side_effect = acquire
+        guard.__exit__.side_effect = lambda *_: lock.release()
+
+        release = self.start_blocked_big_read()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(path, reader)), daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(progressed.wait(5))
+            self.assertFalse(reader_entered.is_set())
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(reader_entered.is_set())
+        self.assertEqual(results, [(b'b' * 12, path.stat())])
+
+    def test_cached_small_append_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
+        path = self.root / 'growing'
+        path.write_bytes(b'c' * 13)
+
+        def reader(path, previous):
+            with path.open('rb') as stream:
+                if previous is not None:
+                    stream.seek(previous[0][1])
+                return stream.read()
+
+        subagents._cached(path, reader, incremental=True)
+        with path.open('ab') as stream:
+            stream.write(b'append')
+        release = self.start_blocked_big_read()
+        self.assert_cached_read_finishes_before_release(path, reader, b'append', release, incremental=True)
+
+    def assert_cached_read_finishes_before_release(self, path, reader, expected, release, *, incremental=False):
+        results = []
+        thread = threading.Thread(target=lambda: results.append(
+            subagents._cached(path, reader, incremental=incremental)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [(expected, path.stat())])
+        finally:
+            release.set()
+            thread.join(timeout=5)
 
     def test_listing_model_tokens_metadata_and_shape(self):
         self.agent(meta={'description': 'Check files', 'agentType': 'general-purpose', 'model': 'fallback',

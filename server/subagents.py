@@ -28,6 +28,9 @@ TAIL_BYTES = 256 * 1024
 CACHE_LIMIT = 4096
 _cache = OrderedDict()
 _lock = threading.Lock()
+_key_locks = {}
+BIG_READ = 8 * 1024 * 1024
+_big_read = threading.Lock()  # B1047: Serialize large reads across cache keys.
 _UNAVAILABLE = 'That agent is no longer available.'
 TASKS_TMP = Path(tempfile.gettempdir()) / f'claude-{os.getuid()}'
 PROJECTS = paths.CLAUDE / 'projects'
@@ -41,13 +44,44 @@ def _cached(path, reader, *, incremental=False, namespace=None):
     stamp = (info.st_mtime_ns, info.st_size)
     with _lock:
         previous = _cache.get(key)
-        if previous is None or previous[0] != stamp:
-            value = reader(path, previous) if incremental else reader(path)
-            _cache[key] = (stamp, value)
-        _cache.move_to_end(key)
-        while len(_cache) > CACHE_LIMIT:
-            _cache.popitem(last=False)
-        return _cache[key][1], info
+        if previous is not None and previous[0] == stamp:
+            _cache.move_to_end(key)
+            return previous[1], info
+        entry = _key_locks.get(key)
+        if entry is None:
+            entry = _key_locks[key] = [threading.Lock(), 0]
+        entry[1] += 1
+
+    try:
+        with entry[0]:
+            info = path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+            with _lock:
+                previous = _cache.get(key)
+                if previous is not None and previous[0] == stamp:
+                    _cache.move_to_end(key)
+                    return previous[1], info
+
+            read_bytes = stamp[1]
+            # Readers rescan the whole file unless it grew (B1047).
+            if incremental and previous is not None and read_bytes > previous[0][1]:
+                read_bytes -= previous[0][1]
+            if read_bytes > BIG_READ:
+                with _big_read:
+                    value = reader(path, previous) if incremental else reader(path)
+            else:
+                value = reader(path, previous) if incremental else reader(path)
+            with _lock:
+                _cache[key] = (stamp, value)
+                _cache.move_to_end(key)
+                while len(_cache) > CACHE_LIMIT:
+                    _cache.popitem(last=False)
+            return value, info
+    finally:
+        with _lock:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _key_locks[key]
 
 
 def _records(lines):
