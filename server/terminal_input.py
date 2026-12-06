@@ -581,7 +581,7 @@ def joined_lines(lines):
 
 
 
-def approval(screen, claude=False, *, show_unknown=False):
+def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Expose the native chooser; every submitted choice requires an explicit
     # user selection tied to this exact request. Never auto-accept a default.
     claude = claude or show_unknown
@@ -687,7 +687,7 @@ def approval(screen, claude=False, *, show_unknown=False):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    once = one_time_index(option['text'] for option in options)
+    once = one_time_index((option['text'] for option in options), 'claude' if claude else agent)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -4117,7 +4117,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         pending = None
         try:
             screen = capture(entry, run)
-            pending = approval(screen)
+            pending = approval(screen, agent=entry['agent'])
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
                                                  anchored=not (pending or {}).get('_trust'))
@@ -4130,6 +4130,9 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
+            if not current and entry['agent'] == 'antigravity':
+                # No chooser Tether knows: it was answered, or a renamed row hides it (B967).
+                raise RuntimeError(error + AGY_SCREEN_CHANGED)
             raise RuntimeError(error)
         return current
 
@@ -4165,11 +4168,9 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         if claude:
             raise ScreenPromptChanged(entry)
         if entry['agent'] == 'antigravity':
-            version = _agent_version(entry)
-            changed = f'Antigravity {version}' if version else 'An Antigravity update'
             option = 'one-time' if action == 'approve' else 'reject'
-            raise RuntimeError(f'This approval has no {option} option Tether knows. '
-                               f'Answer it in the app. {changed} may have changed its screen.')
+            raise RuntimeError(f'This approval has no {option} option Tether knows. Answer it in the app.'
+                               + AGY_SCREEN_CHANGED)
         raise RuntimeError('That approval choice is unavailable. Review it again.')
     if feedback is not None:
         if (entry.get('agent') != 'claude' or not plan_menu(pending)
