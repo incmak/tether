@@ -628,11 +628,82 @@ test('Tab row recent tabs scroll within their share of the row', async t => {
   const widths = await group.evaluate(node => ({
     group: node.getBoundingClientRect().width,
     row: node.parentElement.getBoundingClientRect().width,
+    tabs: node.parentElement.querySelector('.pane-tabs').getBoundingClientRect().width,
+    chevron: node.parentElement.querySelector('.recent-picker-toggle').getBoundingClientRect().width,
+    add: node.parentElement.querySelector('.tab-add').getBoundingClientRect().width,
+    padding: parseFloat(getComputedStyle(node.parentElement).paddingInlineStart) + parseFloat(getComputedStyle(node.parentElement).paddingInlineEnd),
   }))
   assert.ok(widths.group <= widths.row * 0.4, `group ${widths.group}px exceeds 40% of row ${widths.row}px`)
   assert.ok(widths.group >= Math.min(118, widths.row * 0.25), `group ${widths.group}px falls below its floor`)
   assert.ok(await toolbar.evaluate(node => node.scrollWidth > node.clientWidth), 'the toolbar scrolls sideways')
   assert.deepEqual(await visibleIds(), before, 'the session tabs stay visible')
+  // The session's tabs get all of the row's content box that the group, the chevron and + do not take.
+  assert.ok(widths.tabs >= widths.row - widths.padding - widths.group - widths.chevron - widths.add - 1, JSON.stringify(widths))
+  assert.deepEqual(errors, [])
+})
+
+test('a cramped desktop row gives the space back to session tabs and shows recent tabs again when widened', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const wide = { width: 1280, height: 800 }
+  const { page, context, errors } = await fixture(browser, {
+    viewport: wide, otherSession: true,
+    prefsOverrides: {
+      layout: { desktop: { count: 1, panes: ['%1'], sidebar: true, inbox: true } },
+      panelSizes: { classic: { sessions: 320, inbox: 320 } },
+      tabFit: 'scroll', recentMode: 'inline', recentStrip: true, recentTabs: ['%201', '%1'],
+    },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const group = row.locator('.recent-inline')
+  const chip = group.locator('.recent-chip')
+  await chip.waitFor()
+  for (const width of [900, 1100]) {
+    await t.test(`${width}px viewport`, async t => {
+      await page.setViewportSize({ ...wide, width })
+      await row.locator('.recent-inline[data-cramped="true"]').waitFor({ state: 'attached' })
+      assert.equal(await group.boundingBox(), null)
+      assert.equal(await group.evaluate(node => getComputedStyle(node).display), 'none')
+      t.diagnostic(`cramped row width ${(await row.boundingBox()).width}px`)
+      const gaps = await row.evaluate(node => {
+        const tabs = node.querySelector('.pane-tabs').getBoundingClientRect()
+        const add = node.querySelector('.tab-add').getBoundingClientRect()
+        const right = node.getBoundingClientRect().right - parseFloat(getComputedStyle(node).paddingInlineEnd)
+        return { beforeAdd: add.left - tabs.right, afterAdd: right - add.right }
+      })
+      assert.ok(Math.abs(gaps.beforeAdd) <= 1 && Math.abs(gaps.afterAdd) <= 1, JSON.stringify(gaps))
+      await page.setViewportSize(wide)
+      await chip.waitFor()
+      assert.notEqual(await group.getAttribute('data-cramped'), 'true')
+    })
+  }
+  assert.deepEqual(errors, [])
+})
+
+test('Show recent tabs switches Tab row mode to Strip in a desktop layout without agents', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const custom = { id: 'chat-only', name: 'Chat only', panels: ['chat'], grid: { columns: [{ main: 'chat' }] } }
+  const { page, context, errors } = await fixture(browser, {
+    viewport: { width: 1280, height: 800 }, otherSession: true,
+    prefsOverrides: {
+      look: { layout: 'custom:chat-only', surface: 'flat', backdrop: 'ember', custom },
+      recentMode: 'inline', recentStrip: true, recentTabs: ['%201', '%1'],
+    },
+  })
+  t.after(() => context.close())
+  await page.locator('.app-shell.with-rail[data-layout="custom"] .slot .chat-panel[data-pane="%1"]').waitFor()
+  assert.equal(await page.locator('.workspace-tabs').count(), 0)
+  const strip = page.locator('.recent-tabs-row')
+  assert.equal(await strip.count(), 0)
+
+  await page.keyboard.press('Alt+Space')
+  const menu = page.getByRole('dialog', { name: 'Search', exact: true })
+  await menu.getByRole('combobox').fill('Show recent tabs')
+  await menu.getByRole('option').filter({ has: page.getByText('Show recent tabs', { exact: true }) }).click()
+  await strip.getByRole('button', { name: 'Draft the weekly plan', exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).recentMode), 'strip')
   assert.deepEqual(errors, [])
 })
 

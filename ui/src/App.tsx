@@ -1212,13 +1212,16 @@ function App() {
   const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
   const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
   const sharedTabs = (desked || tablet) && !!owner && showChatTabs && !home && !files && !phoneFiles && !share
-  const recentOpen = !!shownPaneId && prefs.recentStrip && (!sharedTabs || prefs.recentMode === 'strip')
+  // Tab row mode never shows the Strip: without a tab row (a layout without chats), it shows no recent tabs.
+  const recentOpen = !!shownPaneId && prefs.recentStrip && (sharedTabs ? prefs.recentMode === 'strip' : prefs.recentMode !== 'inline')
   // Tab row mode (B1107): the recent tabs sit in the workspace tab row, after its + button.
   const recentInline = !!shownPaneId && prefs.recentStrip && sharedTabs && prefs.recentMode === 'inline'
   const recentShown = recentOpen || recentInline
-  const toggleRecent = () => update(current => sharedTabs && current.recentMode !== 'inline'
-    ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
-    : { recentStrip: !current.recentStrip })
+  // Show recent tabs: in Tab row mode it toggles the group; where there is no tab row, it switches to the Strip.
+  const toggleRecent = () => update(current => current.recentMode === 'inline'
+    ? sharedTabs ? { recentStrip: !current.recentStrip } : { recentMode: 'strip', recentStrip: true }
+    : sharedTabs ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
+      : { recentStrip: !current.recentStrip })
   const layoutButton = useRef<HTMLButtonElement>(null)
   const recentButton = useRef<HTMLButtonElement>(null)
   const hideRecent = () => {

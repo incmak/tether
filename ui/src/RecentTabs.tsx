@@ -25,17 +25,23 @@ interface RecentTabsProps {
 const fallbackFocus = (from: Element | null | undefined) => (from?.closest('.recent-tabs-row, .workspace-tabs') ?? document.querySelector('.workspace-tabs'))
   ?.querySelector<HTMLButtonElement>(':scope > .recent-toggle, :scope > .recent-picker-toggle')
 
-/** The inline group needs room for at least one chip; with less, it hides itself (the dropdown still lists the tabs). */
+/** The inline group needs room for at least one chip; with less, it leaves the row (the dropdown still lists the tabs).
+ *  It reads the row, not the group: the group's own width changes when it hides, the row's does not. */
 function watchRoom(group: HTMLElement | null) {
-  if (!group) return
+  const row = group?.parentElement
+  if (!group || !row) return
   const check = () => {
     const chip = group.querySelector<HTMLElement>('.recent-chip')
-    const toolbar = group.querySelector<HTMLElement>('.recent-tabs')
-    const cramped = !!chip && !!toolbar && toolbar.clientWidth < parseFloat(getComputedStyle(chip).minWidth || '0')
+    const divider = group.querySelector<HTMLElement>('.recent-inline-divider')
+    if (!chip || !divider) return
+    const style = getComputedStyle(divider)
+    const need = parseFloat(getComputedStyle(chip).minWidth) + divider.offsetWidth + parseFloat(style.marginInlineStart) + parseFloat(style.marginInlineEnd) + 4
+    // The group's floor in RecentTabs.css: min(118px, 25%) of the row.
+    const cramped = Math.min(118, row.clientWidth * 0.25) < need
     if (cramped !== (group.dataset.cramped === 'true')) group.dataset.cramped = String(cramped)
   }
   const resize = new ResizeObserver(check)
-  resize.observe(group)
+  resize.observe(row)
   check()
   return () => resize.disconnect()
 }

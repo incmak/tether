@@ -228,7 +228,8 @@
   min-width: min(118px, 25%);
   max-width: 40%;
 }
-.workspace-tabs > .recent-inline[data-cramped="true"] { visibility: hidden; }
+/* Too narrow for one chip: the group leaves the row and gives its room back to the session's tabs. */
+.workspace-tabs > .recent-inline[data-cramped="true"] { display: none; }
 .recent-inline-divider {
   flex: none;
   align-self: center;
@@ -267,12 +268,14 @@
   pointer-events: none;
 }
 .recent-tabs[data-inline] .recent-chip:is(:hover, :focus-within) .recent-remove { opacity: 1; pointer-events: auto; }
+/* Touch has no hover: the X always shows, at the 28 px of the tablet tab close button, with room kept for it. */
 @media (hover: none) {
-  .recent-tabs[data-inline] .recent-chip:not(:focus-within) .recent-remove { opacity: 0; pointer-events: none; }
+  .recent-tabs[data-inline] .recent-open { padding-inline-end: 32px; }
+  .recent-tabs[data-inline] .recent-remove { opacity: 1; pointer-events: auto; background: none; }
 }
 .tablet-shell .workspace-tabs:has(> .recent-inline) > .pane-tabs { flex: 0 1 auto; }
 .tablet-shell .recent-tabs[data-inline] .recent-chip { height: 34px; }
-.tablet-shell .recent-tabs[data-inline] .recent-remove { top: 5px; }
+.tablet-shell .recent-tabs[data-inline] .recent-remove { top: 3px; width: 28px; height: 28px; }
 @media (forced-colors: active) {
   .recent-inline-divider { border-color: GrayText; }
 }
