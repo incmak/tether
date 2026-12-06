@@ -126,7 +126,7 @@ def validate(body, entries, models=None):
                             or entry.get('pending_conversation') or not entry.get('transcript')):
         raise ValueError('A reviewer tab needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
     if review == 'new':
-        review_links.check_cap(pane, thread, worker_entry=entry)
+        review_links.check_cap(pane, thread)
     if body.get('context') and (not supported or not isinstance(thread, str)
                                 or not UUID.fullmatch(thread) or entry.get('pending_conversation')):
         raise ValueError('Context needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
@@ -282,7 +282,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             f'{role[0]}: {source_title(entry)}'[:40] if role else
             ('Review: ' + source_title(entry))[:60] if review == 'new' else task_name(body['message']))
     if review == 'new':
-        review_links.check_cap(entry['id'], helper_tabs._thread(entry), worker_entry=entry)
+        review_links.check_cap(entry['id'], helper_tabs._thread(entry))
     pane = new_window_after(entry['id'], run, cwd=folder, group=group, by_user=by_user)
     options = [paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
                'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))]
@@ -317,7 +317,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         if review == 'new':
             review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=None,
                              name=source_title(entry), agent=entry['agent'], seen_working=True,
-                             worker_thread=helper_tabs._thread(entry), worker_entry=entry)
+                             worker_thread=helper_tabs._thread(entry))
         elif review == 'source':
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
                              name=name, agent=agent, source=True)

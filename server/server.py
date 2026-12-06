@@ -1,5 +1,5 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime
@@ -40,6 +40,7 @@ import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import UnconfirmedDelivery
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -311,28 +312,20 @@ def review_turn_open(entry):
     return entry.get('agent') == 'codex' and isinstance(path, str) and transcript_busy(path)
 
 
-def review_turn_source(entry, *, include_running=False):
+def review_turn_source(entry):
     """Return the source and transcript times of the latest turn for the review watcher."""
-    return _review_turn_source(entry, partial(review_links.prompt_source, entry), include_running=include_running)
-
-
-def _review_turn_source(entry, identify, *, include_running, strict=False):
-    include_running = include_running and entry.get('agent') in ('claude', 'codex')
-
     def classify(records, **options):
+        identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
-                                                 include_running=include_running, **options)
+                                                 **options)
 
-    read_options = {'with_offset': True, 'require_read': True}
-    if strict:
-        read_options['strict'] = True
-    result = classify(notification_records(entry, **read_options), latest_turn=include_running)
+    result = classify(notification_records(entry, with_offset=True, require_read=True))
     if entry.get('agent') == 'antigravity':
-        if strict or result[0] in ('user', 'unknown', 'unknown-background'):
+        if result[0] in ('user', 'unknown', 'unknown-background'):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
-            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, **read_options)
+            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             if whole:
                 result = classify(records, latest_turn=True)
             elif result[0] == 'user':
@@ -340,27 +333,65 @@ def _review_turn_source(entry, identify, *, include_running, strict=False):
     elif result[0] in ('unknown', 'unknown-background'):
         # latest_turn: a prompt after the latest reply starts a turn with no reply yet.
         # The wider tail must not credit an earlier turn's prompt to it.
-        result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, **read_options),
+        result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
     return result
 
 
-def saved_review_turn_source(entry):
-    """Require a recorded Mak delivery before a saved cap can credit the latest prompt."""
-    key = (entry['id'], helper_tabs._thread(entry))
+def review_stall_notice(entry, saved_at, matches):
+    """Check all native worker prompts for one saved notice, including turns with no reply."""
+    agent = entry.get('agent')
+    if agent not in ('claude', 'codex', 'antigravity') or entry.get('ambiguous'):
+        return None
+    found, uncertain = False, False
 
     def identify(record, text):
-        if source := review_links.prompt_source(entry, record, text):
-            return source
-        digest = _task_prompt_digest(text)
-        # Queued deliveries can reach the transcript long after their submit call.
-        if any(saved == digest for saved, _, _ in TASK_AUTOMATED.get(key, ())):
-            return 'tether'
-        if any(saved == digest for saved, _, _ in TASK_USER_PROMPTS.get(key, ())):
-            return None
-        return 'unconfirmed'
+        nonlocal found, uncertain
+        if matches(text):
+            stamp = (dict(timestamp=record.get('created_at')) if agent == 'antigravity' else record)
+            at = notification_priority._timestamp(stamp)
+            if at is not None and at >= saved_at:
+                found = True
+            else:
+                try:
+                    receipt = injected_prompts.bound_receipt(entry, record)
+                except injected_prompts.ReceiptsUnreadable:
+                    uncertain = True
+                else:
+                    found = (receipt is not None and receipt['metadata']['prompt'] == 'review'
+                             and receipt['at'] >= int(saved_at * 1000))
+                    uncertain |= at is None and not found
+        # In latest_user mode, the classifier keeps scanning past other prompts.
+        return 'user' if found else 'tether'
 
-    return _review_turn_source(entry, identify, include_running=True, strict=True)
+    try:
+        path = entry['transcript']
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            end = 0
+            for offset, record, complete, length in history.records(stream, 0, before.st_size):
+                end = offset + length
+                if not complete or not isinstance(record, dict):
+                    uncertain = True
+                    continue
+                if agent == 'codex':
+                    record['_offset'] = offset  # Receipt binding uses the native line's byte position.
+                notification_priority.turn_source(agent, [record], identify=identify, latest_user=True)
+                if found:
+                    break
+            after = os.stat(path)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            return None
+        if found:
+            return True
+        if not uncertain and end == before.st_size:
+            return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
 
 
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
@@ -813,7 +844,6 @@ TASK_CLOSER = task_tree_close.Closer()
 TASK_SEND_AT = {}
 TASK_USER_AT = {}
 TASK_AUTOMATED = {}
-TASK_USER_PROMPTS = {}
 TASK_VIEW_AT = {}
 
 
@@ -844,10 +874,9 @@ def task_close_sweep(entries):
             for activity in (TASK_SEND_AT, TASK_USER_AT):
                 for pane in activity.keys() - tree.options.keys():
                     activity.pop(pane, None)
-            for prompts in (TASK_AUTOMATED, TASK_USER_PROMPTS):
-                for key in list(prompts):
-                    if key[0] not in tree.options:
-                        prompts.pop(key, None)
+            for key in list(TASK_AUTOMATED):
+                if key[0] not in tree.options:
+                    TASK_AUTOMATED.pop(key, None)
         with WATCHING_LOCK:
             for pane in TASK_VIEW_AT.keys() - tree.options.keys():
                 TASK_VIEW_AT.pop(pane, None)
@@ -875,14 +904,35 @@ def screen_write(entry, body):
         yield
 
 
-def task_answer(body, tree, *, resume_check=None):
+def _mak_request(headers):
+    client = headers.get('X-Tether-Client')
+    if client is not None:
+        return client == 'web'
+    ua = headers.get('User-Agent') or ''
+    return headers.get('X-Tether-Hook') is None and bool(audit._browser(ua.lower()))
+
+
+def _restart_saved_review(entry, headers):
+    try:
+        review_links.mak_reply(entry['id'], helper_tabs.verified_thread(entry), actor=audit.actor_from_request(headers))
+    except Exception as exc:
+        print(f"Could not restart the saved review for {entry['id']}: {exc}", file=sys.stderr, flush=True)
+
+
+def task_answer(body, tree, *, resume_check=None, headers=None):
     pane = body.get('pane')
     entry = tree.bound(pane, body.get('thread'))
     if pane not in tree.fields:
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
+
+    def send_answer(config, text, state):
+        delivery = send_text(config, text, state, held=True, user=True, resume_check=resume_check)
+        if headers is not None and _mak_request(headers):
+            _restart_saved_review(config, headers)
+        return delivery
+
     with screen_write(entry, body):
-        result = task_tree_answer.answer(body, entry, tree.run, fresh_status,
-                                         partial(send_text, held=True, user=True, resume_check=resume_check),
+        result = task_tree_answer.answer(body, entry, tree.run, fresh_status, send_answer,
                                          reply_turn=notification_reply_turn)
     if body.get('text') is not None:
         task_user_delivery(entry)
@@ -922,7 +972,7 @@ def monitor_notices():
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
                              folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
-                             saved_turn_source=saved_review_turn_source)
+                             read_stall_notice=review_stall_notice)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -1322,30 +1372,76 @@ def build_listing():
 
 
 LISTING_CACHE = {'at': 0.0, 'generation': None, 'body': b'', 'tag': ''}
-LISTING_LOCK = threading.Lock()
+LISTING_WAIT = 3.0
+LISTING_FIRST_WAIT = 9.0  # no earlier list to serve: answer before the phone's 10 s fetch timeout
+LISTING_STALE_LIMIT = 60.0
+LISTING_BUILD = {'future': None, 'generation': None}  # guarded by SESSIONS_LOCK
 
 
-def sessions_listing():
-    """Share the JSON list and ETag, including while a rebuild runs if the previous list is recent."""
-    if not LISTING_LOCK.acquire(blocking=False):
-        with SESSIONS_LOCK:
-            # The active builder may be inside sessions(). Pass through its stale-read behavior to the route.
-            if (LISTING_CACHE['generation'] == SESSIONS_GENERATION[0]
-                    and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_MAX_AGE):
-                return LISTING_CACHE['body'], LISTING_CACHE['tag']
-        LISTING_LOCK.acquire()
+def _rebuild_listing(generation, future):
+    started = time.perf_counter()
     try:
-        generation = SESSIONS_GENERATION[0]
-        if LISTING_CACHE['generation'] == generation and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_TTL:
-            return LISTING_CACHE['body'], LISTING_CACHE['tag']
         body = json.dumps(build_listing()).encode()
+        if (took := time.perf_counter() - started) > LISTING_WAIT:
+            print('Slow session list build: %.1f s (B854).' % took, flush=True)
         tag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:20]
         with SESSIONS_LOCK:
             if SESSIONS_GENERATION[0] == generation:
                 LISTING_CACHE.update(at=time.monotonic(), generation=generation, body=body, tag=tag)
-        return body, tag
-    finally:
-        LISTING_LOCK.release()
+    except BaseException as exc:
+        future.set_exception(exc)
+    else:
+        future.set_result((body, tag))
+
+
+class ListingLate(Exception):
+    """No new session list within LISTING_FIRST_WAIT and no earlier list to serve (B854)."""
+
+
+def _late(earlier):
+    if earlier is None:
+        raise ListingLate()
+    return earlier
+
+
+def sessions_listing():
+    """Wait at most 3 s with a usable earlier list so slow panes or tmux writes don't hit the phone's 10 s timeout (B854).
+    Without one, wait at most LISTING_FIRST_WAIT, then raise ListingLate."""
+    started = time.perf_counter()
+    earlier, deadline = None, started + LISTING_FIRST_WAIT
+    while True:
+        with SESSIONS_LOCK:
+            generation = SESSIONS_GENERATION[0]
+            future = LISTING_BUILD['future']
+            running = future is not None and not future.done()
+            if LISTING_CACHE.get('body'):
+                cached = LISTING_CACHE['body'], LISTING_CACHE['tag']
+                age = time.monotonic() - LISTING_CACHE['at']
+                if LISTING_CACHE['generation'] == generation:
+                    if age <= SESSIONS_TTL or (running and age <= SESSIONS_MAX_AGE):
+                        return cached
+                if earlier is None and age <= LISTING_STALE_LIMIT:
+                    earlier = cached
+                    deadline = min(deadline, started + LISTING_WAIT)
+            if not running:
+                future = Future()
+                threading.Thread(target=_rebuild_listing, args=(generation, future),
+                                 name='sessions-listing', daemon=True).start()
+                LISTING_BUILD.update(future=future, generation=generation)
+            build_generation = LISTING_BUILD['generation']
+
+        timeout = max(0.0, deadline - time.perf_counter())
+        if build_generation != generation:
+            # A post-write reader needs a new build, even if the obsolete build fails. Not after its deadline.
+            if not wait((future,), timeout=timeout).done or time.perf_counter() >= deadline:
+                return _late(earlier)
+            continue
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeout:
+            if future.done():
+                return future.result()  # The build can itself raise TimeoutError.
+            return _late(earlier)
 
 
 def etag_matches(header, tag):
@@ -2039,13 +2135,12 @@ NOTIFICATION_TAIL_BYTES = 256 * 1024
 NOTIFICATION_TAIL_MAX_BYTES = 32 * 1024 * 1024
 
 
-def notification_records(entry, *, with_offset=False, require_read=False, strict=False):
+def notification_records(entry, *, with_offset=False, require_read=False):
     """Read a bounded tail without tmux or history cache locks."""
-    return _transcript_tail_records(entry, NOTIFICATION_TAIL_BYTES, with_offset=with_offset,
-                                    require_read=require_read, strict=strict)
+    return _transcript_tail_records(entry, NOTIFICATION_TAIL_BYTES, with_offset=with_offset, require_read=require_read)
 
 
-def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=False, require_read=False, strict=False):
+def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=False, require_read=False):
     """Read the last tail_bytes. With whole, also return whether the read started at the file start."""
     records, start = [], None
     if entry.get('agent') in ('claude', 'codex', 'antigravity') and not entry.get('ambiguous'):
@@ -2054,23 +2149,15 @@ def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=Fals
                 size = stream.seek(0, os.SEEK_END)
                 start = max(0, size - tail_bytes)
                 stream.seek(start)
-                clipped = start > 0
-                if strict and clipped:
-                    stream.seek(start - 1)
-                    clipped = stream.read(1) != b'\n'
                 tail = stream.read(tail_bytes)
             offset = start
-            if clipped:
-                prefix, newline, tail = tail.partition(b'\n')
+            if start:
+                prefix, newline, tail = tail.partition(b'\n')  # discard a record clipped by the byte limit
                 offset += len(prefix) + len(newline)
             for line in tail.splitlines(keepends=True):
                 try:
                     record = json.loads(line)
-                except (ValueError, RecursionError) as exc:
-                    if strict:
-                        raise injected_prompts.ReceiptsUnreadable(f'Malformed transcript record at byte {offset}') from exc
-                    if isinstance(exc, RecursionError):
-                        raise
+                except (ValueError, UnicodeError):
                     record = None
                 if isinstance(record, dict):
                     if with_offset and entry['agent'] == 'codex':
@@ -2084,11 +2171,6 @@ def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=Fals
     return (records, start == 0) if whole else records
 
 
-def _task_prompt_digest(text):
-    text = injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
-    return helper_tabs.digest(text.strip())
-
-
 def task_user_prompt_at(entry):
     """Distinguish a user prompt from a review or another Tether agent's delivery."""
     pane, thread = entry['id'], entry.get('thread')
@@ -2100,7 +2182,7 @@ def task_user_prompt_at(entry):
             return review
         timestamp = notification_priority._timestamp(record)
         if timestamp is not None and recent:
-            digest = _task_prompt_digest(text)
+            digest = helper_tabs.digest(continuations.unwrap(text).strip())
             if any(saved == digest and start <= timestamp <= end for saved, start, end in recent):
                 return 'tether'
 
@@ -2278,10 +2360,12 @@ def last_reply(entry):
     return ''
 
 
-def _end_review_turn(state, text=''):
+def _end_review_turn(state, text='', *, interrupted=False):
     current = state.pop('current', None)
     if current is not None:
         state['replies'][current] = text
+        if interrupted:
+            state['interrupted'] = [*state.get('interrupted', ()), current]
     state['draft'] = ''
 
 
@@ -2292,6 +2376,9 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
         if any(record.get(flag) for flag in ('isSidechain', 'isMeta', 'isCompactSummary', 'isAutoCompactSummary')):
             return
         kind = record.get('type')
+        if request_key is None and kind == 'user' and record.get('interruptedMessageId'):
+            _end_review_turn(state, interrupted=True)
+            return
         if kind == 'system' and record.get('subtype') == 'turn_duration':
             # A model's end_turn can still be followed by a blocking Stop hook.
             _end_review_turn(state, state['draft'])
@@ -2314,7 +2401,8 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 if kind == 'task_complete':
                     _end_review_turn(state, state['draft'])
                 elif kind in ('task_started', 'turn_aborted'):
-                    _end_review_turn(state)
+                    _end_review_turn(state, interrupted=(request_key is None and kind == 'turn_aborted'
+                                                         and payload.get('reason') == 'interrupted'))
             return
         if record.get('type') != 'response_item' or kind != 'message':
             return
@@ -2328,12 +2416,20 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
             continue
         text = message['text']
         if message['role'] == 'user':
-            _end_review_turn(state)
             if request_key is None:
+                if agent == 'claude' and kind == 'user' and text.strip() in (
+                        '[Request interrupted by user]', '[Request interrupted by user for tool use]'):
+                    _end_review_turn(state, interrupted=True)
+                    continue
                 match = review_links.REQUEST_PATTERN.search(text)
                 request = match[1] if match else None
             else:
                 request = request_key(text)
+            # An unkeyed Claude queued message joins the running request.
+            if (request is None and 'current' in state and agent == 'claude'
+                    and message.get('delivery') == 'queued'):
+                continue
+            _end_review_turn(state)
             if request is not None:
                 # A queued request may occur twice. The last delivery with the same id owns the reply.
                 current = state['current'] = request
@@ -2342,16 +2438,18 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 replies[current] = review_links.REPLY_PENDING
                 if len(replies) > review_links.MAX_LINKS:
                     replies.pop(next(iter(replies)))
+                if 'interrupted' in state:
+                    state['interrupted'] = [key for key in state['interrupted'] if key != current and key in replies]
         elif 'current' in state and text.strip():
             state['draft'] = text
 
 
-REVIEW_PARSER_VERSION = 2  # Bump when the review parser state or transcript interpretation changes.
+REVIEW_PARSER_VERSION = 4  # Bump when the review parser state or transcript interpretation changes.
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
 def review_reply(entry, request_id):
-    """Return this request's completed verdict, or distinguish a pending turn from missing or empty history."""
+    """Return the request's verdict or distinguish pending and interrupted turns."""
     try:
         agent = entry.get('agent')
         if agent in ('claude', 'codex') and not entry.get('ambiguous'):
@@ -2361,6 +2459,8 @@ def review_reply(entry, request_id):
                 key = (agent, path, info.st_dev, info.st_ino)
                 state = REVIEW_PARSERS.advance(pane, key, info, lambda: {'replies': {}, 'draft': ''},
                                                partial(_review_record, agent=agent))
+                if request_id in state.get('interrupted', ()):
+                    return review_links.REPLY_INTERRUPTED
                 return state['replies'].get(request_id)
     except Exception:
         pass
@@ -2587,16 +2687,20 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             delivery = terminal_submit(config, wrapped)
     thread = helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
-    if thread:
-        key = (pane, thread)
-        # Task closing still uses the delivery window. Saved reviews match the prompt even after a queue delay.
-        task_delivery = (_task_prompt_digest(message), started, time.time() + 1)
-        prompts = TASK_USER_PROMPTS if user else TASK_AUTOMATED
-        prompts[key] = (*prompts.get(key, ())[-15:], task_delivery)
     if user:
         task_user_delivery(config)
+    elif thread:
+        key = (pane, thread)
+        # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
+        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
+        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
-        continuations.sent(config, marker)
+        try:
+            continuations.sent(config, marker)
+        except OSError as exc:
+            if config.get('_review'):
+                raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
+            raise
     return delivery
 
 
@@ -3799,7 +3903,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.stream_chat(query.get('session', [None])[0], query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'], have=query.get('have', [''])[0][:64],
                                  deltas=query.get('delta') == ['1'])
             elif path == '/mobile/api/sessions':
-                body, tag = sessions_listing()
+                try:
+                    body, tag = sessions_listing()
+                except ListingLate:
+                    self.respond(503, {'error': 'The session list is slow to build. Tether tries again in a few seconds.'}, cache='no-store')
+                    return
                 headers = {'ETag': tag, 'Vary': 'Accept-Encoding, Sec-Fetch-Site'}
                 if etag_matches(self.headers.get('If-None-Match'), tag):
                     self.respond(304, b'', cache='no-cache', headers=headers)
@@ -4047,7 +4155,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path in task_tree_api.WRITES:
                 answer = task_answer
                 if self.path.endswith('/answer'):
-                    answer = partial(task_answer, resume_check=_prepare_resume_message(body.get('text'), preload=True))
+                    answer = partial(task_answer, headers=self.headers,
+                                     resume_check=_prepare_resume_message(body.get('text'), preload=True))
                 task_tree_api.post(self, body, live_task_tree, pane_write(bind=True), answer, forget_sessions)
                 return
             if approval.handles(self.path):
@@ -4956,6 +5065,8 @@ class Handler(BaseHTTPRequestHandler):
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
                     return
+                if self.path == '/mobile/api/message' and not shell_mode and _mak_request(self.headers):
+                    _restart_saved_review(config, self.headers)
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except pane_transition.Conflict as exc:
@@ -5248,8 +5359,8 @@ if __name__ == '__main__':
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()
+    subagents.enable_store(paths.SUBAGENTS_INDEX)
     injected_prompts.initialize()
-    review_links.TURN_SOURCE = saved_review_turn_source
     audit.prune()
     import share_api
     share_api.get_store()  # Reconcile private storage before accepting requests.

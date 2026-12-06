@@ -41,13 +41,13 @@ def _timestamp(record):
 
 
 def turn_source(agent, records, *, identify=None, distinguish_missing=False, with_time=False, latest_turn=False,
-                latest_user=False, require_receipts=False, entry=None, include_running=False):
+                latest_user=False, require_receipts=False, entry=None):
     """Find the delivered prompt before the latest assistant record.
 
     Tool results and debug copies are not prompts. Claude sidechains belong to another agent.
     Codex and Antigravity currently expose no reliable background-origin flag.
-    With latest_turn alone, a prompt after the latest assistant record gives 'unknown': that turn has no reply yet.
-    With include_running, Claude and Codex user records can identify a turn before its first assistant record.
+    With latest_turn, any prompt after the latest assistant record gives 'unknown': that turn has no
+    reply yet, so the prompt before that record belongs to an earlier turn.
     With latest_user, scan past automated turns and return the latest prompt that identify leaves to the user.
     identify(record, text) gets the native record, so it can read the prompt's receipt and timestamp.
     An unreadable receipt stops the scan. A strict caller gets the read error instead of an unknown source.
@@ -104,10 +104,9 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
             if kind == 'assistant' and not record.get('isMeta'):
                 is_assistant = True
             elif not assistant_seen:
-                if latest_turn and _claude_turn_start(record, kind) and (not include_running or kind != 'user'):
+                if latest_turn and _claude_turn_start(record, kind):
                     return result('unknown')
-                if not include_running:
-                    continue
+                continue
             if kind == 'user':
                 if _claude_compact_summary(record):
                     continue  # A compact summary does not start a new turn.
@@ -115,9 +114,7 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                 # Tool-result-only user records are continuations of the same turn.
                 if not content.strip():
                     continue
-                scheduled = include_running and (record.get('turnOrigin') == 'scheduled'
-                                                 or isinstance(record.get('scheduledTaskId'), str))
-                if found := prompt_source(record, tidy_user_text(content), scheduled or claude_background(record, content)):
+                if found := prompt_source(record, tidy_user_text(content), claude_background(record, content)):
                     return found
                 continue
             if kind == 'attachment':
@@ -139,12 +136,12 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
             if not latest_user and kind == 'system' and record.get('subtype') in CLAUDE_BACKGROUND_SYSTEM:
                 return result('background')
         elif agent == 'codex':
-            if latest_turn and not include_running and not assistant_seen and _codex_prompt(kind, payload):
+            if latest_turn and not assistant_seen and _codex_prompt(kind, payload):
                 return result('unknown')
             if kind == 'response_item' and payload.get('type') == 'message':
                 if payload.get('role') == 'assistant':
                     is_assistant = True
-                elif payload.get('role') == 'user' and (assistant_seen or include_running and _codex_prompt(kind, payload)):
+                elif assistant_seen and payload.get('role') == 'user':
                     content = text_content(payload.get('content'))
                     user_parts = [part['text'] for part in codex_messages.parts(payload) if part.get('_user')]
                     if user_parts:
@@ -157,12 +154,10 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                     if found := prompt_source(record, content, codex_messages.background(payload)):
                         return found
                     continue
-            elif (assistant_seen or include_running) and kind == 'event_msg' and payload.get('type') == 'user_message':
+            elif assistant_seen and kind == 'event_msg' and payload.get('type') == 'user_message':
                 if found := prompt_source(record, text_content(payload.get('message'))):
                     return found
                 continue
-            elif include_running and kind == 'event_msg' and payload.get('type') == 'task_started':
-                return result('unknown')  # No prompt from this turn was readable.
             elif with_time and not assistant_seen and finished_at is None and kind == 'event_msg' \
                     and payload.get('type') == 'task_complete':
                 finished_at = _timestamp(record)

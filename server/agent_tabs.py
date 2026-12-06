@@ -155,7 +155,7 @@ def link_pair(body, entries, last_reply, *, reset=False):
     review_links.add(worker=worker, reviewer=reviewer,
                      reviewer_thread=thread if isinstance(thread, str) and UUID.fullmatch(thread) else None,
                      name=delegate.source_title(source), agent=source['agent'],
-                     worker_thread=helper_tabs._thread(source), reset=reset, worker_entry=source,
+                     worker_thread=helper_tabs._thread(source), reset=reset,
                      seen_working=bool(last_reply(source).strip()) and live_status(source)['state'] != 'Working')
     return {'linked': True}
 

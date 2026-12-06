@@ -3827,7 +3827,11 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     return text
 
 
-class DeliveryUnknown(RuntimeError):
+class UnconfirmedDelivery(RuntimeError):
+    """The message may have been submitted. Sending it again may duplicate it."""
+
+
+class DeliveryUnknown(UnconfirmedDelivery):
     def __init__(self, evidence):
         super().__init__('Delivery unknown. Check the Antigravity terminal before sending again.')
         self.evidence = evidence
@@ -3964,6 +3968,7 @@ def submit(entry, message, run=subprocess.run):
             codex_drafts = (' '.join(message.split()), ' '.join(visible.split()))
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
+    enter_attempted = False
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -3993,6 +3998,7 @@ def submit(entry, message, run=subprocess.run):
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         sent = ''.join(message.split())
         for attempt in range(4):
+            enter_attempted = True
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
             if seen and poll:
                 draft = wait_for_draft(entry, run, present=False, budget=.3)
@@ -4019,6 +4025,12 @@ def submit(entry, message, run=subprocess.run):
                 if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
                     raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
+    except (DraftError, UnconfirmedDelivery):
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if enter_attempted and entry.get('_review'):
+            raise UnconfirmedDelivery('Could not confirm review message delivery.') from exc
+        raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
             try:
