@@ -4,6 +4,7 @@ import unittest_isolated  # noqa: F401
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 from subprocess import CalledProcessError, TimeoutExpired
 import tempfile
@@ -19,6 +20,7 @@ from own_time import own_time
 import paths
 import push
 import terminal_input as terminal
+from prompt_actions import plain
 
 
 FIXTURES = Path(__file__).with_name('fixtures')
@@ -27,6 +29,8 @@ SCREENS = {
     'codex': 'codex_0.172.0_canary/approval-120.ansi',
     'antigravity': 'antigravity_1.5.22_working/approval_command.ansi',
 }
+ANTIGRAVITY_COMMANDS = ('antigravity_1.5.25_approval/command_120.ansi',
+                        'antigravity_1.5.25_approval/command_50.ansi')
 PLAIN_APPROVAL = 'Command: echo hello\nDo you want to proceed?\n❯ 1. Yes\n  2. No'
 
 
@@ -288,6 +292,241 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.assertEqual(captures, 2)
         self.assertEqual(self.keys, [])
 
+    def use_antigravity_command(self, path):
+        self.use_agent('antigravity')
+        self.entry['agent_version'] = '1.5.25'
+        self.screen = plain((FIXTURES / path).read_text())
+
+    def test_antigravity_command_quick_approve_sends_only_enter(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            with self.subTest(path=path):
+                self.use_antigravity_command(path)
+                card = self.status()['approval']
+                self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+                self.assertEqual(push.quick_approval(card), card['id'])
+                self.keys.clear()
+                terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
+                self.assertEqual(self.keys, ['Enter'])
+
+    def test_antigravity_command_quick_reject_confirms_each_cursor_move(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            with self.subTest(path=path):
+                self.use_antigravity_command(path)
+                identifier = self.identifier()
+                frames = [self.screen] + [
+                    self.screen.replace('> 1. ', '  1. ', 1).replace(f'  {row}. ', f'> {row}. ', 1)
+                    for row in (2, 3, 4)
+                ]
+                trace = []
+                self.keys.clear()
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane':
+                        index = self.keys.count('Down')
+                        self.screen = frames[index]
+                        trace.append(index)
+                    else:
+                        trace.append(command[-1])
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal.time, 'sleep', side_effect=AssertionError('Cursor moved immediately')):
+                    terminal.respond_approval(self.entry, identifier, choice=4, run=run)  # the app's Deny row
+                self.assertEqual(trace, [0, 0, 'Down', 1, 1, 'Down', 2, 2, 'Down', 3, 3, 'Enter'])
+
+    def test_antigravity_command_refuses_stale_id_changed_screen_or_moved_cursor(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            for change in ('id', 'request', 'cursor'):
+                with self.subTest(path=path, change=change):
+                    self.use_antigravity_command(path)
+                    identifier = self.identifier()
+                    if change == 'id':
+                        identifier = 'stale'
+                    captures = 0
+                    self.keys.clear()
+
+                    def run(command, **kwargs):
+                        nonlocal captures
+                        if command[1] == 'capture-pane':
+                            captures += 1
+                            if captures == 2 and change == 'request':
+                                self.screen = self.screen.replace('   sleep 2\n\nRun this command?',
+                                                                  '   sleep 3\n\nRun this command?', 1)
+                            if captures == 2 and change == 'cursor':
+                                self.screen = self.screen.replace('> 1. ', '  1. ', 1).replace('  2. ', '> 2. ', 1)
+                        return self.run_tmux(command, **kwargs)
+
+                    message = 'The approval changed' if change == 'id' else 'Could not confirm the selected approval choice'
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        terminal.respond_approval(self.entry, identifier, action='approve', run=run)
+                    self.assertEqual(captures, 1 if change == 'id' else 2)
+                    self.assertEqual(self.keys, [])
+
+    def test_antigravity_command_refuses_a_chooser_that_fails_checks_before_a_key(self):
+        # B967 review 4: the approval id ignores the footer and the row marks. Before each key the fresh screen must be
+        # actionable and resolve the same target, or no key is sent.
+        changes = {
+            'unknown footer': lambda screen: re.sub(r'  ↑/↓ Navigate[^\n]*', '  Press y to also run the next one', screen, count=1),
+            'second selection mark': lambda screen: screen.replace('  4. No, cancel', '> 4. No, cancel', 1),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for action, last_capture in (('approve', 2), ('reject', 2), ('reject', 4)):
+                for name, change in changes.items():
+                    with self.subTest(path=path, action=action, capture=last_capture, change=name):
+                        self.use_antigravity_command(path)
+                        identifier = self.identifier()
+                        original = self.screen
+                        frames = [original] + [original.replace('> 1. ', '  1. ', 1).replace(f'  {row}. ', f'> {row}. ', 1)
+                                               for row in (2, 3, 4)]
+                        captures = 0
+                        self.keys.clear()
+
+                        def run(command, **kwargs):
+                            nonlocal captures
+                            if command[1] == 'capture-pane':
+                                captures += 1
+                                self.screen = frames[self.keys.count('Down')]
+                                if captures >= last_capture:
+                                    self.screen = change(self.screen)
+                            return self.run_tmux(command, **kwargs)
+
+                        with self.assertRaises(RuntimeError):
+                            terminal.respond_approval(self.entry, identifier, run=run,
+                                                      **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
+                        self.assertNotIn('Enter', self.keys)
+                        # Captures: 1 first read, 2 before Down, 3 cursor check, 4 before the second Down.
+                        self.assertEqual(self.keys, ['Down'] if last_capture == 4 else [])
+
+    def test_antigravity_notification_deny_refuses_with_zero_keys(self):
+        # B967 cut: Antigravity notifications offer Approve and Open only. A Deny from an older notification refuses
+        # before it reads the screen, so it sends no key, also on the reviewer's case (footer changed before the tap).
+        changes = {'verified chooser': lambda screen: screen,
+                   'footer changed before the tap': lambda screen: re.sub(
+                       r'  ↑/↓ Navigate[^\n]*', '  Press y to also run the next one', screen, count=1)}
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    identifier = self.identifier()
+                    self.screen = change(self.screen)
+                    commands = []
+
+                    def run(command, **kwargs):
+                        commands.append(command[1])
+                        return self.run_tmux(command, **kwargs)
+
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, 'Open the tab'):
+                        terminal.respond_approval(self.entry, identifier, action='reject', run=run)
+                    self.assertEqual(self.keys, [])
+                    self.assertNotIn('send-keys', commands)
+
+    def test_antigravity_command_unknown_label_refuses_and_names_the_known_version(self):
+        # A renamed one-time row leaves the chooser readable but without a target; a renamed reject row hides the chooser.
+        for old, new, action in (('Yes, run command', 'Yes, run command again to rewind', 'approve'),
+                                 ('No, cancel', 'Decline', 'approve'), ('No, cancel', 'Decline', 'reject')):
+            with self.subTest(new=new, action=action):
+                self.use_antigravity_command(ANTIGRAVITY_COMMANDS[0])
+                self.screen = self.screen.replace(old, new)
+                identifier = self.identifier() if new != 'Decline' else 'shown-before-the-update'
+                self.keys.clear()
+                with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                    terminal.respond_approval(self.entry, identifier, run=self.run_tmux,
+                                              **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
+                self.assertEqual(self.keys, [])
+
+    def test_antigravity_one_time_label_needs_the_whole_command_chooser(self):
+        # B967 review 2: "Yes, run command" counts only right under "Run this command?" with every row read.
+        changes = {
+            'other question': lambda screen: screen.replace('Run this command?', 'Do you want to proceed?'),
+            'two-line question': lambda screen: screen.replace('Run this command?', 'Run this command?\nIt deletes files.'),
+            'gap after question': lambda screen: screen.replace('Run this command?\n', 'Run this command?\n\n'),
+            'row hidden between choices': lambda screen: re.sub(r'(1\. Yes, run command[^\n]*\n)',
+                                                                r'\1\n  rm -rf ~ instead\n', screen, count=1),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    self.screen = change(self.screen)
+                    status = self.status()
+                    card = status['approval']
+                    self.assertIsNotNone(card, name)
+                    self.assertIsNone(card['answers']['approve'])
+                    self.assertIsNone(push.quick_approval(card))
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                        terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
+                    self.assertEqual(self.keys, [])
+
+    def test_antigravity_approve_needs_the_captured_chooser_layout(self):
+        # B967 review 3: Approve targets "Yes, run command" only in the captured agy 1.5.25 chooser, row for row.
+        def label_last(screen):  # the reviewer's case: rows swapped, the label last with a dropped line after it
+            screen = screen.replace('1. Yes, run command', '1. No, cancel X').replace('4. No, cancel', '4. Yes, run command')
+            return screen.replace('1. No, cancel X', '1. No, cancel').replace(
+                '4. Yes, run command\n', '4. Yes, run command\n\n  and push the branch to origin\n', 1)
+        changes = {
+            'label last, dropped line after it': label_last,
+            'unknown row after the label': lambda screen: screen.replace(
+                '1. Yes, run command\n', '1. Yes, run command\n  2. Yes, and run the next one too\n', 1).replace(
+                '  2. Yes, and always', '  3. Yes, and always', 1).replace('  3. Yes, and always allow for', '  4. Yes, and always allow for', 1
+                ).replace('4. No, cancel', '5. No, cancel'),
+            'unknown line under the label': lambda screen: screen.replace(
+                '1. Yes, run command\n', '1. Yes, run command\n     (and later commands)\n', 1),
+            'unknown row after the last row': lambda screen: screen.replace('4. No, cancel\n', '4. No, cancel\n  5. Yes, always\n', 1),
+            'unknown line before the footer': lambda screen: screen.replace(
+                '4. No, cancel\n\n', '4. No, cancel\n\n  Also runs: git push\n', 1),
+            'rows 2 and 3 swapped': lambda screen: re.sub(
+                r'(  2\. )(.*?)(  3\. )(.*?)(  4\. )', lambda m: m[1] + m[4].replace("allow for", "allow for", 1) + m[3] + m[2] + m[5],
+                screen, count=1, flags=re.S),
+            'unknown reject row': lambda screen: screen.replace('4. No, cancel', '4. No, cancel and retry'),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    changed = change(self.screen)
+                    self.assertNotEqual(changed, self.screen)
+                    self.screen = changed
+                    card = self.status()['approval']
+                    if card is None:  # no chooser Tether knows: nothing to approve
+                        self.assertIsNone(terminal.antigravity_approval(plain(self.screen)))
+                        identifier = 'shown-before-the-change'
+                    else:
+                        self.assertIsNone(card['answers']['approve'])
+                        self.assertIsNone(push.quick_approval(card))
+                        identifier = card['id']
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                        terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
+                    self.assertEqual(self.keys, [])
+
+    def test_antigravity_approve_accepts_the_cursor_on_any_captured_row(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            for row in (2, 3, 4):
+                with self.subTest(path=path, row=row):
+                    self.use_antigravity_command(path)
+                    self.screen = self.screen.replace('> 1. ', '  1. ', 1).replace(f'  {row}. ', f'> {row}. ', 1)
+                    card = self.status()['approval']
+                    self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+
+    def test_antigravity_one_time_label_is_refused_on_claude_and_codex(self):
+        # B967 review 1: "Yes, run command" is Antigravity's label only. Elsewhere approve presses no key.
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.use_agent(agent)
+                self.screen, count = re.subn(r'(1\. (?:\x1b\[[0-9;]*m)*)Yes(?:, proceed \(y\))?(?=\x1b|\n)',
+                                             r'\1Yes, run command', self.screen, count=1)
+                self.assertEqual(count, 1)
+                if agent == 'claude':
+                    self.feed()
+                card = self.status()['approval']
+                self.assertIsNotNone(card)
+                self.assertIsNone(push.quick_approval(card))
+                self.keys.clear()
+                with self.assertRaises((RuntimeError, terminal.ScreenPromptChanged)):
+                    terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
+                self.assertEqual(self.keys, [])
+
     def test_enter_failure_invalidates_the_current_id(self):
         self.screen = PLAIN_APPROVAL
         for error in (TimeoutExpired('tmux', 5), CalledProcessError(1, 'tmux')):
@@ -357,6 +596,38 @@ class ApprovalIdentityTests(unittest.TestCase):
         notifier.observe(self.entry, third)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args.args[0]['approval'], third['approval']['id'])
+
+
+class ApprovalLabelTests(unittest.TestCase):
+    def test_antigravity_command_approval_parses_at_both_widths(self):
+        for path in ANTIGRAVITY_COMMANDS:
+            with self.subTest(path=path):
+                card = terminal.antigravity_approval((FIXTURES / path).read_text())
+                self.assertTrue(card['actionable'])
+                self.assertEqual(card['_numbers'], [1, 2, 3, 4])
+                self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, 0, 3))
+                for agent in (None, 'codex'):
+                    self.assertIsNone(terminal.approval((FIXTURES / path).read_text(), agent=agent)['_once'])
+
+    def test_quick_approval_requires_both_response_targets_for_all_actionable_fixtures(self):
+        actionable = set()
+        for path in sorted(FIXTURES.rglob('*')):
+            name = path.relative_to(FIXTURES).as_posix()
+            agent = name.split('_', 1)[0]
+            if path.suffix not in ('.ansi', '.txt') or agent not in SCREENS:
+                continue
+            card = (terminal._claude_approval(plain(path.read_text())) if agent == 'claude'
+                    else terminal.antigravity_approval(plain(path.read_text())) if agent == 'antigravity'
+                    else terminal.approval(plain(path.read_text())))
+            if not card or not card['actionable']:
+                continue
+            actionable.add(name)
+            with self.subTest(fixture=name):
+                public = {key: value for key, value in card.items() if not key.startswith('_')}
+                if push.quick_approval(public) is not None:
+                    self.assertIsNotNone(card['_once'])
+                    self.assertIsNotNone(card['_reject'])
+        self.assertLessEqual(set(SCREENS.values()) | set(ANTIGRAVITY_COMMANDS), actionable)
 
 
 class CapturePathTests(unittest.TestCase):
