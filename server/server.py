@@ -338,6 +338,62 @@ def review_turn_source(entry):
     return result
 
 
+def review_stall_notice(entry, saved_at, matches):
+    """Check all native worker prompts for one saved notice, including turns with no reply."""
+    agent = entry.get('agent')
+    if agent not in ('claude', 'codex', 'antigravity') or entry.get('ambiguous'):
+        return None
+    found, uncertain = False, False
+
+    def identify(record, text):
+        nonlocal found, uncertain
+        if matches(text):
+            stamp = (dict(timestamp=record.get('created_at')) if agent == 'antigravity' else record)
+            at = notification_priority._timestamp(stamp)
+            if at is not None and at >= saved_at:
+                found = True
+            else:
+                try:
+                    receipt = injected_prompts.bound_receipt(entry, record)
+                except injected_prompts.ReceiptsUnreadable:
+                    uncertain = True
+                else:
+                    found = (receipt is not None and receipt['metadata']['prompt'] == 'review'
+                             and receipt['at'] >= int(saved_at * 1000))
+                    uncertain |= at is None and not found
+        # In latest_user mode, the classifier keeps scanning past other prompts.
+        return 'user' if found else 'tether'
+
+    try:
+        path = entry['transcript']
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            end = 0
+            for offset, record, complete, length in history.records(stream, 0, before.st_size):
+                end = offset + length
+                if not complete or not isinstance(record, dict):
+                    uncertain = True
+                    continue
+                if agent == 'codex':
+                    record['_offset'] = offset  # Receipt binding uses the native line's byte position.
+                notification_priority.turn_source(agent, [record], identify=identify, latest_user=True)
+                if found:
+                    break
+            after = os.stat(path)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            return None
+        if found:
+            return True
+        if not uncertain and end == before.st_size:
+            return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
+
+
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
 REVIEW_GATE_LANDED = None  # loaded on the first read; maps confirmed log-row digests to True
 REVIEW_GATE_LANDED_FILE = paths.CACHE / 'review-gate-landed.json'
@@ -894,7 +950,8 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
                              folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
-                             turn_reply=review_worker_reply, turn_open=review_turn_open)
+                             turn_reply=review_worker_reply, turn_open=review_turn_open,
+                             read_stall_notice=review_stall_notice)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,

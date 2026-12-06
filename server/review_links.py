@@ -92,6 +92,7 @@ TRANSCRIPT_TAIL_BYTES = 256 * 1024
 PENDING_IDLE_TICKS = 150  # about five minutes of Idle polls with an incomplete reply
 RESEND_TICKS = 60
 STALL_NOTICE_WAIT_TICKS = 60
+STALL_NOTICE_UNREADABLE_TICKS = 30
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
 REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
 NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall')
@@ -170,10 +171,11 @@ def _sanitize(row):
     row.pop('follow_up_ticks', None)  # obsolete idle-poll counter
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
-          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks', 'stall_notice_ticks'),
+          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks', 'stall_notice_ticks',
+          'stall_notice_unreadable_ticks'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
-        ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at', 'auto_started'), _is_time),
+        ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at', 'auto_started', 'stall_notice_at'), _is_time),
         (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at', 'resend_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
@@ -212,10 +214,11 @@ def _sanitize(row):
         for field in ('stall_notice', 'stall_notice_sent'):
             if row.get(field) != row.get('stalled'):
                 row.pop(field, None)
-        if row.get('stall_notice_sent') and _cap_key(row) not in _feedback_in_flight:
-            row.pop('stall_notice', None)
+        if 'stall_notice_sent' not in row:
+            row.pop('stall_notice_at', None)
         if 'stall_notice' not in row:
             row.pop('stall_notice_ticks', None)
+            row.pop('stall_notice_unreadable_ticks', None)
         alert = row.get('stall_alert')
         if (not isinstance(alert, dict) or not isinstance(alert.get('id'), str)
                 or alert['id'] != row.get('stalled') or not isinstance(alert.get('preview'), str)):
@@ -1180,7 +1183,8 @@ def escalate(worker, sender, sender_thread=None, *, worker_thread=None):
 
 
 def _clear_stall(link):
-    for field in ('stalled', 'stalled_reply', 'stall_alert', 'stall_notice', 'stall_notice_sent', 'stall_notice_ticks'):
+    for field in ('stalled', 'stalled_reply', 'stall_alert', 'stall_notice', 'stall_notice_sent', 'stall_notice_ticks',
+                  'stall_notice_at', 'stall_notice_unreadable_ticks'):
         link.pop(field, None)
 
 
@@ -1721,6 +1725,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
             if intent is not None:
                 field, value = intent
                 stored[field] = value
+                if field == 'stall_notice_sent':
+                    stored['stall_notice_at'] = feedback['sent_at']
                 if feedback is not None:
                     _record_feedback(cap, prompt, feedback)
                 _write(rows)
@@ -1739,6 +1745,8 @@ def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_fe
                 cleared = stored is not None and stored.get(field) == value
                 if cleared:
                     stored.pop(field)
+                    if field == 'stall_notice_sent':
+                        stored.pop('stall_notice_at', None)
                 if feedback is not None and (cap := _cap_for(rows, key)) is not None:
                     prompts = cap.get('review_prompts', ())
                     if prompt in prompts:
@@ -2000,11 +2008,79 @@ def _send_correction(link, correction, cap, snapshot, entries, status, send, cle
         link.pop('stale_correction')
 
 
+def _recover_stall_notice(link, cap, worker, status, read_notice):
+    """Reconcile a saved notice intent against the worker transcript before processing the link."""
+    key = _cap_key(link)
+    # The sent marker and pending notice coexist until the terminal delivery is resolved.
+    notice = link.get('stall_notice')
+    if (not notice or link.get('stall_notice_sent') != notice or worker is None
+            or helper_tabs._thread(worker) != key[1]):
+        return link, cap
+    with _lock:
+        if key in _feedback_in_flight:
+            return link, cap
+    sent_at = link.get('stall_notice_at')
+    if sent_at is None:  # The previous store format kept the time only on the cap's prompt marker.
+        sent_at = max((marker[1] for marker in cap.get('review_prompts', ())
+                       if isinstance(marker, list) and marker[0] == 'review-stall'), default=None)
+    found = None
+    if read_notice is not None and sent_at is not None:
+        def matches(text):
+            match = STALL_PROMPT.fullmatch(_relay_text(text).rstrip())
+            return match is not None and match['request_id'] == notice
+
+        found = read_notice(worker, sent_at, matches)
+    if found is False and status(worker)['state'] != 'Idle':
+        return link, cap
+
+    fields = ('stall_notice', 'stall_notice_sent', 'stall_notice_at', 'stall_notice_unreadable_ticks')
+    with _lock:
+        rows = _read()
+        stored = _link_for(rows, link)
+        current = _cap_for(rows, key)
+        if (stored is None or current is None or _cap_key(stored) != key or key in _feedback_in_flight
+                or any(stored.get(field) != link.get(field) for field in fields)):
+            return None, None
+        unreadable = False
+        if found is None:
+            ticks = stored.get('stall_notice_unreadable_ticks', 0) + 1
+            if ticks < STALL_NOTICE_UNREADABLE_TICKS:
+                stored['stall_notice_unreadable_ticks'] = ticks
+                if sent_at is not None:
+                    stored['stall_notice_at'] = sent_at
+                _write(rows)
+                return stored, current
+            unreadable = True
+        stored.pop('stall_notice_unreadable_ticks', None)
+        if found or unreadable:
+            stored.pop('stall_notice')
+            stored.pop('stall_notice_ticks', None)
+            _write(rows)
+            if unreadable:
+                print(f'review stall notice counted as sent after {ticks} unreadable ticks: '
+                      f'worker={key[0]} request={notice}', file=sys.stderr, flush=True)
+            return stored, current  # Keep the prompt marker for normal turn tracking.
+
+        # The guarded send will save a fresh intent and marker. Retire only this unused attempt's marker.
+        stored.pop('stall_notice_sent')
+        stored.pop('stall_notice_at', None)
+        marker = ['review-stall', sent_at]
+        prompts = current.get('review_prompts', ())
+        if marker in prompts:
+            current['review_prompts'] = [prompt for prompt in prompts if prompt != marker]
+            if not current['review_prompts']:
+                current.pop('review_prompts')
+            if current.get('feedback_turn', {}).get('sent_at') == sent_at:
+                current.pop('feedback_turn')
+        _write(rows)
+        return stored, current
+
+
 def _send_stall_notice(link, request_id, cap, snapshot, entries, status, send, clear, delivery, request_send):
     worker = entries.get(link['worker'])
     if worker is None or helper_tabs._thread(worker) != link.get('worker_thread') or not _reviewer_ready(link, entries):
         return
-    if _stall_notice_waits(link) or link.get('stall_alert'):
+    if _stall_notice_waits(link) or link.get('stall_alert') or link.get('stall_notice_sent'):
         return
     resent = STALL_RESENT if link.get('stall_resent') else ''
     text = f"{STALL_HEAD}{link['reviewer']} to review id {request_id}{resent}. {STALL_ACTION}{STALL_TAIL}"
@@ -2154,7 +2230,7 @@ STALL_RESENT = ' after one automatic resend'
 STALL_ACTION = ('The review is not approved: do not push, deploy or merge on it. '
                 'Mak has a "Review stalled" card to resend the request or forward the reviewer\'s latest reply. ')
 STALL_TAIL = 'Tell Mak in one line that the review of this tab is stalled, then stop and wait.'
-STALL_PROMPT = re.compile(rf'{re.escape(STALL_HEAD)}%[0-9]+ to review id [0-9a-f]{{8}}'
+STALL_PROMPT = re.compile(rf'{re.escape(STALL_HEAD)}%[0-9]+ to review id (?P<request_id>[0-9a-f]{{8}})'
                           rf'(?:{re.escape(STALL_RESENT)})?\. {re.escape(STALL_ACTION + STALL_TAIL)}')
 GRANT_HEAD = '[Tether review] Mak allowed 2 more review rounds'
 GRANT_ACTION = 'Fix the open findings from the last review, then stop and wait.'
@@ -2176,8 +2252,12 @@ def prompt_source(entry, record, text):
     return _relay_source(text)
 
 
+def _relay_text(text):
+    return injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
+
+
 def _relay_source(text):
-    text = injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
+    text = _relay_text(text)
     if text.startswith(PARENT_SUMMARY) and text.rstrip().endswith(PARENT_SUMMARY_END):
         return 'review-summary'
     if GRANT_PROMPT.fullmatch(text.rstrip()):
@@ -3330,7 +3410,7 @@ def _send_stall_alert(link, notify):
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
-            worker_reply=None, turn_reply=None, turn_open=None):
+            worker_reply=None, turn_reply=None, turn_open=None, read_stall_notice=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     if turn_open is not None:
         def with_turn_state(read_status):
@@ -3391,6 +3471,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     current = _link_for(rows, original)
                     snapshot = _cap_for(rows, key)
                 if current is None or snapshot is None or _cap_key(current) != key:
+                    continue
+                current, snapshot = _recover_stall_notice(current, snapshot, by_pane.get(key[0]), fresh or status,
+                                                          read_stall_notice)
+                if current is None:
                     continue
                 link = dict(current)
                 cap = dict(snapshot)

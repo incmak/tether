@@ -179,7 +179,8 @@ class ReviewLinksTests(unittest.TestCase):
                              review_reply=self.review_reply, turn_source=self.turn_source,
                              level=self.level, parent=self.parent,
                              scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
-                             turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open)
+                             turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open,
+                             read_stall_notice=server.review_stall_notice)
 
     def test_idle_review_forwards_anchored_reply_before_unrelated_turn(self):
         path, request = self.review_transcript()
@@ -420,9 +421,156 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
 
+    def replay_stall_notice_intent(self):
+        request_id = self.stall_review()
+
+        def stop_before_send(entry, text, state, *, ready):
+            self.assertIs(entry, self.worker)
+            self.assertTrue(ready())
+            raise OSError('Watcher stopped before writing to the terminal.')
+
+        # Save the actual intent and exit before the mock terminal takes a write.
+        self.request_send = stop_before_send
+        self.observe()
+        self.send.assert_not_called()
+        self.request_send = None
+        link, = self.links()
+        self.assertEqual(link['stall_notice'], request_id)
+        self.assertEqual(link['stall_notice_sent'], request_id)
+        return request_id, link['feedback_turn']['sent_at']
+
+    def test_restarted_watcher_sends_unsent_stall_notice_once(self):
+        request_id, _ = self.replay_stall_notice_intent()
+        with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+            for _ in range(3):
+                self.observe()
+        self.assert_stall_notice(request_id, resent=True)
+        link, = self.links()
+        self.assertNotIn('stall_notice', link)
+        self.assertEqual(link['stall_notice_sent'], request_id)
+
+    def test_restarted_watcher_requires_current_stall_prompt_and_waits_for_idle(self):
+        request_id, sent_at = self.replay_stall_notice_intent()
+        # A matching assistant reply, an older prompt, and a prompt for another stall prove nothing.
+        text = self.stall_notice_text(request_id, resent=True)
+        wrong_id = '00000000' if request_id != '00000000' else 'ffffffff'
+        write_records(Path(self.worker['transcript']), [
+            dict(codex('user', text), timestamp=datetime.fromtimestamp(sent_at - 1, timezone.utc).isoformat()),
+            legacy_prompt(codex('assistant', text)),
+            legacy_prompt(codex('user', self.stall_notice_text(wrong_id, resent=True))),
+        ])
+        with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+            self.observe(**{'%13': 'Working'})
+            self.send.assert_not_called()
+            self.assertEqual(self.links()[0]['stall_notice'], request_id)
+            self.observe(**{'%13': 'Idle'})
+        self.assert_stall_notice(request_id, resent=True)
+
+    def test_restarted_watcher_clears_stall_notice_already_in_worker_transcript(self):
+        request_id, sent_at = self.replay_stall_notice_intent()
+        text = self.stall_notice_text(request_id, resent=True)
+        write_records(Path(self.worker['transcript']), [
+            legacy_prompt(codex('user', text + '\n\n[Tether id 0123456789abcdef]')),
+            legacy_prompt(codex('user', 'An unrelated later prompt')),
+        ])
+        # A saved round-2 intent has its timestamp on the cap marker only.
+        rows = self.rows()
+        rows[0].pop('stall_notice_at')
+        self.file.write_text(json.dumps(rows))
+        with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+            self.observe()
+            self.observe()
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertNotIn('stall_notice', link)
+        self.assertEqual(link['stall_notice_sent'], request_id)
+        self.assertIn(['review-stall', sent_at], link['review_prompts'])
+
+    def test_watcher_leaves_in_flight_stall_notice_to_the_active_send(self):
+        request_id = self.stall_review()
+
+        def guarded_send(entry, text, state, *, ready):
+            self.assertTrue(ready())
+            with patch.object(server, 'review_stall_notice') as read_notice:
+                self.observe()
+                read_notice.assert_not_called()
+            self.send.assert_not_called()
+            self.assertEqual(self.links()[0]['stall_notice'], request_id)
+            return self.send(entry, text, state)
+
+        self.request_send = guarded_send
+        self.observe()
+        self.assert_stall_notice(request_id, resent=True)
+        self.assertNotIn('stall_notice', self.links()[0])
+
+    def test_restarted_watcher_accepts_bound_review_receipt_for_stall_notice(self):
+        request_id, _ = self.replay_stall_notice_intent()
+        text = self.stall_notice_text(request_id, resent=True)
+        with injected_prompts.track_send(self.worker, text, 'review') as wire:
+            write_records(Path(self.worker['transcript']), [codex('user', wire)])
+        with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+            self.observe()
+        self.send.assert_not_called()
+        self.assertNotIn('stall_notice', self.links()[0])
+        self.assertEqual(self.links()[0]['stall_notice_sent'], request_id)
+
+    def test_restarted_watcher_counts_thirty_unreadable_stall_notice_ticks(self):
+        request_id, sent_at = self.replay_stall_notice_intent()
+        path = Path(self.worker['transcript'])
+        self.worker['transcript'] = str(path.with_suffix('.missing'))
+        self.turn_source = server.review_turn_source
+        with patch('review_links.sys.stderr', new_callable=io.StringIO) as stderr:
+            for until in (15, 29):
+                # Drop in-memory state between batches to prove the count lives in the store.
+                with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+                    for _ in range(self.links()[0].get('stall_notice_unreadable_ticks', 0), until):
+                        self.observe()
+                link, = self.links()
+                self.assertEqual(link['stall_notice_unreadable_ticks'], until)
+                self.assertEqual(link['stall_notice'], request_id)
+                self.send.assert_not_called()
+            self.assertEqual(stderr.getvalue(), '')
+            self.observe()
+            link, = self.links()
+            self.assertNotIn('stall_notice', link)
+            self.assertNotIn('stall_notice_unreadable_ticks', link)
+            self.assertEqual(link['stall_notice_sent'], request_id)
+            self.assertIn(['review-stall', sent_at], link['review_prompts'])
+            self.worker['transcript'] = str(path)
+            self.observe()
+            self.observe()
+        self.send.assert_not_called()
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            f'review stall notice counted as sent after 30 unreadable ticks: worker=%13 request={request_id}'])
+
+    def test_restarted_watcher_rechecks_stall_notice_when_transcript_recovers(self):
+        for arrived in (False, True):
+            with self.subTest(arrived=arrived):
+                self.add()
+                request_id, _ = self.replay_stall_notice_intent()
+                path = Path(self.worker['transcript'])
+                self.worker['transcript'] = str(path.with_suffix('.missing'))
+                with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
+                    self.observe()
+                    self.send.assert_not_called()
+                    self.assertEqual(self.links()[0]['stall_notice_unreadable_ticks'], 1)
+                    self.worker['transcript'] = str(path)
+                    write_records(path, [legacy_prompt(codex('user', self.stall_notice_text(request_id, resent=True)))]
+                                  if arrived else [])
+                    self.observe()
+                    self.observe()
+                if arrived:
+                    self.send.assert_not_called()
+                else:
+                    self.assert_stall_notice(request_id, resent=True)
+                self.assertNotIn('stall_notice', self.links()[0])
+                self.assertNotIn('stall_notice_unreadable_ticks', self.links()[0])
+
     def test_stall_notice_write_failure_after_send_does_not_send_again(self):
         request_id = self.stall_review()
         write = review_links._write
+        self.send.side_effect = lambda entry, text, state: write_records(
+            Path(entry['transcript']), [legacy_prompt(codex('user', text))])
 
         def fail_after_send(*args, **kwargs):
             if self.send.called:
@@ -443,7 +591,14 @@ class ReviewLinksTests(unittest.TestCase):
         request_id = self.stall_review()
         write = review_links._write
         before_send = []
-        self.send.side_effect = lambda *args: before_send.extend(self.links())
+
+        def send_notice(entry, text, state):
+            before_send.extend(self.links())
+            write_records(Path(entry['transcript']), [
+                {'type': 'USER_INPUT', 'step_index': 1, 'content': f'<USER_REQUEST>{text}</USER_REQUEST>',
+                 'created_at': datetime.now(timezone.utc).isoformat()}])
+
+        self.send.side_effect = send_notice
 
         def fail_after_send(*args, **kwargs):
             if before_send:
@@ -11526,7 +11681,8 @@ class ServerWatcherTests(unittest.TestCase):
                                    scope=server.review_scope_of, commit=server.review_commit,
                                    fresh=server.fresh_status, folder=server.review_folder,
                                    request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                   turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
+                                   turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                   read_stall_notice=server.review_stall_notice)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -11551,7 +11707,8 @@ class ServerWatcherTests(unittest.TestCase):
                                         scope=server.review_scope_of, commit=server.review_commit,
                                         fresh=server.fresh_status, folder=server.review_folder,
                                         request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                        turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
+                                        turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                        read_stall_notice=server.review_stall_notice)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 
