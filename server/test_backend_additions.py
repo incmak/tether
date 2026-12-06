@@ -136,6 +136,70 @@ class BackendTests(unittest.TestCase):
             [paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
         ])
 
+    def test_antigravity_trust_fragments_reject_key_and_type(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        rows = (AGY_TRUST_FIXTURES / 'trust_36.txt').read_text().splitlines()
+        question = rows.index('Do you trust the contents of this')
+        permission = rows.index('Antigravity CLI requires permission')
+        footer = rows.index('  ↑/↓ Navigate · enter Confirm')
+        for fragment, window in (
+            ('wrapped question', rows[question:question + 2]),
+            ('permission text', rows[permission:permission + 3]),
+            ('footer', rows[footer:footer + 1]),
+            ('folder path', rows[2:3]),
+            ('options', rows[permission + 4:footer]),
+            ('blank', rows[1:2]),
+        ):
+            self.run.return_value.stdout = '\n'.join(window)
+            for route, fields in (('key', {'key': 'Escape'}), ('type', {'text': 'hello', 'enter': True})):
+                with self.subTest(fragment=fragment, route=route):
+                    self.run.reset_mock()
+                    result = self.request('/mobile/api/' + route, {'session': '%12', 'thread': CHAT, **fields})
+                    self.assertEqual(result, (409, {
+                        'error': 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                                 'Open the terminal to check. An Antigravity update may have changed its screen.',
+                    }))
+                    self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
+    def test_antigravity_quoted_trust_question_allows_key_and_type(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        screen = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        self.run.return_value.stdout = screen.replace(
+            '\n>\n', '\n> Explain the prompt "Do you trust the contents of this project?"\n')
+        body = {'session': '%12', 'thread': CHAT}
+        for route, fields, keys in (
+            ('key', {'key': 'Escape'}, [['%12', 'Escape']]),
+            ('type', {'text': 'hello', 'enter': True}, [['%12', '-l', '--', 'hello'], ['%12', 'Enter']]),
+        ):
+            with self.subTest(route=route):
+                self.run.reset_mock()
+                self.assertEqual(self.request('/mobile/api/' + route, {**body, **fields}), (200, {'accepted': True}))
+                self.assertEqual([call.args[0][3:] for call in self.run.call_args_list
+                                  if call.args[0][1] == 'send-keys'], keys)
+
+    def test_antigravity_unknown_screen_message_names_version(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        version = self.enterContext(patch.object(terminal_input, '_agent_version', return_value='1.5.25'))
+        self.run.return_value.stdout = 'Unexpected terminal output\n'
+        for route, fields in (('key', {'key': 'Escape'}), ('type', {'text': 'hello', 'enter': True})):
+            with self.subTest(route=route):
+                version.reset_mock()
+                self.run.reset_mock()
+                result = self.request('/mobile/api/' + route, {'session': '%12', 'thread': CHAT, **fields})
+                self.assertEqual(result, (409, {
+                    'error': 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                             'Open the terminal to check. Antigravity 1.5.25 may have changed its screen.',
+                }))
+                version.assert_called_once_with(entry)
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
     def test_antigravity_type_refuses_trust_and_allows_idle(self):
         entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
@@ -232,6 +296,9 @@ class BackendTests(unittest.TestCase):
                                              ('antigravity', 'Escape', True, 200)):
                 with self.subTest(agent=agent, key=key, stop=flag):
                     entry['agent'] = agent
+                    if agent == 'antigravity':
+                        busy = AGY_TRUST_FIXTURES.with_name('antigravity_1.5.25_busy') / 'busy_before_send.ansi'
+                        self.run.return_value.stdout = busy.read_text()
                     body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag, 'holdEpoch': hold_epoch}
                     self.run.reset_mock()
                     code, payload = self.request('/mobile/api/key', body)
@@ -241,7 +308,7 @@ class BackendTests(unittest.TestCase):
                         self.run.assert_not_called()
                     else:
                         self.assertEqual(payload, {'accepted': True})
-                        self.assertEqual(self.run.call_args.args[0][-1], key)
+                        self.assertEqual(self.run.call_args.args[0], [paths.TMUX, 'send-keys', '-t', '%12', key])
             restore.assert_not_called()
 
     def test_double_escape_guard_uses_a_fake_clock(self):

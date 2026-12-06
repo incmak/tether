@@ -143,7 +143,6 @@ CLAUDE_BANNER_START = detection_rules.pattern('claude', 'BANNER_START')
 CLAUDE_BANNER_END = detection_rules.pattern('claude', 'BANNER_END')
 AGY_BANNER_START = detection_rules.pattern('antigravity', 'BANNER_START')
 AGY_BANNER_END = detection_rules.pattern('antigravity', 'BANNER_END')
-AGY_TRUST_MARKER = detection_rules.pattern('antigravity', 'TRUST_MARKER')
 
 
 def banner_text(agent, screen):
@@ -159,8 +158,6 @@ def banner_text(agent, screen):
                 break
             block.append(line.strip().lstrip('>_').strip() if not block else line.strip())
     elif agent == 'antigravity':
-        if AGY_TRUST_MARKER.search(screen):
-            return ''
         previous = ''
         for begin, line in enumerate(lines):
             row = line.strip()
@@ -170,6 +167,9 @@ def banner_text(agent, screen):
             if row:
                 previous = row
         else:
+            return ''
+        from terminal_input import approval
+        if (approval(screen) or {}).get('_trust'):
             return ''
         block, previous_boxed = [], False
         for line in lines[begin:]:

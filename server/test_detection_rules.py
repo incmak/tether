@@ -38,8 +38,6 @@ ORIGINALS = [
     ('terminal_input', ('claude', 'PANEL_CLOSE'), 'PANEL_CLOSE', (r'Esc to (?:cancel|close|exit|go back)|esc (?:Close|to close)'), re.I),
     ('terminal_input', ('antigravity', 'AGY_MODE_HINT'), 'AGY_MODE_HINT', (r'\bmode\b.*(?:\(shift\+tab to cycle\)|\.\.\.|…)\s*$'), re.I),
     ('terminal_input', ('antigravity', 'AGY_PANEL'), 'AGY_PANEL', (r'esc Close|↑/↓ Scroll|\(\d+–\d+ of \d+ lines\)|general\s+commands\s+shortcuts'), re.I),
-    ('terminal_input', ('antigravity', 'TRUST_MARKER'), 'AGY_TRUST_MARKER',
-     r'^[ \t]*(?:[>❯›]?[ \t]*(?:Yes, I trust this folder|No, exit)|Accessing workspace:)[ \t]*$|Do you trust the contents of this project\?', re.M),
     ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {2}\S', 0),
     ('terminal_input', ('antigravity', 'AGY_STATUS_TIP'), 'AGY_STATUS_TIP', r'^└ Tip: ', 0),
     ('terminal_input', ('antigravity', 'AGY_QUEUED_LAST'), 'AGY_QUEUED_LAST', r'^▸ .*\(alt\+m to send immediately\)$', 0),

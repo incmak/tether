@@ -1054,23 +1054,39 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
-class AntigravityWriteRefused(ScreenPromptChanged):
-    def __init__(self, message):
-        RuntimeError.__init__(self, message)
+class AntigravityTrustRequired(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'Antigravity is asking whether to trust this folder. '
+                              'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
 
 
-AGY_TRUST_MARKER = detection_rules.pattern('antigravity', 'TRUST_MARKER')
+class AntigravityScreenUnreadable(ScreenPromptChanged):
+    def __init__(self, entry):
+        version = _agent_version(entry)
+        update = f'Antigravity {version}' if version else 'An Antigravity update'
+        RuntimeError.__init__(self, 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                              f'Open the terminal to check. {update} may have changed its screen.')
 
 
-def refuse_antigravity_trust_key(entry, run=subprocess.run):
-    if entry.get('agent') == 'antigravity':
-        screen = prompt_actions.plain(capture(entry, run, styled=True))
-        if not screen.strip():
-            raise AntigravityWriteRefused('Tether cannot read the Antigravity screen, so it did not send the key. '
-                                          'Open the tab to check.')
-        if AGY_TRUST_MARKER.search(screen) or (approval(screen) or {}).get('_trust'):
-            raise AntigravityWriteRefused('Antigravity is asking whether to trust this folder. '
-                                          'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
+def require_antigravity_key_screen(entry, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    card = approval(screen)
+    if card and card.get('_trust'):
+        raise AntigravityTrustRequired()
+    rows = [row.rstrip() for row in screen.splitlines()]
+    if (_antigravity_composer(rows) or AGY_PANEL.search(joined_lines(rows[-40:]))
+            or (card and card['actionable'])):
+        return
+    raise AntigravityScreenUnreadable(entry)
+
+
+def require_antigravity_type_screen(entry, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    if antigravity_input_box(screen.splitlines(), busy_ok=True):
+        return
+    if (approval(screen) or {}).get('_trust'):
+        raise AntigravityTrustRequired()
+    raise AntigravityScreenUnreadable(entry)
 
 
 def screen_stamp(entry):
@@ -3718,7 +3734,8 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         if entry['agent'] == 'claude':
             raise ScreenPromptChanged(entry)  # Unbound text on a Claude screen can answer a prompt (B695).
         verify(entry, run)
-        refuse_antigravity_trust_key(entry, run)
+        if entry['agent'] == 'antigravity':
+            require_antigravity_type_screen(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)

@@ -204,9 +204,20 @@ class StartupBannerTests(unittest.TestCase):
             with self.subTest(screen=screen):
                 self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
 
-    def test_agy_trust_marker_suppresses_a_valid_banner_header(self):
+    def test_agy_full_trust_card_suppresses_a_valid_banner_header(self):
         import terminal_replies
-        self.assertEqual(terminal_replies.banner_text('antigravity', self.AGY + '\n  ❯ No, exit\n'), '')
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'trust_50.txt'
+        self.assertEqual(terminal_replies.banner_text('antigravity', self.AGY + '\n' + fixture.read_text()), '')
+
+    def test_agy_banner_survives_trust_text_outside_a_card(self):
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'after_yes_120.txt'
+        screen = fixture.read_text()
+        expected = 'Antigravity CLI 1.5.25\nGemini 4 Hydrogen (High)\n/workspace/probe'
+        for text in ('> Explain the prompt "Do you trust the contents of this project?"', '  ❯ No, exit'):
+            with self.subTest(text=text):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('\n>\n', '\n' + text + '\n')), expected)
 
     def test_agy_narrow_banner_with_logo_on_preceding_row(self):
         import prompt_actions

@@ -5118,8 +5118,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         verify(config)
                         if config['agent'] == 'antigravity':
-                            from terminal_input import refuse_antigravity_trust_key
-                            refuse_antigravity_trust_key(config, subprocess.run)
+                            from terminal_input import require_antigravity_key_screen
+                            require_antigravity_key_screen(config, subprocess.run)
                         if key == 'r':
                             self.respond(400, {'error': 'Open Recently blocked first.'})
                             return
