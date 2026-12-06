@@ -2910,7 +2910,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 misnamed = bool(bound) and named != bound  # the full hash: a prefix can be ambiguous
                 verified_key = commit_gate.git_dir_key(verified_git_dir)
                 gate_key = verified_key if not bound else None
-                if gate_key is not None:
+                if (bound or named) and (not verified_folder or verified_key is None):
+                    # The next path-only read could resolve a gate row that the location lookup could not verify.
+                    current, unverified = None, True
+                elif gate_key is not None:
                     # The path-only HEAD read cannot verify a named approval against the gate's Git directory.
                     checked_scope = _call(scope, review_entry)
                     verdict = _gate_verdict_state(checked_scope, verified_folder, gate_key)
@@ -2920,17 +2923,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         live_key = commit_gate.live_git_dir_key(verified_folder)
                         unverified = live_key is None or live_key == gate_key
                 else:
-                    current = _call(commit, review_entry) if bound or named else None
+                    current = _call(commit, review_entry) if bound else None
                     current = current if isinstance(current, str) else None
-                    # A named commit that cannot be compared is not verified, even without a request binding.
-                    unverified = current is None and (bool(bound) and not misnamed or not bound and bool(named))
-                    if unverified and verified_key is not None:
+                    unverified = current is None and bool(bound) and not misnamed
+                    if unverified:
                         live_key = commit_gate.live_git_dir_key(verified_folder)
                         unverified = live_key is None or live_key == verified_key
-                if unverified and link.get('verify_ticks', 0) + 1 < VERIFY_TICKS:
-                    # The worker's commit is unreadable now (a slow git, a folder that moved). Ask again next tick.
-                    link['verify_ticks'] = link.get('verify_ticks', 0) + 1
-                    return link
                 # stale: the commit that the approval is for, when we cannot accept it ('' = it names none).
                 stale = None
                 if bound and (current != bound or misnamed):
@@ -2941,10 +2939,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     verdict = _verdict_state(link, worker, scope,
                                              current if current and current == (bound or named) else None,
                                              verified_folder, verified_git_dir)
-                    if verdict is None:
+                    if (bound or named) and (verdict is None or not verdict['folder'] or not verdict.get('git_dir')):
+                        verdict = None
+                        stale, unverified = bound or named, True
+                    elif verdict is None:
                         stale = bound or named or ''
                     elif (bound or named) and verdict['commit'] is not None and verdict['commit'] != (bound or named):
                         stale = bound or named
+                if unverified and link.get('verify_ticks', 0) + 1 < VERIFY_TICKS:
+                    # The commit or its worktree is unreadable. Ask again next tick.
+                    link['verify_ticks'] = link.get('verify_ticks', 0) + 1
+                    return link
                 if bound or named:
                     # The cached state can be old. Refresh it after the Git reads and before the send.
                     live = _call(fresh, worker) if fresh is not None else {'state': state}
@@ -2962,7 +2967,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):
                         link.pop(key, None)
                     link['stale_commit'] = stale
-                    link['stale_unreadable'] = unverified if verified_key is not None else bool(stale) and current is None
+                    link['stale_unreadable'] = unverified
                     if verdict is not None and verdict['folder']:
                         _save_follow_up_folder(link, verdict)
                     _record_round(cap, link, 'stale_rounds')

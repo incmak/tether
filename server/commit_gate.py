@@ -1326,6 +1326,9 @@ def _valid_head(fd):
     info = _lstat_at(fd, 'HEAD')
     if info is None:
         return False, None
+    if stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISSOCK(info.st_mode):
+        # Git cannot read a directory or a Unix socket as HEAD. Keep the lstat for the caller's recheck.
+        return False, info
     try:
         if stat_module.S_ISLNK(info.st_mode):
             return os.fsencode(os.readlink('HEAD', dir_fd=fd))[:255].startswith(b'refs/'), info
@@ -1506,7 +1509,7 @@ def _git_markers(fd, real):
 
 def _read_git_entry(dot_git):
     """One observation of a .git entry as Git reads it (a symlink is followed). Returns None when the entry is absent
-    or a dangling symlink (Git skips both). Otherwise (kind, identity, markers):
+    or its path cannot name an object (Git skips it). Otherwise (kind, identity, markers):
     - ('dir', identity, markers) for a directory, with the _GIT_MARKERS it holds;
     - ('file', identity of the Git directory a 'gitdir: ' file names, or None, ()) for a regular file;
     - ('other', (dev, ino), ()) for another type, which is not opened;
@@ -1519,9 +1522,12 @@ def _read_git_entry(dot_git):
     and must still be the entry at dot_git afterwards, so a gitfile replaced between the reads does not match."""
     try:
         seen = os.stat(dot_git)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
+    except OSError as error:
+        # Git treats a failed stat as a nonfatal gitfile lookup. Keep the row pinned if we cannot tell why it failed.
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+            return None
+        return 'unreadable', None, ()
+    except ValueError:
         return 'unreadable', None, ()
     if not (stat_module.S_ISDIR(seen.st_mode) or stat_module.S_ISREG(seen.st_mode)):
         return 'other', (seen.st_dev, seen.st_ino), ()

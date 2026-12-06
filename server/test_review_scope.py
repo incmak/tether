@@ -1457,6 +1457,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             'short-hex': ('a' * 39, True, True),
             'wrong-ref': ('ref: heads/main\n', True, True),
             'wrong-head-symlink': (None, True, True),
+            'directory-head': (None, True, True),
             'no-objects-access': (ref, True, True),
             'no-search-access': (None, False, False),
             'no-access': (None, False, False),
@@ -1465,7 +1466,8 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             'ref-without-space': ('ref:refs/heads/main\n', True, True),
             'head-symlink': (None, True, True),
         }
-        nested_cases = ('fifo', 'dangling', 'same-git-dir', 'core-worktree')
+        nested_cases = ('fifo', 'dangling', 'self-loop', 'two-link-loop', 'not-a-directory', 'long-component',
+                        'same-git-dir', 'core-worktree')
         outside_cases = ('outside-git-dir', 'absolute-gitfile', 'relative-gitfile', 'gitfile-nul-tail',
                          'gitfile-search-only')
         sub_cases = ('detached-head', 'ref-without-space', 'head-symlink')
@@ -1495,6 +1497,8 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                         (dot_git / 'HEAD').write_text(head, encoding='utf-8')
                     if layout == 'wrong-head-symlink':
                         (dot_git / 'HEAD').symlink_to('heads/main')
+                    if layout == 'directory-head':
+                        (dot_git / 'HEAD').mkdir()
                     if layout == 'head-symlink':
                         (dot_git / 'HEAD').symlink_to('refs/heads/main')
                     if layout == 'no-objects-access':
@@ -1545,12 +1549,23 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                     os.mkfifo(dot_git)
                 elif layout == 'dangling':
                     dot_git.symlink_to(sub / 'missing')
+                elif layout == 'self-loop':
+                    dot_git.symlink_to('.git')
+                elif layout == 'two-link-loop':
+                    dot_git.symlink_to('loop')
+                    (sub / 'loop').symlink_to('.git')
+                elif layout == 'not-a-directory':
+                    (sub / 'file').touch()
+                    dot_git.symlink_to('file/child')
+                elif layout == 'long-component':
+                    dot_git.symlink_to('x' * (os.pathconf(sub, 'PC_NAME_MAX') + 1))
                 elif layout == 'same-git-dir':
                     dot_git.symlink_to(expected_dir, target_is_directory=True)
                 else:
                     self.git('config', 'core.worktree', str(sub), cwd=nested)
 
-                if layout in ('no-access', 'missing-commondir', 'gitfile-nul-tail', 'gitfile-search-only'):
+                if layout in ('no-access', 'missing-commondir', 'gitfile-nul-tail', 'gitfile-search-only',
+                              'directory-head', 'self-loop', 'two-link-loop', 'not-a-directory', 'long-component'):
                     self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected_dir))
                 info = expected_dir.stat()
                 expected_key = str(expected_dir.resolve()), info.st_dev, info.st_ino

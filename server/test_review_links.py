@@ -1140,8 +1140,9 @@ class ReviewLinksTests(unittest.TestCase):
                         self.observe()
                 old_scope = self.scope(self.worker)
                 folder, commit = '/work/other tree', self.NEXT
+                identity = self.git_directory(folder)
                 self.scope = lambda entry: (old_scope if entry.get('review_folder') == old_scope['folder']
-                                            else dict(old_scope, commit=commit, folder=folder))
+                                            else dict(old_scope, commit=commit, folder=folder, git_dir=identity))
                 self.turn_source = lambda entry: ('user', None, None)
                 self.observe()
                 self.send.assert_called_once()
@@ -2624,7 +2625,9 @@ class ReviewLinksTests(unittest.TestCase):
             with self.subTest(approved=approved), tempfile.TemporaryDirectory() as folder, \
                     patch.object(audit.paths, 'CONFIG', Path(folder)):
                 self.add()
+                self.scope = None
                 self.request_review()
+                self.locate_unbound_verdict(commit)
                 self.review_reply.return_value = reply
                 self.send.side_effect = DraftError('draft')
                 self.observe()
@@ -7986,11 +7989,23 @@ class ReviewLinksTests(unittest.TestCase):
     NEXT = '2a9d' * 10
     REPO = {'path': '/srv/project/.git', 'dev': 2049, 'ino': 77}
 
+    def git_directory(self, folder):
+        return self.git_dirs.setdefault(folder, dict(path=f'{folder}/.git', dev=1, ino=len(self.git_dirs) + 1))
+
+    def locate_unbound_verdict(self, commit, folder='/work/my tree'):
+        identity = self.git_directory(folder)
+        self.folder = lambda entry: (folder, identity)
+        self.scope = lambda entry: (dict(commit=commit, dirty=False, mark='worktree fingerprint',
+                                         folder=folder, git_dir=identity)
+                                    if entry.get('review_folder') == folder else None)
+
     def bind(self, commit=None, *, dirty=False, rules=True, mark='worktree fingerprint', **scope_fields):
         """The worker's folder is at `commit`. The request and the approval check read it from here."""
         self.head = commit or self.HASH
-        self.scope = lambda entry: {'commit': self.head, 'dirty': dirty, 'folder': '/work/my tree', 'rules': rules,
-                                    'mark': mark, **scope_fields}
+        folder = scope_fields.get('folder', '/work/my tree')
+        identity = self.git_directory(folder) if folder else None
+        self.scope = lambda entry: {'commit': self.head, 'dirty': dirty, 'folder': folder, 'git_dir': identity,
+                                    'rules': rules, 'mark': mark, **scope_fields}
         self.commit = lambda entry: self.head
         # As in the server: the reviewer's reply is read at the transcript anchor of the request.
         self.anchored_reply = None
@@ -8256,7 +8271,8 @@ class ReviewLinksTests(unittest.TestCase):
                 self.scope.assert_called_once()
                 if wait == 'commit':
                     self.folder.assert_called_once_with(self.worker)
-                    self.commit.assert_called_once_with(dict(self.worker, review_folder='/work/my tree'))
+                    self.commit.assert_called_once_with(dict(self.worker, review_folder='/work/my tree',
+                                                             review_git_dir=self.git_dirs['/work/my tree']))
                 self.assertFalse(self.links()[0]['seen_working'])
                 self.assertEqual(self.saved_review_cap(), cap)
 
@@ -9130,7 +9146,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.bind(dirty=True, mark='tree')
         self.request_review()
         self.finish_review('DEFERRED')
-        scope = dict(commit=self.HASH, dirty=True, mark='tree', folder='/work/my tree')
+        scope = dict(commit=self.HASH, dirty=True, mark='tree', folder='/work/my tree',
+                     git_dir=self.git_dirs['/work/my tree'])
         deferred = dict(scope, wait='commit')
         snapshot = review_links.capture_close('%12')
         review_links.close('%12')
@@ -9350,12 +9367,15 @@ class ReviewLinksTests(unittest.TestCase):
         self.head = self.NEXT
         self.commit = lambda entry: self.head
         self.request_review()
+        self.locate_unbound_verdict(self.NEXT)
         self.finish_review(f'APPROVED {self.HASH}')
         self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.links()[0]['stale_commit'], self.HASH)
         self.observe()
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
-        self.assertIn(f'Review id: {self.links()[0]["request_id"]}. Your approval of {self.HASH[:12]} was not '
+        self.assertIn(f'Review id: {self.links()[0]["request_id"]}. Commit under review: {self.NEXT}',
+                      self.send.call_args.args[1])
+        self.assertIn(f'Your approval of {self.HASH[:12]} was not '
                       f'forwarded: this tab is not at that commit. {DEFERRED_RULE}Its last reply:',
                       self.send.call_args.args[1])
         self.finish_review(f'APPROVED {self.NEXT}')  # names the commit the tab is at: forwarded, not recorded
@@ -9393,7 +9413,7 @@ class ReviewLinksTests(unittest.TestCase):
         commit = '1f0e' * 16
         self.bind(commit, folder=None)
         self.request_review()
-        self.scope = lambda entry: {'commit': commit, 'dirty': False, 'folder': '/work/a different tree'}
+        self.locate_unbound_verdict(commit, '/work/a different tree')
         self.finish_review(f'APPROVED {commit}')
         text = self.send.call_args.args[1]
         self.assertIn(f'for commit {commit}:', text)
@@ -10300,7 +10320,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, count)
         self.assertNotIn('approved_turn', self.links()[0])
         self.assertEqual(self.links()[0]['approved_state'],
-                         dict(commit=self.HASH, dirty=False, mark='same tree', folder='/work/my tree', at=1000.5))
+                         dict(commit=self.HASH, dirty=False, mark='same tree', folder='/work/my tree',
+                              git_dir=self.git_dirs['/work/my tree'], at=1000.5))
 
     def test_push_that_updates_the_base_keeps_the_same_work(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'REVIEW_SCOPES', {}):
@@ -10602,6 +10623,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('paused', self.links()[0])
         self.assertIn('scope_reset', self.links()[0])
         self.commit = lambda entry: self.NEXT  # git answers again
+        self.locate_unbound_verdict(self.NEXT)
         self.finish_review(f'APPROVED {self.HASH}')  # the reviewer repeats the old approval
         self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list))
         self.assertEqual(self.links()[0]['stale_commit'], self.HASH)
@@ -12936,6 +12958,42 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
     def test_unborn_gate_head_falls_back_to_separate_gitfile_with_nul(self):
         self.assert_unborn_gate_head_falls_back_to_gitfile(linked=False, search_only=False)
 
+    def test_unborn_gate_head_falls_back_past_invalid_dot_git(self):
+        for layout in ("directory-head", "looping-git-link"):
+            with self.subTest(layout=layout):
+                outer = self.root / layout
+                nested = outer / "nested"
+                self.git("init", "-q", str(outer))
+                self.gate_log.write_text("", encoding="utf-8")
+                self.record_gate_check(**self.gate_fields(outer, "Outer gate commit", unborn=True))
+                outer_head = self.commit_in_without_gating(outer, "Outer gate commit")
+                self.git("worktree", "add", "-qb", "nested", str(nested), cwd=outer)
+                nested_head = self.commit_in_without_gating(nested, "Nested change")
+                sub = nested / "sub"
+                sub.mkdir()
+                dot_git = sub / ".git"
+                if layout == "directory-head":
+                    for marker in ("HEAD", "objects", "refs"):
+                        (dot_git / marker).mkdir(parents=True)
+                else:
+                    dot_git.symlink_to(".git")
+                self.worker["cwd"] = str(sub)
+                self.assertEqual(self.scope(self.worker)["commit"], outer_head)
+                self.git("symbolic-ref", "HEAD", "refs/heads/unborn", cwd=outer)
+                self.assertIsNone(review_scope.head(str(outer)))
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=sub), nested_head)
+
+                self.send.reset_mock()
+                # Start a separate review so the first layout cannot leave a pending request for the second.
+                review_links.add(worker=self.worker["id"], reviewer=self.reviewer["id"],
+                                 worker_thread=WORKER_THREAD, reviewer_thread=THREAD,
+                                 name="B524 nested review", agent="claude", reset=True)
+                self.worker_turn()
+                self.send.assert_called_once()
+                self.assertIn(f"Commit under review: {nested_head} in {shlex.quote(str(nested))}",
+                              self.send.call_args.args[1])
+                self.assertEqual(self.saved_link()["review_commit"], nested_head)
+
     @unittest.skipIf(os.geteuid() == 0 or not hasattr(os, "O_PATH"), "requires non-root Linux O_PATH")
     def test_unborn_gate_head_falls_back_to_search_only_linked_git_directory(self):
         self.assert_unborn_gate_head_falls_back_to_gitfile(linked=True, search_only=True)
@@ -14385,7 +14443,8 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
 
     def test_named_approval_retries_unreadable_verdict_scope_then_goes_stale(self):
         head, _ = self.named_approval_without_bound_request()
-        with self.unreadable_git_dir(self.reviewed):
+        # The location read succeeds, but a later scope read can still fail.
+        with patch.object(self, "scope", return_value=None):
             self.deliver_approval(head)
             with self.subTest(effect="first tick waits for Git"):
                 self.assertEqual(self.saved_link().get("verify_ticks"), 1)
@@ -14394,6 +14453,54 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assert_stale_named_approval(head, unreadable=True)
         request = self.assert_stale_named_approval_requests_review(head, self.reviewed)
         self.assertIn("Tether could not read the tab's commit", request)
+
+    def assert_approval_waits_for_missing_location(self, head, tick):
+        self.assertEqual(self.commit(self.worker), head)
+        self.send.reset_mock()
+        with (patch.object(self, "folder", return_value=None),
+              patch.object(self, "commit", wraps=self.commit) as commit,
+              patch.object(self, "scope", return_value=None)):
+            for attempt in range(1, review_links.VERIFY_TICKS):
+                tick()
+                with self.subTest(attempt=attempt):
+                    self.send.assert_not_called()
+                    link = self.saved_link()
+                    self.assertEqual(link.get("verify_ticks"), attempt)
+                    self.assertNotIn("stale_commit", link)
+                    self.assertNotIn("approved_commit", link)
+                    self.assertNotIn("approved_state", link)
+            tick()
+
+        self.send.assert_not_called()
+        commit.assert_not_called()
+        link = self.saved_link()
+        self.assertEqual(link.get("stale_commit"), head)
+        self.assertIs(link.get("stale_unreadable"), True)
+        for field in ("approved_commit", "approved_state", "verify_ticks"):
+            self.assertNotIn(field, link)
+
+    def test_named_approval_retries_when_location_is_missing_but_head_is_readable(self):
+        head, _ = self.named_approval_without_bound_request()
+        self.assert_approval_waits_for_missing_location(head, lambda: self.deliver_approval(head))
+
+    def test_legacy_bound_approval_retries_when_location_is_missing_but_head_is_readable(self):
+        self.worker_turn()
+        rows = review_links._read()
+        request = next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
+        request.pop("review_folder")
+        request.pop("review_git_dir")
+        review_links._write(rows)
+        head = request["review_commit"]
+        self.assert_approval_waits_for_missing_location(head, lambda: self.deliver_approval(head))
+
+    def test_stalled_latest_named_approval_retries_when_location_is_missing(self):
+        head, _ = self.named_approval_without_bound_request()
+        reply = f"APPROVED {head}"
+        request_id = self.stall_current_request(reply)
+        self.latest_reviewer_reply = reply
+        review_links.resume_stalled("%13", "%12", request_id, "latest", last_reply=lambda _: reply,
+                                    reviewer_entry=self.reviewer, conversations=(WORKER_THREAD, THREAD))
+        self.assert_approval_waits_for_missing_location(head, self.observe)
 
     def test_bound_approval_keeps_the_saved_identity_in_each_git_lookup(self):
         self.worker_turn()
@@ -14570,6 +14677,10 @@ class ApprovalTurnTimingFixture(ApprovalTurnFixture):
             "commit": self.HEAD, "dirty": False, "mark": "original work",
             "folder": str(self.root / "reviewed worktree"),
         }
+        identity = dict(path=self.live["folder"] + "/.git", dev=1, ino=2)
+        self.live["git_dir"] = identity
+        self.enterContext(patch.object(commit_gate, "live_git_dir_key",
+                                       return_value=commit_gate.git_dir_key(identity)))
         self.scope = lambda entry: dict(self.live)
         self.commit = lambda entry: self.live["commit"]
         self.work_mark = lambda entry: self.live["mark"]
