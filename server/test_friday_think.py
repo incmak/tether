@@ -5,6 +5,7 @@ from dataclasses import replace
 from io import BytesIO
 import hashlib
 import json
+import shlex
 import os
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -134,6 +135,8 @@ class ThinkingTests(unittest.TestCase):
         self.jobs.pop(0)()
         arguments = self.launch.call_args.kwargs['arguments'][:-2]
         self.assertEqual(arguments, think.THINK_ARGS)
+        # The launch types this at a shell prompt, so it must be one line (a live start failed on newlines).
+        self.assertNotRegex(shlex.join(arguments), r'[\x00-\x1f\x7f]')
         self.assertEqual(arguments[:6], ('--model', drafts.OPUS, '--permission-mode', 'auto', '--setting-sources', 'user'))
         self.assertNotIn('--add-dir', arguments)
         self.assertEqual(arguments[arguments.index('--disallowedTools') + 1], 'AskUserQuestion,EnterPlanMode,ExitPlanMode')

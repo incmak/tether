@@ -4134,6 +4134,9 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         command = antigravity_command(credential)
     if arguments:
         command += ' ' + shlex.join(arguments)
+    if any(ord(char) < 32 or ord(char) == 127 for char in command):
+        # The paste must read back as one shell line; a newline or other control character would not.
+        raise ValueError('The launch command must be one line without control characters.')
     prompt = idle_shell_prompt(entry, run)
     if prompt is None:
         raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
