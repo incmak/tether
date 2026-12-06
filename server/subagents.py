@@ -38,7 +38,9 @@ _tasks_cache = OrderedDict()
 _MISSING = object()
 
 
-def _cached(path, reader, *, incremental=False, namespace=None):
+def _cached(path, reader, *, incremental=False, namespace=None, span=None):
+    """span(path, previous, size) gives the bytes the reader will read (default: the whole file). Reads over
+    BIG_READ run one at a time (B1047), so each reader states its own resume point and fixed extra reads."""
     info = path.stat()
     key = str(path) if namespace is None else (str(path), namespace)
     stamp = (info.st_mtime_ns, info.st_size)
@@ -62,10 +64,7 @@ def _cached(path, reader, *, incremental=False, namespace=None):
                     _cache.move_to_end(key)
                     return previous[1], info
 
-            read_bytes = stamp[1]
-            # Readers rescan the whole file unless it grew (B1047).
-            if incremental and previous is not None and read_bytes > previous[0][1]:
-                read_bytes -= previous[0][1]
+            read_bytes = stamp[1] if span is None else span(path, previous, stamp[1])
             if read_bytes > BIG_READ:
                 with _big_read:
                     value = reader(path, previous) if incremental else reader(path)
@@ -82,6 +81,19 @@ def _cached(path, reader, *, incremental=False, namespace=None):
             entry[1] -= 1
             if entry[1] == 0:
                 del _key_locks[key]
+
+
+def _resume_span(field, extra=lambda size: 0):
+    """Span of a reader that resumes at previous[1][field] when the file grew, else rescans the whole file."""
+    def span(path, previous, size):
+        if previous is not None and size > previous[0][1]:
+            return size - previous[1][field] + extra(size)
+        return size + extra(size)
+    return span
+
+
+_main_span = _resume_span('_offset', lambda size: min(size, TAIL_BYTES))
+_task_span = _resume_span('_offset')
 
 
 def _records(lines):
@@ -700,6 +712,10 @@ def _task_path(tasks_dir, identifier):
     return path
 
 
+def _monitor_span(path, previous, size):
+    return min(size, 200)
+
+
 def _monitor_footer(path):
     with path.open('rb') as stream:
         stream.seek(max(0, path.stat().st_size - 200))
@@ -720,6 +736,12 @@ _SHELL_FOOTER = re.compile(rb'\n\[(?:exited with code (-?\d+)|killed)\]\n')
 _FOOTER_OVERLAP, _FOOTER_CHUNK = 64, 1 << 16
 SHELL_KILLED = 'Stopped before it finished.'
 _ended_shells = OrderedDict()
+
+
+def _shell_span(path, previous, size):
+    if previous is not None and size >= previous[0][1]:
+        return size - max(0, previous[0][1] - _FOOTER_OVERLAP)
+    return size
 
 
 def _shell_footer(path, previous=None):
@@ -754,7 +776,7 @@ def _shell_end(config, path, info, pids):
     with _lock:
         if key in _ended_shells:
             return _ended_shells[key], pids
-    end, _ = _cached(path, _shell_footer, incremental=True, namespace='shell-footer')
+    end, _ = _cached(path, _shell_footer, incremental=True, namespace='shell-footer', span=_shell_span)
     if end is None:
         return None, pids
     if pids is None:
@@ -805,7 +827,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False, stri
             if watch:
                 watch(path)
             scan, _ = _cached(path, lambda p, old: _task_scan(p, old, root=root),
-                              incremental=True, namespace=('tasks', root))
+                              incremental=True, namespace=('tasks', root), span=_task_span)
             if parent is None and path not in (main, first) and marker not in scan['refs']:
                 continue
             notifications.update(scan['notifications'])
@@ -848,7 +870,7 @@ def _tasks(config, tasks_dir, files, now, since, *, include_finished=False, stri
             stamp = _stamp(started)
             stop_record = ledger.get(task_process.key(tasks_dir, identifier))
             if kind == 'monitor':
-                (state, footer), _ = _cached(path, _monitor_footer)
+                (state, footer), _ = _cached(path, _monitor_footer, span=_monitor_span)
                 status, summary = notifications.get(identifier, (None, None))
                 state = state or _TASK_STATES.get(status, 'running')
                 ended = info.st_mtime if footer else None
@@ -988,7 +1010,7 @@ def _listing(config, *, limit=True, include_finished=False, strict=False, watch=
         return result
     notifications = {}
     try:
-        main, _ = _cached(Path(config['transcript']), _main, incremental=True)
+        main, _ = _cached(Path(config['transcript']), _main, incremental=True, span=_main_span)
         result['main'] = {key: main[key] for key in ('model', 'context', 'title')}
         notifications = main['_notifications']
     except (OSError, ValueError):
@@ -1104,6 +1126,14 @@ def _codex_records(stream):
                 yield record, payload
 
 
+def _codex_span(path, previous, size):
+    if previous is not None and size > previous[0][1]:
+        with path.open('rb') as stream:
+            if sha256(stream.readline()).digest() == previous[1]['_header']:
+                return size - previous[1]['_next_offset']
+    return size
+
+
 def _codex_scan(path, previous=None):
     with path.open('rb') as stream:
         header_line = stream.readline()
@@ -1197,7 +1227,7 @@ def _codex_workers(config, *, strict=False, watch=None):
                 path = Path(path).resolve(strict=True)
                 if not any(path.is_relative_to(root) for root in roots) or not path.is_file():
                     continue
-                data, _ = _cached(path, _codex_scan, incremental=True, namespace='codex-worker')
+                data, _ = _cached(path, _codex_scan, incremental=True, namespace='codex-worker', span=_codex_span)
             except (OSError, ValueError, RuntimeError):
                 if strict and status == 'open':
                     raise

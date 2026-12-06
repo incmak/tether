@@ -428,22 +428,60 @@ class SubagentTests(unittest.TestCase):
         self.assertTrue(reader_entered.is_set())
         self.assertEqual(results, [(b'b' * 12, path.stat())])
 
-    def test_cached_small_append_finishes_during_big_read(self):
-        self.enterContext(patch.object(subagents, 'BIG_READ', 10))
-        path = self.root / 'growing'
-        path.write_bytes(b'c' * 13)
-
-        def reader(path, previous):
-            with path.open('rb') as stream:
-                if previous is not None:
-                    stream.seek(previous[0][1])
-                return stream.read()
-
-        subagents._cached(path, reader, incremental=True)
+    def test_cached_small_task_scan_append_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 100))
+        path = self.root / 'growing.jsonl'
+        path.write_bytes(b'{"type":"system","text":"' + b'c' * 200 + b'"}\n')
+        reader = lambda p, old: subagents._task_scan(p, old, root='/tmp/claude-test')
+        first, _ = subagents._cached(path, reader, incremental=True, span=subagents._task_span)
         with path.open('ab') as stream:
-            stream.write(b'append')
+            stream.write(b'{"type":"system"}\n')
         release = self.start_blocked_big_read()
-        self.assert_cached_read_finishes_before_release(path, reader, b'append', release, incremental=True)
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(
+            path, reader, incremental=True, span=subagents._task_span)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results[0][0]['_offset'], path.stat().st_size)
+        finally:
+            release.set()
+
+    def test_cached_monitor_footer_of_big_file_finishes_during_big_read(self):
+        self.enterContext(patch.object(subagents, 'BIG_READ', 100))
+        path = self.root / 'monitor.output'
+        path.write_bytes(b'x' * 500 + b'\n[exited with code 0]')
+        release = self.start_blocked_big_read()
+        results = []
+        thread = threading.Thread(target=lambda: results.append(subagents._cached(
+            path, subagents._monitor_footer, span=subagents._monitor_span)), daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results[0][0], ('finished', '[exited with code 0]'))
+        finally:
+            release.set()
+
+    def test_read_spans_count_each_reader_resume_point_and_extra_reads(self):
+        path = self.root / 'span.jsonl'
+        path.write_bytes(b'h' * 10 + b'\n' + b'p' * 1000)
+        size = path.stat().st_size
+        # A partial last line is read again from its start: one new byte can mean a big read.
+        task = ((0, size - 1), {'_offset': 11})
+        self.assertEqual(subagents._task_span(path, task, size), size - 11)
+        self.assertEqual(subagents._task_span(path, None, size), size)
+        self.assertEqual(subagents._task_span(path, ((0, size), {'_offset': 11}), size), size)
+        # _main also reads a tail of up to TAIL_BYTES.
+        self.assertEqual(subagents._main_span(path, ((0, size - 1), {'_offset': size - 1}), size), 1 + size)
+        # Codex resumes only while the header line is unchanged; otherwise it rescans the file.
+        header = subagents.sha256(b'h' * 10 + b'\n').digest()
+        self.assertEqual(subagents._codex_span(path, ((0, size - 1), {'_header': header, '_next_offset': size - 1}), size), 1)
+        self.assertEqual(subagents._codex_span(path, ((0, size - 1), {'_header': b'x', '_next_offset': size - 1}), size), size)
+        # The shell footer resumes 64 bytes before the old end; the monitor footer reads 200 bytes at most.
+        self.assertEqual(subagents._shell_span(path, ((0, size - 1), None), size), 1 + subagents._FOOTER_OVERLAP)
+        self.assertEqual(subagents._monitor_span(path, None, size), 200)
 
     def assert_cached_read_finishes_before_release(self, path, reader, expected, release, *, incremental=False):
         results = []
