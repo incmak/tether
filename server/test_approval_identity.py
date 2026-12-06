@@ -361,6 +361,40 @@ class ApprovalIdentityTests(unittest.TestCase):
                     self.assertEqual(captures, 1 if change == 'id' else 2)
                     self.assertEqual(self.keys, [])
 
+    def test_antigravity_command_refuses_a_chooser_that_fails_checks_before_a_key(self):
+        # B967 review 4: the approval id ignores the footer and the row marks. Before each key the fresh screen must be
+        # actionable and resolve the same target, or no key is sent.
+        changes = {
+            'unknown footer': lambda screen: re.sub(r'  ↑/↓ Navigate[^\n]*', '  Press y to also run the next one', screen, count=1),
+            'second selection mark': lambda screen: screen.replace('  4. No, cancel', '> 4. No, cancel', 1),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for action, last_capture in (('approve', 2), ('reject', 2), ('reject', 4)):
+                for name, change in changes.items():
+                    with self.subTest(path=path, action=action, capture=last_capture, change=name):
+                        self.use_antigravity_command(path)
+                        identifier = self.identifier()
+                        original = self.screen
+                        frames = [original] + [original.replace('> 1. ', '  1. ', 1).replace(f'  {row}. ', f'> {row}. ', 1)
+                                               for row in (2, 3, 4)]
+                        captures = 0
+                        self.keys.clear()
+
+                        def run(command, **kwargs):
+                            nonlocal captures
+                            if command[1] == 'capture-pane':
+                                captures += 1
+                                self.screen = frames[self.keys.count('Down')]
+                                if captures >= last_capture:
+                                    self.screen = change(self.screen)
+                            return self.run_tmux(command, **kwargs)
+
+                        with self.assertRaises(RuntimeError):
+                            terminal.respond_approval(self.entry, identifier, action=action, run=run)
+                        self.assertNotIn('Enter', self.keys)
+                        # Captures: 1 first read, 2 before Down, 3 cursor check, 4 before the second Down.
+                        self.assertEqual(self.keys, ['Down'] if last_capture == 4 else [])
+
     def test_antigravity_command_unknown_label_refuses_and_names_the_known_version(self):
         # A renamed one-time row leaves the chooser readable but without a target; a renamed reject row hides the chooser.
         for old, new, action in (('Yes, run command', 'Yes, run command again to rewind', 'approve'),

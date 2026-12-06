@@ -734,7 +734,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': reject,
+            '_reject': reject, '_agy_command': agy_command,
             # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
             # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
             'answers': {'approve': None if once is None else numbers[once],
@@ -4163,10 +4163,14 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                                                  anchored=not (pending or {}).get('_trust'))
         return screen, dict(pending, id=instance) if pending else None
 
-    def look(error, *, selected=None, key=None):
+    def look(error, *, selected=None, key=None, same_as=None):
         _, current = capture_approval()
         if (not current or current['id'] != identifier or claude and not current['actionable']
                 or selected is not None and current['_selected'] != selected
+                # Before a key: the id leaves out the row marks and the footer, so the fresh screen must also pass the
+                # checks the first read passed and answer with the same rows (B967 review 4).
+                or same_as is not None and (not current['actionable'] or any(
+                    current.get(field) != same_as.get(field) for field in ('_once', '_reject', '_agy_command')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
@@ -4181,7 +4185,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
             verify(entry, run)
             error = ('Could not confirm the selected approval choice. Review it in Termius.' if key == 'Enter'
                      else 'The approval changed. Review it again.')
-            look(error, selected=selected, key=key)
+            look(error, selected=selected, key=key, same_as=pending)
             try:
                 run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
             finally:
