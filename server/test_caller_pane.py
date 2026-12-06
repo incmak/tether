@@ -23,6 +23,33 @@ def handler(connection=None, peer=PEER, local=LOCAL):
     return SimpleNamespace(client_address=peer, connection=connection or SimpleNamespace(getsockname=lambda: local))
 
 
+class GateTests(unittest.TestCase):
+    def test_gate_responses(self):
+        for claimed, error, response in (
+                ('%1', None, None),
+                ('%2', caller_pane.Mismatch, (403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed='%2')})),
+                (None, caller_pane.Mismatch, (403, {'error': caller_pane.NO_PANE_MESSAGE})),
+                ({}, caller_pane.Mismatch, (403, {'error': caller_pane.NO_PANE_MESSAGE})),
+                ('%3', caller_pane.Unknown, (503, {'error': caller_pane.UNKNOWN_MESSAGE}))):
+            with self.subTest(claimed=claimed, error=error):
+                request, check = Mock(), Mock(side_effect=error)
+                self.assertIs(caller_pane.gate(request, claimed, verify=check), response is None)
+                check.assert_called_once_with(request, claimed)
+                if response is None:
+                    request.respond.assert_not_called()
+                else:
+                    request.respond.assert_called_once_with(*response)
+
+    def test_non_loopback_peer_is_refused_before_either_socket_lookup(self):
+        for peer in (('192.0.2.10', PEER[1]), ('2001:db8::10', PEER[1], 0, 0)):
+            with self.subTest(peer=peer):
+                connection = Mock()
+                request = handler(connection, peer=peer)
+                with self.assertRaises(caller_pane.Mismatch):
+                    caller_pane.verify(request, '%1')
+                connection.getsockname.assert_not_called()
+
+
 class LinuxProcTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(procinfo, 'DARWIN', False))

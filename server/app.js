@@ -30,7 +30,8 @@ let tabSignature = '', loadingTabs = false, lastDraft = '';
 let preferredSession = null;
 const shellModes = new Set();
 try { for (const id of JSON.parse(localStorage.getItem('shell-modes') || '[]')) shellModes.add(id); } catch {}
-let pendingApproval = null, approvalChoice = null, refreshing = false;
+let pendingApproval = null, pendingAttention = null, approvalChoice = null, refreshing = false;
+let hookCard = null, hookNotice = null, holdEpoch;
 const pendingMessages = new Map();
 const MAX_PENDING = 10, PENDING_LIFETIME = 30 * 60000, SHRINK_AFTER = 20000;
 const newestId = () => { let best = -1; for (const id of rendered.keys()) best = Math.max(best, parseFloat(id) || -1); return best; };
@@ -44,14 +45,33 @@ const workingLabel = document.createElement('span'); workingLabel.textContent = 
 const stopButton = document.createElement('button'); stopButton.type = 'button'; stopButton.textContent = 'Stop';
 working.append(workingLabel, stopButton);
 stopButton.addEventListener('click', async () => {
+  if (sending) return;
+  const draftKey = storageKey();
+  sending = true;
   stopButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, key: 'Escape'})});
-    if (!response.ok) throw new Error((await response.json()).error || 'Could not stop.');
-    showNotice('Stop sent', true); setTimeout(refresh, 500);
-  } catch (error) { showNotice(error.message); }
-  finally { stopButton.disabled = false; }
+      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity'})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Could not stop.');
+    if (data.restored) {
+      const withDraft = draft => draft.trim() ? data.restored + '\n\n' + draft : data.restored;
+      if (draftKey === storageKey()) {
+        input.value = withDraft(input.value);
+        saveDraft(); resizeInput();
+        showNotice('Stopped. Your message is back in the box.', true);
+      } else {
+        try {
+          localStorage.setItem(draftKey, withDraft(localStorage.getItem(draftKey) || ''));
+          showNotice('Stopped. Your message is in the previous chat’s message box.');
+        } catch {
+          showNotice('Stopped. Copy your previous message: ' + data.restored);
+        }
+      }
+    } else showNotice('Stop sent', true);
+    setTimeout(refresh, 500);
+  } catch (error) { showNotice(error.message); void refresh(); }
+  finally { sending = false; stopButton.disabled = false; }
 });
 const suggestion = document.querySelector('#suggestion');
 suggestion.firstElementChild.addEventListener('click', () => {
@@ -114,8 +134,8 @@ switcher.addEventListener('click', () => setPanel(tabs.hidden));
 tabs.addEventListener('click', event => { if (event.target.closest('[role="tab"]')) setPanel(false); });
 document.addEventListener('click', event => { if (!tabs.hidden && !event.target.closest('#tabs, #switcher')) setPanel(false); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tabs.hidden) { setPanel(false); switcher.focus(); } });
-function updateApproval(value) {
-  const changed = pendingApproval?.id !== value?.id;
+function updateApproval(value, newEpoch = false) {
+  const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
   panel.hidden = !value?.actionable;
@@ -136,32 +156,310 @@ function updateApproval(value) {
   for (const radio of options.querySelectorAll('input')) radio.disabled = !value?.actionable || sending;
   document.querySelector('#approval-submit').disabled = !value?.actionable || approvalChoice === null || sending;
 }
+
+// Match answerableQuestions in ui/src/api.ts: answer_input keys answers by question text and checks
+// multi-select labels as a set. The server never sends a card without questions or with repeated question text or labels.
+function answerableQuestions(questions) {
+  const unique = values => new Set(values).size === values.length;
+  return questions.length > 0 && unique(questions.map(question => question.question))
+    && questions.every(question => unique(question.options.map(option => option.label)));
+}
+
+// Match validateAskBridge in ui/src/api.ts. A missing bridge and a malformed bridge have different controls.
+function validateAskBridge(attention) {
+  const isObject = item => !!item && typeof item === 'object' && !Array.isArray(item);
+  const hasStrings = (item, keys) => keys.every(key => typeof item[key] === 'string');
+  const optionalStrings = (item, keys) => keys.every(key => item[key] === undefined || typeof item[key] === 'string');
+  if (!isObject(attention) || !('askBridge' in attention)) return undefined;
+  const ask = attention.askBridge;
+  if (!isObject(ask) || !hasStrings(ask, ['id', 'nonce']) || !optionalStrings(ask, ['tool'])
+      || (ask.waiting !== undefined && !Number.isFinite(ask.waiting))
+      || (ask.agent != null && (!isObject(ask.agent) || (ask.agent.type !== null && typeof ask.agent.type !== 'string')))
+      || !Array.isArray(ask.choices) || !ask.choices.every(choice => isObject(choice)
+        && hasStrings(choice, ['id', 'label'])
+        && (choice.tone === 'primary' || choice.tone === 'default' || choice.tone === 'danger'))) return 'mismatch';
+  switch (ask.kind) {
+    case 'ask':
+      if (!Array.isArray(ask.questions) || !ask.questions.every(question => isObject(question)
+        && typeof question.question === 'string' && optionalStrings(question, ['header'])
+        && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
+        && Array.isArray(question.options) && question.options.every(option => isObject(option)
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))
+        || !answerableQuestions(ask.questions)) return 'mismatch';
+      break;
+    case 'plan':
+      if (typeof ask.plan !== 'string') return 'mismatch';
+      break;
+    case 'permission': {
+      const {detail} = ask;
+      if (!isObject(detail) || typeof detail.title !== 'string'
+          || !optionalStrings(detail, ['description', 'command', 'path', 'preview'])
+          || (detail.truncated !== undefined && typeof detail.truncated !== 'boolean')
+          || (detail.flags !== undefined && (!Array.isArray(detail.flags)
+            || !detail.flags.every(flag => isObject(flag) && typeof flag.text === 'string'
+              && (flag.tone === undefined || flag.tone === 'danger'))))) return 'mismatch';
+      break;
+    }
+    default: return 'mismatch';
+  }
+  return ask;
+}
+
+function addHookQuestion(add, form, question, index, count) {
+  const field = add('fieldset', '', form);
+  const legend = add('legend', '', field);
+  const header = count > 1 ? `Question ${index + 1} of ${count}${question.header ? ' · ' + question.header : ''}` : question.header;
+  if (header) add('span', header, legend).className = 'hook-question-header';
+  add('strong', question.question, legend);
+  const multi = question.multiSelect;
+  if (multi) add('span', 'Choose one or more.', legend).className = 'hook-hint';
+  const picked = new Set();
+  const name = 'hook-answer-' + index;
+  for (const option of question.options) {
+    const row = add('label', '', field);
+    row.className = 'hook-option';
+    const input = add('input', '', row);
+    input.type = multi ? 'checkbox' : 'radio';
+    input.name = name;
+    input.value = option.label;
+    const copy = add('span', '', row);
+    add('strong', option.label, copy);
+    if (option.description) add('small', option.description, copy);
+    if (option.preview?.trim()) {
+      const preview = add('pre', option.preview, field);
+      preview.className = 'hook-option-preview';
+      preview.tabIndex = 0;
+      preview.setAttribute('role', 'region');
+      preview.setAttribute('aria-label', 'Preview: ' + option.label);
+    }
+    input.addEventListener('input', () => {
+      if (!multi) {
+        picked.clear();
+        other.value = '';
+      }
+      if (input.checked) picked.add(input);
+      else picked.delete(input);
+    });
+  }
+  const label = add('label', '', field);
+  label.className = 'hook-other';
+  add('span', multi ? 'Add your own answer' : 'Or write your own answer', label);
+  const other = add('input', '', label);
+  other.type = 'text';
+  other.maxLength = 2000;
+  other.addEventListener('input', () => {
+    if (!multi && other.value.trim()) {
+      for (const input of picked) input.checked = false;
+      picked.clear();
+    }
+  });
+  return () => {
+    const typed = other.value.trim();
+    const labels = [...picked].map(input => input.value);
+    if (multi) return typed ? [...labels, typed].join(', ') : labels;
+    return typed || labels[0] || '';
+  };
+}
+
+// Match server/ask_bridge.py MAX_ANSWER and answer_input (Python json.dumps defaults).
+const MAX_ANSWER = 16384;
+function pythonJsonLength(answers) {
+  const stringLength = value => {
+    const quoted = JSON.stringify(value);
+    // Each remaining non-ASCII UTF-16 code unit becomes a six-byte escape.
+    return quoted.length + 5 * (quoted.match(/[^\x20-\x7e]/g)?.length ?? 0);
+  };
+  const entries = Object.entries(answers);
+  let length = 2 + 2 * Math.max(0, entries.length - 1); // braces and comma-space separators
+  for (const [question, value] of entries) {
+    length += stringLength(question) + 2; // colon-space
+    length += Array.isArray(value)
+      ? 2 + 2 * Math.max(0, value.length - 1) + value.reduce((sum, item) => sum + stringLength(item), 0)
+      : stringLength(value);
+  }
+  return length;
+}
+
+function addHookAnswerForm(add, card, questions) {
+  const form = add('form', '');
+  const read = questions.map((question, index) => addHookQuestion(add, form, question, index, questions.length));
+  const answerMap = values => Object.fromEntries(questions.map((question, index) => [question.question, values[index]]));
+  const actions = add('div', '', form);
+  const send = add('button', '', actions);
+  send.type = 'submit';
+  send.className = 'primary';
+  const hint = add('p', '', form);
+  hint.className = 'hook-hint';
+  card.updateAnswerForm = disabled => {
+    const values = read.map(answer => answer());
+    const missing = values.findIndex(value => {
+      const text = Array.isArray(value) ? value.join(', ') : value;
+      // Python str.strip also treats U+001C through U+001F as whitespace.
+      return text === '(notes only)' || !/[^\p{White_Space}\x1c-\x1f]/u.test(text);
+    });
+    const tooLong = missing === -1 && pythonJsonLength(answerMap(values)) > MAX_ANSWER;
+    send.disabled = disabled || missing !== -1 || tooLong;
+    send.textContent = card.busy ? 'Sending…' : questions.length > 1 ? 'Send answers' : 'Send answer';
+    hint.textContent = tooLong ? 'Your answers are too long to send. Shorten your own answer.'
+      : missing !== -1 && questions.length > 1 ? `Answer question ${missing + 1} to send.` : '';
+    hint.hidden = !hint.textContent;
+  };
+  form.addEventListener('input', () => setHookButtons(card));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (send.disabled) return;
+    void answerHookCard(card, 'answer', answerMap(read.map(answer => answer())));
+  });
+  return actions;
+}
+
+function updateHookCard(ask, attentionText) {
+  const panel = document.querySelector('#hook-card');
+  panel.hidden = !ask;
+  if (!ask) {
+    hookCard = null;
+    panel.replaceChildren();
+  } else if (ask === 'mismatch') {
+    if (hookCard !== 'mismatch') {
+      hookCard = 'mismatch';
+      const message = document.createElement('p');
+      message.id = 'hook-title';
+      message.setAttribute('role', 'status');
+      message.textContent = 'Tether is updating. Wait a minute, then reload this page to answer.';
+      panel.replaceChildren(message);
+    }
+  } else if (hookCard?.id !== ask.id || hookCard.nonce !== ask.nonce
+      || hookCard.session !== selected || hookCard.thread !== thread) {
+    const card = hookCard = {id: ask.id, nonce: ask.nonce, session: selected, thread, kind: ask.kind,
+      agent: ask.agent, busy: false, done: false};
+    const add = (tag, text, parent = panel) => {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      parent.append(node);
+      return node;
+    };
+    panel.replaceChildren();
+    const title = ask.kind === 'plan' ? 'Review plan' : attentionText;
+    add('strong', title).id = 'hook-title';
+    if (ask.kind === 'permission') {
+      if (ask.detail.description) add('p', ask.detail.description);
+      if (ask.detail.path) add('p', ask.detail.path);
+      for (const flag of ask.detail.flags || []) {
+        const line = add('p', flag.text);
+        if (flag.tone === 'danger') line.className = 'hook-warning';
+      }
+      const detail = ask.detail.command ?? ask.detail.preview;
+      if (detail) add('pre', detail).tabIndex = 0;
+      if (ask.detail.truncated) add('p', 'Shortened');
+    } else if (ask.kind === 'plan') {
+      add('pre', ask.plan).tabIndex = 0;
+    }
+    const buttons = ask.kind === 'ask' ? addHookAnswerForm(add, card, ask.questions) : add('div', '');
+    buttons.className = 'hook-actions';
+    const choices = ask.choices.filter(choice => choice.id !== 'answer');
+    for (const choice of choices) {
+      const button = add('button', ask.kind === 'ask' && choice.id === 'handoff' ? 'Answer from the screen' : choice.label, buttons);
+      button.type = 'button';
+      button.className = choice.tone;
+      button.addEventListener('click', () => answerHookCard(card, choice.id));
+    }
+    add('div', '').setAttribute('role', 'alert');
+  }
+  if (hookCard && hookCard !== 'mismatch') setHookButtons(hookCard);
+  updateModelKeys();
+}
+
+function setHookButtons(card) {
+  const disabled = !writable || card.busy || card.done;
+  for (const control of document.querySelectorAll('#hook-card input, #hook-card button[type="button"]')) {
+    control.disabled = disabled;
+  }
+  card.updateAnswerForm?.(disabled);
+}
+
+async function answerHookCard(card, choice, answers) {
+  if (hookCard !== card || !writable || card.busy || card.done) return;
+  const {id, nonce, session, thread: conversation} = card;
+  const alert = document.querySelector('#hook-card [role="alert"]');
+  alert.textContent = '';
+  card.busy = true;
+  setHookButtons(card);
+  try {
+    const requestId = crypto.randomUUID?.() ?? Date.now() + '-' + Math.random().toString(36).slice(2);
+    const response = await fetch('/mobile/api/ask-answer', {method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
+      body: JSON.stringify({session, thread: conversation, id, nonce, requestId, choice, answers})});
+    if (response.status === 409) {
+      const failure = await response.json().catch(() => ({}));
+      card.done = failure?.hold !== true;
+      alert.textContent = card.done ? 'This request is no longer waiting.' : failure.error;
+    } else if (response.status === 400) {
+      const failure = await response.json().catch(() => ({}));
+      alert.textContent = typeof failure?.error === 'string' && failure.error ? failure.error : 'Could not send the answer.';
+    } else if (response.ok && (await response.json()).status === (choice === 'handoff' ? 'handoff' : 'submitted')) {
+      card.done = true;
+      if (selected === session && thread === conversation) {
+        const deny = card.kind === 'permission' && !card.agent && choice === 'deny';
+        const revise = card.kind === 'plan' && choice === 'revise';
+        if (hookCard === card) await refresh();
+        if ((deny || revise) && selected === session && thread === conversation
+            && (hookCard ? hookCard === card : !pendingApproval && !pendingAttention)) {
+          showNotice(deny ? 'Deny sent. Tell Claude what to do instead.' : 'Sent. Tell Claude what to change in the plan.', true);
+          hookNotice = card;
+          input.focus({preventScroll: true});
+        }
+      }
+    } else {
+      throw new Error('Could not send the answer.');
+    }
+  } catch (failure) {
+    alert.textContent = failure.message;
+  } finally {
+    card.busy = false;
+    if (hookCard === card) setHookButtons(card);
+  }
+}
 document.querySelector('#attention-card .raw-toggle').addEventListener('click', event => {
   const raw = document.querySelector('#attention').classList.toggle('raw');
   event.target.textContent = raw ? 'Hide terminal' : 'Show terminal';
 });
 function updateAttention(value) {
+  pendingAttention = value;
   const panel = document.querySelector('#attention'), text = document.querySelector('#attention-text');
   const wasHidden = panel.hidden;
   panel.hidden = !value;
   if (!value) { document.querySelector('#attention-error').textContent = ''; return; }
   const atBottom = text.scrollHeight - text.scrollTop - text.clientHeight < 40;
   const info = value.reason === 'info';
+  // Codex's agent command center and its blocked cards: Tether sends no keys there (a key lands on a row or a chat
+  // that nobody checked), so the page names the screen and offers only the interactive terminal, as the React card does.
+  const center = value.reason === 'command-center';
+  const heading = info ? 'Terminal panel' : !center ? 'Terminal needs input'
+    : value.center?.state === 'locked' ? 'Conversation open elsewhere'
+    : value.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center';
   text.textContent = info ? value.body : value.text;
-  panel.setAttribute('aria-label', info ? 'Terminal panel' : 'Terminal needs input');
-  panel.querySelector(':scope > strong').textContent = info ? 'Terminal panel' : 'Terminal needs input';
-  document.querySelector('#attention-type').style.display = info ? 'none' : '';
+  panel.setAttribute('aria-label', heading);
+  panel.querySelector(':scope > strong').textContent = heading;
+  const note = document.querySelector('#attention-note');  // null on a page from before the note
+  if (note) note.hidden = !center;
+  if (note) note.textContent = !center ? '' : [value.unread?.message ?? value.center?.message,
+    value.unread?.kind === 'blocked' || value.center?.state === 'locked' ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.',
+  ].filter(Boolean).join(' ');
+  const claude = agent === 'claude';
+  const loginCode = claude && value.login?.code && value.login.url;
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
-  // Anything else shows the raw keys: a card answer must name the question it answers, so the server can refuse a stale one.
+  // Screen keys for Claude come from the same status as the card.
   const card = document.querySelector('#attention-card'), answers = (value.options || []).filter(option => !option.free);
   const choices = !info && !value.ask_current?.multi && typeof value.menu_verified === 'string' && answers.length > 1;
   panel.classList.toggle('as-card', choices);
   card.hidden = !choices;
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
-  const terminalOnly = !info && value.reason === 'menu' && !choices;
+  const terminalOnly = !info && (center || !choices &&
+    (value.reason === 'menu' || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
   document.querySelector('#attention-terminal').hidden = !terminalOnly;
   if (terminalOnly) {
     document.querySelector('#attention-keys').style.display = 'none';
@@ -173,7 +471,8 @@ function updateAttention(value) {
   for (const button of document.querySelectorAll('#attention-keys button')) {
     const key = button.dataset.key;
     button.hidden = choices ? key !== 'Escape'
-      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') ? !yesNo : false;
+      : /^\d$/.test(key) ? !numbers.has(key) : (key === 'y' || key === 'n') && !yesNo;
+    button.disabled = claude && !screenKeyBinding(value, key);
   }
   if (!choices) return;
   card.querySelector('.q').textContent = value.question || 'Choose an option';
@@ -194,27 +493,35 @@ function updateAttention(value) {
     }));
   }
 }
+function screenKeyBinding(card, key) {
+  return card?.screenPrompt && card.screenKeys?.includes(key) ? {screenPrompt: card.screenPrompt} : null;
+}
 async function sendTerminalInput(path, payload) {
   const error = document.querySelector('#attention-error');
   error.textContent = '';
   try {
     const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify(Object.assign({session: selected, thread}, payload))});
+      body: JSON.stringify(Object.assign({session: selected, thread, holdEpoch}, payload))});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not send input.');
     setTimeout(refresh, 400);
-  } catch (failure) { error.textContent = failure.message; }
+  } catch (failure) { error.textContent = failure.message; void refresh(); }
 }
-document.querySelector('#attention-terminal').addEventListener('click', () => {
-  openModelPicker(selected, thread);
-});
+document.querySelector('#attention-terminal').addEventListener('click', () => openModelPicker(selected, thread));
 for (const button of document.querySelectorAll('#attention-keys button'))
-  button.addEventListener('click', () => sendTerminalInput('/mobile/api/key', {key: button.dataset.key}));
+  button.addEventListener('click', () => {
+    if (!pendingAttention || button.hidden || button.disabled) return;
+    const key = button.dataset.key;
+    const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : {};
+    if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding, ...(key === 'Escape' ? {escape: 'key'} : {})});
+  });
 document.querySelector('#attention-type').addEventListener('submit', event => {
   event.preventDefault();
   const field = document.querySelector('#attention-input');
   if (!field.value) return;
-  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true}); field.value = '';
+  const login_url = agent === 'claude' ? pendingAttention?.login?.url : undefined;
+  if (agent === 'claude' && (!pendingAttention?.login?.code || !login_url)) return;
+  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url}); field.value = '';
 });
 const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 function storageKey() { return 'chat-draft:' + selected + ':' + thread; }
@@ -226,6 +533,7 @@ function resizeInput() {
 }
 const clearDraftButton = document.querySelector('#clear-draft');
 function showNotice(text, transient = false) {
+  hookNotice = null;
   clearTimeout(noticeTimer); notice.textContent = text; clearDraftButton.hidden = true;
   if (transient) noticeTimer = setTimeout(() => { notice.textContent = ''; }, 3000);
 }
@@ -379,10 +687,12 @@ function select(entry) {
     saveDraft();
     views.set(selected + ':' + thread, {scroll: scrollY, follow: nearBottom()});
   }
-  selected = entry.id; thread = entry.thread; agent = entry.agent; writable = entry.writable; windowLimit = 150; loadingEarlier = null;
+  selected = entry.id; thread = entry.thread; holdEpoch = entry.holdEpoch; agent = entry.agent; writable = entry.writable; windowLimit = 150; loadingEarlier = null;
   generation++; initial = true; rendered.clear(); chat.replaceChildren(); latest.hidden = true;
   updateUsage({}); showNotice('');
   updateApproval(null);
+  updateAttention(null);
+  updateHookCard(null);
   document.querySelector('#launch-agent').hidden = entry.agent !== 'shell';
   try { localStorage.setItem('chat-session', selected); input.value = localStorage.getItem(storageKey()) || ''; } catch { input.value = ''; }
   resizeInput(); input.disabled = !writable; send.disabled = !writable; renderAttachments();
@@ -489,6 +799,7 @@ async function refresh(pushed) {
     }
     if (version !== generation) return;
     if (thread !== data.thread) {
+      if (hookNotice) showNotice('');
       saveDraft(); thread = data.thread; windowLimit = 150; loadingEarlier = null; rendered.clear(); chat.replaceChildren(); initial = true;
       try { input.value = localStorage.getItem(storageKey()) || ''; } catch { input.value = ''; }
       resizeInput();
@@ -502,8 +813,14 @@ async function refresh(pushed) {
     document.querySelector('#launch-agent').hidden = agent !== 'shell';
     document.querySelector('#launch-agent p').textContent = starting ? 'Starting ' + agentNames[starting.agent] + '…' : 'Start an agent in this tmux pane';
     for (const button of document.querySelectorAll('#launch-agent button')) button.disabled = !!starting || sending;
-    updateApproval(data.approval);
-    updateAttention(data.attention);
+    const bridge = validateAskBridge(data.attention);
+    if (hookNotice && (bridge ? bridge === 'mismatch' || bridge.id !== hookNotice.id || bridge.nonce !== hookNotice.nonce
+      : data.approval || data.attention || data.plan)) showNotice('');
+    const newEpoch = holdEpoch !== data.holdEpoch;
+    holdEpoch = data.holdEpoch;
+    updateApproval(bridge ? null : data.approval, newEpoch);
+    updateAttention(bridge ? null : data.attention);
+    updateHookCard(bridge, data.attention?.text);
     suggestion.firstElementChild.dataset.text = data.suggestion || '';
     suggestion.firstElementChild.textContent = data.suggestion || '';
     suggestion.hidden = !data.suggestion || !!input.value || !writable;
@@ -842,32 +1159,58 @@ document.querySelector('#screen-copy').addEventListener('click', async event => 
 });
 const modelDialog = document.querySelector('#model-dialog');
 const modelFrame = document.querySelector('#model-frame');
-let modelSession = null, modelThread = null;
+if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
+window.TetherTerminalIme?.attachTerminalIme(modelFrame);
+let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
+const modelKeys = document.querySelector('#model-keys');
+const sendingModelKeys = new Set();
+function modelKeyBinding(key) {
+  if (!modelSession || modelKeys.hidden) return null;
+  if (modelAgent !== 'claude' || key === 'C-c') return {};
+  if (modelSession !== selected || modelThread !== thread) return null;
+  return screenKeyBinding(pendingApproval ?? pendingAttention, key);
+}
+function updateModelKeys() {
+  const current = modelSession === selected && modelThread === thread;
+  if (current) { modelEpoch = holdEpoch; modelAgent = agent; }
+  const held = current && !!hookCard;
+  modelKeys.hidden = held;
+  for (const button of modelKeys.querySelectorAll('button')) {
+    button.hidden = button.dataset.key === 'C-c' && modelAgent !== 'claude';
+    button.disabled = sendingModelKeys.has(button) || !modelKeyBinding(button.dataset.key);
+  }
+  document.querySelector('#model-hold').hidden = !held;
+}
 // The live view and the key buttons act on the same pane: "z%N" shows that pane (zoomed), never the session's active tab.
 function openModelPicker(session, conversation) {
   if (!/^%[0-9]+$/.test(session || '')) { showNotice('Could not find the terminal for this tab. Refresh and try again.'); return; }
-  modelSession = session; modelThread = conversation;
+  modelSession = session; modelThread = conversation; modelAgent = agent; modelEpoch = holdEpoch;
+  updateModelKeys();
   document.querySelector('#model-error').textContent = '';
   modelFrame.src = '/terminal/live/?arg=' + encodeURIComponent('z' + session);
   modelDialog.showModal();
 }
 document.querySelector('#close-model').addEventListener('click', () => modelDialog.close());
 modelDialog.addEventListener('close', () => {
-  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null;
+  modelFrame.src = 'about:blank'; modelSession = null; modelThread = null; modelAgent = null; modelEpoch = undefined;
   refresh();
   if (!input.disabled) input.focus({preventScroll: true});
 });
-for (const button of document.querySelectorAll('#model-keys button')) button.addEventListener('click', async () => {
-  if (!modelSession) return;
+for (const button of modelKeys.querySelectorAll('button')) button.addEventListener('click', async () => {
+  const key = button.dataset.key;
+  const binding = modelKeyBinding(key);
+  if (!binding || button.disabled || button.hidden) return;
+  sendingModelKeys.add(button);
   button.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: modelSession, thread: modelThread, key: button.dataset.key})});
+      body: JSON.stringify({session: modelSession, thread: modelThread, key, holdEpoch: modelEpoch, ...binding, ...(key === 'Escape' ? {escape: 'key'} : {})})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not send key.');
     document.querySelector('#model-error').textContent = '';
-  } catch (error) { document.querySelector('#model-error').textContent = error.message; }
-  finally { button.disabled = false; }
+    await refresh();
+  } catch (error) { document.querySelector('#model-error').textContent = error.message; void refresh(); }
+  finally { sendingModelKeys.delete(button); updateModelKeys(); }
 });
 
 // Model sheet: the server reads the agent's own /model picker (each agent draws it differently) and drives it, so the page
@@ -891,18 +1234,19 @@ function paintModelSheet() {
 }
 async function openModelSheet() {
   if (!selected || modelSheet.open) return;
-  const session = selected, conversation = thread;
+  const session = selected, conversation = thread, epoch = holdEpoch;
   modelBase = null; modelChoice = effortChoice = null;
   msModels.replaceChildren(); msEfforts.replaceChildren(); msEffort.hidden = true; msApply.disabled = true;
   msNote.textContent = 'Reading the model list… this takes a few seconds.';
   document.querySelector('#ms-scope').textContent = '';
   modelSheet.showModal();
   try {
-    const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation});
+    const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation, holdEpoch: epoch});
     if (!modelSheet.open) return;
     const current = data.models.find(model => model.current) || data.models[0];
     // Row ids are list positions. The label lets the server refuse when the row now holds another model.
-    modelBase = {model: current?.id, effort: data.current_effort || null, labels: new Map(data.models.map(model => [model.id, model.label]))};
+    modelBase = {session, thread: conversation, holdEpoch: epoch, model: current?.id, effort: data.current_effort || null,
+      labels: new Map(data.models.map(model => [model.id, model.label]))};
     modelsWithoutEffort = new Set(data.models.filter(model => model.effort === false).map(model => model.id));
     modelChoice = modelBase.model; effortChoice = modelBase.effort;
     for (const model of data.models) {
@@ -926,14 +1270,15 @@ async function openModelSheet() {
 }
 msApply.addEventListener('click', async () => {
   if (!modelBase) return;
-  const session = selected, conversation = thread;
   msApply.disabled = true; msNote.textContent = 'Applying… the agent is being switched.';
   try {
     // active: an effort change for the current model must not switch to another model when the list is old.
-    const data = await modelRequest('/mobile/api/model', {session, thread: conversation, model: modelChoice,
+    const data = await modelRequest('/mobile/api/model', {session: modelBase.session, thread: modelBase.thread,
+      holdEpoch: modelBase.holdEpoch, model: modelChoice,
       label: modelBase.labels.get(modelChoice), active: modelChoice === modelBase.model,
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
-    modelSheet.close(); showNotice(data.message || 'Model changed.', true); refresh();
+    const feedback = [data.message || 'Model changed.', data.note].filter(Boolean).join(' · ');
+    modelSheet.close(); showNotice(feedback, true); refresh();
   } catch (error) { msNote.textContent = error.message; paintModelSheet(); }
 });
 document.querySelector('#ms-close').addEventListener('click', () => modelSheet.close());
@@ -984,7 +1329,7 @@ clearDraftButton.addEventListener('click', async () => {
   clearDraftButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/clear-draft', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread})});
+      body: JSON.stringify({session: selected, thread, holdEpoch})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not clear the draft.');
     showNotice('Agent draft cleared. Send your message again.', true);
@@ -1126,11 +1471,11 @@ document.querySelector('#approval-submit').addEventListener('click', async () =>
   for (const tab of tabs.querySelectorAll('button')) tab.disabled = true;
   try {
     const response = await fetch('/mobile/api/approval', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, approval: pendingApproval.id, choice: approvalChoice})});
+      body: JSON.stringify({session: selected, thread, holdEpoch, approval: pendingApproval.id, choice: approvalChoice})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Approval response failed.');
     showNotice('Approval response submitted', true); await refresh();
-  } catch (error) { showNotice(error.message); }
+  } catch (error) { showNotice(error.message); void refresh(); }
   finally {
     sending = false; for (const tab of tabs.querySelectorAll('button')) tab.disabled = false;
     updateApproval(pendingApproval);
@@ -1317,7 +1662,7 @@ document.querySelector('#rename-session').addEventListener('click', async () => 
   if (!name || name === button.dataset.tmuxSession) return;
   try {
     const response = await fetch('/mobile/api/rename', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({pane: selected, name})});
+      body: JSON.stringify({pane: selected, name, thread, holdEpoch})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not rename the session.');
     tabSignature = ''; await refreshTabs(); showNotice('Renamed to ' + name, true);

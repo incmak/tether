@@ -1,0 +1,195 @@
+import unittest_isolated  # noqa: F401
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+import terminal_input as terminal
+from prompt_actions import plain
+
+
+FIXTURES = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.22_working'
+BUSY_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_busy')
+
+
+def capture(name, folder=FIXTURES):
+    return (folder / (name + '.ansi')).read_text(encoding='utf-8')
+
+
+def fixture_rows(name):
+    return plain(capture(name)).rstrip().splitlines()
+
+
+class AntigravityScreenWorkingTests(unittest.TestCase):
+    def test_captured_screens(self):
+        self.assertEqual(len(list(FIXTURES.glob('*.ansi'))), 34)
+        for path in sorted(FIXTURES.iterdir()):
+            if path.name == 'README.md':
+                continue
+            with self.subTest(frame=path.name):
+                self.assertEqual(path.suffix, '.ansi')
+                if path.stem.startswith(('working_', 'hook_working_')):
+                    expected = True
+                elif path.stem.startswith('idle_') or path.stem == 'hook_idle':
+                    expected = False
+                elif path.stem.startswith(('approval_', 'overlay_')):
+                    expected = None
+                else:
+                    self.fail(f'Unknown capture group: {path.name}')
+                self.assertIs(terminal.antigravity_screen_working(plain(capture(path.stem))), expected)
+
+    def assert_edited_screen(self, expected, name, start, stop, *replacement):
+        rows = fixture_rows(name)
+        rows[start:stop] = replacement
+        self.assertIs(terminal.antigravity_screen_working('\n'.join(rows)), expected)
+
+    def test_status_row_must_touch_composer(self):
+        status_row = fixture_rows('working_tool')[-5]
+        self.assert_edited_screen(False, 'working_tool', -5, -4, '  ' + status_row)
+        for row in ('', '● Running (sleep 30)', '▸ Thought for 5s, 303 tokens'):
+            with self.subTest(row=row):
+                self.assert_edited_screen(False, 'working_tool', -4, -4, row)
+        reply = fixture_rows('idle_reply_is_status_row')[-6]
+        self.assert_edited_screen(True, 'idle_reply_is_status_row', -6, -4, reply[2:])
+
+    def test_queued_row_must_end_with_send_hint(self):
+        queued = fixture_rows('working_queued')[-5]
+        self.assert_edited_screen(False, 'working_queued', -5, -4,
+                                  queued.removesuffix(' (alt+m to send immediately)'))
+
+    def test_composer_and_task_panel_must_match(self):
+        top_rule = fixture_rows('working_tool')[-4]
+        self.assert_edited_screen(None, 'working_tool', -1, -1, '  ↑/↓ Navigate · enter Select')
+        self.assert_edited_screen(None, 'working_tool', -1, None, 'my custom status line')
+        self.assert_edited_screen(None, 'working_tool', -4, -3, top_rule[:-1])
+        self.assert_edited_screen(None, 'working_tool', -3, -2, 'x')
+        self.assert_edited_screen(None, 'working_loading_task_panel', -2, -1)
+
+    def test_footer_is_optional(self):
+        self.assert_edited_screen(True, 'working_tool', -1, None)
+
+
+class AntigravityInputBoxTests(unittest.TestCase):
+    def test_captured_composers(self):
+        expected = {
+            'approval_command': None,
+            'approval_command_2': None,
+            'hook_idle': (42, 43),
+            'hook_working_generating': (11, 12),
+            'idle_accept_edits_mode': (41, 42),
+            'idle_after_escape': (41, 42),
+            'idle_after_escape_draft': (41, 42),
+            'idle_after_queued': (42, 43),
+            'idle_after_queued_narrow50': (42, 43),
+            'idle_draft_multirow': (40, 43),
+            'idle_long_reply': (42, 43),
+            'idle_mode_placeholder': (42, 43),
+            'idle_narrow40': (41, 42),
+            'idle_narrow50': (42, 43),
+            'idle_reply_is_status_row': (34, 35),
+            'idle_reply_quotes_status': (29, 30),
+            'idle_shell_prints_status': (42, 43),
+            'idle_start': (9, 10),
+            'idle_task_panel': (17, 18),
+            'idle_task_panel_reply': (39, 40),
+            'overlay_help': None,
+            'overlay_slash': (34, 35),
+            'overlay_tasks': None,
+            'working_accept_edits_mode': (42, 43),
+            'working_loading_task_panel': (21, 22),
+            'working_narrow40_title': (42, 43),
+            'working_narrow40_working': (42, 43),
+            'working_queued': (42, 43),
+            'working_queued_two_narrow50': (42, 43),
+            'working_reasoning_title': (42, 43),
+            'working_tip_draft': (41, 42),
+            'working_tip_narrow50': (42, 43),
+            'working_tool': (15, 16),
+            'working_tool_9s': (15, 16),
+            'busy_before_send': (11, 12),
+            'busy_draft': (12, 13),
+            'busy_narrow50': (19, 20),
+            'queued': (13, 14),
+            'queued_long': (13, 14),
+            'queued_multiline': (13, 14),
+            'queued_narrow50': (20, 21),
+        }
+        paths = [*sorted(FIXTURES.glob('*.ansi')), *sorted(BUSY_FIXTURES.glob('*.ansi'))]
+        self.assertCountEqual([path.stem for path in paths], expected.keys())
+        for path in paths:
+            with self.subTest(frame=path.name):
+                box = expected[path.stem]
+                busy = path.parent == BUSY_FIXTURES or path.stem.startswith(('working_', 'hook_working_'))
+                rows = plain(capture(path.stem, path.parent)).splitlines()
+                self.assertEqual(terminal.antigravity_input_box(rows), None if busy else box)
+                self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), box)
+
+    def test_busy_footer_requires_a_verified_composer_and_spinner(self):
+        for name, offset, replacement in (
+            ('working_tool', -5, '  ⣽  Running command... 2s'),
+            ('working_tool', -2, '  invalid rule'),
+            ('working_loading_task_panel', -3, '  invalid task row'),
+            ('working_loading_task_panel', -2, '─' * 119),
+        ):
+            with self.subTest(frame=name, offset=offset):
+                rows = fixture_rows(name)
+                rows[offset] = replacement
+                self.assertIsNone(terminal.antigravity_input_box(rows, busy_ok=True))
+
+    def test_busy_readers_and_slash_commands_refuse_without_sending_keys(self):
+        entry = {'id': '%agy', 'agent': 'antigravity'}
+        for name in ('busy_before_send', 'queued'):
+            with self.subTest(frame=name):
+                run = Mock(return_value=Mock(stdout=capture(name, BUSY_FIXTURES)))
+                with patch.object(terminal, 'verify'):
+                    for action in (
+                        lambda: terminal.prompt_draft(entry, run),
+                        lambda: terminal.prompt_draft(entry, run, read_only=True),
+                        lambda: terminal.empty_prompt(entry, run),
+                        lambda: terminal.submit(entry, '/help', run),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, 'Antigravity is working'):
+                            action()
+                self.assertFalse(any(call.args[0][1] in ('paste-buffer', 'send-keys') for call in run.call_args_list))
+
+    def test_busy_prompt_preserves_a_typed_draft(self):
+        run = Mock(return_value=Mock(stdout=capture('busy_draft', BUSY_FIXTURES)))
+        entry = {'id': '%agy', 'agent': 'antigravity'}
+        with patch.object(terminal, 'verify'), self.assertRaises(terminal.DraftError):
+            terminal.submit(entry, 'Keep working.', run)
+        self.assertFalse(any(call.args[0][1] in ('paste-buffer', 'send-keys') for call in run.call_args_list))
+
+
+class AntigravityLiveStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = {'id': '%agy', 'agent': 'antigravity', 'thread': 'thread',
+                      'process_start': '1234', 'transcript': 'unused', 'writable': True}
+        self.run = Mock(side_effect=AssertionError('status must not touch tmux'))
+        self.enterContext(patch.object(terminal, 'capture_notices'))
+        self.enterContext(patch.object(terminal, '_attention_seen', {}))
+        self.enterContext(patch.object(terminal.prompt_actions, 'ledger'))
+        self.enterContext(patch.object(terminal.prompt_actions, 'metadata',
+                                       side_effect=AssertionError('status must not read pane metadata')))
+
+    def status(self, name, report=None):
+        with patch.object(terminal, 'current_report', return_value=report or {}):
+            return terminal._live_status(self.entry, self.run, capture(name))
+
+    def test_without_hook(self):
+        for name, state in (
+            ('working_tool', 'Working'),
+            ('idle_reply_quotes_status', 'Idle'),
+            ('idle_reply_is_status_row', 'Idle'),
+        ):
+            with self.subTest(frame=name):
+                self.assertEqual(self.status(name)['state'], state)
+        for name in ('overlay_slash', 'approval_command'):
+            with self.subTest(frame=name):
+                self.assertNotEqual(self.status(name)['state'], 'Working')
+
+    def test_busy_report_is_an_independent_signal(self):
+        self.assertEqual(self.status('idle_start', {'agent_state': 'working'})['state'], 'Working')
+
+    def test_pending_confirmation_takes_precedence_over_working(self):
+        result = self.status('working_tool', {'tool_confirmation_pending': True})
+        self.assertEqual(result['state'], 'Approval')
+        self.assertFalse(result['approval']['actionable'])

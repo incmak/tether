@@ -1,0 +1,1 @@
+{"version":2,"plugins":{"playwright@claude-plugins-official":[{"scope":"user","installPath":"INSTALL_ROOT/plugins/cache/claude-plugins-official/playwright/fixture"}]}}

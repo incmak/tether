@@ -31,10 +31,9 @@ function navigation(page, ctx) {
 
 async function openShare(page, ctx) {
   const nav = navigation(page, ctx)
-  if (ctx.phone) {
-    await nav.getByRole('button', { name: 'More', exact: true }).click()
-    await nav.getByRole('menuitem', { name: 'Share', exact: true }).click()
-  } else await nav.getByRole('button', { name: 'Share', exact: true }).click()
+  await nav.getByRole('button', { name: 'More', exact: true }).click()
+  if (ctx.phone) await nav.getByRole('menuitem', { name: 'Share', exact: true }).click()
+  else await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
   await share(page).waitFor()
 }
 

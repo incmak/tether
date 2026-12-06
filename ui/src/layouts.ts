@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { fitPanelWidths } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
-import { accentFill, accentInk, contrast, luminance } from './tones'
+import { TAG_TONES, accentFill, accentInk, contrast, layoutTagTone, luminance } from './tones'
 import type { TitlebarSides } from './titlebar'
 
 // Layouts are data: { id, name, grid, panels, style, theme }. The desktop shell draws the same panels in a different
@@ -213,12 +213,12 @@ export const themeLabel = (layout: Layout) => layout.themeName ?? `${layout.name
 /** Dark or light, from the theme's background. A layout theme sets the page's theme to match. */
 export const themeMode = (value: LayoutTheme) => luminance(value.bg) < 0.2 ? 'dark' : 'light'
 
-/** Apply a layout's colours: one style tag after the scheme's, so it wins over the user's colours in light and dark. */
+/** Apply a layout's colours: one style tag that wins over the user's colours in light and dark. Its four :root outrank
+ *  the scheme's dark rules (three, schemes.ts) by specificity, so the order of the tags in the page does not matter. */
 export function applyLayoutTheme(value: LayoutTheme | null) {
   let style = document.getElementById('tether-layout-theme')
   if (!value) { style?.remove(); return }
-  if (!style) { style = document.createElement('style'); style.id = 'tether-layout-theme' }
-  document.head.appendChild(style)
+  if (!style) { style = document.createElement('style'); style.id = 'tether-layout-theme'; document.head.appendChild(style) }
   const mode = themeMode(value)
   const accentText = value.accentText ?? (contrast('#ffffff', value.accent) >= contrast('#111111', value.accent) ? '#ffffff' : '#111111')
   const tokens: Record<string, string | undefined> = {
@@ -227,9 +227,13 @@ export function applyLayoutTheme(value: LayoutTheme | null) {
     '--error': value.error ?? (mode === 'dark' ? '#f09888' : '#a43b31'), '--done': value.done, '--pin': value.pin,
   }
   tokens['--accent-fill'] = accentFill(value.accent, accentText)
-  tokens['--accent-ink'] = accentInk(value.accent, ['--bg', '--sidebar', '--surface', '--bubble', '--hover'].map(name => tokens[name]!))
+  const surfaces = ['--bg', '--sidebar', '--surface', '--bubble', '--hover'].map(name => tokens[name]!)
+  tokens['--accent-ink'] = accentInk(value.accent, surfaces)
+  // Tab and session color dots: this theme's set (App.tsx gives the page the theme's mode), moved as far as the layout's
+  // surfaces need (tones.ts layoutTagTone). A mid-grey background can fail both sets.
+  for (const [tag, colour] of Object.entries(TAG_TONES[mode])) tokens[`--tag-${tag}`] = layoutTagTone(colour, value.bg, value.surface, surfaces)
   // Every value passed the hex check, so the text holds no CSS other than these tokens.
-  style.textContent = `:root:root:root{color-scheme:${mode};color:${value.text};background:${value.bg};${Object.entries(tokens).filter(([, colour]) => colour).map(([name, colour]) => `${name}:${colour};`).join('')}}`
+  style.textContent = `:root:root:root:root{color-scheme:${mode};color:${value.text};background:${value.bg};${Object.entries(tokens).filter(([, colour]) => colour).map(([name, colour]) => `${name}:${colour};`).join('')}}`
   document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => { meta.content = value.bg })
 }
 

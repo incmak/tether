@@ -2,7 +2,8 @@ import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
-import { Inbox, MoreHorizontal } from 'lucide-react'
+import { Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { ASLEEP } from './sleep'
 import { BacklogButton } from './Backlog'
 import { RemindersButton } from './Reminders'
 import { WorkButton, WorkMark } from './WorkBoard'
@@ -91,7 +92,7 @@ export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_n
 export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }
 
 export { needsYou, isDone } from './paneState'
-type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }
+type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'asleep' | 'unavailable'; label: string; at: number }
 export function status(panes: Pane[], seen: Record<string, number>, selected?: string): Status {
   // Only the agent's own activity counts. Opening a session is not activity, so it does not move the session up.
   const at = Math.max(0, ...panes.map(pane => Math.max(pane.since ?? 0, pane.finished ?? 0)))
@@ -104,9 +105,11 @@ export function status(panes: Pane[], seen: Record<string, number>, selected?: s
   if (panes.some(pane => pane.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown', at }  // the server cannot read this pane: never show it as idle
   if (panes.some(pane => pane.state === 'Stopped')) return { kind: 'idle', label: 'Stopped', at }
   if (panes.every(pane => pane.state === 'Unavailable')) return { kind: 'unavailable', label: 'Unavailable', at }
+  // Every tab sleeps (sleep.ts): the agent is not running and frees its memory until Wake.
+  if (panes.length && panes.every(pane => pane.state === ASLEEP)) return { kind: 'asleep', label: 'Asleep', at }
   return { kind: 'idle', label: 'Idle', at }
 }
-const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, unavailable: 6 }
+const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, asleep: 6, unavailable: 7 }
 // Smart order: what needs you first, then the most recent agent activity (a state change or a finished turn).
 export function sortSmart(sessions: Session[], seen: Record<string, number>, selected?: string) {
   const keyed = sessions.map(session => ({ session, status: status(session.panes, seen, selected) }))
@@ -212,6 +215,7 @@ export function ago(time: string) {
 // Every row starts with the same status column, so the marks line up from row to row. Idle is a quiet ring.
 export const dot = (state: Status) => <span className="state-slot">{state.kind === 'background'
   ? <Layers size={14} className="state-background" role="img" aria-label={`Running: ${state.label}`} />
+  : state.kind === 'asleep' ? <Moon size={12} className="state-asleep" role="img" aria-label={state.label} />
   : <span className={`state-dot ${state.kind}`} role="img" aria-label={state.label} title={state.label} />}</span>
 
 // Agents that work now or wait for you, across every session, so one look answers "what is running?" (and "can I restart?").
@@ -549,15 +553,17 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
   const closedAtFirst = (key: Section) => key === 'past' || key === 'archived'
   const toggle = (key: Section) => update(current => ({ collapsed: { ...current.collapsed, [key]: !(current.collapsed[key] ?? closedAtFirst(key)) } }))
   const isOpen = (key: Section) => !!search || !(prefs.collapsed[key] ?? closedAtFirst(key))
-  // Collapse all / Expand all (Sessions view): folds or opens every session with several tabs, the chevron rows.
-  // Expand all also opens the folded sections, except Past chats and Archived, which start closed on purpose.
+  // Collapse all / Expand all (Sessions view): folds or opens every group (and Shells) and every session with
+  // several tabs. Past chats and Archived start closed on purpose, so neither button touches them.
+  // The button offers Collapse all while any group is open. Shells is left out of that test: its row shows only
+  // when shells exist, and an open but hidden Shells would keep the button on Collapse all.
   // Both write the same prefs as one chevron does (expanded, collapsed), so the state persists the same way.
-  const foldable = groups.filter(group => !closedAtFirst(group.key)).flatMap(group => group.items).filter(session => session.panes.length > 1)
-  const sessionOpen = (session: Session) => prefs.expanded[session.id] ?? (waitCount(session.panes, now, prefs.attention) > 0 || session.panes.some(pane => pane.id === selected))
-  const anyOpen = groups.some(group => !closedAtFirst(group.key) && isOpen(group.key) && group.items.some(session => session.panes.length > 1 && sessionOpen(session)))
+  const foldGroups = groups.filter(group => !closedAtFirst(group.key))
+  const foldable = foldGroups.flatMap(group => group.items).filter(session => session.panes.length > 1)
+  const anyOpen = foldGroups.some(group => isOpen(group.key))
   const foldAll = (open: boolean) => update(current => ({
     expanded: { ...current.expanded, ...Object.fromEntries(foldable.map(session => [session.id, open])) },
-    ...(open ? { collapsed: { ...current.collapsed, ...Object.fromEntries(groups.filter(group => !closedAtFirst(group.key)).map(group => [group.key, false])) } } : {}),
+    collapsed: { ...current.collapsed, ...Object.fromEntries([...foldGroups.map(group => group.key), 'shells'].map(key => [key, !open])) },
   }))
   // After the refresh, a target the list does not show (search, closed group) gets no rename box later.
   const shown = groups.filter(group => isOpen(group.key)).flatMap(group => group.items.map(session => session.id))
@@ -599,7 +605,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
         </button>
         <button type="button" aria-pressed={!catchUp} onClick={() => update(() => ({ sideMode: 'sessions' }))}>Sessions</button>
       </div>
-      {(compact || (!catchUp && foldable.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldable.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
+      {(compact || (!catchUp && foldGroups.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldGroups.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
       {(compact || !catchUp) && <button type="button" className="side-active" data-slot-hidden={compact && catchUp ? '' : undefined} aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
     </div>}
     {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} at={organizing.at} onClose={() => setOrganizing(null)} />}
@@ -918,7 +924,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
           <button type="button" className="swipe-delete" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { setSwiped(null); onActions(session, true) }}><Trash2 size={18} />Delete</button>
         </span>
         <div data-panel-active={compact && active ? true : undefined} className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
-          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
+          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} target={session.panes.find(item => item.id === renaming.pane)} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
             {multi && !filtered && <ChevronRight size={14} className="chevron" aria-hidden="true" />}
             {(!multi || compact) && dot(state)}
             {!compact && !multi && avatar(session.name)}
@@ -1011,7 +1017,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
 }
 
 // After a merge: name the session that now holds the moved panes. Enter saves; Esc or leaving the box keeps the name.
-function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () => void }) {
+function RenameRow({ api, moved, target, onDone }: { api: Api; moved: Moved; target?: Pane; onDone: () => void }) {
   const [name, setName] = useState(moved.name)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -1021,7 +1027,7 @@ function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () 
     if (clean === moved.name) { onDone(); return }
     if (!SESSION_NAME.test(clean)) { setError(SESSION_NAME_HELP); return }
     setSaving(true)
-    api<{ note?: string }>('rename', { pane: moved.pane, name: clean }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
+    api<{ note?: string }>('rename', { pane: moved.pane, name: clean, thread: target?.thread, holdEpoch: target?.holdEpoch }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
   }
   return <form className="rename-row" onSubmit={save}>
     <input aria-label="Session name" value={name} readOnly={saving} autoFocus onFocus={event => event.currentTarget.select()} onChange={event => { setName(event.target.value); setError('') }}

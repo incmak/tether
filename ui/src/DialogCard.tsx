@@ -13,7 +13,7 @@ const MARKS: Record<string, [string, string]> = { '✔': ['ok', 'On'], '✓': ['
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const ARROWS = ['Up', 'Down', 'Left', 'Right']
 
-export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialog; disabled: boolean; onAction: (action: DialogAction) => Promise<string | null> }) {
+export function DialogCard({ dialog, screenKeys, disabled, onAction }: { dialog: ClaudeDialog; screenKeys?: string[]; disabled: boolean; onAction: (action: DialogAction) => Promise<string | null> }) {
   const [busy, setBusy] = useState('')
   const [failed, setFailed] = useState('')
   const roving = useRovingStop()
@@ -22,8 +22,9 @@ export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialo
   // The terminal's box is the truth: when its text changes there (a key in the terminal, a cleared filter), show that.
   const [boxValue, setBoxValue] = useState(box?.type === 'search' ? box.value : '')
   if (box?.type === 'search' && box.value !== boxValue) { setBoxValue(box.value); setQuery(box.value) }
+  const allows = (key: string) => screenKeys === undefined || screenKeys.includes(key)
   const act = async (id: string, action: DialogAction) => {
-    if (busy || disabled) return
+    if (busy || disabled || (action.action === 'key' && !allows(action.key))) return
     setBusy(id); setFailed('')
     try { setFailed(await onAction(action) ?? '') } finally { setBusy('') }
   }
@@ -31,7 +32,7 @@ export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialo
   const off = disabled || !!busy
   const hasList = dialog.blocks.some(block => block.type === 'list')
   const hasScale = dialog.blocks.some(block => block.type === 'scale')
-  const canType = dialog.hints.some(hint => hint.keys.some(key => key.label === 'Type' || key.key === '/'))
+  const canType = dialog.hints.some(hint => hint.keys.some(key => key.label === 'Type' || key.key === '/' && allows('/')))
   const tabRow = useRef<HTMLDivElement>(null)
   const tabRowRef = useCallback((node: HTMLDivElement | null) => { tabRow.current = node; const stop = wheelSideways(node); return () => { tabRow.current = null; stop?.() } }, [])
   useEffect(() => { tabRow.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }, [dialog.tab])
@@ -63,12 +64,12 @@ export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialo
   dialog.hints.forEach(add)
   if (!buttons.some(button => button.close)) buttons.push({ id: 'Escape', key: 'Escape', label: 'Close', kbd: 'Esc', primary: false, close: true })
   buttons.sort((a, b) => Number(a.close) - Number(b.close))
-  const primary = buttons.find(button => button.primary)
+  const primary = buttons.find(button => button.primary && allows(button.key))
   const textRows = dialog.blocks.flatMap(block => block.type === 'list' ? block.items.filter((item): item is DialogItem => 'text' in item) : [])
   // "N more below": the server moves the mark to the last row and checks it, then one Down shows the next row.
   const scroll = async (key: 'Up' | 'Down') => {
     const row = key === 'Up' ? 0 : textRows.length - 1
-    if (busy || disabled || row < 0) return
+    if (busy || disabled || row < 0 || !allows(key)) return
     setBusy(`more-${key}`); setFailed('')
     try { setFailed(await onAction({ action: 'row', row, label: textRows[row].text, then: key }) ?? '') } finally { setBusy('') }
   }
@@ -149,7 +150,7 @@ export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialo
     const keys = [...block.more_above !== 0 ? [`${at}:more-Up`] : [], ...own.map((_, offset) => `row-${first + offset}`), ...block.more_below !== 0 ? [`${at}:more-Down`] : []]
     const marked = own.findIndex(item => item.selected)
     const tab = (key: string) => roving.tabFor(key, keys, `row-${first + Math.max(0, marked)}`)
-    const more = (key: 'Up' | 'Down', count: number) => <li className="dlg-more"><button type="button" data-row={`${at}:more-${key}`} tabIndex={tab(`${at}:more-${key}`)} aria-disabled={off || undefined} aria-busy={busy === `more-${key}` || undefined} onClick={() => void scroll(key)}>
+    const more = (key: 'Up' | 'Down', count: number) => <li className="dlg-more"><button type="button" data-row={`${at}:more-${key}`} tabIndex={tab(`${at}:more-${key}`)} aria-disabled={off || !allows(key) || undefined} aria-busy={busy === `more-${key}` || undefined} onClick={() => void scroll(key)}>
       {busy === `more-${key}` ? 'Loading…' : `${key === 'Up' ? '↑' : '↓'} ${count > 0 ? `Show ${count} more` : 'Show more'} ${key === 'Up' ? 'above' : 'below'}`}</button></li>
     return <ul key={at} ref={list} className="dlg-list" aria-label={dialog.title} onKeyDown={rovingRows} onFocus={roving.onFocus}>
       {block.more_above !== 0 && more('Up', block.more_above)}
@@ -169,7 +170,7 @@ export function DialogCard({ dialog, disabled, onAction }: { dialog: ClaudeDialo
     {!dialog.blocks.length && <p className="dlg-text dim">Loading…</p>}
     {hasList && <p className="dlg-text dim dlg-help">{primary ? `Click a row to mark it. Click the marked row again for “${primary.label.split(' “')[0]}”, or use a button below.` : 'Click a row to mark it. The buttons act on the marked row.'} The arrow keys move between rows.</p>}
     <div className="info-actions dlg-actions" role="group" aria-label="Dialog keys">
-      {buttons.map(button => <button key={button.id} type="button" className={button.primary ? 'primary' : ''} aria-disabled={off || undefined} aria-busy={busy === button.id || undefined}
+      {buttons.map(button => <button key={button.id} type="button" className={button.primary ? 'primary' : ''} aria-disabled={off || !allows(button.key) || undefined} aria-busy={busy === button.id || undefined}
         aria-label={button.kbd ? undefined : ({ Up: 'Move up', Down: 'Move down', Left: 'Left', Right: 'Right' } as Record<string, string>)[button.key]}
         onClick={() => void act(button.id, { action: 'key', key: button.key })}><span>{button.label}</span>{button.kbd && <kbd>{button.kbd}</kbd>}</button>)}
     </div>

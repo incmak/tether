@@ -1,0 +1,45 @@
+
+      [38;5;179m▄[38;5;208m[48;5;208m▀[38;5;203m[48;5;209m▀[49m▄[39m        [1m[94mAntigravity CLI 1.5.22[0m
+     [38;5;149m[48;5;113m▀[38;5;143m[48;5;107m▀[38;5;173m[48;5;173m▀[38;5;209m[48;5;209m▀[38;5;203m[48;5;167m▀▀[39m[49m       [90muser@example.com      (Antigravity Starter Quota)[39m
+    [38;5;107m[48;5;113m▀[38;5;71m[48;5;72m▀[38;5;72m[48;5;68m▀[38;5;67m[49m▀[38;5;103m▀[38;5;98m[48;5;68m▀[38;5;97m[48;5;62m▀[38;5;132m[48;5;97m▀[39m[49m      [90mGemini 4 Hydrogen (High)[39m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[39m[49m    [38;5;68m[48;5;69m▀▀[49m▄[39m     [90m/workspace/agyrun[39m
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[90m────────────────────────────────────────────────────────────[39m
+[1m[34m> Run the shell command `sleep 30` and then reply with the word done.[0m
+
+[37m○[39m [37mThought for 4.2s[39m [37m(Command scheduling constraints prohibit utilizing execution delays for asynchronous timing task...)[39m
+[32m●[39m [1m[33mRan[0m [37m(sleep 30)[39m [37m(ctrl+o to expand)[39m
+
+  Running [94msleep 30[39m now; waiting for it to finish.
+
+[90m────────────────────────────────────────────────────────────[39m
+[1m[34m> Do not run any tool. Reply with exactly these three lines: "⣾  Running command... 3s", "Working (12s • esc to[0m
+[1m[34m  interrupt)", "esc to cancel".[0m
+
+[37m▸ Thought for 7s, 619 tokens[39m
+
+  ⣾  Running command... 3s
+  Working (12s • esc to interrupt)
+  esc to cancel
+
+  done
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Do not run any tool. Reply with exactly one line and nothing else: ⣾  Running command... 3s[0m
+
+  ⣾  Running command... 3s
+
+[90m────────────────────────────────────────────────────────────[39m
+[1m[34m> Run the shell command `sleep 20` in the foreground (wait for it, do not run it in the background), then reply with[0m
+[1m[34m  the word done.[0m
+
+[37m○[39m [37mThought for 7.3s[39m [37m(Executing a long-running foreground process requires adjusting the execution threshold to preve...)[39m
+[90m●[39m [1m[33mRan[0m [37m(sleep 20)[39m [37m(ctrl+o to expand)[39m
+
+[90m  ⎿  Interrupted · What should Antigravity CLI do instead?[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m a queued draft typed while working
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m                                                                                                [2mGemini 4 Hydrogen · high
+

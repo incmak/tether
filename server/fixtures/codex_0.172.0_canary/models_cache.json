@@ -1,0 +1,8 @@
+{
+  "models": [
+    {"slug": "gpt-6-luna-hidden", "visibility": "hide"},
+    {"slug": "gpt-6.2-sol", "visibility": "list"},
+    {"slug": "gpt-6-luna", "visibility": "list"},
+    {"slug": "gpt-5.6-luna", "visibility": "list"}
+  ]
+}

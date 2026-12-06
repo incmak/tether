@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,10 +11,12 @@ import tempfile
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import agents
+from backlog import is_open as backlog_item_is_open
 import claude_canary as canary
 import paths
 import push
@@ -43,11 +46,14 @@ class Clock:
 
 class World:
     def __init__(self, clock, *, version=VERSION, width=140, refusal=None, refusal_screen=REDRAWN, fail=None,
-                 changed_ask=None):
+                 changed_ask=None, model_failure=None, model_width=120, bridge=False):
         self.clock, self.version, self.width, self.full_width = clock, version, width, width
         self.refusal, self.fail = refusal, fail
         self.refusal_screen = refusal_screen
         self.changed_ask = changed_ask
+        self.model_failure, self.model_width = model_failure, model_width
+        self.model = '1'
+        self.models = [('1', 'Haiku'), ('2', 'Haiku'), ('3', 'Sonnet'), ('4', 'Opus')]
         self.commands, self.writes, self.chat_reads = [], [], []
         self.running_records = []
         self.start_commands = {}
@@ -60,6 +66,10 @@ class World:
         self.options = {OTHER: {'@tether_canary': OTHER_SESSION}}
         self.pane_pids = {PANE: 321, SPLIT: 322, OTHER: 323}
         self.agent, self.stage, self.count = 'shell', 'idle', 0
+        self.bridge = bridge
+        self.message_hold_at = None
+        self.hook_card_at = None
+        self.hold_epoch = 'fixture:1'
 
     def tmux(self, args, **_):
         _, command, *words = args
@@ -170,6 +180,8 @@ class World:
             stream.write(json.dumps(dict(type=role, message=dict(content=[part]))) + '\n')
 
     def screen(self):
+        if self.stage == 'model dialog':
+            return f'\x1b[1mSwitch model?\x1b[0m\n{self.work}\n{paths.HOME}/private\n'
         if self.stage == 'startup problem':
             if self.fail == 'login':
                 return f'Si\x1b[1mGN IN\x1b[0m to Claude from {self.work}\nOne-time code {LOGIN_CODE}\n'
@@ -214,6 +226,18 @@ class World:
                     ask_current=dict(multi=q['multiSelect'], options=[dict(option, checked=i == 0 and self.stage == 'ticked')
                                                                      for i, option in enumerate(options)]))
 
+    def hook_card(self):
+        questions = json.loads(json.dumps(self.questions))
+        for question in questions:
+            question.setdefault('multiSelect', False)
+            for option in question['options']:
+                option.setdefault('description', '')
+                option.setdefault('preview', '')
+        if self.fail == 'hook labels':
+            questions[0]['options'][0]['label'] += ' (changed)'
+        return dict(kind='ask', tool='AskUserQuestion', id=f'bridge-{self.count}', nonce='private-nonce',
+                    choices=[{'id': 'answer'}], questions=questions)
+
     def request(self, path, body=None):
         route = urlsplit(path)
         endpoint = route.path.removeprefix(canary.API)
@@ -229,27 +253,94 @@ class World:
                         if key in ('pane', 'pane_pid', 'server_pid', 'session', 'work', 'split', 'split_pid')}
             if not self.running_records or identity != self.running_records[-1]:
                 self.running_records.append(identity)
-            chat = dict(thread=thread, state='Idle')
+            chat = dict(thread=thread, state='Idle', holdEpoch=self.hold_epoch)
             if self.agent == 'shell' and len(self.chat_reads) == 1:
                 raise canary.ApiError('/mobile/api/chat', 503)  # a new shell pane has no conversation yet
-            if self.fail == 'held' and self.stage in ('hook', 'menu'):
-                self.stage = 'menu'
-                return dict(chat, attention={'askBridge': {'id': 'bridge'}}, state='Input needed')
             if self.stage == 'startup problem':
                 return dict(chat, attention={'reason': 'login'}, state='Input needed')
-            if self.stage == 'hook':
+            if self.stage in ('held', 'menu') and self.hook_card_at is not None and self.clock() >= self.hook_card_at:
+                self.stage = 'held'
+                return dict(chat, attention={'askBridge': self.hook_card()}, state='Input needed')
+            if self.stage == 'settling':
+                if self.clock() < self.message_hold_at + 1.5:
+                    return dict(chat, state='Working', busy=True)
+                self.stage = 'idle'
+            if self.stage == 'model hold' and self.clock() >= self.message_hold_at + 1.5:
+                self.stage = 'idle'
+                chat['holdEpoch'] = self.hold_epoch = 'fixture:2'
+            if self.stage == 'native opening':
                 self.stage = 'menu'
-                return dict(chat, attention={'askBridge': {'id': 'bridge'}}, state='Input needed')
             if self.stage in ('menu', 'ticked'):
                 return dict(chat, attention=self.card(), state='Input needed')
+            if self.stage == 'model dialog':
+                key = 'approval' if self.model_failure == 'approval' else 'attention'
+                return dict(chat, state='Input needed', **{key: {'id': 'private-card-id', 'text': str(self.work)}})
+            if self.stage == 'model settling':
+                self.stage = 'idle'
+                return dict(chat, state='Working', busy=True)
+            if self.stage == 'model busy':
+                return dict(chat, state='Working', busy=True)
+            if self.stage == 'priming' and self.clock() >= self.primed_at:
+                self.transcript('assistant', dict(type='text', text='OK'))
+                self.stage = 'idle'
             return chat
         assert body['session'] == PANE and body['thread'] == self.thread
         assert self.options[PANE].get('@tether_canary') == self.session
+        if endpoint in ('menu', 'pick', 'model-options', 'model'):
+            assert body['holdEpoch'] == self.hold_epoch
         self.writes.append((self.width, endpoint, body))
         if self.fail == 'hold' and endpoint in ('menu', 'pick'):
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
+        model_failure = self.model_failure if self.width == self.model_width else None
+        if endpoint == 'model-options':
+            if self.fail == 'model hold' and self.message_hold_at is None:
+                self.message_hold_at = self.clock()
+                self.stage = 'model hold'
+                raise canary.ApiError(path, 409, hold=True)
+            if model_failure == 'server timeout options':
+                raise canary.ApiError(path, 503, error=canary.TRANSPORT_ERROR)
+            # The real picker opens only on an idle agent (model_picker.open_picker).
+            if self.stage in ('model settling', 'model busy'):
+                raise canary.ApiError(path, 503, error='The agent is working. Change the model when it is idle.')
+            if self.stage == 'model dialog':
+                raise canary.ApiError(path, 503, error='The agent is waiting for you. Change the model when it is idle.')
+            assert self.stage == 'idle'
+            models = self.models[:1] if model_failure == 'only one' else self.models
+            return {'models': [dict(id=model, label=label, current=model == self.model) for model, label in models]}
+        if endpoint == 'model':
+            assert self.stage == 'idle'
+            model, label = body['model'], body['label']
+            assert body == dict(session=PANE, thread=self.thread, holdEpoch=self.hold_epoch, model=model, label=dict(self.models)[model],
+                                effort=None, active=False)
+            if model_failure == 'timeout':
+                raise TimeoutError
+            if model_failure == 'server timeout model':
+                raise canary.ApiError(path, 503, error=canary.TRANSPORT_ERROR)
+            if model_failure == 'connection':
+                raise ConnectionError
+            if model_failure == 'version refusal':
+                raise canary.ApiError(path, 400, error=f'Claude Code {self.version} may have changed the model picker.')
+            if model_failure == 'other model':
+                raise canary.ApiError(path, 503, error='Claude asked to switch to Opus, not Sonnet. Nothing changed.')
+            if model_failure in ('attention', 'route refusal', 'blocked options') or (model_failure == 'approval' and model == '1'):
+                self.stage = 'model dialog'
+                if model_failure == 'route refusal':
+                    raise canary.ApiError(path, 503, error='Could not confirm the model change')
+            else:
+                self.stage = 'model busy' if model_failure == 'idle timeout' else 'model settling'
+            if model_failure != 'wrong current':
+                self.model = model
+            return {'applied': True, 'message': f'Set model to {label} for this session only'}
         if endpoint == 'message':
             assert self.stage == 'idle'
+            if self.fail == 'message hold' and self.count == 1 and self.message_hold_at is None:
+                self.message_hold_at = self.clock()
+                self.stage = 'settling'
+                raise canary.ApiError(path, 409, hold=True)
+            if body['message'] == 'Reply with the single word OK.':
+                self.stage = 'priming'
+                self.primed_at = self.clock() + .5
+                return {'accepted': True}
             if self.fail == 'foreign join':
                 self.foreign_joined = True
             questions = json.loads(body['message'].split('Input: ', 1)[1])['questions']
@@ -272,7 +363,28 @@ class World:
             if self.fail != 'no ask':
                 self.transcript('assistant', dict(type='tool_use', id=self.tool_id, name='AskUserQuestion',
                                                  input={'questions': questions}))
-                self.stage = 'hook'
+                self.questions = questions
+                if self.fail == 'delayed hook':
+                    self.stage = 'menu'
+                    self.hook_card_at = self.clock() + 2
+                elif self.fail == 'held' or self.bridge and self.fail != 'missing hook':
+                    self.stage = 'held'
+                    self.hook_card_at = self.clock()
+                else:
+                    self.stage = 'native opening'
+        elif endpoint == 'ask-answer':
+            assert self.stage == 'held'
+            if self.fail == 'answer refused':
+                raise canary.ApiError(path, 400, error='Invalid choice.')
+            if self.fail == 'answer transport':
+                raise canary.ApiError(path, 400, error=canary.TRANSPORT_ERROR)
+            if self.fail == 'answer status':
+                return {'status': 'handoff'}
+            self.transcript('user', dict(type='tool_result', tool_use_id=self.tool_id,
+                                         content=json.dumps(body['answers'], ensure_ascii=False)))
+            if self.fail != 'stale hook':
+                self.stage = 'idle'
+            return {'status': 'submitted'}
         elif endpoint == 'pick' and body['then'] == 'Space':
             assert self.stage == 'menu'
             self.stage = 'ticked'
@@ -305,11 +417,12 @@ class CanaryTest(unittest.TestCase):
             self.enterContext(patch.object(paths, key, value))
         self.enterContext(patch.object(agents, 'HOME', home))
         self.enterContext(patch.object(paths, 'SCOPE_TMUX', False))
-        self.enterContext(patch.object(canary.ask_bridge, 'wait_seconds', return_value=5))
+        self.bridge_enabled = self.enterContext(patch.object(canary.ask_bridge, 'enabled', return_value=False))
         self.clock = Clock()
         self.items = []
         self.enterContext(patch.object(canary.backlog, 'add', side_effect=self.add))
         self.enterContext(patch.object(canary.backlog, 'has_id', side_effect=lambda item: item in self.items))
+        self.enterContext(patch.object(canary.backlog, 'is_open', side_effect=lambda item: item in self.items))
         self.process_start = self.enterContext(patch.object(canary, '_process_start', return_value='start-tick'))
         self.kill = self.enterContext(patch.object(canary.os, 'kill', return_value=None))
         self.spawn = Mock(return_value=Mock(pid=999, poll=Mock(return_value=None)))
@@ -333,13 +446,14 @@ class CanaryTest(unittest.TestCase):
         finally:
             self.clock.advance(advance)
 
-    def run_canary(self, *, kill_blocked=False, **kwargs):
-        world = World(self.clock, **kwargs)
+    def run_canary(self, *, kill_blocked=False, only=None, bridge=False, **kwargs):
+        self.bridge_enabled.return_value = bridge
+        world = World(self.clock, bridge=bridge, **kwargs)
         world.kill_blocked = kill_blocked
         with patch.object(terminal_input, 'idle_shell_prompt', return_value='$'), \
                 patch.object(terminal_input, 'start_agent', side_effect=world.launch):
             result = canary.run(VERSION, run=world.tmux, request=world.request, clock=self.clock,
-                                wait=self.clock.advance, now=self.clock)
+                                wait=self.clock.advance, now=self.clock, only=only)
         return result, world
 
     def test_disabled_or_unreadable_config_never_starts(self):
@@ -419,6 +533,67 @@ class CanaryTest(unittest.TestCase):
         self.assertFalse(self.notify.call_args.args[0]['silent'])
         self.assertEqual(len((canary._store() / 'log.txt').read_text().splitlines()), 3)
 
+    def test_repeated_inconclusive_alert_replaces_done_item_and_reuses_open_item(self):
+        backlog = canary.backlog
+        backlog.save('## Inbox\n- [x] Earlier failure #B919\n\n## Tether\n- [ ] Active failure #B920\n',
+                     backlog.read()['version'])
+        prior = {version: dict(item=item, fix={'state': 'started'}, versions=[version], fix_dir='earlier')
+                 for version, item in ((VERSION, 'B919'), (NEXT_VERSION, 'B920'))}
+        with canary._state() as state, patch.object(backlog, 'is_open', wraps=backlog_item_is_open):
+            state['checked'].update(prior)
+            for version in prior:
+                for attempt in range(canary.ATTEMPTS):
+                    directory = canary._result_dir(version, self.clock())
+                    result = canary.CLAUDE.result(version, directory)
+                    result['asks']['plain-120'].update(status='inconclusive', reason='Claude did not ask')
+                    canary._finish(state, result, directory, self.clock())
+                    if attempt + 1 < canary.ATTEMPTS:
+                        self.assertEqual(state['checked'][version], prior[version])
+            closed = state['checked'][VERSION]
+            self.assertEqual((closed['result'], closed['item']), ('inconclusive', 'B1'))
+            self.assertTrue({'fix', 'versions', 'fix_dir'}.isdisjoint(closed))
+            active = state['checked'][NEXT_VERSION]
+            self.assertEqual(active['result'], 'inconclusive')
+            self.assertEqual({key: active[key] for key in prior[NEXT_VERSION]}, prior[NEXT_VERSION])
+            self.assertEqual(state['notify']['version'], VERSION)
+            self.assertFalse(state.get('notices'))
+        self.assertEqual(self.items, ['B1'])
+        canary.main(['enable'])
+        fix = Mock()
+        self.observe(fix=fix)
+        self.notify.assert_called_once()
+        fix.assert_not_called()
+
+    def test_backlog_read_error_keeps_prior_item_and_saves_the_outcome(self):
+        backlog = canary.backlog
+        prior = dict(item='B919', fix={'state': 'started'}, versions=[VERSION], fix_dir='earlier')
+        for error in (OSError('disk'), backlog.ProjectError('Backlog is too large', 413)):
+            with self.subTest(error=type(error).__name__):
+                with canary._state() as state, patch.object(backlog, 'is_open', side_effect=error):
+                    state['checked'][VERSION] = dict(prior)
+                    state['running'] = dict(version=VERSION, pid=1)
+                    state['attempts'][VERSION] = canary.ATTEMPTS - 1
+                    directory = canary._result_dir(VERSION, self.clock())
+                    result = canary.CLAUDE.result(VERSION, directory)
+                    result['asks']['plain-120'].update(status='inconclusive', reason='Claude did not ask')
+                    canary._finish(state, result, directory, self.clock())
+                saved = self.state()
+                self.assertIsNone(saved['running'])
+                record = saved['checked'][VERSION]
+                self.assertEqual((record['result'], record['item']), ('inconclusive', 'B919'))
+                self.assertNotIn('alert', record)
+                self.assertEqual(self.items, [])
+
+    def test_result_summary_counts_each_ask_path(self):
+        with canary._state() as state:
+            directory = canary._result_dir(VERSION, self.clock())
+            result = canary.CLAUDE.result(VERSION, directory)
+            result['asks'] = dict(first=dict(status='pass', path='hook'), second=dict(status='pass', path='screen'))
+            result['model']['model-120']['status'] = 'pass'
+            canary._finish(state, result, directory, self.clock())
+        self.assertIn('2 cards passed (hook 1, screen 1), 1 model checks passed, 1 skipped',
+                      (canary._store() / 'log.txt').read_text())
+
     def test_interrupted_runner_reclaims_only_owned_panes_and_safe_work(self):
         canary.main(['enable'])
         self.kill.side_effect = ProcessLookupError
@@ -470,7 +645,8 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual((result['result'], result['tested_version']), ('pass', NEXT_VERSION))
         self.assertEqual(set(self.state()['checked']), {VERSION, NEXT_VERSION})
         self.assertEqual(len(result['asks']), len(canary.WIDTHS) * len(canary.ASKS))
-        self.assertTrue(all(row['status'] == 'pass' and row['hook'] and row['hook_seconds'] >= 0
+        self.assertFalse(result['bridge'])
+        self.assertTrue(all(row['status'] == 'pass' and row['path'] == 'screen' and not row['hook']
                             for key, row in result['asks'].items() if key not in canary.SKIP))
         self.assertEqual({key: row['status'] for key, row in result['asks'].items() if key in canary.SKIP},
                          {'wrap-47': 'skipped'})
@@ -495,7 +671,26 @@ class CanaryTest(unittest.TestCase):
                     self.assertEqual(body['labels'], [f'{option["label"]}\n{option["description"]}'])
                 else:
                     self.assertEqual((endpoint, body['choice'], body['label']), ('menu', 1, option['label']))
-            self.assertEqual(writes, [])
+            if width == 47:
+                self.assertEqual(writes, [])
+                self.assertEqual(result['model']['model-47'],
+                                 {'status': 'skipped', 'reason': canary.SKIP['model-47'],
+                                  'seconds': 0, 'from': None, 'to': None})
+                continue
+            identity = dict(session=PANE, thread=world.thread, holdEpoch='fixture:1')
+            self.assertEqual(writes, [
+                ('model-options', identity),
+                ('model', dict(identity, model='3', label='Sonnet', effort=None, active=False)),
+                ('model-options', identity),
+                ('model', dict(identity, model='1', label='Haiku', effort=None, active=False)),
+                ('model-options', identity),
+            ])
+            self.assertEqual(result['model'][f'model-{width}'],
+                             {'status': 'pass', 'reason': '', 'seconds': 1, 'from': 'Haiku', 'to': 'Sonnet',
+                              'to_confirm': False, 'back_confirm': False})
+        self.assertIn(f'{VERSION} pass 15 cards passed (screen path), 1 model checks passed, 2 skipped',
+                      (canary._store() / 'log.txt').read_text())
+        self.assertEqual(world.model, '1')
         self.assertEqual(len([cmd for cmd in world.commands if cmd[-1].startswith('kill-pane -t ')]), 3)
         self.assertEqual(len(set(world.split_commands)), 2)
         for command in world.split_commands:
@@ -509,6 +704,135 @@ class CanaryTest(unittest.TestCase):
         self.assertLessEqual(max(b - a for a, b in zip(world.chat_reads, world.chat_reads[1:])), 2)
         self.assertEqual(self.items, [])
         self.assertIsNone(self.state().get('notify'))
+
+    def test_model_route_refusals_save_redacted_captures_and_name_the_step(self):
+        for failure, width, reason in (
+                ('route refusal', 120, 'Could not confirm the model change'),
+                ('version refusal', 120, f'Claude Code {VERSION} may have changed the model picker.'),
+                ('other model', 120, 'Claude asked to switch to Opus, not Sonnet. Nothing changed.')):
+            with self.subTest(failure=failure), patch.object(paths, 'CACHE', self.root / failure):
+                result, world = self.run_canary(model_failure=failure, model_width=width)
+                self.assertEqual(result['result'], 'refused')
+                key = f'model-{width}'
+                row = result['model'][key]
+                self.assertEqual((row['status'], row['reason'], row['capture']), ('refused', reason, f'{key}.ansi'))
+                directory = paths.HOME / result['dir'].removeprefix('~/')
+                screen = (directory / row['capture']).read_text()
+                card = json.loads((directory / f'{key}.json').read_text())
+                self.assertNotIn(str(paths.HOME), screen)
+                self.assertEqual(card, {'text': '~/work'} if failure == 'route refusal' else {})  # 'other model': no card
+                if failure == 'route refusal':
+                    self.assertIn('\x1b[1mSwitch model?\x1b[0m\n~/work\n~/private', screen)
+                self.assertIn((key + ': ' + reason), canary.backlog.add.call_args.args[0])
+                self.assertEqual(self.state()['notify']['body'], f'{key}: {reason}')
+                self.assertEqual([endpoint for w, endpoint, _ in world.writes if w == width and endpoint.startswith('model')],
+                                 ['model-options', 'model'])
+                self.assertEqual(set(world.options), {OTHER})
+
+    def test_model_attention_and_approval_cards_refuse_both_legs(self):
+        # The card is found while waiting for idle, before model-options is asked.
+        for failure, width, last_write in (('attention', 120, 'model'),
+                                           ('blocked options', 120, 'model'),
+                                           ('approval', 120, 'model')):
+            with self.subTest(failure=failure):
+                result, world = self.run_canary(only='model', model_failure=failure, model_width=width)
+                self.assertEqual(result['result'], 'refused')
+                key = f'model-{width}'
+                self.assertEqual(result['model'][key]['reason'], 'Chat still needs attention or approval after the model switch')
+                directory = paths.HOME / result['dir'].removeprefix('~/')
+                self.assertEqual(json.loads((directory / f'{key}.json').read_text()), {'text': '~/work'})
+                self.assertEqual(world.writes[-1][1], last_write)
+                self.assertEqual([body['model'] for w, endpoint, body in world.writes if w == width and endpoint == 'model'],
+                                 ['3', '1'] if failure == 'approval' else ['3'])
+                self.assertEqual(set(world.options), {OTHER})
+
+    def test_one_model_is_inconclusive_without_a_switch(self):
+        result, world = self.run_canary(model_failure='only one')
+        self.assertEqual(result['result'], 'inconclusive')
+        self.assertEqual(result['model']['model-120'], {'status': 'inconclusive', 'reason': 'only one model in the picker',
+                                                        'seconds': 0, 'from': 'Haiku', 'to': None})
+        self.assertEqual(result['model']['model-47']['status'], 'skipped')
+        self.assertEqual([endpoint for w, endpoint, _ in world.writes if w == 120 and endpoint.startswith('model')],
+                         ['model-options'])
+
+    def test_model_transport_errors_and_idle_timeout_are_inconclusive(self):
+        for failure, reason in (('timeout', 'Canary step failed (TimeoutError)'),
+                                ('connection', 'Canary step failed (ConnectionError)'),
+                                ('idle timeout', 'Claude did not return to idle after the model switch')):
+            with self.subTest(failure=failure):
+                result, world = self.run_canary(only='model', model_failure=failure)
+                row = result['model']['model-120']
+                self.assertEqual((result['result'], row['status'], row['reason']), ('inconclusive', 'inconclusive', reason))
+                self.assertEqual(row['seconds'], 20 if failure == 'idle timeout' else 0)
+                self.assertEqual([body['model'] for _, endpoint, body in world.writes if endpoint == 'model'], ['3'])
+
+    def test_server_transport_error_on_a_model_route_is_inconclusive_and_files_nothing(self):
+        for failure in ('server timeout options', 'server timeout model'):
+            with self.subTest(failure=failure), patch.object(paths, 'CACHE', self.root / failure):
+                canary.backlog.add.reset_mock()
+                result, _ = self.run_canary(model_failure=failure)
+                row = result['model']['model-120']
+                self.assertEqual((result['result'], row['status']), ('inconclusive', 'inconclusive'))
+                self.assertIn('HTTP 503', row['reason'])
+                canary.backlog.add.assert_not_called()
+                self.assertEqual(self.state()['attempts'], {VERSION: 1})
+                self.assertNotIn(VERSION, self.state()['checked'])
+
+    def test_model_receipt_with_wrong_current_row_is_refused(self):
+        result, _ = self.run_canary(only='model', model_failure='wrong current')
+        row = result['model']['model-120']
+        self.assertEqual((result['result'], row['status']), ('refused', 'refused'))
+        self.assertEqual(row['reason'], 'Model picker reports Haiku as current after switching to Sonnet')
+
+    def test_only_model_cli_primes_once_and_leaves_observer_state_alone(self):
+        state = dict(running=None, checked={NEXT_VERSION: {'alert': {'versions': [NEXT_VERSION]}}},
+                     attempts={VERSION: 2}, reasons={VERSION: ['previous reason']},
+                     notify={'version': NEXT_VERSION}, notices=[{'version': VERSION}], last={'result': 'pass'})
+        canary._save(state)
+        world = World(self.clock)
+        run = canary.run
+        fake_run = Mock(side_effect=lambda version, **kwargs: run(
+            version, run=world.tmux, request=world.request, clock=self.clock, wait=self.clock.advance,
+            now=self.clock, **kwargs))
+        output = io.StringIO()
+        # main() reads INVOCATION_ID into paths.SCOPE_TMUX: pin both, so a test shell under systemd sees the same run.
+        with patch.object(canary, 'run', fake_run), patch.object(terminal_input, 'idle_shell_prompt', return_value='$'), \
+                patch.object(terminal_input, 'start_agent', side_effect=world.launch), redirect_stdout(output), \
+                patch.dict(os.environ, {'INVOCATION_ID': ''}), patch.object(canary.paths, 'SCOPE_TMUX', False):
+            self.assertEqual(canary.main(['run', '--version', VERSION, '--only', 'model']), 0)
+        fake_run.assert_called_once_with(VERSION, observed=False, only='model')
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['result'], 'pass')
+        self.assertEqual(result['asks'], {})
+        self.assertEqual({key: row['status'] for key, row in result['model'].items()},
+                         {'model-120': 'pass', 'model-47': 'skipped'})
+        self.assertEqual([(w, endpoint) for w, endpoint, _ in world.writes],
+                         [(140, 'message')] + [(120, endpoint)
+                                              for endpoint in ('model-options', 'model', 'model-options', 'model', 'model-options')])
+        self.assertEqual([cmd[cmd.index('-l') + 1] for cmd in world.commands if cmd[0] == 'split-window'], ['19'])
+        self.assertEqual(world.writes[0][2]['message'], 'Reply with the single word OK.')
+        self.assertEqual(self.state(), state)
+        canary.backlog.add.assert_not_called()
+        directory = paths.HOME / result['dir'].removeprefix('~/')
+        self.assertEqual(json.loads((directory / 'result.json').read_text()), result)
+        self.assertIn(f'{VERSION} pass 1 model checks passed, 1 skipped', (canary._store() / 'log.txt').read_text())
+
+    def test_interrupted_developer_run_does_not_record_a_failed_attempt(self):
+        world = World(self.clock)
+        with patch.object(terminal_input, 'idle_shell_prompt', return_value='$'), \
+                patch.object(terminal_input, 'start_agent', side_effect=world.launch), \
+                patch.object(canary.Trial, 'check_width', side_effect=SystemExit), \
+                patch.object(canary.Trial, 'close', side_effect=SystemExit), self.assertRaises(SystemExit):
+            canary.run(VERSION, run=world.tmux, request=world.request, clock=self.clock,
+                       wait=self.clock.advance, now=self.clock, only='model')
+        self.kill.side_effect = ProcessLookupError
+        canary.main(['enable'])
+        self.observe(run=world.tmux)
+        self.assertEqual(self.state(), dict(running=None, checked={}, attempts={}))
+        canary.backlog.add.assert_not_called()
+        self.assertEqual(set(world.options), {OTHER})
+        result = json.loads(next(canary._store().glob('*/result.json')).read_text())
+        self.assertEqual((result['result'], result['issues']), ('inconclusive', ['Runner was interrupted']))
 
     def test_changed_real_screen_is_refused_redacted_and_alerted_once(self):
         result, world = self.run_canary(version=NEXT_VERSION, refusal=('preview', 120))
@@ -653,6 +977,14 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual({width for width, _, _ in world.writes}, {47})
         self.assertNotIn(VERSION, self.state()['checked'])
 
+    def test_width_mismatch_keeps_the_skipped_model_row(self):
+        result, world = self.run_canary(width=48)
+        self.assertEqual(result['result'], 'inconclusive')
+        self.assertEqual(result['asks']['plain-47']['reason'], 'pane is 48 columns')
+        self.assertEqual(result['model']['model-47']['status'], 'skipped')
+        self.assertEqual(result['model']['model-47']['reason'], canary.SKIP['model-47'])
+        self.assertEqual(world.writes, [])
+
     def test_missing_ask_wrong_result_and_login_are_inconclusive(self):
         for fail, reason in (('no ask', 'Claude did not ask'),
                              ('result', 'Transcript result did not contain the chosen label'),
@@ -694,7 +1026,7 @@ class CanaryTest(unittest.TestCase):
                         self.assertEqual(file.read_text(), 'Screen withheld: it looked like a sign-in screen.\n')
                     self.assertEqual(len(list(store.glob('*/startup.txt'))), 1 if fail == 'login' else 2)
                 for file in paths.HOME.rglob('*'):
-                    if file.is_file():
+                    if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                         self.assertNotIn(LOGIN_CODE, file.read_text(), file.name)
 
     def test_skipped_case_is_never_asked_and_raises_no_item(self):
@@ -710,14 +1042,124 @@ class CanaryTest(unittest.TestCase):
         self.assertFalse((paths.HOME / result['dir'].removeprefix('~/') / 'wrap-47.ansi').exists())
         self.assertEqual(self.items, [])
         self.assertEqual(set(world.options), {OTHER})
-    def test_a_hook_that_holds_the_question_is_inconclusive_not_refused(self):
-        for fail in ('hold', 'held'):
+    def test_bridge_off_does_not_answer_a_hook_card(self):
+        result, world = self.run_canary(fail='held', width=120)
+        self.assertEqual(result['result'], 'inconclusive')
+        row = result['asks']['plain-120']
+        self.assertIn('bridge is off', row['reason'])
+        self.assertTrue(row['hook'])
+        self.assertNotIn('path', row)
+        self.assertEqual([endpoint for _, endpoint, _ in world.writes], ['message'])
+
+    def test_screen_answer_hold_remains_inconclusive(self):
+        result, _ = self.run_canary(fail='hold', width=120)
+        row = result['asks']['plain-120']
+        self.assertEqual((row['status'], row['path'], row['reason']), ('inconclusive', 'screen', canary.HOLD))
+
+    def test_hook_answers_every_question_and_runs_wrap_at_47_columns(self):
+        plain, multi = canary.ask_input('plain')[0], canary.ask_input('multi')[0]
+        del plain['multiSelect'], plain['options'][0]['description']
+        original_input = canary.ask_input
+        with patch.object(canary, 'ask_input', side_effect=lambda name: [plain, multi] if name == 'plain' else
+                          original_input(name)):
+            result, world = self.run_canary(bridge=True)
+        self.bridge_enabled.assert_called_once_with()
+        self.assertTrue(result['bridge'])
+        self.assertEqual(result['result'], 'pass')
+        self.assertTrue(all(row['status'] == 'pass' and row['path'] == 'hook' and row['hook_seconds'] >= 0
+                            for row in result['asks'].values()))
+        self.assertEqual(result['asks']['wrap-47']['status'], 'pass')
+        self.assertEqual(result['model']['model-47']['status'], 'skipped')
+        answers = [body for _, endpoint, body in world.writes if endpoint == 'ask-answer']
+        self.assertEqual(len(answers), 16)
+        for number, body in enumerate(answers, 1):
+            self.assertRegex(body['requestId'], r'^[0-9a-f]{32}$')
+            self.assertEqual(body.keys(), {'session', 'thread', 'id', 'nonce', 'requestId', 'choice', 'answers'})
+            self.assertEqual((body['session'], body['thread'], body['id'], body['nonce'], body['choice']),
+                             (PANE, world.thread, f'bridge-{number}', 'private-nonce', 'answer'))
+        self.assertEqual(len({body['requestId'] for body in answers}), 16)
+        self.assertEqual(answers[0]['answers'], {plain['question']: plain['options'][0]['label'],
+                                                multi['question']: [multi['options'][0]['label']]})
+        self.assertTrue({'key', 'menu', 'pick'}.isdisjoint(endpoint for _, endpoint, _ in world.writes))
+        self.assertIn('16 cards passed (hook path), 1 model checks passed, 1 skipped',
+                      (canary._store() / 'log.txt').read_text())
+
+    def test_hook_mismatch_and_missing_hook_refuse_without_screen_writes(self):
+        for fail, reason, seconds in (
+                ('hook labels', 'Hook card questions differ from transcript', 0),
+                ('missing hook', f'The ask hook did not hold the question (bridge on, Claude Code {VERSION})', 15)):
             with self.subTest(fail=fail):
-                result, world = self.run_canary(fail=fail, width=120)
-                self.assertEqual(result['result'], 'inconclusive')
-                self.assertEqual(result['asks']['plain-120']['reason'], canary.HOLD)
-                self.assertNotIn('refused', {row['status'] for row in result['asks'].values()})
-                self.assertEqual(set(world.options), {OTHER})
+                result, world = self.run_canary(bridge=True, fail=fail, width=120)
+                row = result['asks']['plain-120']
+                self.assertEqual((row['status'], row['path'], row['reason']), ('refused', 'hook', reason))
+                self.assertEqual(row['seconds'], seconds)
+                self.assertEqual([endpoint for _, endpoint, _ in world.writes], ['message'])
+                directory = paths.HOME / result['dir'].removeprefix('~/')
+                self.assertTrue((directory / row['capture']).is_file())
+                captured = (directory / 'plain-120.json').read_text()
+                self.assertNotIn('nonce', captured)
+                self.assertNotIn('private-nonce', captured)
+        self.assertEqual(canary.backlog.add.call_args.args[0],
+                         f'Claude Code {VERSION} changed the question hook: Tether refused 1 of 1 cards')
+        self.assertEqual(canary.backlog.add.call_args.kwargs['details'][-1],
+                         f'Fix: check the PermissionRequest hook input and the ask bridge (server/ask_bridge.py) '
+                         f'against Claude Code {VERSION}; the captures are in the result folder.')
+
+    def test_hook_card_requires_kind_tool_choice_and_identity(self):
+        real_card = World.hook_card
+        for key, value, reason in (('kind', 'plan', 'Hook card kind is not ask'),
+                                   ('tool', 'ExitPlanMode', 'Hook card tool is not AskUserQuestion'),
+                                   ('choices', [], 'Hook card has no answer choice'),
+                                   ('id', '', 'Hook card has no valid id'),
+                                   ('nonce', 1, 'Hook card has no valid nonce')):
+            with self.subTest(key=key), patch.object(World, 'hook_card', lambda world: dict(real_card(world), **{key: value})):
+                result, world = self.run_canary(bridge=True, width=120)
+                row = result['asks']['plain-120']
+                self.assertEqual((row['status'], row['reason']), ('refused', reason))
+                self.assertEqual([endpoint for _, endpoint, _ in world.writes], ['message'])
+
+    def test_submitted_hook_answer_requires_the_card_to_clear(self):
+        result, world = self.run_canary(bridge=True, fail='stale hook', width=120)
+        row = result['asks']['plain-120']
+        self.assertEqual((row['status'], row['path'], row['seconds']), ('inconclusive', 'hook', 60))
+        self.assertEqual([endpoint for _, endpoint, _ in world.writes], ['message', 'ask-answer'])
+
+    def test_hook_appears_after_native_screen_without_using_screen_answer(self):
+        result, world = self.run_canary(bridge=True, fail='delayed hook')
+        row = result['asks']['plain-120']
+        self.assertEqual((row['status'], row['path'], row['hook_seconds']), ('pass', 'hook', 2))
+        self.assertEqual([endpoint for _, endpoint, _ in world.writes][:2], ['message', 'ask-answer'])
+
+    def test_next_message_retries_hold_after_chat_returns_to_idle(self):
+        result, world = self.run_canary(bridge=True, fail='message hold')
+        self.assertEqual(result['result'], 'pass')
+        self.assertEqual([endpoint for _, endpoint, _ in world.writes][:5],
+                         ['message', 'ask-answer', 'message', 'message', 'ask-answer'])
+        self.assertEqual(world.writes[2], world.writes[3])
+        self.assertIn(world.message_hold_at + 1.5, world.chat_reads)
+
+    def test_model_options_retries_with_the_released_hold_epoch(self):
+        result, world = self.run_canary(bridge=True, fail='model hold')
+        self.assertEqual(result['result'], 'pass')
+        writes = [(endpoint, body['holdEpoch']) for _, endpoint, body in world.writes if endpoint.startswith('model')]
+        self.assertEqual(writes[:3], [('model-options', 'fixture:1'), ('model-options', 'fixture:2'),
+                                     ('model', 'fixture:2')])
+
+    def test_bridge_on_without_a_transcript_ask_stays_inconclusive(self):
+        result, world = self.run_canary(bridge=True, fail='no ask')
+        row = result['asks']['plain-120']
+        self.assertEqual((row['status'], row['reason'], row['seconds']), ('inconclusive', 'Claude did not ask', 90))
+        self.assertNotIn('path', row)
+        self.assertEqual([endpoint for _, endpoint, _ in world.writes], ['message'])
+
+    def test_ask_answer_classifies_api_errors_and_unsubmitted_receipts(self):
+        for fail, status, reason in (('answer refused', 'refused', 'ask-answer refused: Invalid choice.'),
+                                     ('answer transport', 'inconclusive', '/mobile/api/ask-answer returned HTTP 400'),
+                                     ('answer status', 'inconclusive', 'ask-answer did not submit the answer')):
+            with self.subTest(fail=fail):
+                result, _ = self.run_canary(bridge=True, fail=fail)
+                row = result['asks']['plain-120']
+                self.assertEqual((row['status'], row['path'], row['reason']), (status, 'hook', reason))
 
     def test_question_set_covers_short_long_row_and_wrapped_for_plain_and_multi(self):
         shapes = {(q['multiSelect'], 'short' if len(q['question']) < 40 else 'row' if len(q['question']) < 100 else 'wrapped')
@@ -780,6 +1222,12 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(req.get_header('X-tether-client'), 'claude-canary')
         self.assertEqual(req.get_header('Cookie'), canary.auth.COOKIE + '=' + canary.auth.session_value('fake test credential'))
         self.assertEqual(json.loads(req.data), {'session': PANE})
+        route = canary.API + 'model'
+        opener.open.side_effect = HTTPError('http://127.0.0.1:5544' + route, 503, 'Unavailable', {},
+                                            io.BytesIO(b'{"error": "Could not confirm the model change"}'))
+        with self.assertRaises(canary.ApiError) as error:
+            request(route, {'session': PANE})
+        self.assertEqual((error.exception.code, error.exception.error), (503, 'Could not confirm the model change'))
 
     def test_atomic_cleanup_leaves_reused_server_and_unmarked_panes(self):
         for fail in ('reused server', 'unmarked'):
@@ -921,7 +1369,7 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(list(canary._store().glob('*/startup.ansi')), [])
             self.assertEqual(len(list(canary._store().glob('*/startup.txt'))), 1)
             for file in paths.HOME.rglob('*'):
-                if file.is_file():
+                if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                     self.assertNotIn('123456', file.read_text(), file.name)
 
     def test_recovery_requires_a_unique_exact_pending_split_command(self):

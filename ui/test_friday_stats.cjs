@@ -3,6 +3,11 @@ const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
+const audioLevel = {}
+runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText, { exports: audioLevel })
+
 function setup({ failConnect = false } = {}) {
   const exports = {}
   const timers = new Map()
@@ -41,6 +46,7 @@ function setup({ failConnect = false } = {}) {
   }).outputText, {
     exports, window, Headers, Audio: class {}, setTimeout, clearTimeout,
     require: name => {
+      if (name === './audioLevel') return audioLevel
       if (name === './deviceVoice') return { DeviceVoice }
       if (name === '@pipecat-ai/client-js') return { PipecatClient }
       if (name === '@pipecat-ai/small-webrtc-transport') return { SmallWebRTCTransport: class {} }

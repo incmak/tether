@@ -7,13 +7,13 @@ import { useModal } from './hooks'
 import { agentNames, paneTitle, shownIndex } from './Sidebar'
 import { profileSuffix } from './provider'
 import type { Session } from './Sidebar'
-import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, splitSlot, tracks } from './workspace'
+import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, panelCols, splitSlot, tracks } from './workspace'
 import type { Side } from './workspace'
 
 const PAD = 8, GAP = 8
 
 interface WorkspaceProps {
-  /** No view: one pane, no workspace chrome. Same element types and keys as the full tree, so the chat stays mounted across the breakpoint (B505). */
+  /** No view: one visible pane, no workspace chrome. The same tree keeps chats mounted across the breakpoint. */
   bare?: boolean
   inert?: boolean
   layout: DesktopLayout
@@ -24,8 +24,9 @@ interface WorkspaceProps {
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
   tabs?: ReactNode
-  recent?: { strip: ReactNode; choices: ReactNode; onHide: () => void }
-  panels?: ReactNode
+  tabsOnTop?: boolean
+  recent?: ReactNode
+  panels?: (hidden: boolean) => ReactNode
   /** Drops from the sidebar (a pane or a whole session) and from another slot's header. A side means "next to this slot". */
   onDropPane: (id: string, index: number, side: Side | null) => void
   onDropSession: (id: string) => void
@@ -38,9 +39,30 @@ type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 // How close to an edge (as a share of the slot) a drop must be to land beside the slot instead of in it.
 const EDGE = 0.28
 
+export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choices: ReactNode; onHide: () => void }) {
+  return <div className="recent-tabs-row" id="tabs-and-layout-strip">
+    {strip}
+    {choices}
+    <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
+      aria-controls="tabs-and-layout-strip" onClick={onHide}><ChevronUp size={16} aria-hidden="true" /></button>
+  </div>
+}
+
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ bare, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
-  const shown = zoomed ? slots.slice(focus, focus + 1) : slots
+export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+  const shown = bare || zoomed ? slots.slice(focus, focus + 1) : slots
+  const [lastSlotIds, setLastSlotIds] = useState<string[]>([])
+  // Keep previously rendered slots in desk order so their iframe nodes never move when a slot is hidden.
+  const rendered = slots.filter(pane => shown.includes(pane) || lastSlotIds.includes(pane.id))
+  if (rendered.length !== lastSlotIds.length || rendered.some((pane, index) => pane.id !== lastSlotIds[index])) {
+    setLastSlotIds(rendered.map(pane => pane.id))
+  }
+  // Below the breakpoint, hold the panel column only with the same panels it showed: another desk's column never mounts hidden.
+  const panelIds = panels ? panelCols(layout).flatMap(col => col.items.map(item => item.id)).join(' ') : ''
+  const [heldPanelIds, setHeldPanelIds] = useState('')
+  const renderPanels = !bare || (!!panelIds && panelIds === heldPanelIds)
+  if ((renderPanels ? panelIds : '') !== heldPanelIds) setHeldPanelIds(renderPanels ? panelIds : '')
+
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
   const columns = count === 4 ? 2 : stacked ? 1 : count
@@ -146,33 +168,31 @@ export function Workspace({ bare, inert, layout, slots, focus, zoomed, onFocus, 
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} inert={inert}>
-    {recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
-      {recent.strip}
-      {recent.choices}
-      <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
-        aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
-    </div>}
+  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
+    {recent}
     {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
-        {shown.map((pane, at) => {
-          const index = zoomed ? focus : at
-          const focusSlot = bare ? undefined : () => { if (index !== focus) onFocus(index) }
+        {rendered.map(pane => {
+          const index = slots.indexOf(pane)
+          const held = !shown.includes(pane)
+          const interactive = !bare && !held
+          const focusSlot = interactive ? () => { if (index !== focus) onFocus(index) } : undefined
           return <section key={pane.id} className={bare ? 'pane-host-slot' : index === focus ? 'slot focused' : 'slot'}
-            id={tabs ? `workspace-slot-${index}` : undefined}
-            data-slot={bare ? undefined : index} aria-label={bare ? undefined : `Slot ${index + 1}`}
-            onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(bare ? undefined : dropProps(index))}>
+            hidden={held || undefined}
+            id={!held && (tabs || tabsOnTop) ? `workspace-slot-${bare ? 0 : index}` : undefined}
+            data-slot={bare ? undefined : index} aria-label={interactive ? `Slot ${index + 1}` : undefined}
+            onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(interactive ? dropProps(index) : undefined)}>
             {renderSlot(pane, index, count)}
-            {!bare && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
-            {!bare && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
+            {interactive && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
+            {interactive && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
           </section>
         })}
         {!bare && columns > 1 && bounds.map((share, j) => divider('col', j, share, columns))}
         {!bare && rows > 1 && divider('row', 0, row, 2)}
       </div>
-      {!bare && panels}
+      {renderPanels && panels?.(bare)}
     </div>
   </div>
 }

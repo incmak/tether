@@ -5,13 +5,14 @@ import { errorText } from './api'
 import type { Api, Pane } from './api'
 import { anchorOf, useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
-import { PANELS } from './panels'
+import { keyLabel } from './keys'
+import { PANELS, TOOLBAR_PANELS, togglePanelKind } from './panels'
 import type { PanelItem, SetPanels } from './panels'
 import type { DesktopLayout } from './prefs'
 import { paneTitle } from './Sidebar'
 import { endShell, listShells, shellsChanged, withoutShells } from './sideShells'
 import type { SideShell } from './sideShells'
-import { addPanel, canMovePanel, clampRow, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
+import { addPanel, canMovePanel, clampRow, hasPanel, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
 import type { PanelMove } from './workspace'
 
 const GAP = 8
@@ -24,6 +25,29 @@ export function PopMenu({ at, label, onClose, children, className = '' }: { at: 
   const [opener] = useState(() => document.activeElement as HTMLElement | null)
   useEffect(() => () => { if (opener?.isConnected && (!document.activeElement || document.activeElement === document.body)) opener.focus() }, [opener])
   return <dialog {...modal} {...popover} className={`sheet popover panel-menu ${className}`.trim()} aria-label={label}>{children}</dialog>
+}
+
+export interface PanelToolActions {
+  desk: DesktopLayout
+  setPanels: SetPanels
+}
+
+/** The slot toolbar and its narrow menu open the same shared panel column. */
+export function PanelTools({ desk, setPanels, onSelect }: PanelToolActions & { onSelect?: () => void }) {
+  const cols = panelCols(desk)
+  const buttons = TOOLBAR_PANELS.map(({ kind, key }) => {
+    const { title, icon: Icon } = PANELS[kind]
+    const name = kind === 'terminal' ? 'Terminal panel' : title
+    const shortcut = key ? keyLabel(key) : undefined
+    const label = shortcut ? `${name} (${shortcut})` : name
+    return <button key={kind} type="button" className={onSelect ? 'keys-fold-panel' : 'icon-button'}
+      aria-label={label} title={label} aria-pressed={hasPanel(cols, kind)}
+      onClick={() => { onSelect?.(); togglePanelKind(setPanels, kind) }}>
+      <Icon size={16} aria-hidden="true" />
+      {onSelect && <>{name}{shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}</>}
+    </button>
+  })
+  return onSelect ? <>{buttons}</> : <div className="slot-panel-tools" role="group" aria-label="Panel shortcuts">{buttons}</div>
 }
 
 /** A drag handle between two areas. Arrow keys move it, Enter or a double-click resets it. */
@@ -59,6 +83,7 @@ function Handle({ vertical, label, share, style, onMove, onDone, onReset, onStep
 const handleAt = (share: number, j: number, cells: number) => `calc((100% - ${(cells - 1) * GAP}px) * ${share.toFixed(4)} + ${j * GAP + GAP / 2 - 6}px)`
 
 interface ColumnProps {
+  hidden?: boolean
   api: Api
   desk: DesktopLayout
   pane: Pane
@@ -68,7 +93,7 @@ interface ColumnProps {
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
-export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnProps) {
+export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: ColumnProps) {
   const cols = panelCols(desk)
   const [draft, setDraft] = useState<{ width?: number; split?: number; rows?: { c: number; bounds: number[] } } | null>(null)
   const draftRef = useRef(draft)
@@ -114,7 +139,7 @@ export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnPr
   const setRows = (c: number, bounds: number[]) => setPanels(current => ({ cols: panelCols(current).map((col, n) => n === c ? { ...col, rows: bounds } : col) }))
   const menuItem = menu ? cols.flatMap(col => col.items).find(item => item.id === menu.id) : undefined
 
-  return <aside ref={root} className={shown ? 'panel-column expanded' : 'panel-column'} style={shown ? undefined : { flexBasis: `${(width * 100).toFixed(2)}%` }} aria-label="Panels">
+  return <aside ref={root} hidden={hidden || undefined} className={shown ? 'panel-column expanded' : 'panel-column'} style={shown ? undefined : { flexBasis: `${(width * 100).toFixed(2)}%` }} aria-label="Panels">
     {!shown && <Handle vertical label="Resize the panel column" share={width} style={{ left: -2, top: 8, bottom: 8 }}
       onMove={event => { const area = root.current!.parentElement!.getBoundingClientRect(); preview({ width: Math.min(0.75, Math.max(0.2, (area.right - event.clientX) / area.width)) }) }}
       onDone={save} onReset={() => setPanels(() => ({ width: undefined }))} onStep={step => setPanels(current => ({ width: Math.min(0.75, Math.max(0.2, panelWidth(current) - step)) }))} />}

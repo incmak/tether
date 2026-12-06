@@ -1,12 +1,14 @@
 """Friday's saved topic notes, shared by the HTTP server and the voice worker."""
 import contextlib
-import fcntl
+import file_lock
 import json
 from math import inf
 import os
 import re
 import tempfile
 import time
+import unicodedata
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 try:
@@ -27,6 +29,8 @@ NOTES_LIMIT = 50
 BATCH_LIMIT = 5
 KEYS = ('id', 'title', 'chat', 'notes', 'state', 'created', 'updated', 'sent_at', 'sent_to', 'draft')
 TOPIC_ID = re.compile(r'T[1-9][0-9]*')
+NOTE_ID = re.compile(r'N[1-9][0-9]{0,8}')
+MAX_NOTE_ID = 999_999_999
 PANE = re.compile(r'%[0-9]+')
 SKILL = re.compile(r'/[A-Za-z0-9][A-Za-z0-9_.:-]*')
 DRAFT_STALE = 7 * 60
@@ -47,12 +51,8 @@ class NotesError(ValueError):
 @contextlib.contextmanager
 def _locked(folder):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with file_lock.exclusive(folder / '.lock'):
         yield
-    finally:
-        os.close(handle)
 
 
 def _title(text):
@@ -169,6 +169,23 @@ def _raw_topics(source):
         index = skip(source, index + 1).end()
 
 
+def _number_notes(topic):
+    saved_next = topic.get('note_next')
+    next_id = max(1, saved_next) if type(saved_next) is int else 1
+    kept, repairs = set(), []
+    for note in topic['notes']:
+        identifier = note.get('id')
+        if isinstance(identifier, str) and NOTE_ID.fullmatch(identifier) and identifier not in kept:
+            kept.add(identifier)
+            next_id = max(next_id, int(identifier[1:]) + 1)
+        else:
+            repairs.append(note)
+    for note in repairs:
+        note['id'] = f'N{next_id}'
+        next_id += 1
+    topic['note_next'] = next_id
+
+
 def _load(folder, now, *, strict=False, include_expired=False):
     try:
         source = (folder / 'notes.json').read_bytes().decode('utf-8')
@@ -199,6 +216,7 @@ def _load(folder, now, *, strict=False, include_expired=False):
                     raw_records = list(_raw_topics(source))
                 order.append(raw_records[index])
                 continue
+            _number_notes(topic)
             draft = topic['draft']
             if draft and draft['state'] == 'drafting' and now - draft['updated'] > DRAFT_STALE:
                 draft.update(state='failed', error=DRAFT_STOPPED)
@@ -234,31 +252,147 @@ def _save(folder, data):
 
 def public(topic):
     result = {key: topic[key] for key in KEYS}
-    result['notes'] = [{'text': note['text'], 'at': note['at']} for note in topic['notes']]
+    result['notes'] = [{key: note[key] for key in ('id', 'text', 'at')} for note in topic['notes']]
     if (draft := result['draft']) and (chat := draft['chat']) and 'stamp' in chat:
         result['draft'] = dict(draft, chat={key: value for key, value in chat.items() if key != 'stamp'})
     return result
 
 
-def _normalized(name):
-    return ' '.join(re.findall(r'[a-z0-9]+', name.casefold()))
+class Forms(NamedTuple):
+    words: str
+    full: str
+    symbols: tuple[str, ...]
+
+
+# A topic name is a list of tokens. The category of each character as typed decides its token,
+# before NFKC changes it. Letters and numbers start words. Symbols, unassigned, private-use and
+# surrogate characters start symbol runs so they can distinguish names. A typed symbol stays a
+# symbol even when NFKC spells it with letters, as with ™ or Ⓐ; drop the spaces in its spelling.
+# The symbol keeps the NFKC spelling, so Release ™ still equals Release TM as a full name.
+# Marks continue either token. An enclosing mark makes a symbol of what it encloses, so it moves
+# the last character of a word, with that character's marks, into a symbol run. This keeps
+# keycaps such as 1⃣ and enclosed letters such as A⃝ distinct. A mark without a token starts a
+# symbol run. Keep punctuation directly before that mark so keycaps such as #⃣ and *⃣ stay distinct.
+# Spaces and control characters separate tokens. Punctuation also separates tokens except
+# before a mark as above. This lets URGENT-call spec match Urgent Call Spec and spoken
+# हिन्दी नोट्स match typed हिन्दी  नोट्स!. As a result C# equals C and Release! equals Release?.
+# Drop variation selectors so text and emoji presentation match. Skip format characters in words
+# so optional joiners do not change the word. Keep them within symbol runs to preserve sequences
+# such as emoji with ZWJ. Ignore format characters outside tokens and drop them at the end of a
+# symbol run, where they join nothing, except tags through CANCEL TAG, which complete a sequence.
+# With no tokens, collapse whitespace in the text with selectors removed. If that is empty,
+# collapse whitespace in the original NFKC casefolded text. Only a blank name gives an empty form.
+def _fold(text):
+    folded = unicodedata.normalize('NFKC', unicodedata.normalize('NFKC', text).casefold())
+    return ''.join(char for char in folded
+                   if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+
+
+def _forms(name) -> Forms:
+    folded = unicodedata.normalize('NFKC', name).casefold()
+    words, tokens, symbols, token = [], [], [], []
+    kind = None
+    previous = ''
+
+    def finish_token():
+        if not token:
+            return
+        while unicodedata.category(token[-1]) == 'Cf':
+            if token[-1] == '\U000e007f' and '\U000e0020' <= token[-2] <= '\U000e007e':
+                break
+            token.pop()
+        # Compose marks with their bases again after skipping format characters in words.
+        value = unicodedata.normalize('NFKC', ''.join(token))
+        tokens.append(value)
+        if kind == 'word':
+            words.append(value)
+        else:
+            symbols.append(value)
+        token.clear()
+
+    for typed in name:
+        mapped = _fold(typed)
+        if unicodedata.category(typed).startswith('S') and (unit := ''.join(mapped.split())):
+            if kind != 'symbol':
+                finish_token()
+                kind = 'symbol'
+            token.extend(unit)
+            previous = unit[-1]
+            continue
+        for char in mapped:
+            category = unicodedata.category(char)
+            if category == 'Cf':
+                if kind == 'symbol':
+                    token.append(char)
+            elif category.startswith('M'):
+                if not token:
+                    kind = 'symbol'
+                    if previous and unicodedata.category(previous).startswith('P'):
+                        token.append(previous)
+                elif category == 'Me' and kind == 'word':
+                    base = len(token) - 1
+                    while base and unicodedata.category(token[base]).startswith('M'):
+                        base -= 1
+                    enclosed = token[base:]
+                    del token[base:]
+                    finish_token()
+                    token.extend(enclosed)
+                    kind = 'symbol'
+                token.append(char)
+            elif category[0] in 'ZP' or category == 'Cc':
+                finish_token()
+                kind = None
+            else:
+                next_kind = 'word' if category[0] in 'LN' else 'symbol'
+                if next_kind != kind:
+                    finish_token()
+                    kind = next_kind
+                token.append(char)
+            previous = char
+    finish_token()
+    if tokens:
+        full = ' '.join(tokens)
+    else:
+        text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
+                       if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+        full = ' '.join(text.split()) or ' '.join(folded.split())
+    return Forms(' '.join(words), full, tuple(symbols))
+
+
+def _same_name(title: Forms, name: Forms):
+    return title.words == name.words if name.words and name.words == name.full else title.full == name.full
 
 
 def find(topics, name, *, open_only=True, match_sent=False):
-    wanted = _normalized(name)
+    words, full, symbols = _forms(name)
+    if not full:
+        return None
+    spoken = bool(words) and words == full
     exact, matches = [], []
     for topic in topics:
         if open_only and topic['state'] != 'open':
             continue
-        title = _normalized(topic['title'])
-        if title == wanted:
-            if not match_sent:
-                return topic
-            exact.append(topic)
-        elif (topic['state'] == 'open' or match_sent) and wanted and title and (
-                f' {wanted} ' in f' {title} ' or f' {title} ' in f' {wanted} '):
+        title_words, title_full, _ = _forms(topic['title'])
+        # A name matches a title's full form. A spoken name cannot say symbols, so it also matches the title's words.
+        if title_full == full or (spoken and title_words == full):
+            exact.append((topic, title_full))
+        # A part of a name matches, in the same forms. A shorter title must keep its symbols:
+        # spoken Release 1 is not Release 1⃣ or Release 🚀.
+        elif (topic['state'] == 'open' or match_sent) and words and title_words and (
+                f' {full} ' in f' {title_full} ' or (spoken and f' {full} ' in f' {title_words} ')
+                or f' {title_full} ' in f' {full} ') and (
+                not symbols or all(symbol in title_full.split(' ') for symbol in symbols)):
             matches.append(topic)
-    matches = exact or matches
+    if exact:
+        # A full form match wins over a match of the words alone.
+        exact = [match for match in exact if match[1] == full] or exact
+        matches = [topic for topic, _ in exact]
+        if not match_sent and len({title_full for _, title_full in exact}) == 1:
+            return matches[0]
+    return _single_match(matches)
+
+
+def _single_match(matches):
     if len(matches) > 1:
         titles = ', '.join(topic['title'] for topic in matches)
         raise NotesError(f'Several topics match: {titles}. Which one?')
@@ -312,15 +446,20 @@ def hold(topic, notes, chat=None, now=None):
         if saved is None:
             if sum(topic['state'] == 'open' for topic in topics) >= TOPIC_LIMIT:
                 raise NotesError(f'Keep at most {TOPIC_LIMIT} open topics.')
-            saved = dict(id=f"T{data['next']}", title=title, chat='', notes=[], state='open',
+            saved = dict(id=f"T{data['next']}", title=title, chat='', notes=[], note_next=1, state='open',
                          created=now, updated=now, sent_at=None, sent_to=None, draft=None)
             data['next'] += 1
             topics.append(saved)
         if len(saved['notes']) + len(notes) > NOTES_LIMIT:
             raise NotesError(f'Keep at most {NOTES_LIMIT} notes per topic.')
+        next_id = saved['note_next']
+        if next_id + len(notes) - 1 > MAX_NOTE_ID:
+            raise NotesError('This topic is out of note numbers. Hold these notes under a new topic.', 409)
         if chat and chat.strip():
             saved['chat'] = chat.strip()
-        saved['notes'].extend({'text': text, 'at': now} for text in notes)
+        saved['notes'].extend({'id': f'N{number}', 'text': text, 'at': now}
+                              for number, text in enumerate(notes, next_id))
+        saved['note_next'] = next_id + len(notes)
         saved['updated'] = now
         _save(folder, data)
         return public(saved)
@@ -339,8 +478,9 @@ def _close_for_drop(draft, now, runtime):
         raise NotesError('Close the draft chat first.', 409) from exc
 
 
-def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, texts=None, draft_runtime=None):
-    """topic_id and text (from the screen) make the drop exact: a list that changed since it showed gets 409.
+def drop(topic, note=None, now=None, *, topic_id=None, note_id=None, text=None, count=None, texts=None,
+         draft_runtime=None):
+    """Match a note by id when given. Older clients use its one-based position.
 
     A topic drop with texts deletes only those notes in that order: one note removed and one added keeps the
     count, but not the texts, so a note the user never saw or heard is never deleted."""
@@ -360,7 +500,7 @@ def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, te
             saved = find(topics, title)
             if saved is None:
                 raise missing(topics, title)
-        if note is None:
+        if note is None and note_id is None:
             if ((count is not None and count != len(saved['notes']))
                     or (texts is not None and list(texts) != [item['text'] for item in saved['notes']])):
                 raise NotesError('Those notes changed. Look at the list again.', 409)
@@ -368,7 +508,11 @@ def drop(topic, note=None, now=None, *, topic_id=None, text=None, count=None, te
             topics.remove(saved)
             result = {'dropped': 'topic', 'topic': saved['title'], 'left': 0}
         else:
-            if type(note) is not int or not 1 <= note <= len(saved['notes']):
+            if note_id is not None:
+                note = next((index for index, item in enumerate(saved['notes'], 1) if item['id'] == note_id), None)
+                if note is None:
+                    raise NotesError('Those notes changed. Look at the list again.', 409)
+            elif type(note) is not int or not 1 <= note <= len(saved['notes']):
                 raise NotesError('Choose one of the note numbers in that topic.')
             if text is not None and saved['notes'][note - 1]['text'] != text:
                 raise NotesError('Those notes changed. Look at the list again.', 409)
@@ -432,7 +576,8 @@ def handles(path):
     return path in (PREFIX, TARGET_PATH) or path in [f'{PREFIX}/{action}' for action in ACTIONS]
 
 
-def friday_target(handler, *, draft_runtime):
+def friday_target(handler, *, draft_runtime, close_refusal=None):
+    """close=1 (B613): the target also carries 'refusal', why Friday may not close that chat, or None."""
     import command_history
     import friday_drafts
 
@@ -440,12 +585,30 @@ def friday_target(handler, *, draft_runtime):
         if not command_history.friday_authorized(handler):
             handler.respond(403, {'error': 'Friday access refused.'})
             return
-        chat = parse_qs(urlsplit(handler.path).query).get('chat', [''])[0]
-        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime()))
+        query = parse_qs(urlsplit(handler.path).query)
+        chat = query.get('chat', [''])[0]
+        check = close_refusal if query.get('close') == ['1'] and close_refusal is not None else None
+        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime(), check=check))
     except NotesError as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except OSError:
         handler.respond(503, {'error': 'Live chats could not be read.'})
+
+
+def _draft_topic(topics, name):
+    opened = [item for item in topics if _open_chat(item['draft'])]
+    closed = [item for item in topics if item['draft']['state'] == 'closed']
+    wanted = _forms(name)
+    titles = [(item, _forms(item['title'])) for item in opened + closed]
+    matches = [(item, form) for item, form in titles if form.full == wanted.full]
+    if not matches and wanted.words and wanted.words == wanted.full:
+        matches = [(item, form) for item, form in titles if _same_name(form, wanted)]
+        if len({form.full for _, form in matches}) > 1:
+            return _single_match([item for item, _ in matches])
+    if matches:
+        return _single_match([item for item, _ in matches if _open_chat(item['draft'])] or
+                             [item for item, _ in matches])
+    return find(opened, name, open_only=False, match_sent=True)
 
 
 def get(handler, *, draft_runtime):
@@ -466,12 +629,7 @@ def get(handler, *, draft_runtime):
         if name:
             topics = result['topics']
             if scope == 'draft':
-                opened = [item for item in topics if _open_chat(item['draft'])]
-                exact = [item for item in opened if _normalized(item['title']) == _normalized(name)]
-                # An exact repeat of a close must never close a different topic by partial match.
-                closed = [item for item in topics if item['draft']['state'] == 'closed'
-                          and _normalized(item['title']) == _normalized(name)]
-                topic = find(exact or closed or opened, name, open_only=False, match_sent=True)
+                topic = _draft_topic(topics, name)
             else:
                 topic = find(topics, name, open_only=scope == 'open')
             if topic is None:
@@ -518,6 +676,8 @@ def serve(handler, body, *, draft_runtime):
         if action == 'hold':
             result = hold(body.get('topic'), body.get('notes'), body.get('chat'))
         elif action == 'drop':
+            if 'note_id' in body and not (isinstance(body['note_id'], str) and NOTE_ID.fullmatch(body['note_id'])):
+                raise NotesError('Use a note id.')
             if any(key in body and not isinstance(body[key], str) for key in ('id', 'text')):
                 raise NotesError('Use text for the topic id and note.')
             if 'count' in body and type(body['count']) is not int:
@@ -525,7 +685,8 @@ def serve(handler, body, *, draft_runtime):
             if 'texts' in body and not (isinstance(body['texts'], list) and all(isinstance(item, str) for item in body['texts'])):
                 raise NotesError('Use a list of note texts.')
             result = drop(body.get('topic'), body.get('note'), topic_id=body.get('id'), text=body.get('text'),
-                          count=body.get('count'), texts=body.get('texts'), draft_runtime=draft_runtime)
+                          note_id=body.get('note_id'), count=body.get('count'), texts=body.get('texts'),
+                          draft_runtime=draft_runtime)
         elif action in ACTIONS:
             result = _draft_action(action, body, draft_runtime)
         else:

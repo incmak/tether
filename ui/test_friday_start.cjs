@@ -3,6 +3,11 @@ const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
+const audioLevel = {}
+runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS },
+}).outputText, { exports: audioLevel })
+
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
@@ -12,6 +17,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   const intervals = new Map()
   const stopped = []
   const sent = []
+  const closed = []
   const listeners = new Map()
   let now = 0
   let nextId = 0
@@ -26,7 +32,10 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   class PipecatClient {
     constructor(options) { clientOptions = options }
     async initDevices() { return init }
-    async connect() { assert.notEqual(window.RTCPeerConnection, PeerConnection); return connect }
+    async connect() {
+      assert.notEqual(window.RTCPeerConnection, PeerConnection)
+      return typeof connect === 'function' ? connect(clientOptions.callbacks) : connect
+    }
     disconnect() { disconnects++; return disconnect }
     tracks() {
       return { local: Object.fromEntries(['audio', 'video', 'screenAudio', 'screenVideo'].map(kind => [kind, {
@@ -43,8 +52,9 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
   runInNewContext(ts.transpileModule(readFileSync('src/fridayAgent.ts', 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText, {
-    exports, window, Headers, TypeError, Audio: class {},
+    exports, window, Headers, Response, TypeError, Audio: class {},
     require: name => {
+      if (name === './audioLevel') return audioLevel
       if (name === './deviceVoice') return { DeviceVoice }
       if (name === '@pipecat-ai/client-js') return importWork ?? { PipecatClient }
       if (name === '@pipecat-ai/small-webrtc-transport') return transportImportWork ?? { SmallWebRTCTransport: class {} }
@@ -56,9 +66,11 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     clearInterval: id => intervals.delete(id),
     console,
   })
-  const agent = new exports.FridayAgent({ tools: {}, onClosed() {}, onShowDraft })
+  const agent = new exports.FridayAgent({ tools: {}, onClosed: reason => closed.push(reason), onShowDraft })
   return {
-    agent, window, PeerConnection, timeouts, intervals, stopped, sent, listeners,
+    agent, window, PeerConnection, timeouts, intervals, stopped, sent, closed, listeners,
+    FridayRefused: exports.FridayRefused,
+    drop: () => clientOptions.callbacks.onDisconnected(),
     disconnects: () => disconnects,
     channel: dc => { clientOptions.transport.dc = dc },
     showDraft: d => clientOptions.callbacks.onServerMessage({ t: 'show_draft', d }),
@@ -113,6 +125,56 @@ async function main() {
   assert.equal(connection.window.RTCPeerConnection, connection.PeerConnection)
   assert.deepEqual(connection.stopped, ['audio', 'video', 'screenAudio', 'screenVideo'])
   assert.equal(connection.timeouts.size, 0)
+
+  for (const [status, body, message] of [
+    [409, '{"error":"Friday is off: X."}', 'Friday is off: X.'],
+    [403, '{"error":"  Reload the page and try again.  "}', 'Reload the page and try again.'],
+    [401, 'Not JSON', 'Friday refused the call (status 401).'],
+    [400, '{"error":"  "}', 'Friday refused the call (status 400).'],
+    [422, new ReadableStream(), 'Friday refused the call (status 422).'],
+  ]) {
+    const refusal = setup({
+      connect: callbacks => {
+        callbacks.onError({ data: { message: 'Transport failed.' } })
+        callbacks.onDisconnected()
+        throw Object.assign(new Error(`WebRTC offer rejected with status ${status}`, {
+          cause: new Response(body, { status }),
+        }), { status })
+      },
+    })
+    const opening = observe(refusal.agent)
+    await refusal.advance(0)
+    assert.deepEqual(refusal.closed, [], 'Startup failures reach the open caller')
+    if (status === 422) {
+      assert.equal(opening.settled, false)
+      await refusal.advance(2000)
+    }
+    assert.equal(opening.settled, true)
+    assert.ok(opening.error instanceof refusal.FridayRefused)
+    assert.equal(opening.error.message, message)
+    assert.equal(refusal.disconnects(), 1)
+    assert.equal(refusal.timeouts.size, 0)
+  }
+
+  const serverFailure = new Error('Server error', { cause: new Response(null, { status: 500 }) })
+  const failed = setup({ connect: () => { throw serverFailure } })
+  await assert.rejects(failed.agent.open(), error => error === serverFailure)
+  assert.equal(failed.timeouts.size, 0)
+
+  const dropped = setup({ connect: never })
+  const droppedOpen = observe(dropped.agent)
+  await dropped.advance(0)
+  dropped.drop()
+  await dropped.advance(0)
+  assert.equal(droppedOpen.settled, true)
+  assert.equal(droppedOpen.error.message, 'Friday hung up.')
+  assert.deepEqual(dropped.closed, [])
+  assert.equal(dropped.timeouts.size, 0)
+
+  const opened = setup()
+  await opened.agent.open()
+  opened.drop()
+  assert.deepEqual(opened.closed, ['Friday hung up.'])
 
   const normal = setup()
   await normal.agent.open()
@@ -199,7 +261,7 @@ async function main() {
       assert.equal(failed.timeouts.size, 0)
     }
   }
-  console.log('Friday startup: timeouts, cleanup, mic denial identity and import reload errors pass')
+  console.log('Friday startup: refusals, disconnects, timeouts, cleanup, mic denial identity and import reload errors pass')
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })

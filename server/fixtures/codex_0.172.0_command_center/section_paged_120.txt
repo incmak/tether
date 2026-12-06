@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 21   Needs you 0   Working 0   Ready 1   Inactive 20                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │
+  ~/apps/tether  17                                                           │
+    ○ Build B774 auto-grant cap                       Inactive       58m ago  │
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive       58m ago  │
+    ○ Read and implement the spec in /srv/work/apps…  Inactive       58m ago  │
+    ○ Build iPad tab row                              Inactive       58m ago  │
+    ○ Build B824 top row                              Inactive        1h ago  │
+    ○ Review Antigravity task launch                  Inactive        1h ago  │
+    ○ Review B774 and B672                            Inactive        1h ago  │
+    ○ Review B507 round 7                             Inactive        1h ago  │
+    ○ Review evidence and decide                      Inactive        1h ago  │
+    ○ Assess agent decision evidence                  Inactive        1h ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        1h ago  │
+    ○ Review B506 Friday consent words                Inactive        1h ago  │
+    ● Read and implement the spec in /srv/work/apps…  Inactive        1h ago  │
+    ○ Review B805 Claude canary                       Inactive        1h ago  │
+    ● Implement /srv/work/apps/tether/.release-work…  Inactive        1h ago  │
+    ● Read and implement the spec at /srv/work/apps…  Inactive        1h ago  │
+    ● Implement /srv/work/apps/tether-notes/2026-11…  Inactive        2h ago  │
+                                                                              │
+  ~/apps/tether/ui  1                                                         │
+    ○ Review B649 offline outbox                      Inactive        2h ago  │
+                                                                              │
+  /tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1 of 2              │
+    ○ Reply ready                                     Inactive        1h ago  │
+                                                                              │
+  /tmp/agent-00000/s/000000000000/scratchpad  1                               │
+    ○ Run live input test                             Inactive        1h ago  │
+                                                                              │
+  ›   Show more                                                               │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  esc back  ↑/↓ move  enter open  n new

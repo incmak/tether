@@ -1,0 +1,40 @@
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m/tmp/b637[0m
+
+[2m  To get started, describe a task or try one of these commands:[0m
+
+  /init[2m - create an AGENTS.md file with instructions for Codex[0m
+  /status[2m - show current session configuration[0m
+  /permissions[2m - choose what Codex is allowed to do[0m
+  /model[2m - choose what model and reasoning effort to use[0m
+  /review[2m - review any changes and find issues[0m
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply with the single word READY.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mREADY
+
+[2m  Worked for 3s • 12:53
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mRun the shell command sleep 300, then reply with the single word SLEPT.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mI’ll run [38;2;166;227;161msleep 300[39m and wait for it to finish.
+
+[2m◦[0m [2mWorking[0m [2m(38s • [0;1mesc[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close[0m
+
+[2m• [0mQueued follow-up inputs
+[2m  ↳ [3msay hi[0m
+[2m  ↳ [3mword000 alpha beta gamma word001 alpha beta gamma word002 alpha beta gamma word003 alpha beta gamma word004 alpha[0m
+    [2;3mbeta gamma word005 alpha beta gamma word006 alpha beta gamma word007 alpha beta gamma word008 alpha beta gamma[0m
+    [2;3mword009 alpha beta gamma word010 alpha beta gamma word011 alpha beta gamma word012 alpha beta gamma word013 alpha[0m
+[2;3m    …[0m
+    [1mshift+←[0;2m edit last queued message[0m
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Sol low fast[39m · [38;5;151m/tmp/b637[39m · [38;5;183mgranular[39m · [38;5;216mContext 4% used[39m · [38;5;175mweekly 96% left[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                                              ⚠ [38;5;179m5 warnings[39m · [1mf2[0m to view

@@ -22,11 +22,12 @@ type Frame = { className: string; label: string; busy?: boolean; onClose: () => 
  * Model and effort for one tab. A popover above the composer pill on a wide screen, a bottom sheet on a phone.
  * Choosing a model or an effort level applies it at once; the terminal switch takes about a second.
  */
-export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
-  api: Api; pane: Pane; thread: string | null; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
-  onClose: () => void; onApplied: (message: string, shown: boolean) => void; onContinue?: () => void
+export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
+  api: Api; pane: Pane; thread: string | null; holdEpoch?: string; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
+  onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
   const [data, setData] = useState<ModelOptions | null>(() => cachedFor(pane.agent, currentLabel, currentEffort))
+  const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
   const [loading, setLoading] = useState(!data)
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
@@ -49,13 +50,14 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
   const reread = useRef<string | undefined>(undefined)
   const load = useCallback(() => {
-    api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
+    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }).then(result => {
       if (!live.current) return
       store(pane.agent, result)
       reread.current = footer.current.currentLabel  // this read already looked for the live model
+      setOptionsEpoch(holdEpoch)
       setData(markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)); setLoading(false)
     }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread])
+  }, [api, pane.id, pane.agent, thread, holdEpoch])
   const refresh = () => { setLoading(true); setNote(null); load() }
   useEffect(() => { if (!data) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
   // The live model left the list (changed in the terminal): read the list once more for that model.
@@ -79,15 +81,16 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     setBusy(next); setNote(null)
     try {
       // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
+      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
       const message = result.message || 'Model changed.'
+      const feedback = result.note ? `${message} · ${result.note}` : message
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
-      onApplied(message, live.current)
+      onApplied(feedback, live.current, !!result.note)
       if (!live.current) return
       const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
       const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
       setData(updated); store(pane.agent, updated)
-      setNote({ text: message })
+      setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })
     } finally {

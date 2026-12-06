@@ -80,6 +80,10 @@ class QuestionTests(unittest.TestCase):
 
 
 class CopyTests(unittest.TestCase):
+    def setUp(self):
+        self.current_entries = self.enterContext(patch.object(
+            side_question, 'current_entries', return_value=[ENTRY]))
+
     def tmux(self, buffers_after, texts):
         calls = []
         state = {'sent': False}
@@ -96,11 +100,12 @@ class CopyTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, stdout='')
         return run, calls
 
-    def copy(self, run, name='claude_btw_answer.txt', shown=None):
+    def copy(self, run, name='claude_btw_answer.txt', shown=None, *, expected=None):
         plain, styled = frame(name)
         shown = shown or side_question.detect(plain, styled)['shown']
         return side_question.copy_answer(ENTRY, shown, run=run, sleep=lambda _: None,
-                                         capture=lambda *_, **__: styled or plain, verify=lambda *_: None)
+                                         capture=lambda *_, **__: styled or plain, verify=lambda *_: None,
+                                         expected=expected)
 
     def test_copy_key_reads_new_buffers_and_removes_only_them(self):
         run, calls = self.tmux(['buffer0\t5', 'buffer1\t5'], {'buffer0': MARKDOWN, 'buffer1': MARKDOWN})
@@ -117,6 +122,22 @@ class CopyTests(unittest.TestCase):
         run, calls = self.tmux([], {})
         self.assertIsNone(self.copy(run, shown='another question'))
         self.assertIsNone(self.copy(run, name='claude_btw_answering.txt'))
+        self.assertFalse([call for call in calls if call[0] == 'send-keys'])
+
+    def test_no_copy_key_when_current_pane_identity_changed(self):
+        for current in (dict(ENTRY, thread='other-chat'), dict(ENTRY, process_start='new-process')):
+            with self.subTest(current=current):
+                self.current_entries.return_value = [current]
+                run, calls = self.tmux([], {})
+                self.assertIsNone(self.copy(run))
+                self.assertEqual(calls, [])
+
+    def test_delayed_copy_refuses_a_replacement_answer_to_the_same_question(self):
+        plain, styled = frame('claude_btw_answer.txt')
+        old = side_question.detect(plain, styled)
+        expected = terminal.screen_revision(ENTRY, 'side-copy', dict(old, text='An earlier answer'))
+        run, calls = self.tmux([], {})
+        self.assertIsNone(self.copy(run, expected=expected))
         self.assertFalse([call for call in calls if call[0] == 'send-keys'])
 
 

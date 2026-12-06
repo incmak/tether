@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.25
+  user@example.com (Antigravity Starter Quot
+  Gemini 4 Hydrogen (High)
+  /workspace/probe
+
+─────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────
+ general    commands    shortcuts
+Antigravity CLI understands your codebase, makes
+edits with your permission,
+and executes commands — right from your terminal.
+
+Version 1.5.25
+user@example.com (Antigravity Starter Quota)
+Workspace:      /workspace/probe
+Project Config:
+~/.gemini/config/projects/default-cli-
+project.json
+Log File:       ~/.gemini/antigravity-
+cli/log/cli-20261207_011505.log
+
+Quick Reference
+  /  Type / to see available commands
+
+Keyboard: ↑/↓ Navigate  ←/→ Switch View
+  esc Close
+
+                         Gemini 4 Hydrogen · high
+
+
+
+

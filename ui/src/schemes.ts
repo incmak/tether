@@ -36,17 +36,18 @@ const block = (tokens: Tokens, extra: { attention: string; error: string }) => {
   return `color:${all.text};background:${all.bg};--bg:${all.bg};--sidebar:${all.sidebar};--surface:${all.surface};--bubble:${all.bubble};--text:${all.text};--muted:${all.muted};--line:${all.line};--hover:${all.hover};--accent:${all.accent};--accent-text:${all.accentText};${tones(all)}--attention:${all.attention};--error:${all.error};`
 }
 
-/** Apply a scheme: one style tag after the app CSS, with the same selectors as index.css. Also sets the browser bar color. */
+/** Apply a scheme: one style tag with index.css's three selectors, each with one more :root. Also sets the browser bar color.
+ *  Specificity, not tag order, makes it win: the build moves the app stylesheet to the end of <body> (vite.config.ts,
+ *  body-stylesheet), after every tag in <head>. The layout theme (layouts.ts) adds one :root more again, so it wins over this. */
 export function applyScheme(id: string | undefined) {
   const scheme = schemeById(id)
   let style = document.getElementById('tether-scheme')
   if (scheme.id === DEFAULT_SCHEME) style?.remove()
   else {
-    if (!style) { style = document.createElement('style'); style.id = 'tether-scheme' }
-    document.head.appendChild(style)  // keep it last, so it wins over the app CSS
-    style.textContent = `:root{${block(scheme.light, LIGHT_EXTRA)}}`
-      + `@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){${block(scheme.dark, DARK_EXTRA)}}}`
-      + `:root[data-theme="dark"]{${block(scheme.dark, DARK_EXTRA)}}`
+    if (!style) { style = document.createElement('style'); style.id = 'tether-scheme'; document.head.appendChild(style) }
+    style.textContent = `:root:root{${block(scheme.light, LIGHT_EXTRA)}}`
+      + `@media (prefers-color-scheme: dark){:root:root:not([data-theme="light"]){${block(scheme.dark, DARK_EXTRA)}}}`
+      + `:root:root[data-theme="dark"]{${block(scheme.dark, DARK_EXTRA)}}`
   }
   document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => {
     meta.content = meta.media.includes('dark') ? scheme.dark.bg : scheme.light.bg

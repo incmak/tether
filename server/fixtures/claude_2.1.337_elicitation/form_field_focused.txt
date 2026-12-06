@@ -1,0 +1,40 @@
+
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+  ⎿  16 skills available
+
+● The form was declined: the user did not answer mcp__probe__ask_form, so it returned {"action": "decline"}.
+
+✻ Brewed for 6s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  Called probe
+
+● The form was cancelled: mcp__probe__ask_form returned {"action": "cancel", "content": {}}, with no answer given.
+
+✻ Brewed for 4s · done 2:40 PM
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+  No result recorded for 1 call
+  ⎿  probe - ask_form (MCP)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Call the mcp__probe__ask_form tool once, then report its result in one line.
+
+● Calling probe · 3s…
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  MCP server “probe” requests your input
+  Probe: who are you?
+
+    Name*:      not set
+  ❯ color:      ▸ not set
+    subscribe:  not set
+
+    Accept    Decline
+
+  Esc to cancel · ↑/↓ to navigate · Backspace to unset · → to expand

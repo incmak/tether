@@ -1,0 +1,40 @@
+  What I need from you:
+  1. Confirm tool use is allowed now. Reply yes to retry the Edit.
+  2. Give the path to sample.txt, or reply find and I will search for it under /workspace/probe-00/work.
+
+  Next: reply yes, find to read and edit it.
+
+  Needs you: yes
+
+✻ Cooked for 4s · done 7:08 PM
+
+❯ Yes. Tool use is allowed. Read ./sample.txt with the Read tool, then use the Edit tool to change the word quick to
+  slow. Nothing else.
+
+  Read 1 file
+
+● Update(sample.txt)
+  ⎿  Rejected update to sample.txt
+      1  hello world
+      2 -the quick brown fox
+      2 +the slow brown fox
+
+❯ Tool use is allowed. Use the Read tool to read the file /etc/hostname. Do not print its content in your reply; say
+  only done.
+
+  Reading /etc/hostname
+  ⎿  /etc/hostname
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Read file
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/etc/hostname)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from /etc during this session
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+x r to report unwanted prompt

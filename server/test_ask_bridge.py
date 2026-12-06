@@ -1,747 +1,1440 @@
-"""Bridge tests use fake pane identities and an isolated, ephemeral HTTP server."""
-import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+"""Bridge tests use captured Claude events and isolated HTTP and pane identities."""
+import unittest_isolated  # noqa: F401
 import contextlib
-import copy
-import errno
-import http.client
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import hmac
+from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
 import io
 import json
-import math
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
-from urllib.error import URLError
 
+import agents
 import ask_bridge as bridge
 import auth
 import claude_hooks
+import paths
+import push
 import server
 import terminal_input
-import agents
-from test_tts import handler
 from own_time import own_time
+from test_tts import handler
+
+FIXTURES = Path(__file__).with_name('fixtures') / 'claude_2.1.332_permission_request'
 
 
-QUESTIONS = [
-    {'question': 'Which library?', 'header': 'Library', 'multiSelect': False,
-     'options': [{'label': 'React', 'description': 'Components', 'preview': '<p>Example</p>'},
-                 {'label': 'Vue', 'description': 'Framework'}]},
-    {'question': 'Which features?', 'header': 'Features', 'multiSelect': True,
-     'options': [{'label': 'Search', 'description': ''}, {'label': 'Export', 'description': ''}]},
-    {'question': 'Which name?', 'header': 'Name', 'options': [{'label': 'A'}, {'label': 'B'}]},
-]
-ANSWERS = {'Which library?': 'React', 'Which features?': ['Search', 'Export'], 'Which name?': 'My own name'}
-ENTRY = dict(id='%9', thread='session-1', agent='claude', writable=True, owner_pid=123, process_start='start-1')
-DATA = dict(hook_event_name='PreToolUse', tool_name='AskUserQuestion', tool_use_id='tool-1',
-            session_id='session-1', tool_input={'questions': QUESTIONS, 'metadata': {'source': 'test'}})
+def fixture(name):
+    return json.loads((FIXTURES / (name + '.json')).read_text())
 
 
-def closed_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+BASH = fixture('bash')
+PLAN = fixture('plan')
+ASK = fixture('ask-multi')
+ENTRY = dict(id='%9', thread=BASH['session_id'], agent='claude', writable=True,
+             owner_pid=123, process_start='start-1')
+SOCKET = '/srv/project/tmux.sock'
+IDENTIFIER = 'identifier-12345678901234567890'
+SECRET = 'isolated-test-token'
+PLAN_DENIAL = {'behavior': 'deny', 'interrupt': True, 'message': 'The user wants changes to this plan.'}
+
+
+def output(decision):
+    return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': decision}}
+
+
+def resolution(data, at):
+    return dict(tool=data['tool_name'], digest=hashlib.sha256(
+        claude_hooks.canonical_input(data['tool_input'])).hexdigest(), agent=data.get('agent_id'), at=at)
 
 
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000
-        self.watched = {'%9': self.now, '%10': self.now}
-        self.streams = set()
-        self.store = bridge.Pending(lambda: self.now, lambda: self.now,
-                                    lambda pane, window: pane in self.streams or
-                                    self.store.monotonic() - self.watched.get(pane, float('-inf')) < window)
-        settings = patch.object(bridge, 'install_settings', return_value={})
-        settings.start()
-        self.addCleanup(settings.stop)
-        for name, value in [('hook_process', 'hook-start'), ('process_alive', True)]:
-            p = patch.object(bridge, name, return_value=value)
-            p.start()
-            self.addCleanup(p.stop)
-        self.registration = dict(session='%9', session_id='session-1', nonce='nonce-12345678901234567890',
-                                 tool_use_id='tool-1', tool_input=copy.deepcopy(DATA['tool_input']), pid=456)
-        self.ask = self.store.register(ENTRY, self.registration)
-        self.answer = dict(session='%9', **self.ask, answers=ANSWERS, requestId='tap-1')
+        self.serial = 0
+        self.enterContext(patch.object(auth, '_hook_challenges', OrderedDict()))
+        self.lifecycle = Mock(side_effect=lambda entry: (*self.resolution, self.now))
+        self.resolution = ([], 0)
+        self.store = bridge.Pending(lambda: self.now, lambda: self.now, lifecycle=self.lifecycle)
+        claude = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'CLAUDE', claude))
+        self.settings = claude / 'settings.json'
+        self.completion = {event: [{'hooks': [{'type': 'command', 'command': f'python3 "{Path(claude_hooks.__file__).resolve()}"'}]}]
+                           for event in claude_hooks.REQUIRED_COMPLETION_EVENTS}
+        self.settings.write_text(json.dumps({'hooks': self.completion}))
+        self.alive = self.enterContext(patch.object(bridge, 'process_alive', return_value=True))
+        self.enterContext(patch.object(bridge, 'hook_process', return_value='hook-start'))
 
-    def test_no_recent_watch_registers_no_wait_without_retaining_payload(self):
-        store = bridge.Pending()
-        self.assertEqual(store.register(ENTRY, self.registration), {'wait': 0})
-        self.assertEqual(store.records, {})
+    def registration(self, data=BASH, entry=ENTRY, **extra):
+        self.serial += 1
+        return dict(data, session=entry['id'], session_id=entry['thread'], socket=SOCKET,
+                    nonce=f'nonce-12345678901234567890-{self.serial}', pid=456, **extra)
 
-    def test_engage_extends_deadline_and_attention(self):
-        self.now += 2
-        self.assertEqual(self.store.engage(ENTRY, self.ask), {'expires': self.now + 60})
-        shown = self.store.attention(ENTRY)
-        self.assertEqual(shown['expires'], self.now + 60)
-        self.assertEqual(shown['idle'], 60)
+    def register(self, data=BASH, entry=ENTRY, **extra):
+        return self.store.register(entry, self.registration(data, entry, **extra))
 
-    def test_engage_rate_limit_uses_monotonic_time_per_record(self):
-        monotonic = [self.now]
-        self.store.monotonic = lambda: monotonic[0]
-        first = self.store.engage(ENTRY, self.ask)['expires']
-        self.now += 2
-        monotonic[0] += .999
-        self.assertEqual(self.store.engage(ENTRY, self.ask)['expires'], first)
-        other = self.store.register(dict(ENTRY, id='%10'),
-                                    dict(self.registration, nonce='another-12345678901234567890'))
-        self.assertEqual(self.store.engage(dict(ENTRY, id='%10'), other)['expires'], self.now + 60)
-        monotonic[0] = 1001
-        self.assertEqual(self.store.engage(ENTRY, self.ask)['expires'], self.now + 60)
+    def answer(self, handle, choice, entry=ENTRY, **fields):
+        return self.store.answer(entry, dict(handle, choice=choice, requestId='tap-1', **fields))
 
-    def test_engage_never_shortens_long_notice(self):
-        self.store.records.clear()
-        with patch.object(bridge, 'wait_seconds', return_value=120):
-            ask = self.store.register(ENTRY, self.registration)
-        self.assertEqual(self.store.engage(ENTRY, ask), {'expires': self.now + 120})
-
-    def test_engage_caps_at_registration_plus_max_wait(self):
-        self.streams.add('%9')
-        registered = self.now
-        for elapsed in range(0, 590, 4):
-            self.now = registered + elapsed
-            self.store.poll(ENTRY, self.ask)
-            self.assertEqual(self.store.engage(ENTRY, self.ask)['expires'],
-                             min(registered + 590, self.now + 60))
-        self.now = registered + 590
-        with self.assertRaises(bridge.Conflict):
-            self.store.engage(ENTRY, self.ask)
-
-    def test_stream_alone_never_renews_notice(self):
-        self.streams.add('%9')
-        for _ in range(29):
-            self.now += 1
-            self.assertEqual(self.store.poll(ENTRY, self.ask)['expires'], 1030)
-        self.now += 1
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, self.ask)
-
-    def test_closed_stream_stops_within_grace_after_last_poll(self):
-        self.streams.add('%9')
-        self.now += 2
-        self.streams.clear()
-        for _ in range(7):
-            self.now += 1
-            self.assertEqual(self.store.poll(ENTRY, self.ask)['state'], 'pending')
-        self.now += 1
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, self.ask)
-
-    def test_hook_uses_renewed_deadline_and_accepts_later_answer(self):
-        for answer in (False, True):
-            with self.subTest(answer=answer):
-                self.now = 1000
-                self.store.records.clear()
-                self.streams.add('%9')
-                def request(body):
-                    if body['action'] == 'poll':
-                        if self.now == 1000:
-                            self.store.engage(ENTRY, body)
-                        if answer and self.now == 1040:
-                            self.store.answer(ENTRY, dict(body, answers=ANSWERS, requestId='later'))
-                    return getattr(self.store, body['action'])(ENTRY, body)
-                def wait(delay):
-                    self.now += delay
-                with patch.dict(os.environ, TMUX_PANE='%9'):
-                    result = bridge.hook(DATA, request, wait, clock=lambda: self.now, wall_clock=lambda: self.now)
-                self.assertEqual(self.now, 1040 if answer else 1060)
-                if answer:
-                    self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'allow')
-                else:
-                    self.assertIsNone(result)
-                self.assertIsNone(self.store.attention(ENTRY))
-
-    def test_stream_with_old_poll_passes_gate_and_keeps_wait(self):
-        with patch.dict(server.WATCHED, {'%9': self.now - 100}, clear=True), \
-                patch.dict(server.WATCHING, {'%9': 1}, clear=True), \
-                own_time(server, monotonic=Mock(side_effect=lambda: self.now)):
-            store = bridge.Pending(lambda: self.now, lambda: self.now, watching=server.ask_watching)
-            ask = store.register(ENTRY, self.registration)
-            self.assertEqual(ask['wait'], 30)
-            for _ in range(4):
-                self.now += 4
-                self.assertEqual(store.poll(ENTRY, ask)['state'], 'pending')
-            server.WATCHING['%9'] = 0
-            with self.assertRaises(bridge.Conflict):
-                store.poll(ENTRY, ask)
-
-    def test_watch_window_is_per_pane_and_monotonic(self):
-        self.store.records.clear()
-        for age, seconds in [(60, 0), (61, 0), (59, 30)]:
-            with self.subTest(age=age):
-                self.store.records.clear()
-                self.watched['%9'] = self.now - age
-                self.assertEqual(self.store.register(ENTRY, self.registration)['wait'], seconds)
-        self.store.records.clear()
-        self.watched.pop('%9')
-        self.assertEqual(self.store.register(ENTRY, self.registration), {'wait': 0})
-
-    def test_watch_stops_ends_wait_despite_hook_heartbeat(self):
-        for _ in range(9):
-            self.now += 1
-            self.assertEqual(self.store.poll(ENTRY, self.ask)['state'], 'pending')
-        self.now += 1
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, self.ask)
-        self.assertEqual(self.store.records, {})
-
-    def test_already_idle_watch_falls_through_on_first_poll(self):
-        self.store.records.clear()
-        self.watched['%9'] = self.now - 10
-        ask = self.store.register(ENTRY, self.registration)
-        self.assertEqual(ask['wait'], 30)
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, ask)
-
-    def test_stopped_watch_makes_hook_fall_through_without_a_decision(self):
-        self.store.records.clear()
-        started = self.now
-        def request(body):
-            return getattr(self.store, body['action'])(ENTRY, body)
-        def wait(delay):
-            self.now += delay
-        with patch.dict(os.environ, TMUX_PANE='%9'):
-            self.assertIsNone(bridge.hook(DATA, request, wait=wait, clock=lambda: self.now, wall_clock=lambda: self.now))
-        self.assertEqual(self.now - started, 10)
-        self.assertEqual(self.store.records, {})
-
-    def test_watch_poll_renews_grace_and_wall_clock_does_not_control_it(self):
-        monotonic = [1000]
-        self.store.monotonic = lambda: monotonic[0]
-        for _ in range(8):
-            monotonic[0] += 4
-            self.watched['%9'] = monotonic[0]
-            self.assertEqual(self.store.poll(ENTRY, self.ask)['state'], 'pending')
-        monotonic[0] += 10
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, self.answer)
-
-    def test_configured_wait_and_clamp_are_read_at_registration(self):
-        for value, seconds in [(5, 5), (47, 47), (120, 120), (0, 5), (999, 120), ('bad', 30), (True, 30)]:
-            with self.subTest(value=value), patch.object(bridge, 'install_settings', return_value={'ask_bridge_wait': value}):
-                self.store.records.clear()
-                ask = self.store.register(ENTRY, self.registration)
-                self.assertEqual(ask['wait'], seconds)
-                self.assertEqual(ask['expires'], self.now + seconds)
-                self.now += seconds - 1
-                self.watched['%9'] = self.now
-                self.store.records[ask['id']]['lease'] = self.now + 5
-                self.assertEqual(self.store.poll(ENTRY, ask)['state'], 'pending')
-                self.now += 1
-                with self.assertRaises(bridge.Conflict):
-                    self.store.poll(ENTRY, ask)
-                self.watched['%9'] = self.now
-
-    def test_one_answer_dedupes_before_and_after_delivery(self):
-        self.assertEqual(self.store.answer(ENTRY, self.answer), {'status': 'submitted'})
-        self.assertEqual(self.store.answer(ENTRY, self.answer), {'status': 'submitted'})
-        out = self.store.poll(ENTRY, self.ask)
-        self.assertEqual(out['answers'], dict(ANSWERS, **{'Which features?': 'Search, Export'}))
-        self.assertEqual(self.store.answer(ENTRY, self.answer), {'status': 'submitted'})
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, dict(self.answer, requestId='tap-2'))
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, dict(self.answer, answers=dict(ANSWERS, **{'Which name?': 'changed'})))
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, self.ask)
-        self.store.retire(ENTRY, self.ask)
-        item = self.store.records[self.ask['id']]
-        self.assertNotIn('questions', item)
-        self.assertNotIn('answers', item)
-
-    def test_attention_is_complete_and_does_not_mutate_payload(self):
-        shown = self.store.attention(ENTRY)
-        self.assertEqual(set(shown), {'id', 'nonce', 'questions', 'expires', 'idle'})
-        self.assertEqual(shown['questions'], QUESTIONS)
-        shown['questions'][0]['question'] = 'changed'
-        self.assertEqual(self.store.attention(ENTRY)['questions'], QUESTIONS)
-        self.assertIsNone(self.store.attention(dict(ENTRY, thread='other')))
-
-    def test_expiry_disconnect_and_reused_pane_reject_answers(self):
-        for changed in [dict(ENTRY, thread='new'), dict(ENTRY, owner_pid=124), dict(ENTRY, process_start='new')]:
-            with self.assertRaises(bridge.Conflict):
-                self.store.answer(changed, self.answer)
-        for bad in [dict(self.answer, nonce='other'), dict(self.answer, id='unknown')]:
-            with self.assertRaises(bridge.Conflict):
-                self.store.answer(ENTRY, bad)
-        self.now += bridge.LEASE_SECONDS
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, self.answer)
-        self.assertEqual(self.store.records, {})
-
-    def test_absolute_expiry_even_with_heartbeat(self):
-        self.now += bridge.WAIT_SECONDS - 1
-        self.watched['%9'] = self.now
-        self.store.records[self.ask['id']]['lease'] = self.now + 5
-        self.store.poll(ENTRY, self.ask)
-        self.now += 1
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, self.answer)
-
-    def test_dead_hook_retires_prompt(self):
+    def settle_hooks(self, *entries):
         with patch.object(bridge, 'process_alive', return_value=False):
-            self.assertIsNone(self.store.attention(ENTRY))
+            for entry in entries:
+                self.store.sample_epoch(entry)
+            self.now += bridge.SETTLE_SECONDS
+            for entry in entries:
+                self.store.sample_epoch(entry)
+
+    def test_registration_requires_recent_matching_active_claude_hook_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder)
+            self.store = bridge.Pending(lambda: self.now, lambda: self.now)
+            status = {'state': 'Waiting for input', 'attention': {'id': 'screen'}}
+            with patch.object(paths, 'CACHE', cache), patch.dict(os.environ, MOBILE_TMUX_CACHE=folder), \
+                    patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store):
+                def refuse():
+                    with self.assertRaises(bridge.Conflict):
+                        self.register()
+                    self.assertEqual(bridge.overlay(ENTRY, status), status)
+
+                refuse()  # A session with only the bridge hook has no lifecycle file.
+                hooks = cache / 'hooks'
+                hooks.mkdir()
+                target = hooks / (ENTRY['thread'] + '.json')
+                state = dict(session_id=ENTRY['thread'], agent='claude')
+                for fields in ({}, {'seen_at': self.now - 901}, {'seen_at': self.now + 1},
+                               {'seen_at': True}, {'seen_at': self.now, 'ended': True},
+                               {'seen_at': self.now, 'session_id': 'wrong'},
+                               {'seen_at': self.now, 'agent': 'codex'}):
+                    with self.subTest(fields=fields):
+                        target.write_text(json.dumps(state | fields))
+                        refuse()
+
+                target.write_text('{')
+                refuse()
+                for data, age in ((BASH, 900), (fixture('subagent-bash'), 0)):
+                    claude_hooks.capture(dict(data, session_id=ENTRY['thread'], hook_event_name='PreToolUse'),
+                                         self.now - age)
+                    handle = self.register(data)
+                    self.assertEqual(bridge.overlay(ENTRY, status)['attention']['askBridge']['id'], handle['id'])
+                    self.store.retire(ENTRY, handle)
+                    target.unlink()
+
+    def test_registration_requires_every_unconditional_completion_hook_and_a_readable_file(self):
+        def refuses():
             with self.assertRaises(bridge.Conflict):
-                self.store.answer(ENTRY, self.answer)
+                self.register()
+            self.assertIsNone(self.store.attention(ENTRY))
 
-    def test_handoff_supplies_no_answer(self):
-        self.assertEqual(self.store.answer(ENTRY, dict(self.answer, answers=None)), {'status': 'handoff'})
-        self.assertIsNone(self.store.attention(ENTRY))
-        with self.assertRaises(bridge.Conflict):
-            self.store.poll(ENTRY, self.ask)
-        with self.assertRaises(bridge.Conflict):
-            self.store.answer(ENTRY, self.answer)
+        command = self.completion['Stop']
+        self.settings.write_text(json.dumps({'hooks': {'SessionStart': command, 'PreToolUse': command}}))
+        refuses()
+        for event in claude_hooks.REQUIRED_COMPLETION_EVENTS:
+            with self.subTest(event=event):
+                filtered = dict(self.completion, **{event: [dict(command[0], matcher='Bash')]})
+                self.settings.write_text(json.dumps({'hooks': filtered}))
+                refuses()
+        self.settings.write_text('{')
+        refuses()
+        self.settings.write_text(json.dumps({'hooks': self.completion, 'disableAllHooks': True}))
+        refuses()
+        self.settings.write_text(json.dumps({'hooks': self.completion}))
+        handle = self.register()
+        self.assertEqual(self.store.attention(ENTRY)['id'], handle['id'])
+        self.store.retire(ENTRY, handle)
+        with patch.object(Path, 'open', side_effect=PermissionError):
+            refuses()
 
-    def test_bad_answers_do_not_consume_the_nonce(self):
-        missing = dict(self.answer)
-        missing.pop('answers')
+    def test_completion_hooks_allow_the_managed_release_alias_but_refuse_another_script(self):
+        repo = Path(claude_hooks.__file__).resolve().parent.parent
+        alias = self.settings.parent / 'current'
+        alias.symlink_to(repo, target_is_directory=True)
+
+        def configure(location):
+            script = location / 'server/claude_hooks.py'
+            group = {'hooks': [{'type': 'command', 'command': f'python3 "{script}"'}]}
+            self.settings.write_text(json.dumps({'hooks': {event: [group] for event in self.completion}}))
+
+        configure(self.settings.parent / 'other')
+        with self.assertRaises(bridge.Conflict):
+            self.register()
+        configure(alias)
+        handle = self.register(fixture('subagent-bash'))
+        self.assertEqual(self.store.attention(ENTRY)['id'], handle['id'])
+
+    def test_completion_commands_require_live_executable_and_readable_script(self):
+        folder = self.settings.parent / 'paths with spaces'
+        folder.mkdir()
+        interpreter = folder / 'python3'
+        script = folder / 'claude_hooks.py'
+        interpreter.touch()
+        script.touch()
+
+        def configured(command):
+            group = {'hooks': [{'type': 'command', 'command': command}]}
+            self.settings.write_text(json.dumps({'hooks': {event: [group] for event in self.completion}}))
+            return claude_hooks.completion_hooks_configured(self.settings, script)
+
+        quoted = f'"{interpreter}" "{script}"'
+        self.assertFalse(configured(quoted))  # file exists but cannot execute
+        interpreter.chmod(0o700)
+        self.assertTrue(configured(quoted))
+        interpreter.unlink()
+        self.assertFalse(claude_hooks.completion_hooks_configured(self.settings, script))  # cached settings
+        self.assertFalse(configured(f'/unavailable/python3 "{script}"'))
+        self.assertTrue(configured(f'python3 "{script}"'))
+        self.assertTrue(configured(f'/usr/bin/env python3 "{script}"'))
+        script.unlink()
+        self.assertFalse(claude_hooks.completion_hooks_configured(self.settings, script))
+        self.assertFalse(configured('python3 "'))
+
+    def test_concurrent_records_deliver_only_to_their_own_hook_and_show_oldest(self):
+        first = self.register()
+        child = fixture('subagent-bash')
+        second = self.register(child)
+        third = self.register(dict(child, agent_id='different-child'))
+        self.assertEqual(self.store.attention(ENTRY)['id'], first['id'])
+        self.assertEqual(self.store.attention(ENTRY)['waiting'], 3)
+        self.answer(third, 'deny')
+        self.assertEqual(self.store.poll(ENTRY, third), {'state': 'answered', 'decision': {
+            'behavior': 'deny', 'message': 'The user denied this in Tether.'}})
+        self.assertEqual(self.store.poll(ENTRY, second), {'state': 'pending'})
+        self.answer(first, 'handoff')
+        self.assertEqual(self.store.poll(ENTRY, first), {'state': 'retired'})
+        card = self.store.attention(ENTRY)
+        self.assertEqual((card['id'], card['waiting'], card['agent']), (second['id'], 1, {'type': child['agent_type']}))
+
+    def test_caps_and_duplicate_nonce(self):
+        body = dict(self.registration(), pid=457)
+        first = self.store.register(ENTRY, body)
+        with self.assertRaises(bridge.Conflict):
+            self.store.register(ENTRY, body)
+        for _ in range(bridge.MAX_PER_PANE - 1):
+            self.register()
+        with self.assertRaises(bridge.Conflict):
+            self.register()
+        for pane in range(10, 13):
+            for _ in range(bridge.MAX_PER_PANE):
+                self.register(entry=dict(ENTRY, id=f'%{pane}'))
+        with self.assertRaises(bridge.Conflict):
+            self.register(entry=dict(ENTRY, id='%13'))
+        self.store.retire(ENTRY, first)
+        with patch.object(bridge, 'process_alive', side_effect=lambda pid, _: pid != 457):
+            self.store.sample_epoch(ENTRY)
+            self.now += bridge.SETTLE_SECONDS
+            self.store.sample_epoch(ENTRY)
+        self.register(entry=dict(ENTRY, id='%13'))
+
+    def test_id_nonce_process_and_conversation_bind_every_operation(self):
+        handle = self.register()
+        for changed in [dict(ENTRY, id='%10'), dict(ENTRY, thread='new'),
+                        dict(ENTRY, owner_pid=124), dict(ENTRY, process_start='new')]:
+            for use in (lambda: self.answer(handle, 'allow', changed), lambda: self.store.poll(changed, handle),
+                        lambda: self.store.retire(changed, handle)):
+                with self.assertRaises(bridge.Conflict):
+                    use()
+        for key in ('id', 'nonce'):
+            with self.assertRaises(bridge.Conflict):
+                self.answer(dict(handle, **{key: 'wrong'}), 'allow')
         with self.assertRaises(ValueError):
-            self.store.answer(ENTRY, missing)
-        for answers in [{}, [], {'other': 'React'}, dict(ANSWERS, **{'Which name?': ''}),
-                        dict(ANSWERS, **{'Which library?': ['React']}),
-                        dict(ANSWERS, **{'Which features?': ['Unknown']}),
-                        dict(ANSWERS, **{'Which features?': ['Search', 'Search']}),
-                        dict(ANSWERS, **{'Which name?': 'x' * bridge.MAX_ANSWER})]:
-            with self.subTest(answers=type(answers).__name__), self.assertRaises(ValueError):
-                self.store.answer(ENTRY, dict(self.answer, answers=answers))
-        self.assertIsNotNone(self.store.attention(ENTRY))
-        self.store.answer(ENTRY, self.answer)
+            self.store.register(ENTRY, dict(self.registration(), session_id='other'))
 
-    def test_bounds_and_duplicate_registration(self):
+    def test_request_id_is_idempotent_only_for_the_same_body(self):
+        handle = self.register()
+        self.assertEqual(self.answer(handle, 'allow'), {'status': 'submitted'})
+        self.assertEqual(self.answer(handle, 'allow'), {'status': 'submitted'})
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'answered', 'decision': {'behavior': 'allow'}})
+        self.assertEqual(self.answer(handle, 'allow'), {'status': 'submitted'})
         with self.assertRaises(bridge.Conflict):
-            self.store.register(ENTRY, self.registration)
-        with patch.object(bridge, 'MAX_PENDING', 1), self.assertRaises(bridge.Conflict):
-            self.store.register(dict(ENTRY, id='%10'), dict(self.registration, nonce='another-12345678901234567890'))
-        for tool in [{'questions': []}, {'questions': QUESTIONS * 2}, {'questions': [{'kind': 'text'}]},
-                     {'questions': QUESTIONS, 'metadata': 'x' * bridge.MAX_PAYLOAD},
-                     {'questions': [QUESTIONS[0], QUESTIONS[0]]}]:
-            with self.assertRaises(ValueError):
-                bridge.questions_input(tool)
+            self.answer(handle, 'deny')
+        with self.assertRaises(bridge.Conflict):
+            self.store.answer(ENTRY, dict(handle, choice='allow', requestId='tap-2'))
+        self.store.retire(ENTRY, handle)
+        self.assertEqual(self.answer(handle, 'allow'), {'status': 'submitted'})
+        self.assertFalse({'display', 'suggestions', 'decision'} & self.store.records[handle['id']].keys())
 
-    def test_live_status_and_footer_expose_wait_without_busy_spinner(self):
+    def test_lost_answered_reply_leaves_decision_available_until_hook_retires(self):
+        for tool, choice in ((BASH, 'allow'), (PLAN, 'approve:default')):
+            handle = self.register(tool)
+            self.answer(handle, choice)
+            self.now += 4
+            lost = self.store.poll(ENTRY, handle)
+            self.assertEqual(lost['state'], 'answered')
+            self.assertEqual(self.store.records[handle['id']]['state'], 'answered')
+            self.now += 2  # The first poll also renewed the lease.
+            self.assertEqual(self.store.poll(ENTRY, handle), lost)
+            for _ in range(2):  # A dropped retirement acknowledgement is retryable.
+                self.assertEqual(self.store.retire(ENTRY, handle), {'state': 'retired'})
+            self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_retire_refuses_if_lifecycle_ended_the_already_polled_request(self):
+        handle = self.register()
+        self.answer(handle, 'allow')
+        self.assertEqual(self.store.poll(ENTRY, handle)['state'], 'answered')
+        self.now += 1
+        self.resolution = ([resolution(BASH, self.now)], 0)
+        with self.assertRaises(bridge.Conflict):
+            self.store.retire(ENTRY, handle)
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_permission_suggestions_only_grant_the_displayed_allowlist(self):
+        rules = BASH['permission_suggestions'][0]
+        directories = fixture('bash-directories')['permission_suggestions'][0]
+        mode = bridge.mode_permission('acceptEdits')
+        bad = [None, {}, dict(rules, behavior='deny'), dict(rules, behavior='ask'),
+               dict(rules, destination='userSettings'), dict(rules, destination='projectSettings'),
+               dict(rules, type='removeRules'), dict(rules, type='replaceRules'), dict(rules, rules=[]),
+               dict(rules, rules=[{'toolName': 'x' * 201}]),
+               dict(rules, rules=[{'toolName': 'Bash', 'ruleContent': 'echo \u202ewrite'}]),
+               dict(directories, directories=['relative']), dict(mode, mode='bypassPermissions'),
+               dict(mode, mode='dontAsk'), dict(mode, mode='auto'), dict(mode, destination='localSettings')]
+        handle = self.register(dict(BASH, permission_suggestions=[rules, *bad, directories, mode]))
+        card = self.store.attention(ENTRY)
+        self.assertEqual([c['id'] for c in card['choices']], ['allow', 'allow:0', 'allow:1', 'allow:2', 'deny'])
+        self.assertIn('Bash(python3 -c "print(41+1)")', card['choices'][1]['label'])
+        self.assertTrue(card['choices'][1]['label'].endswith(' in this project, also outside the sandbox'))
+        self.assertIn('/srv/project in this session', card['choices'][2]['label'])
+        self.assertEqual(card['choices'][3]['label'], 'Allow, and accept edits for this session')
+        for choice in ('allow:3', 'allow:-1', 'allow:00', 'approve:auto'):
+            with self.assertRaises(ValueError):
+                self.answer(handle, choice)
+        with self.assertRaises(ValueError):
+            self.answer(handle, 'allow', updatedPermissions=[dict(mode, mode='bypassPermissions')])
+        self.answer(handle, 'allow:1')
+        self.assertEqual(self.store.poll(ENTRY, handle)['decision'],
+                         {'behavior': 'allow', 'updatedPermissions': [directories]})
+
+    def test_question_checks_and_answer_copy(self):
+        handle = self.register(ASK)
+        questions = ASK['tool_input']['questions']
+        card = self.store.attention(ENTRY)
+        self.assertEqual(card['questions'], questions)
+        card['questions'].clear()
+        self.assertEqual(self.store.attention(ENTRY)['questions'], questions)
+        fruit, drink = questions
+        labels = [option['label'] for option in fruit['options'][:2]]
+        for invalid in ({}, {fruit['question']: labels}, {fruit['question']: ['unknown'], drink['question']: 'Tea'},
+                        {fruit['question']: labels, drink['question']: ['Tea']},
+                        {fruit['question']: labels, drink['question']: '(notes only)'}):
+            with self.assertRaises(ValueError):
+                self.answer(handle, 'answer', answers=invalid)
+        self.answer(handle, 'answer', answers={fruit['question']: labels, drink['question']: 'A custom drink'})
+        self.assertEqual(self.store.poll(ENTRY, handle)['decision'], {'behavior': 'allow', 'answers': {
+            fruit['question']: ', '.join(labels), drink['question']: 'A custom drink'}})
+
+    def test_option_preview_survives_the_bridge_without_changing_the_answer(self):
+        ask = fixture('ask-multi')
+        data = ask['tool_input']
+        fruit, drink = data['questions']
+        option = fruit['options'][0]
+        option['preview'] = 'Name   | Color\nApple  | Red'
+        handle = self.register(ask)
+        self.assertEqual(self.store.attention(ENTRY)['questions'], data['questions'])
+        answers = {fruit['question']: option['label'], drink['question']: 'A custom drink'}
+        self.answer(handle, 'answer', answers=answers)
+        decision = self.store.poll(ENTRY, handle)['decision']
+        self.assertEqual(decision, {'behavior': 'allow', 'answers': answers})
+        self.assertEqual(bridge.hook_decision(decision, 'ask', 'AskUserQuestion', data, []),
+                         {'behavior': 'allow', 'updatedInput': dict(data, answers=answers)})
+        option['preview'] = 'x' * bridge.MAX_PAYLOAD
+        with self.assertRaisesRegex(ValueError, 'Invalid input size'):
+            self.register(ask)
+
+    def public_bridge_payloads(self):
+        payloads = {}
+        for number, (kind, prompt) in enumerate((('ask', ASK), ('plan', PLAN), ('permission', BASH)), start=10):
+            entry = dict(ENTRY, id=f'%{number}')
+            self.register(prompt, entry=entry)
+            payloads[kind] = self.store.attention(entry)
+        return payloads
+
+    def test_public_payloads_keep_old_page_fields_for_each_kind(self):
+        stand_in = {'header': 'Tether was updated', 'question': 'Reload this page to answer this request.', 'options': []}
+        for kind, card in self.public_bridge_payloads().items():
+            with self.subTest(kind=kind):
+                self.assertEqual(card['kind'], kind)
+                self.assertIsInstance(card['questions'], list)
+                self.assertTrue(card['questions'])
+                for question in card['questions']:
+                    self.assertIsInstance(question['question'], str)
+                    self.assertIsInstance(question['header'], str)
+                    self.assertIsInstance(question['options'], list)
+                self.assertEqual(card['questions'], ASK['tool_input']['questions'] if kind == 'ask' else [stand_in])
+                self.assertIn(type(card['expires']), (int, float))
+                self.assertEqual(card['expires'], self.now + bridge.MAX_WAIT)
+                self.assertGreater(card['expires'] - self.now, 0)
+                self.assertEqual(card['idle'], 60)
+
+    def test_server_builds_plan_approval_modes(self):
+        for mode in bridge.PLAN_MODES:
+            handle = self.register(PLAN)
+            self.answer(handle, f'approve:{mode}')
+            self.assertEqual(self.store.poll(ENTRY, handle)['decision'],
+                             {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission(mode)]})
+        handle = self.register(PLAN)
+        for choice in ('allow', 'deny', 'approve:bypassPermissions'):
+            with self.assertRaises(ValueError):
+                self.answer(handle, choice)
+
+    def test_main_agent_deny_and_revise_refuse_any_message_field(self):
+        for tool, choice, decision in (
+            (BASH, 'deny', {'behavior': 'deny', 'message': bridge.DENIED, 'interrupt': True}),
+            (PLAN, 'revise', PLAN_DENIAL),
+        ):
+            with self.subTest(choice=choice):
+                handle = self.register(tool)
+                for message in (None, '', '  ', 'Use a different approach.', 3):
+                    with self.assertRaises(ValueError):
+                        self.answer(handle, choice, message=message)
+                self.assertEqual(self.answer(handle, choice), {'status': 'submitted'})
+                self.assertEqual(self.store.poll(ENTRY, handle)['decision'], decision)
+
+    def test_ask_chat_choice_keeps_its_denial_message(self):
+        handle = self.register(ASK)
+        self.assertEqual(self.answer(handle, 'deny'), {'status': 'submitted'})
+        self.assertEqual(self.store.poll(ENTRY, handle)['decision'], {
+            'behavior': 'deny', 'message': 'The user wants to discuss this in chat instead of answering.'})
+
+    def test_subagent_feedback_never_interrupts(self):
+        for feedback in ('Choose a smaller change.', 'x' * bridge.MAX_MESSAGE):
+            tool = fixture('subagent-bash')
+            handle = self.register(tool)
+            self.assertEqual(self.answer(handle, 'deny', message=feedback), {'status': 'submitted'})
+            decision = self.store.poll(ENTRY, handle)['decision']
+            self.assertEqual(decision, dict(behavior='deny', message=bridge.SUBAGENT_FEEDBACK + feedback))
+            self.assertEqual(bridge.hook_decision(decision, 'permission', 'Bash', tool['tool_input'], [], tool['agent_id']), decision)
+        plan = self.register(dict(PLAN, agent_id='child'))
+        with self.assertRaises(ValueError):
+            self.answer(plan, 'revise')
+        question = self.register(dict(ASK, agent_id='child'))
+        self.assertEqual(self.answer(question, 'deny'), {'status': 'submitted'})
+        self.assertEqual(self.store.poll(ENTRY, question)['decision'], {'behavior': 'deny', 'message': bridge.DENIED})
+
+    def test_bash_and_file_details_disclose_unrecognized_flags(self):
+        bash = bridge.permission_detail('Bash', dict(command='echo hi', description='Echo', run_in_background=True,
+            timeout=1250, dangerouslyDisableSandbox=True, extra='x' * 301), False)
+        self.assertEqual(bash['flags'], [{'text': 'Runs outside the sandbox.', 'tone': 'danger'},
+            {'text': 'Runs in the background.'}, {'text': 'Timeout: 1.25 s'}, {'text': 'extra: ' + 'x' * 300}])
+        self.assertTrue(bash['truncated'])
+        for tool, body in (('Write', {'content': 'text'}), ('Edit', {'old_string': 'x', 'new_string': 'y'})):
+            with self.subTest(tool=tool):
+                detail = bridge.permission_detail(tool, dict(body, file_path='/srv/project/file', replace_all=True), False)
+                self.assertEqual(detail['flags'], [{'text': 'replace_all: true'}])
+        multi = bridge.permission_detail('MultiEdit', {'edits': [{'new_string': 'y', 'replace_all': True}]}, False)
+        self.assertEqual(multi['flags'], [{'text': 'Edit 1 · replace_all: true'}])
+
+    def test_permission_preview_shapes_and_shortening(self):
+        self.assertEqual(bridge.permission_detail('Write', fixture('write')['tool_input'], False),
+                         dict(title='Write', path='/srv/project/note.txt', preview='hello', truncated=False))
+        self.assertEqual(bridge.permission_detail('MultiEdit', {
+            'file_path': '/srv/project/note.txt', 'edits': [{'old_string': 'one\ntwo', 'new_string': 'three'}]
+        }, False)['preview'], '- one\n- two\n+ three')
+        self.assertEqual(bridge.permission_detail('NotebookEdit', {
+            'notebook_path': '/srv/project/demo.ipynb', 'new_source': 'hello'
+        }, False)['preview'], '+ hello')
+        self.assertTrue(bridge.permission_detail('Write', {'content': '\n' * 61}, False)['truncated'])
+        self.register(dict(BASH, tool_name='mcp__tools__read', tool_input={'query': 'x' * 301},
+                           mcp_server='tools'))
+        detail = self.store.attention(ENTRY)['detail']
+        self.assertEqual(detail['title'], 'mcp__tools__read (tools)')
+        self.assertTrue(detail['truncated'])
+        self.assertEqual(detail['preview'], 'query: ' + 'x' * 300)
+
+    def test_pending_poll_survives_server_stall_until_lease_expires(self):
+        handle = self.register()
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+        self.now += 10.5
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+        self.now += bridge.LEASE_SECONDS
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_lease_death_and_hard_timeout_retire_without_output(self):
+        renewed = self.register()
+        expired = self.register()
+        self.now += bridge.LEASE_SECONDS - 1
+        self.store.poll(ENTRY, renewed)
+        self.now += 1
+        self.assertEqual(self.store.poll(ENTRY, expired), {'state': 'retired'})
+        self.assertEqual(self.store.poll(ENTRY, renewed), {'state': 'pending'})
+        self.answer(renewed, 'allow')
+        self.alive.return_value = False
+        self.assertEqual(self.store.poll(ENTRY, renewed), {'state': 'retired'})
+        self.alive.return_value = True
+        with patch.object(bridge, 'MAX_WAIT', 6):
+            hard = self.register()
+            self.now += 4
+            self.store.poll(ENTRY, hard)
+            self.now += 2
+            with self.assertRaises(bridge.Conflict):
+                self.store.poll(ENTRY, hard)
+
+    def test_resolution_needs_later_timestamp_tool_digest_and_agent(self):
+        child = fixture('subagent-bash')
+        main = self.register()
+        sub = self.register(child)
+        hit = resolution(child, self.now)
+        self.resolution = ([dict(hit, at=self.now - 1), dict(hit, agent=None),
+                            dict(hit, tool='Write'), dict(hit, digest='wrong')], 0)
+        self.assertEqual(self.store.attention(ENTRY)['waiting'], 2)
+        self.resolution = ([hit], self.now - 1)
+        self.assertEqual(self.store.poll(ENTRY, sub), {'state': 'retired'})
+        self.assertEqual(self.store.poll(ENTRY, main), {'state': 'pending'})
+        self.resolution = ([resolution(BASH, self.now)], 0)
+        with self.assertRaises(bridge.Conflict):
+            self.answer(main, 'allow')
+
+    def test_truncated_display_keeps_original_digest_for_retirement(self):
+        original = dict(BASH, tool_input={'command': 'x' * (bridge.MAX_PAYLOAD + 1)})
+        handle = self.register(dict(original, tool_input=bridge.shortened(original['tool_input'])),
+                               truncated=True, input_digest=resolution(original, self.now)['digest'])
+        self.assertTrue(self.store.attention(ENTRY)['detail']['truncated'])
+        self.resolution = ([resolution(original, self.now)], 0)
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_plan_completion_fixture_has_changed_input(self):
+        complete = fixture('plan-completed')
+        self.assertEqual(complete['session_id'], PLAN['session_id'])
+        self.assertEqual(complete['tool_input'], {})
+        self.assertNotEqual(PLAN['tool_input'], complete['tool_input'])
+        handle = self.register(PLAN)
+        self.resolution = ([resolution(complete, self.now)], 0)
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_question_answered_in_the_terminal_retires_although_claude_adds_answers(self):
+        ask = fixture('ask-single')
+        handle = self.register(ask)
+        done = dict(ask, tool_input=dict(ask['tool_input'], answers={'Which color?': 'Blue'}))
+        self.resolution = ([dict(resolution(done, self.now), agent='another-agent')], 0)
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+        self.resolution = ([resolution(done, self.now)], 0)
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+
+    def test_turn_event_only_retires_main_and_cancels_undelivered_answer(self):
+        main = self.register()
+        sub = self.register(fixture('subagent-bash'))
+        self.answer(main, 'allow')
+        self.resolution = ([], self.now)
+        self.assertEqual(self.store.poll(ENTRY, main), {'state': 'retired'})
+        self.assertEqual(self.store.poll(ENTRY, sub), {'state': 'pending'})
+
+    def test_only_two_fresh_consecutive_spinners_retire_main(self):
+        main = self.register()
+        child = self.register(fixture('subagent-bash'))
+        for offset, spinner in [(1, True), (2, True), (2.5, True), (3, None), (3.1, True), (3.9, True)]:
+            self.assertEqual(self.store.attention(ENTRY, spinner=spinner, screen_at=self.now + offset)['waiting'], 2)
+        card = self.store.attention(ENTRY, spinner=True, screen_at=self.now + 4.1)
+        self.assertEqual((card['id'], card['waiting']), (child['id'], 1))
+        self.assertEqual(self.store.poll(ENTRY, main), {'state': 'retired'})
+
+    def test_status_spinner_timestamps_use_the_bridge_clock(self):
+        self.register()
+        frame = (FIXTURES.parent / 'claude_2.1.331_working' / 'working.txt').read_text()
+        working = {'state': 'Working', 'approval': None}
+        with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(terminal_input, 'capture', return_value=frame), \
+                patch.object(terminal_input, 'login_capture', return_value=''), \
+                patch.object(terminal_input, 'login_progress', return_value=None), \
+                patch.object(terminal_input, '_live_status', return_value=working):
+            self.now += 2
+            self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Input needed')
+            self.now += 1
+            self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Working')
+
+    def test_status_carries_bridge_and_push_notifies(self):
+        handle = self.register()
+        fallback = {'state': 'Approval', 'approval': {'id': 'screen', 'actionable': True}}
         with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
                 patch.object(terminal_input, 'capture', return_value=''), \
                 patch.object(terminal_input, 'login_capture', return_value=''), \
                 patch.object(terminal_input, 'login_progress', return_value=None), \
-                patch.object(terminal_input, '_live_status', return_value={'state': 'Working', 'approval': None}):
+                patch.object(terminal_input, '_live_status', return_value=fallback):
             status = terminal_input.live_status(ENTRY)
             self.assertEqual(status['state'], 'Input needed')
-            self.assertEqual(status['attention']['askBridge']['questions'], QUESTIONS)
+            self.assertIsNone(status['approval'])
+            self.assertEqual(status['attention']['id'], handle['id'])
+            self.assertEqual(status['attention']['askBridge']['nonce'], handle['nonce'])
             with patch.object(Path, 'read_text', side_effect=FileNotFoundError):
                 footer = claude_hooks.overlay(ENTRY, {'spinner': {'verb': 'Working'}, 'running': {}})
             self.assertIsNone(footer['spinner'])
+            send = Mock()
+            notifier = push.Notifier(send, settle=0, clock=lambda: 100)
+            notifier.observe(ENTRY, status)
+            notifier.observe(ENTRY, status)
+            send.assert_called_once()
+            self.assertIn('Claude needs your permission: Bash.', send.call_args.args[0]['body'])
         with patch.object(bridge, 'enabled', return_value=False), patch.object(bridge, 'pending', self.store):
-            self.assertEqual(bridge.overlay(ENTRY, {'state': 'Idle'}), {'state': 'Idle'})
-            self.assertEqual(self.store.records, {})
+            self.assertEqual(bridge.overlay(ENTRY, fallback)['state'], 'Working')
+            with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(ENTRY):
+                self.fail('Disabling the bridge released a live hook')
+            self.settle_hooks(ENTRY)
+            self.assertIs(bridge.overlay(ENTRY, fallback), fallback)
 
-    def test_general_status_cache_does_not_retain_question_payloads(self):
-        status = {'state': 'Input needed', 'attention': {'askBridge': self.ask}}
-        with patch.object(server, 'STATUS_CACHE', {}), patch.object(server, 'live_status', return_value=status):
-            self.assertEqual(server.shared_status(ENTRY), status)
+    def test_status_cache_does_not_retain_bridge_payloads(self):
+        status = {'state': 'Input needed', 'attention': {'askBridge': self.register()}}
+        with patch.object(server, 'STATUS_CACHE', {}), patch.object(server, 'live_status', return_value=status), \
+                patch.object(bridge, 'pending', self.store):
+            self.assertEqual(server.shared_status(ENTRY), dict(status, holdEpoch=self.store.epoch(ENTRY['id'])))
             self.assertNotIn(ENTRY['id'], server.STATUS_CACHE)
 
 
 class HookTests(unittest.TestCase):
-    def test_bridge_verifies_owner_registry_and_socket_without_keyboard_focus(self):
+    def test_bridge_requires_only_the_explicit_opt_in(self):
+        for options in ({}, {'hooks': True}, {'ask_bridge': 1}, {'ask_bridge': False, 'hooks': True}):
+            self.assertFalse(bridge.enabled(options))
+        for options in ({'ask_bridge': True}, {'ask_bridge': True, 'hooks': False},
+                        {'ask_bridge': True, 'hooks': True}):
+            self.assertTrue(bridge.enabled(options))
+
+    def run_http_hook(self, secret, connection):
+        settings = {'port': 8000, 'hooks': True, 'ask_bridge': True}
+        run = bridge.hook
+        with patch.object(bridge, 'HTTPConnection', return_value=connection), \
+                patch.object(auth, 'TOKEN_FILE', Mock(read_text=Mock(return_value=secret))), \
+                patch.object(bridge, 'install_settings', return_value=settings), \
+                patch.object(bridge, 'hook', side_effect=lambda value: run(value, wait=Mock(), clock=lambda: 0)), \
+                patch('sys.stdin', io.StringIO(json.dumps(BASH))), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            bridge.main()
+        return stdout.getvalue(), stderr.getvalue()
+
+    def test_server_down_hook_makes_one_bounded_request_and_never_sleeps(self):
+        # Register uses one request with the stall budget as its timeout.
+        port = 8000
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = home / 'token'
+        token.write_text(SECRET)
+        state = home / 'install.json'
+        state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': port}}))
+        before = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
+        hook = bridge.hook
+        for error in (ConnectionRefusedError('closed port'), TimeoutError('no response')):
+            transport = Mock(request=Mock(side_effect=error))
+            wait = Mock()
+            with self.subTest(error=error), \
+                    patch.dict(os.environ, TETHER_INSTALL_STATE=str(state), MOBILE_TMUX_PORT=''), \
+                    patch.object(auth, 'TOKEN_FILE', token), \
+                    patch.object(bridge, 'HTTPConnection', return_value=transport) as connect, \
+                    patch.object(bridge, 'hook', side_effect=lambda data: hook(data, wait=wait)), \
+                    own_time(bridge, sleep=Mock()) as sleep, \
+                    patch('sys.stdin', io.StringIO(json.dumps(BASH))), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+                bridge.main()
+            connect.assert_called_once_with('127.0.0.1', port, timeout=bridge.STALL_SECONDS)
+            transport.request.assert_called_once()
+            method, path, payload = transport.request.call_args.args
+            self.assertEqual((method, path, json.loads(payload)['action']), ('POST', bridge.HOOK_PATH, 'register'))
+            transport.close.assert_called_once_with()
+            wait.assert_not_called()
+            sleep.assert_not_called()
+            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ('', ''))
+            after = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
+            self.assertEqual(after, before)
+
+    def test_hook_sends_only_fresh_macs_and_signed_json_to_transport(self):
+        request_key = hmac.digest(SECRET.encode(), b'tether-hook-request', 'sha256')
+        reply_key = hmac.digest(SECRET.encode(), b'tether-hook-reply', 'sha256')
+        challenges, actions = [], []
+
+        def respond(method, path, raw, headers):
+            self.assertEqual((method, path), ('POST', bridge.HOOK_PATH))
+            self.assertEqual(set(headers), {'Content-Type', 'X-Tether-Hook-Mac'})
+            self.assertNotIn(auth.session_value(SECRET), str(headers) + raw.decode())
+            self.assertNotIn(SECRET, str(headers) + raw.decode())
+            self.assertEqual(headers['X-Tether-Hook-Mac'], hmac.digest(request_key, raw, 'sha256').hex())
+            body = json.loads(raw)
+            self.assertEqual(raw, claude_hooks.canonical_input(body))
+            self.assertIsInstance(body['ts'], float)
+            challenge, action = body['challenge'], body['action']
+            self.assertRegex(challenge, r'^[A-Za-z0-9_-]{32}$')
+            self.assertNotIn(challenge, challenges)
+            challenges.append(challenge)
+            actions.append(action)
+            result = {'register': {'id': IDENTIFIER, 'nonce': body['nonce']},
+                      'poll': {'state': 'answered', 'decision': {'behavior': 'allow'}},
+                      'retire': {'state': 'retired'}}[action]
+            result['mac'] = bridge.reply_mac(reply_key, challenge, action, result)
+            connection.getresponse.return_value = Mock(status=200, getheader=Mock(return_value=None), read=Mock(return_value=json.dumps(result).encode()))
+
+        connection = Mock(request=Mock(side_effect=respond))
+        self.assertEqual(self.run_http_hook(SECRET, connection), (json.dumps(output({'behavior': 'allow'})) + '\n', ''))
+        self.assertEqual(actions, ['register', 'poll', 'retire'])
+
+    def test_wrong_missing_replayed_and_wrong_action_reply_macs(self):
+        _, reply_key = auth.hook_keys(SECRET)
+        actions = ['register', 'poll', 'retire']
+        for target in actions:
+            for flaw in ('wrong', 'missing', 'replayed', 'other action'):
+                with self.subTest(target=target, flaw=flaw):
+                    calls = []
+
+                    def respond(method, path, payload, **kwargs):
+                        body = json.loads(payload)
+                        action, challenge = body['action'], body['challenge']
+                        calls.append(action)
+                        result = {'register': {'id': IDENTIFIER, 'nonce': body.get('nonce')},
+                                  'poll': {'state': 'answered', 'decision': {'behavior': 'allow'}},
+                                  'retire': {'state': 'retired'}}[action]
+                        if action == target and flaw == 'replayed':
+                            challenge = 'A' * 32
+                        mac_action = action
+                        if action == target and flaw == 'other action':
+                            mac_action = 'poll' if action == 'retire' else 'retire'
+                        if action != target or flaw != 'missing':
+                            result['mac'] = bridge.reply_mac(reply_key, challenge, mac_action, result)
+                        if action == target and flaw == 'wrong':
+                            result['mac'] = '0' * 64
+                        connection.getresponse.return_value = Mock(status=200, getheader=Mock(return_value=None), read=Mock(return_value=json.dumps(result).encode()))
+
+                    connection = Mock(request=Mock(side_effect=respond))
+                    self.assertEqual(self.run_http_hook(SECRET, connection), ('', ''))
+                    self.assertEqual(calls, actions[:actions.index(target) + 1])
+
+    def test_transport_failures_retry_but_authentication_failures_end_all_requests(self):
+        _, reply_key = auth.hook_keys(SECRET)
+        for failure in ('bad mac', 'non-200'):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def respond(method, path, payload, **kwargs):
+                    body = json.loads(payload)
+                    action = body['action']
+                    calls.append(action)
+                    if action == 'register':
+                        result = {'id': IDENTIFIER, 'nonce': body['nonce']}
+                        result['mac'] = bridge.reply_mac(reply_key, body['challenge'], action, result)
+                        connection.getresponse.return_value = Mock(status=200, getheader=Mock(return_value=None), read=Mock(return_value=json.dumps(result).encode()))
+                    elif len(calls) == 2:
+                        raise ConnectionRefusedError
+                    elif len(calls) == 3:
+                        connection.getresponse.side_effect = RemoteDisconnected
+                    else:
+                        connection.getresponse.side_effect = None
+                        result = {'state': 'answered', 'decision': {'behavior': 'allow'}, 'mac': '0' * 64}
+                        connection.getresponse.return_value = Mock(status=403 if failure == 'non-200' else 200,
+                            getheader=Mock(return_value=None), read=Mock(return_value=json.dumps(result).encode()))
+
+                connection = Mock(request=Mock(side_effect=respond))
+                self.assertEqual(self.run_http_hook(SECRET, connection), ('', ''))
+                self.assertEqual(calls, ['register', 'poll', 'poll', 'poll'])
+
+    def test_truncated_or_unparseable_http_bodies_are_transient(self):
+        cases = ((b'{"state":"retired"}', '999', None), (b'', '0', None), (b'\xff', None, None),
+                 (b'{', None, None), (None, '40', IncompleteRead(b'part', 36)))
+        for raw, length, error in cases:
+            with self.subTest(raw=raw, error=error):
+                connection = Mock()
+                connection.getresponse.return_value = Mock(status=200, getheader=Mock(return_value=length),
+                                                           read=Mock(return_value=raw, side_effect=error))
+                with patch.object(bridge, 'HTTPConnection', return_value=connection), \
+                        patch.object(auth, 'TOKEN_FILE', Mock(read_text=Mock(return_value=SECRET))):
+                    request = bridge.hook_request({'port': 8000})
+                    for _ in range(2):
+                        with self.assertRaises(bridge.Transient):
+                            request({'action': 'poll'})
+                self.assertEqual(connection.request.call_count, 2)
+
+    def run_hook(self, data, poll, *, wait=None, clock=None, retire=None):
+        calls = []
+
+        def request(body):
+            calls.append(body)
+            if body['action'] == 'register':
+                return {'id': IDENTIFIER, 'nonce': body['nonce']}
+            if body['action'] == 'retire':
+                return {'state': 'retired'} if retire is None else retire()
+            return poll()
+
+        options = dict(wait=wait or Mock(), clock=clock or (lambda: 0))
+        run = bridge.hook
+        with patch.object(bridge, 'hook', side_effect=lambda value: run(value, request, **options)), \
+                patch('sys.stdin', io.StringIO(json.dumps(data))), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            bridge.main()
+        self.assertEqual(stderr.getvalue(), '')
+        return stdout.getvalue(), calls
+
+    def test_exact_permission_output_for_each_kind_and_choice(self):
+        single = fixture('ask-single')
+        one = {single['tool_input']['questions'][0]['question']: 'Blue'}
+        fruit, drink = ASK['tool_input']['questions']
+        labels = [option['label'] for option in fruit['options'][:2]]
+        multi = {fruit['question']: labels, drink['question']: 'My own answer'}
+        cases = [
+            (BASH, {'behavior': 'allow'}, {'behavior': 'allow'}),
+            (BASH, {'behavior': 'allow', 'updatedPermissions': BASH['permission_suggestions']}, None),
+            (fixture('bash-directories'), {'behavior': 'allow', 'updatedPermissions': fixture('bash-directories')['permission_suggestions'][:1]}, None),
+            (fixture('write'), {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission('acceptEdits')]}, None),
+            (fixture('subagent-bash'), {'behavior': 'allow'}, None),
+            (BASH, {'behavior': 'deny', 'message': 'The user denied this in Tether.', 'interrupt': True}, None),
+            (single, {'behavior': 'allow', 'answers': one},
+             {'behavior': 'allow', 'updatedInput': dict(single['tool_input'], answers=one)}),
+            (ASK, {'behavior': 'allow', 'answers': multi},
+             {'behavior': 'allow', 'updatedInput': dict(ASK['tool_input'], answers=dict(multi, **{fruit['question']: ', '.join(labels)}))}),
+            (ASK, {'behavior': 'deny', 'message': 'The user wants to discuss this in chat instead of answering.'}, None),
+            (PLAN, PLAN_DENIAL, None),
+        ]
+        for mode in bridge.PLAN_MODES:
+            change = {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission(mode)]}
+            cases.append((PLAN, change, dict(change, updatedInput=PLAN['tool_input'])))
+        for data, decision, expected in cases:
+            with self.subTest(tool=data['tool_name'], decision=decision):
+                stdout, calls = self.run_hook(data, lambda: {'state': 'answered', 'decision': decision})
+                self.assertEqual(stdout, json.dumps(output(expected or decision)) + '\n')
+                self.assertEqual([call['action'] for call in calls], ['register', 'poll', 'retire'])
+                self.assertEqual(calls[0]['agent_id'], data.get('agent_id'))
+                self.assertEqual(calls[0]['agent_type'], data.get('agent_type'))
+                self.assertEqual(calls[0]['tool_input'], data['tool_input'])
+                self.assertNotIn('tool_use_id', calls[0])
+
+    def test_invalid_decisions_are_silent_including_bare_allow_for_ask_and_plan(self):
+        for data, value in [(ASK, {'behavior': 'allow'}), (PLAN, {'behavior': 'allow'}),
+                            (ASK, {'behavior': 'allow', 'answers': {}}),
+                            (BASH, {'behavior': 'maybe'}), (BASH, {'behavior': 'deny', 'message': 4}),
+                            (BASH, {'behavior': 'deny', 'message': 'No', 'interrupt': 1}),
+                            (BASH, {'behavior': 'allow', 'updatedInput': {'command': 'different'}}),
+                            (BASH, {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission('acceptEdits')]}),
+                            (BASH, {'behavior': 'allow', 'updatedPermissions': ['bad']}),
+                            (PLAN, {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission('bypassPermissions')]}),
+                            (BASH, None)]:
+            with self.subTest(tool=data['tool_name'], value=value):
+                stdout, _ = self.run_hook(data, lambda: {'state': 'answered', 'decision': value})
+                self.assertEqual(stdout, '')
+        for result in ({}, [], {'state': 'retired'}, {'state': 'done'},
+                       {'state': 'answered', 'decision': {'behavior': 'allow'}, 'tool_input': {}},
+                       {'state': 'answered', 'answers': {'question': 'yes'}}):
+            stdout, _ = self.run_hook(BASH, lambda: result)
+            self.assertEqual(stdout, '')
+
+    def test_oversized_plan_keeps_original_in_hook_and_oversized_ask_does_not_register(self):
+        data = dict(PLAN, tool_input=dict(PLAN['tool_input'], plan='x' * bridge.MAX_PAYLOAD))
+        decision = {'behavior': 'allow', 'updatedPermissions': [bridge.mode_permission('default')]}
+        stdout, calls = self.run_hook(data, lambda: {'state': 'answered', 'decision': decision})
+        self.assertEqual(json.loads(stdout), output(dict(decision, updatedInput=data['tool_input'])))
+        self.assertTrue(calls[0]['truncated'])
+        self.assertEqual(len(calls[0]['tool_input']['plan']), 4000)
+        data = dict(ASK, tool_input=dict(ASK['tool_input'], metadata='x' * bridge.MAX_PAYLOAD))
+        self.assertEqual(self.run_hook(data, Mock()), ('', []))
+
+    def test_old_event_invalid_ask_and_bad_input_do_not_register(self):
+        for data in (dict(ASK, hook_event_name='PreToolUse'), dict(ASK, tool_input={'questions': []}),
+                     dict(ASK, tool_input={'questions': [{'kind': 'gated'}]}),
+                     dict(ASK, tool_input=dict(ASK['tool_input'], gate='extra-control')),
+                     dict(BASH, tool_input=[])):
+            self.assertEqual(self.run_hook(data, Mock()), ('', []))
+
+    def test_poll_cadence_timeout_and_late_reply(self):
+        now = [0]
+        def wait(delay):
+            self.assertEqual(delay, .5)
+            now[0] += delay
+        with patch.object(bridge, 'MAX_WAIT', 2):
+            stdout, calls = self.run_hook(BASH, lambda: {'state': 'pending'}, wait=wait, clock=lambda: now[0])
+            self.assertEqual(stdout, '')
+            self.assertEqual(now[0], 2)
+            self.assertEqual([c['action'] for c in calls], ['register', 'poll', 'poll', 'poll', 'poll', 'retire'])
+
+        def late():
+            now[0] += bridge.MAX_WAIT
+            return {'state': 'answered', 'decision': {'behavior': 'allow'}}
+        self.assertEqual(self.run_hook(BASH, late, clock=lambda: now[0])[0], '')
+
+    def test_poll_recovers_from_transient_failures_and_resets_its_budget(self):
+        now = [0]
+        def wait(delay):
+            self.assertEqual(delay, .5)
+            now[0] += delay
+
+        answered = {'state': 'answered', 'decision': {'behavior': 'allow'}}
+        replies = iter([(0, bridge.Transient), (0, bridge.Transient), (2, {'state': 'pending'}),
+                        (2, bridge.Transient), (0, answered)])
+        def poll():
+            duration, reply = next(replies)
+            now[0] += duration
+            if reply is bridge.Transient:
+                raise reply
+            return reply
+
+        stdout, calls = self.run_hook(BASH, poll, wait=wait, clock=lambda: now[0])
+        self.assertEqual(stdout, json.dumps(output({'behavior': 'allow'})) + '\n')
+        self.assertEqual([call['action'] for call in calls], ['register', *['poll'] * 5, 'retire'])
+
+    def test_poll_gives_up_after_stall_budget_without_a_verified_reply(self):
+        now = [0]
+        def wait(delay):
+            now[0] += delay
+
+        poll = Mock(side_effect=bridge.Transient)
+        stdout, calls = self.run_hook(BASH, poll, wait=wait, clock=lambda: now[0])
+        self.assertEqual(stdout, '')
+        self.assertEqual(now[0], bridge.STALL_SECONDS)
+        polls = int(bridge.STALL_SECONDS / bridge.POLL_INTERVAL)
+        self.assertEqual([call['action'] for call in calls], ['register', *['poll'] * polls, 'retire'])
+
+        def late():
+            now[0] += bridge.STALL_SECONDS
+            return {'state': 'answered', 'decision': {'behavior': 'allow'}}
+        self.assertEqual(self.run_hook(BASH, late, clock=lambda: now[0])[0], '')
+
+    def test_retire_retries_one_transient_and_requires_verified_retirement(self):
+        answered = lambda: {'state': 'answered', 'decision': {'behavior': 'allow'}}
+        for second_retire in ({'state': 'retired'}, bridge.Transient, {}):
+            with self.subTest(second_retire=second_retire):
+                retire = Mock(side_effect=[bridge.Transient, second_retire])
+                stdout, calls = self.run_hook(BASH, answered, retire=retire)
+                actions = ['register', 'poll', 'retire', 'retire']
+                if second_retire == {'state': 'retired'}:
+                    self.assertEqual(stdout, json.dumps(output({'behavior': 'allow'})) + '\n')
+                else:
+                    self.assertEqual(stdout, '')
+                self.assertEqual([call['action'] for call in calls], actions)
+
+    def test_register_poll_and_retire_errors_fail_silently(self):
+        for reply in (None, [], {}, {'id': 'wrong'}, {'id': IDENTIFIER, 'nonce': 'wrong'}):
+            request = Mock(return_value=reply)
+            self.assertIsNone(bridge.hook(BASH, request))
+            self.assertFalse(any(call.args[0]['action'] == 'poll' for call in request.call_args_list))
+        register = Mock(side_effect=bridge.Transient)
+        self.assertIsNone(bridge.hook(BASH, register))
+        register.assert_called_once()
+        for error in (TimeoutError, KeyboardInterrupt, ConnectionRefusedError):
+            self.assertEqual(self.run_hook(BASH, Mock(side_effect=error))[0], '')
+            self.assertEqual(self.run_hook(BASH, lambda: {'state': 'answered', 'decision': {'behavior': 'allow'}},
+                                           retire=Mock(side_effect=error))[0], '')
+        self.assertEqual(self.run_hook(BASH, lambda: {'state': 'answered', 'decision': {'behavior': 'allow'}},
+                                       retire=lambda: {})[0], '')
+
+    def test_verify_owner_registry_and_socket_without_keyboard_focus(self):
         entry = dict(ENTRY, registry='/isolated/registry.json')
-        registry = {'pid': 123, 'sessionId': 'session-1'}
-        def read(path, *args, **kwargs):
-            if str(path).endswith('/comm'):
-                return 'claude\n'
-            if str(path).endswith('/stat'):
-                return '123 (claude) S 100 0'
-            return json.dumps(registry)
+        registry = {'pid': 123, 'sessionId': ENTRY['thread']}
         with patch.object(agents, 'process_start', return_value='start-1'), \
-                patch.object(Path, 'read_text', read), \
-                patch.object(bridge.subprocess, 'run', return_value=Mock(stdout='100\t/private/socket\n')) as run:
-            self.assertEqual(bridge.verify_entry(entry), '/private/socket')
+                patch.object(Path, 'read_text', side_effect=lambda *args: json.dumps(registry)), \
+                patch.object(bridge.procinfo, 'comm', return_value='claude'), \
+                patch.object(bridge.procinfo, 'parent', return_value=100), \
+                patch.object(bridge.subprocess, 'run', return_value=Mock(stdout=f'100\t{SOCKET}\n')) as run:
+            self.assertEqual(bridge.verify_entry(entry), SOCKET)
             self.assertEqual(run.call_args.args[0][-1], '#{pane_pid}\t#{socket_path}')
             registry['sessionId'] = 'other'
             with self.assertRaises(bridge.Conflict):
                 bridge.verify_entry(entry)
-            registry['sessionId'] = 'session-1'
-            with self.assertRaises(bridge.Conflict):
-                bridge.verify_entry(dict(entry, process_start='old'))
-            with self.assertRaises(bridge.Conflict):
-                bridge.verify_entry(dict(entry, pending_conversation=True))
+            registry['sessionId'] = ENTRY['thread']
+            for changed in (dict(entry, process_start='old'), dict(entry, pending_conversation=True)):
+                with self.assertRaises(bridge.Conflict):
+                    bridge.verify_entry(changed)
 
-    def test_register_wait_answer_preserves_original_input(self):
-        calls = []
-        def request(body):
-            calls.append(body)
-            if body['action'] == 'register':
-                return {'id': 'ask-1', 'wait': 30, 'expires': time.time() + 30}
-            if body['action'] == 'poll':
-                return dict({'state': 'pending'} if len(calls) == 2 else
-                            {'state': 'answered', 'answers': ANSWERS}, expires=time.time() + 30)
-            return {'state': 'retired'}
-        wait = Mock()
-        original = copy.deepcopy(DATA)
-        with patch.dict(os.environ, TMUX_PANE='%9'):
-            result = bridge.hook(DATA, request, wait=wait)
-        self.assertEqual(DATA, original)
-        self.assertEqual([c['action'] for c in calls], ['register', 'poll', 'poll', 'retire'])
-        self.assertEqual(calls[0]['tool_use_id'], 'tool-1')
-        self.assertEqual(calls[0]['session_id'], 'session-1')
-        self.assertEqual(calls[0]['session'], '%9')
-        self.assertGreaterEqual(len(calls[0]['nonce']), 20)
-        wait.assert_called_once_with(.5)
-        output = result['hookSpecificOutput']
-        self.assertEqual(output['permissionDecision'], 'allow')
-        self.assertEqual(output['updatedInput'], dict(DATA['tool_input'], answers=dict(ANSWERS, **{'Which features?': 'Search, Export'})))
-
-    def test_timeout_retires_before_empty_stdout_exit_zero(self):
-        now = [0]
-        def wait(delay):
-            now[0] += delay
-        def response(body):
-            return {'id': 'ask', 'wait': 30, 'state': 'pending', 'expires': 30}
-        request = Mock(side_effect=response)
-        self.assertIsNone(bridge.hook(DATA, request, wait=wait, clock=lambda: now[0], wall_clock=lambda: now[0]))
-        self.assertEqual(now[0], 30)
-        self.assertEqual(request.call_args.args[0]['action'], 'retire')
-        with patch.object(bridge, 'hook', return_value=None), patch('sys.stdin', io.StringIO(json.dumps(DATA))), \
-                contextlib.redirect_stdout(io.StringIO()) as stdout:
-            self.assertIsNone(bridge.main())
-        self.assertEqual(stdout.getvalue(), '')
-
-    def test_failures_never_emit_allow_or_answers(self):
-        for request in [Mock(side_effect=ConnectionRefusedError),
-                        Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': time.time() + 30}, KeyboardInterrupt, {}]),
-                        Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': time.time() + 30}, TimeoutError, {}]),
-                        Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': time.time() + 30}, {'state': 'retired'}, {}]),
-                        Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': time.time() + 30}, {'state': 'answered', 'answers': {}, 'expires': time.time() + 30}, {}])]:
-            self.assertIsNone(bridge.hook(DATA, request, wait=Mock()))
-        request = Mock()
-        self.assertIsNone(bridge.hook(dict(DATA, agent_id='child'), request))
-        request.assert_not_called()
-
-    def test_no_wait_and_invalid_register_reply_never_poll_or_sleep(self):
-        for reply in [{'wait': 0}, {'wait': True}, {'wait': '30'}, {}]:
-            request, wait = Mock(return_value=reply), Mock()
-            with own_time(bridge, sleep=Mock()) as sleep:
-                self.assertIsNone(bridge.hook(DATA, request, wait=wait))
-            self.assertEqual(request.call_count, 1)
-            wait.assert_not_called()
-            sleep.assert_not_called()
-
-    def test_hook_uses_deadline_and_caps_untrusted_server_renewals(self):
-        for seconds, cap in [(5, 5), (47, 47), (999, 590)]:
-            now = [0]
-            def wait(delay):
-                now[0] += delay
-            def request(body):
-                if body['action'] == 'register':
-                    return {'id': 'ask', 'wait': seconds, 'expires': seconds}
-                return {'state': 'pending', 'expires': seconds}
-            self.assertIsNone(bridge.hook(DATA, request, wait=wait, clock=lambda: now[0], wall_clock=lambda: now[0]))
-            self.assertEqual(now[0], cap)
-
-    def test_invalid_or_late_expiry_never_allows(self):
-        for expires in [None, True, '60', float('inf'), float('nan'), 0]:
-            request = Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': expires}, {}])
-            self.assertIsNone(bridge.hook(DATA, request, wait=Mock(), clock=lambda: 0, wall_clock=lambda: 0))
-            self.assertEqual(request.call_args.args[0]['action'], 'retire')
-        for result in [{'state': 'pending'}, {'state': 'answered', 'answers': ANSWERS, 'expires': 0}]:
-            request = Mock(side_effect=[{'id': 'ask', 'wait': 30, 'expires': 30}, result, {}])
-            self.assertIsNone(bridge.hook(DATA, request, wait=Mock(), clock=lambda: 0, wall_clock=lambda: 0))
-            self.assertEqual(request.call_args.args[0]['action'], 'retire')
-
-    def test_poll_that_finishes_after_expiry_never_allows(self):
-        now = [0]
-        def request(body):
-            if body['action'] == 'register':
-                return {'id': 'ask', 'wait': 30, 'expires': 30}
-            now[0] = 31
-            return {'state': 'answered', 'answers': ANSWERS, 'expires': 30}
-        self.assertIsNone(bridge.hook(DATA, request, clock=lambda: now[0], wall_clock=lambda: now[0]))
-
-    def test_server_down_hook_makes_one_bounded_request_and_never_sleeps(self):
-        # Claude shows its own question after at most one request timeout (1 s).
-        # The subprocess test cannot prove this because a closed port refuses at once.
-        NO_TIMEOUT = object()
-
-        class FailingOpener:
-            def __init__(self, error):
-                self.error = error
-                self.calls = []
-
-            def open(self, req, data=None, timeout=NO_TIMEOUT):
-                self.calls.append((req.full_url, timeout))
-                raise self.error
-
-        with tempfile.TemporaryDirectory() as folder:
-            home = Path(folder)
-            token = home / 'token'
-            token.write_text('isolated-test-token')
-            state = home / 'install.json'
-            port = closed_port()
-            state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': port}}))
-            before = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
-            cases = [('closed port', URLError(ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused'))),
-                     ('no response', TimeoutError('timed out'))]
-            with patch.dict(os.environ, TETHER_INSTALL_STATE=str(state)), patch.object(auth, 'TOKEN_FILE', token):
-                os.environ.pop('MOBILE_TMUX_PORT', None)
-                for case, error in cases:
-                    opener, wait = FailingOpener(error), Mock()
-                    with self.subTest(case=case), patch.object(bridge, 'build_opener', return_value=opener), \
-                            own_time(bridge, sleep=Mock()) as sleep:
-                        self.assertIsNone(bridge.hook(DATA, wait=wait))
-                        self.assertEqual(len(opener.calls), 1)
-                        url, timeout = opener.calls[0]
-                        self.assertEqual(url, f'http://127.0.0.1:{port}{bridge.HOOK_PATH}')
-                        self.assertIn(type(timeout), (int, float))
-                        self.assertTrue(math.isfinite(timeout))
-                        self.assertTrue(0 < timeout <= 1)
-                        wait.assert_not_called()
-                        sleep.assert_not_called()
-                        after = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
-                        self.assertEqual(before, after)
-
-    def test_server_down_subprocess_exits_zero_without_output_or_writes(self):
-        with tempfile.TemporaryDirectory() as folder:
-            home = Path(folder)
-            config = home / 'config'
-            config.mkdir()
-            (config / 'token').write_text('isolated-test-token')
-            state = home / 'install.json'
-            port = closed_port()
-            state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': port}}))
-            env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(home / 'claude'), CODEX_HOME=str(home / 'codex'),
-                       MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=str(config), TETHER_INSTALL_STATE=str(state))
-            env.pop('MOBILE_TMUX_PORT', None)
-            env.pop('TMUX', None)  # the hook reads the client socket; keep it out of these tests
-            before = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
-            # No wall-clock bound: interpreter startup depends on machine load (B499).
-            # test_server_down_hook_makes_one_bounded_request_and_never_sleeps bounds the hook's own wait.
-            result = subprocess.run([sys.executable, str(Path(bridge.__file__))], input=json.dumps(DATA),
-                                    capture_output=True, text=True, env=env)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
-            self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()})
+    def test_hook_process_must_be_live_descendant(self):
+        with patch.object(agents, 'process_start', return_value='child-start'), \
+                patch.object(bridge.procinfo, 'stat_fields', return_value=['S', *['0'] * 18, 'child-start']), \
+                patch.object(bridge.procinfo, 'stat_exists', return_value=True), \
+                patch.object(bridge.procinfo, 'parent', side_effect=lambda pid: {456: 124, 124: 123, 123: 1}[pid]):
+            self.assertEqual(bridge.hook_process(456, 123), 'child-start')
+            with self.assertRaises(ValueError):
+                bridge.hook_process(456, 100)
 
 
 class RouteTests(unittest.TestCase):
     setUp = StoreTests.setUp
-    # Reuse the isolated record for the real server handler, never a terminal.
-    def post(self, body, path=bridge.ANSWER_PATH, bridge_enabled=True, **headers):
-        value = handler(path, body)
-        value.client_address = ('127.0.0.1', 1234)
+    registration = StoreTests.registration
+    register = StoreTests.register
+    settle_hooks = StoreTests.settle_hooks
+
+    def post(self, path, body, address='127.0.0.1', *, entry=ENTRY, omit_thread=False, **headers):
+        fields = {'session': entry['id']}
+        if not omit_thread:
+            fields['thread'] = entry['thread']
+        value = handler(path, dict(fields, **body))
+        value.client_address = (address, 1234)
         value.headers.update(headers)
-        with patch.object(bridge, 'enabled', return_value=bridge_enabled), patch.object(bridge, 'pending', self.store), \
-                patch.object(server, 'choose', return_value=ENTRY), patch.object(bridge, 'verify_entry', return_value='') as verify:
-            value.do_POST()
-        return value.send_response.call_args.args[0], json.loads(value.wfile.getvalue()), verify
-
-    def test_route_second_answer_409_duplicate_200(self):
-        self.assertEqual(self.post(self.answer)[0], 200)
-        self.assertEqual(self.post(self.answer)[0], 200)
-        self.assertEqual(self.post(dict(self.answer, requestId='tap-2'))[0], 409)
-        self.assertEqual(self.post(dict(self.answer, answers={}))[0], 409)
-
-    def test_engage_route_extends_rate_limits_and_rejects_stale_requests(self):
-        status, body, _ = self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)
-        self.assertEqual((status, body), (200, {'expires': self.now + 60}))
-        self.now += .5
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)[:2], (status, body))
-        self.assertEqual(self.post(dict(self.ask, session='%9', nonce='wrong'), bridge.ENGAGE_PATH)[0], 409)
-        self.assertEqual(self.post(dict(self.ask, session='%9', id='old'), bridge.ENGAGE_PATH)[0], 409)
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH, bridge_enabled=False)[0], 409)
-        self.assertEqual(self.post(self.answer)[0], 200)
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)[0], 409)
-
-    def test_engage_route_rejects_expired_or_handed_off_record(self):
-        self.assertEqual(self.post(dict(self.answer, answers=None))[0], 200)
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)[0], 409)
-        self.now += 30
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)[0], 409)
-
-    def test_engage_route_cannot_revive_an_expired_pending_record(self):
-        self.streams.add('%9')
-        self.now += 30
-        self.store.records[self.ask['id']]['lease'] = self.now + 5
-        self.assertEqual(self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH)[0], 409)
-
-    def test_engage_uses_answer_auth_origin_and_write_checks(self):
-        value = handler(bridge.ENGAGE_PATH, dict(self.ask, session='%9'))
-        value.deny.return_value = True
-        with patch.object(bridge, 'serve') as serve:
-            value.do_POST()
-        serve.assert_not_called()
-        for headers in [{'Origin': 'https://evil.test'}, {'X-Codex-Mobile': '0'}]:
-            status, _, verify = self.post(dict(self.ask, session='%9'), bridge.ENGAGE_PATH, **headers)
-            self.assertEqual(status, 403)
-            verify.assert_not_called()
-
-    def test_auth_origin_and_write_header_precede_bridge(self):
-        value = handler(bridge.ANSWER_PATH, self.answer)
-        value.deny.return_value = True
-        with patch.object(bridge, 'serve') as serve:
-            value.do_POST()
-        serve.assert_not_called()
-        for headers in [{'Origin': 'https://evil.test'}, {'X-Codex-Mobile': '0'}]:
-            status, _, verify = self.post(self.answer, **headers)
-            self.assertEqual(status, 403)
-            verify.assert_not_called()
-        self.assertEqual(self.post(dict(self.ask, session='%9', action='poll'), bridge.HOOK_PATH)[0], 403)
-
-    def test_expired_and_stale_identity_are_409(self):
-        self.now += bridge.WAIT_SECONDS
-        self.assertEqual(self.post(self.answer)[0], 409)
-        with patch.object(bridge, 'verify_entry', side_effect=RuntimeError('stale')):
-            value = handler(bridge.ANSWER_PATH, self.answer)
-            with patch.object(bridge, 'enabled', return_value=True), patch.object(server, 'choose', return_value=ENTRY):
-                value.do_POST()
-            self.assertEqual(value.send_response.call_args.args[0], 409)
-
-    def test_internal_route_requires_token_and_matching_socket(self):
-        body = dict(self.registration, action='register', socket='wrong-socket')
-        value = handler(bridge.HOOK_PATH, body)
-        value.client_address = ('127.0.0.1', 1)
-        value.headers['X-Tether-Hook'] = 'credential'
         with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
-                patch.object(server, 'choose', return_value=ENTRY), \
-                patch.object(bridge, 'verify_entry', return_value='/private/socket'), \
-                patch.object(auth, 'session_value', return_value='credential'):
+                patch.object(server, 'sessions', return_value=[entry]), patch.object(bridge, 'verify_entry', return_value=SOCKET):
             value.do_POST()
-        self.assertEqual(value.send_response.call_args.args[0], 409)
+        return value.send_response.call_args.args[0], json.loads(value.wfile.getvalue())
 
-    def test_bad_nonce_types_return_400(self):
-        self.assertEqual(self.post(dict(self.answer, id=[]))[0], 400)
-        self.assertEqual(self.post(dict(self.answer, nonce={}))[0], 400)
+    def test_browser_auth_and_write_checks_precede_bridge(self):
+        handle = self.register()
+        answer = dict(handle, choice='allow', requestId='once')
+        value = handler(bridge.ANSWER_PATH, answer)
+        value.deny.return_value = True
+        with patch.object(bridge, 'serve') as serve:
+            value.do_POST()
+        serve.assert_not_called()
+        for headers in [{'Origin': 'https://evil.test'}, {'X-Codex-Mobile': '0'}]:
+            self.assertEqual(self.post(bridge.ANSWER_PATH, answer, **headers)[0], 403)
+        self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, thread='other'))[0], 409)
+        self.assertEqual(self.post(bridge.ANSWER_PATH, answer)[0], 200)
+        self.assertEqual(self.post(bridge.ANSWER_PATH, answer)[0], 200)
+        self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, requestId='again'))[0], 409)
+        self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, nonce={}))[0], 400)
 
+    def test_old_answers_and_terminal_handoffs_refuse_without_consuming_any_kind(self):
+        reload = {'error': 'Tether was updated. Reload this page, then answer again.'}
+        ask_answers = {question['question']: question['options'][0]['label'] for question in ASK['tool_input']['questions']}
+        cases = (
+            (ASK, ask_answers, dict(choice='answer', answers=ask_answers)),
+            (PLAN, {'Reload this page to answer this request.': 'Approve'}, dict(choice='approve:auto')),
+            (BASH, {'Reload this page to answer this request.': 'Yes'}, dict(choice='allow')),
+        )
+        for prompt, old_answers, new_answer in cases:
+            with self.subTest(tool=prompt['tool_name']):
+                handle = self.register(prompt)
+                epoch = self.store.epoch(ENTRY['id'])
+                before = self.store.attention(ENTRY)
+                for answers in (old_answers, None):
+                    with self.subTest(terminal=answers is None):
+                        self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, answers=answers, requestId='once'),
+                                                   omit_thread=True), (400, reload))
+                        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+                        self.assertEqual(self.store.attention(ENTRY), before)
+                        self.assertEqual(self.store.epoch(ENTRY['id']), epoch)
+                self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, answers=old_answers)), (400, reload))
+                self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, requestId='once', **new_answer)),
+                                 (200, {'status': 'submitted'}))
+                self.assertEqual(self.store.poll(ENTRY, handle)['state'], 'answered')
+                self.store.retire(ENTRY, handle)
+                self.settle_hooks(ENTRY)
 
-class WatchPollTests(unittest.TestCase):
-    def test_only_visible_chat_polls_count_for_the_selected_pane(self):
-        store = bridge.Pending(monotonic=lambda: 100, watching=server.ask_watching)
-        registration = dict(session_id=ENTRY['thread'], nonce='nonce-12345678901234567890',
-                            tool_use_id='tool-1', tool_input=DATA['tool_input'], pid=456)
-        with patch.dict(server.WATCHED, clear=True), patch.dict(server.WATCHING, clear=True), \
-                own_time(server, monotonic=Mock(return_value=100)), \
-                patch.object(server, 'choose', return_value=ENTRY), patch.object(server, 'chat_payload', return_value={}), \
-                patch.object(bridge, 'hook_process', return_value='start'), patch.object(bridge, 'install_settings', return_value={}):
-            for suffix in ['', '&watch=0', '&preview=1']:
-                value = handler('/mobile/api/chat?session=%259' + suffix, method='GET')
-                value.do_GET()
-                self.assertEqual(value.send_response.call_args.args[0], 200)
-                self.assertEqual(store.register(ENTRY, registration), {'wait': 0})
-            value = handler('/mobile/api/chat?session=%259&watch=1', method='GET')
+    def signed_post(self, body, *, address='127.0.0.1', raw=None, signed=None, mac=None, cookie=None):
+        raw = claude_hooks.canonical_input(body) if raw is None else raw
+        request_key, _ = auth.hook_keys(SECRET)
+        value = handler(bridge.HOOK_PATH)
+        value.client_address = (address, 1234)
+        value.rfile = io.BytesIO(raw)
+        value.headers = {'Content-Length': str(len(raw))}
+        if mac != 'omit':
+            value.headers['X-Tether-Hook-Mac'] = mac or hmac.digest(request_key, signed if signed is not None else raw, 'sha256').hex()
+        if cookie:
+            value.headers.update(Cookie=cookie, Origin='https://phone.test', Host='phone.test', **{'X-Codex-Mobile': '1'})
+        with patch.object(auth, 'TOKEN_FILE', Mock(read_text=Mock(return_value=SECRET))), \
+                own_time(auth, time=lambda: self.now), \
+                patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(server, 'choose', return_value=ENTRY), patch.object(bridge, 'verify_entry', return_value=SOCKET):
+            value.do_POST()
+        value.deny.assert_not_called()
+        return value.send_response.call_args.args[0], json.loads(value.wfile.getvalue())
+
+    def test_hook_auth_refuses_wrong_missing_stale_nonlocal_browser_and_tampered_requests(self):
+        data = dict(self.registration(), action='register', challenge='A' * 32, ts=self.now)
+        cookie = auth.COOKIE + '=' + auth.session_value(SECRET)
+        for bad in ({'mac': '0' * 64}, {'mac': 'omit'}, {'address': '192.0.2.10'}, {'mac': 'omit', 'cookie': cookie},
+                    {'raw': claude_hooks.canonical_input(dict(data, socket='wrong')),
+                     'signed': claude_hooks.canonical_input(data)}):
+            with self.subTest(bad=bad.keys()):
+                self.assertEqual(self.signed_post(data, **bad), (403, {}))
+        for stamp in (self.now - 31, self.now + 31, True, str(self.now), None):
+            with self.subTest(stamp=stamp):
+                self.assertEqual(self.signed_post(dict(data, ts=stamp)), (403, {}))
+        self.assertEqual(self.signed_post(data, raw=b'{'), (403, {}))
+        self.assertIsNone(self.store.attention(ENTRY))
+
+    def test_hook_auth_accepts_valid_mac_without_browser_headers_and_checks_socket(self):
+        data = dict(self.registration(), action='register', challenge='A' * 32, ts=self.now - 30)
+        self.assertEqual(self.signed_post(dict(data, socket='wrong', challenge='B' * 32))[0], 409)
+        self.assertEqual(self.signed_post(dict(data, challenge='bad'))[0], 403)
+        status, result = self.signed_post(data)
+        self.assertEqual(status, 200)
+        mac = result.pop('mac')
+        _, reply_key = auth.hook_keys(SECRET)
+        self.assertEqual(mac, bridge.reply_mac(reply_key, data['challenge'], 'register', result))
+
+    def test_challenge_cache_refuses_reuse_and_full_cache_until_window_and_skew_expires(self):
+        first = dict(self.registration(), action='register', challenge='A' * 32, ts=self.now + auth.HOOK_WINDOW)
+        second = dict(self.registration(), action='register', challenge='B' * 32, ts=self.now)
+        with patch.object(auth, 'MAX_HOOK_CHALLENGES', 1), own_time(auth, monotonic=lambda: self.now):
+            self.assertEqual(self.signed_post(first)[0], 200)
+            self.assertEqual(self.signed_post(first), (403, {}))
+            self.assertEqual(self.signed_post(second), (403, {}))
+            self.now += 2 * auth.HOOK_WINDOW
+            self.assertEqual(self.signed_post(first), (403, {}))
+            self.assertEqual(self.signed_post(dict(second, ts=self.now)), (403, {}))
+            self.now += 1
+            self.assertEqual(self.signed_post(first), (403, {}))
+            self.assertEqual(self.signed_post(dict(second, ts=self.now))[0], 200)
+
+    def test_blocked_dialog_and_key_do_not_hold_the_other_panes_hook_lease(self):
+        import claude_dialog
+        fixture_root = Path(claude_dialog.__file__).with_name('fixtures')
+        frame = (fixture_root / 'claude_dialog_mcp.ansi').read_text()
+        dialog = claude_dialog.parse(frame)
+        rows = claude_dialog._items(dialog)
+        target = next(i for i, row in enumerate(rows) if not row['selected'])
+        approval = (fixture_root / 'claude_2.1.337_screen_keys/approval-bash-120.ansi').read_text()
+        act = claude_dialog.act
+        pane_b = dict(ENTRY, id='%10', thread='pane-b')
+        pane_a = dict(ENTRY, id='%11', thread='pane-a')
+        for path, screen, fields in (
+                ('/mobile/api/dialog', frame, {'title': dialog['title'], 'action': 'row', 'row': target, 'label': rows[target]['text']}),
+                ('/mobile/api/key', approval, {'key': 'Enter'})):
+            with self.subTest(path=path):
+                waiting = self.register(entry=pane_b)
+                body = self.registration(entry=pane_a)
+                epoch = self.store.epoch(pane_a['id'])
+                entered, release = threading.Event(), threading.Event()
+
+                def tmux(argv, **_):
+                    self.assertEqual(argv[1], 'send-keys')
+                    entered.set()
+                    release.wait()
+                    raise subprocess.CalledProcessError(1, argv)
+
+                with patch.object(server, 'verify'), patch.object(terminal_input, 'capture', return_value=screen), \
+                        patch.object(claude_dialog, 'capture', return_value=screen), \
+                        patch.object(claude_dialog, 'act', side_effect=lambda entry, body, **kw: act(entry, body, run=tmux, **kw)), \
+                        patch.object(server.subprocess, 'run', side_effect=tmux), ThreadPoolExecutor(max_workers=1) as pool:
+                    _, binding = terminal_input.screen_key_prompt(pane_a, screen)
+                    fields = dict(fields, screenPrompt=binding['screenPrompt'])
+                    write = pool.submit(self.post, path, dict(fields, holdEpoch=epoch), entry=pane_a)
+                    write.add_done_callback(lambda _: entered.set())
+                    try:
+                        entered.wait()
+                        self.assertFalse(write.done(), 'the route returned before the fake tmux write')
+                        self.now += bridge.LEASE_SECONDS - 1
+                        # Test the lock directly so a regression fails instead of deadlocking the poll.
+                        self.assertTrue(self.store.lock.acquire(blocking=False), 'the write held the shared hook lock')
+                        self.store.lock.release()
+                        self.assertEqual(self.store.poll(pane_b, waiting), {'state': 'pending'})
+                        with self.assertRaises(bridge.Conflict):
+                            self.store.register(pane_a, body)
+                        self.now += 2
+                        self.assertEqual(self.store.poll(pane_b, waiting), {'state': 'pending'})
+                    finally:
+                        release.set()
+                    self.assertEqual(write.result()[0], 503)
+                self.store.retire(pane_b, waiting)
+                new = self.store.register(pane_a, body)
+                self.store.retire(pane_a, new)
+                self.settle_hooks(pane_a, pane_b)
+
+    def test_old_hello_route_is_gone(self):
+        value = handler('/mobile/api/hook-hello?challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', method='GET')
+        value.do_GET()
+        self.assertEqual(value.send_response.call_args.args[0], 404)
+
+    def test_legacy_query_uses_shared_chat_payload_for_poll_and_stream(self):
+        card = {'state': 'Input needed', 'attention': {'askBridge': {'id': 'fixture'}}}
+        for transport in ('chat', 'stream'):
+            with self.subTest(transport=transport):
+                value = handler(f'/mobile/api/{transport}?session=%259&legacy=1', method='GET')
+                if transport == 'stream':
+                    value.wfile = Mock()
+                    value.wfile.write.side_effect = [None, BrokenPipeError()]
+                with patch.object(server, 'choose', return_value=ENTRY), \
+                        patch.object(server, 'capture', return_value=''), \
+                        patch.object(server, 'change_signature', return_value=()), \
+                        patch.object(server, 'chat_payload', return_value=card) as chat:
+                    value.do_GET()
+                chat.assert_called_once()
+                self.assertNotIn('legacy', chat.call_args.kwargs)
+
+    def test_bridge_route_accepts_payload_above_old_http_limit(self):
+        data = self.registration(dict(PLAN, tool_input={'plan': 'x' * (80 * 1024)}))
+        self.assertEqual(self.signed_post(dict(data, action='register', challenge='A' * 32, ts=self.now))[0], 200)
+
+    def test_deny_and_revise_with_message_are_bad_requests(self):
+        for prompt, choice in ((BASH, 'deny'), (PLAN, 'revise')):
+            handle = self.register(prompt)
+            answer = dict(handle, choice=choice, requestId='change')
+            self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, message=None))[0], 400)
+            self.assertEqual(self.post(bridge.ANSWER_PATH, answer), (200, {'status': 'submitted'}))
+
+    def test_pending_main_blocks_all_screen_routes(self):
+        self.register()
+        requests = self.screen_requests()
+        for path, body, _ in requests:
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.post('/mobile/api/' + path, body),
+                                 (409, {'error': 'Answer on the Tether card or in the terminal.', 'hold': True}))
+
+    @staticmethod
+    def screen_requests():
+        return [
+            ('key', {'key': 'Enter'}, 'run'),
+            ('key', {'key': 'Escape', 'stop': True}, 'stop_turn'),
+            ('key', {'key': '1', 'card': True, 'screenPrompt': 'card'}, 'card_key'),
+            ('approval', {'approval': 'visible', 'choice': 1}, 'respond_approval'),
+            ('menu', {'choice': 2, 'revision': 'a' * 64, 'answer': 'Custom'}, 'menu_choose'),
+            ('pick', {'row': 1, 'then': 'Space', 'screenPrompt': 'picker'}, 'picker_choose'),
+            ('dialog', {'action': 'key', 'key': 'Enter', 'screenPrompt': 'dialog'}, 'act'),
+            ('type', {'text': 'a code', 'enter': True, 'login_url': 'https://claude.example/code'}, 'type_text'),
+        ]
+
+    def test_screen_writes_refuse_stale_or_missing_epoch_after_answer_and_retire(self):
+        import claude_dialog
+        methods = {
+            'run': server.subprocess, 'stop_turn': terminal_input, 'act': claude_dialog,
+        }
+        stale = (409, {'error': str(bridge.HoldEpochChanged()), 'hold': True})
+        approval = {'state': 'Approval', 'approval': {'id': 'visible', 'actionable': True}}
+        with patch.object(server, 'live_status', return_value=approval), \
+                patch.object(bridge, 'pending', self.store), patch.object(server, 'verify'), \
+                patch.object(server, 'task_user_delivery'), patch.object(server.delegate, 'source_title'):
+            # Bridge off and no hold yet: the status is the plain read, as on installs without the bridge.
+            with patch.object(bridge, 'enabled', return_value=False):
+                self.assertEqual(server.read_screen_status(ENTRY), approval)
+                server.live_status.assert_called_with(ENTRY)
+        with patch.object(server, 'live_status', return_value=approval), \
+                patch.object(bridge, 'pending', self.store), patch.object(server, 'verify'), \
+                patch.object(bridge, 'enabled', return_value=True), \
+                patch.object(server, 'verify_screen_key'), \
+                patch.object(server, 'task_user_delivery'), patch.object(server.delegate, 'source_title'):
+            before = server.read_screen_status(ENTRY)['holdEpoch']
+            signature = server.change_signature(ENTRY)
+            with patch.object(server.subprocess, 'run') as run:
+                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})[0], 200)
+                run.assert_called_once()
+            main = self.register()
+            self.assertNotEqual(server.change_signature(ENTRY), signature)
+            self.assertEqual(self.post(bridge.ANSWER_PATH, dict(main, requestId='allow', choice='allow'))[0], 200)
+            answered = server.read_screen_status(ENTRY)['holdEpoch']
+            self.assertNotEqual(answered, before)
+            self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': answered})[0], 409)
+            self.store.retire(ENTRY, main)
+            self.settle_hooks(ENTRY)
+            fresh = server.read_screen_status(ENTRY)['holdEpoch']
+            self.assertNotEqual(fresh, answered)
+            for path, body, target in self.screen_requests():
+                with self.subTest(path=path, body=body), patch.object(methods.get(target, server), target) as write:
+                    write.return_value = {} if target == 'stop_turn' else None
+                    route = '/mobile/api/' + path
+                    self.assertEqual(self.post(route, dict(body, holdEpoch=before)), stale)
+                    self.assertEqual(self.post(route, dict(body, holdEpoch=answered)), stale)
+                    self.assertEqual(self.post(route, body),
+                                     (409, {'error': str(bridge.HoldEpochChanged(missing=True)), 'hold': True}))
+                    write.assert_not_called()
+                    self.assertEqual(self.post(route, dict(body, holdEpoch=fresh))[0], 200)
+                    write.assert_called_once()
+            with patch.object(server.subprocess, 'run') as run:
+                for epoch in (None, bridge.Pending().epoch(ENTRY['id'])):
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': epoch}), stale)
+                run.assert_not_called()
+
+    def test_hold_epoch_tracks_handoff_and_expiry_but_not_subagent_records(self):
+        epoch = lambda: self.store.epoch(ENTRY['id'])
+        start = epoch()
+        child = self.register(fixture('subagent-bash'))
+        self.assertEqual(epoch(), start)
+        with patch.object(server, 'picker_choose') as picker:
+            row = {'row': 0, 'then': 'Space', 'holdEpoch': start, 'revision': 'a' * 64, 'ticked': False}
+            self.assertEqual(self.post('/mobile/api/pick', row)[0], 200)
+            picker.assert_called_once()
+        self.store.retire(ENTRY, child)
+        self.assertEqual(epoch(), start)
+        for exit_hold in ('handoff', 'lease', 'deadline', 'dead'):
+            with self.subTest(exit_hold=exit_hold):
+                prior = epoch()
+                main = self.register()
+                registered = epoch()
+                self.assertNotEqual(registered, prior)
+                if exit_hold == 'handoff':
+                    self.assertEqual(self.post(bridge.ANSWER_PATH, dict(main, requestId='handoff', choice='handoff'))[0], 200)
+                elif exit_hold in ('lease', 'deadline'):
+                    self.now += bridge.LEASE_SECONDS if exit_hold == 'lease' else bridge.MAX_WAIT
+                    self.store.attention(ENTRY)
+                if exit_hold != 'deadline':
+                    self.assertEqual(epoch(), registered)
+                    with patch.object(server.subprocess, 'run') as run:
+                        self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': registered})[0], 409)
+                        run.assert_not_called()
+                    self.settle_hooks(ENTRY)
+                self.assertNotEqual(epoch(), registered)
+                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': prior})[0], 409)
+
+    def test_status_does_not_pair_a_new_epoch_with_an_older_capture(self):
+        before = self.store.epoch(ENTRY['id'])
+
+        def capture_and_hold(*_, **__):
+            main = self.register()
+            self.store.retire(ENTRY, main)
+            self.settle_hooks(ENTRY)
+            return ''
+
+        with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(terminal_input, 'capture', side_effect=capture_and_hold), \
+                patch.object(terminal_input, 'login_capture', return_value=''), \
+                patch.object(terminal_input, 'login_progress', return_value=None), \
+                patch.object(terminal_input, '_live_status', return_value={'state': 'Idle', 'approval': None}):
+            self.assertEqual(server.read_screen_status(ENTRY)['holdEpoch'], before)
+        self.assertNotEqual(self.store.epoch(ENTRY['id']), before)
+
+    def test_helper_and_prompt_action_use_the_submitted_epoch(self):
+        old = self.store.epoch(ENTRY['id'])
+        self.store.retire(ENTRY, self.register())
+        self.settle_hooks(ENTRY)
+        fresh = self.store.epoch(ENTRY['id'])
+        tree = Mock(fields={ENTRY['id']: {}}, bound=Mock(return_value=ENTRY))
+        panel = dict(promptId='panel', expectedRevision='revision', actionId='close', requestId='request')
+        helper = dict(pane=ENTRY['id'], digest='a' * 64, choice=1)
+        with patch.object(server, 'live_task_tree', return_value=tree), \
+                patch.object(server.task_tree_answer, 'answer', return_value={'ok': True}) as answer, \
+                patch.object(server.prompt_actions, 'ledger', server.prompt_actions.Ledger()), \
+                patch.object(terminal_input, 'verify') as verify, \
+                patch.object(server.prompt_actions, 'read', return_value=None):
+            for path, body in [('task-tree/answer', helper), ('prompt-action', panel)]:
+                status, payload = self.post('/mobile/api/' + path, dict(body, holdEpoch=old))
+                self.assertEqual((status, payload['error']), (409, str(bridge.HoldEpochChanged())))
+                self.assertIs(payload.get('hold'), True)
+            answer.assert_not_called()
+            verify.assert_not_called()
+            self.assertEqual(self.post('/mobile/api/task-tree/answer', dict(helper, holdEpoch=fresh))[0], 200)
+            status, payload = self.post('/mobile/api/prompt-action', dict(panel, requestId='fresh', holdEpoch=fresh))
+            self.assertEqual(status, 409)
+            self.assertNotIn('hold', payload)
+            answer.assert_called_once()
+            verify.assert_called_once()
+
+    def test_pending_main_allows_plain_chat(self):
+        self.register()
+        with patch.object(server, 'send_text', return_value='sent') as send:
+            self.assertEqual(self.post('/mobile/api/message', {'message': 'Plain message.'})[0], 200)
+            send.assert_called_once_with(ENTRY, 'Plain message.', user=True)
+
+    def test_pending_bridge_does_not_intercept_interactive_terminal_websocket(self):
+        self.register()
+        value = handler('/terminal/live/?arg=%259', method='GET')
+        value.headers.update(Connection='upgrade', Upgrade='websocket')
+        value.pipe_upstream = Mock()
+        with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(bridge, 'screen_reply') as screen_reply, \
+                patch.object(server.socket, 'create_connection') as upstream:
             value.do_GET()
-            self.assertTrue(server.ask_watching('%9', bridge.WATCH_WINDOW))
-            self.assertEqual(store.register(ENTRY, registration)['wait'], 30)
-            self.assertEqual(store.register(dict(ENTRY, id='%10'), registration), {'wait': 0})
+        screen_reply.assert_not_called()
+        socket, headers = value.pipe_upstream.call_args.args
+        self.assertIs(socket, upstream.return_value)
+        self.assertIn('Upgrade: websocket', headers)
 
 
 class HttpRoundtripTests(unittest.TestCase):
-    def test_real_hook_process_registers_and_receives_route_answer(self):
-        self.run_hook_process(watched=True)
+    setUp = StoreTests.setUp
 
-    def test_no_phone_hook_exits_without_polling_or_output(self):
-        self.run_hook_process(watched=False)
-
-    def run_hook_process(self, watched):
+    def test_cut_poll_retries_kept_decision_and_rejects_byte_for_byte_replay(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             token = home / 'token'
             token.write_text('isolated-test-token')
             state = home / 'install.json'
-            store = bridge.Pending(watching=server.ask_watching)
-            registered = threading.Event()
-            replies = []
-            real_register = store.register
-
-            def record_register(entry, body):
-                reply = real_register(entry, body)
-                replies.append(reply)
-                registered.set()
-                return reply
-
-            entry = dict(ENTRY, owner_pid=os.getpid(), process_start='mocked-owner')
+            store = bridge.Pending(clock=lambda: self.now, monotonic=lambda: self.now,
+                                   lifecycle=lambda entry: ([], 0, self.now))
+            ready = threading.Event()
+            entry = dict(ENTRY, owner_pid=os.getpid())
+            hook_posts, answered = [], []
             class QuietHandler(server.Handler):
                 def log_message(self, *_):
                     pass
-            httpd = ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
-            worker = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01})
-            state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': httpd.server_port}}))
-            env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(home / 'claude'), CODEX_HOME=str(home / 'codex'),
-                       MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=folder, TETHER_INSTALL_STATE=str(state), TMUX_PANE='%9')
-            env.pop('MOBILE_TMUX_PORT', None)
-            env.pop('TMUX', None)  # verify_entry is mocked to the empty socket
-            process = None
-            # An open phone stream (WATCHING) marks the pane as watched with no time window. A one-time WATCHED stamp
-            # ages out after WATCH_GRACE, and a slow hook start-up made the ask vanish (B499, CPUQuota=1%).
-            with patch.object(bridge, 'pending', store), patch.object(bridge, 'enabled', return_value=True), \
-                    patch.object(server, 'choose', return_value=entry), patch.object(bridge, 'verify_entry', return_value=''), \
-                    patch.object(auth, 'TOKEN_FILE', token), patch.object(auth, 'MODE', 'token'), \
-                    patch.dict(server.WATCHED, clear=True), \
-                    patch.dict(server.WATCHING, {'%9': 1} if watched else {}, clear=True), \
-                    patch.object(store, 'register', side_effect=record_register) as register, \
-                    patch.object(store, 'poll', wraps=store.poll) as poll:
-                worker.start()
-                try:
-                    process = subprocess.Popen([sys.executable, str(Path(bridge.__file__))], stdin=subprocess.PIPE,
-                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-                    process.stdin.write(json.dumps(DATA))
-                    process.stdin.close()
-                    process.stdin = None
-                    if not watched:
-                        stdout, stderr = process.communicate()
-                        self.assertEqual((process.returncode, stdout, stderr), (0, '', ''))
-                        self.assertEqual(register.call_count, 1)
-                        self.assertEqual(replies, [{'wait': 0}])
-                        poll.assert_not_called()
-                        self.assertEqual(store.records, {})
-                        self.assertEqual(set(p.name for p in home.iterdir()), {'token', 'install.json'})
+
+                def do_POST(self):
+                    if self.path == bridge.HOOK_PATH:
+                        raw = self.rfile.read(int(self.headers['Content-Length']))
+                        hook_posts.append((self.headers, raw))
+                        source = self.rfile
+                        self.rfile = io.BytesIO(raw)
+                        try:
+                            super().do_POST()
+                        finally:
+                            self.rfile = source
                         return
-                    while not registered.wait(.02) and process.poll() is None:
-                        pass
-                    ask = store.attention(entry)
-                    # Exit code 0 and no ask: the hook fell through, for example a request hit its own 1 s timeout.
-                    self.assertIsNotNone(ask, f'no live ask; hook exit code {process.poll()}')
-                    connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
+                    super().do_POST()
+
+                def respond(self, status, body, *args, **kwargs):
+                    if self.path == bridge.HOOK_PATH and body.get('state') == 'answered':
+                        answered.append(body['decision'])
+                        if len(answered) == 1:
+                            raw = claude_hooks.canonical_input(body)
+                            self.send_response(200)
+                            self.send_header('Content-Length', str(len(raw)))
+                            self.end_headers()
+                            self.wfile.write(raw[:len(raw) // 2])
+                            self.close_connection = True
+                            return
+                    super().respond(status, body, *args, **kwargs)
+
+            with ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler) as httpd:
+                state.write_text(json.dumps({'options': {'ask_bridge': True, 'hooks': False, 'port': httpd.server_port}}))
+                env = dict(os.environ, MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=folder,
+                           MOBILE_TMUX_PORT=str(httpd.server_port), TETHER_INSTALL_STATE=str(state),
+                           TMUX_PANE=entry['id'], TMUX=SOCKET + ',0,0')
+                worker = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01})
+                register = store.register
+
+                def signal_registration(*args):
+                    handle = register(*args)
+                    ready.set()
+                    return handle
+
+                def files():
+                    return {p.name: p.read_bytes() for p in home.iterdir()}
+
+                before = files()
+                with patch.object(bridge, 'pending', store), patch.object(bridge, 'enabled', return_value=True), \
+                        patch.object(server, 'choose', return_value=entry), patch.object(bridge, 'verify_entry', return_value=SOCKET), \
+                        patch.object(auth, 'TOKEN_FILE', token), patch.object(auth, 'MODE', 'token'), \
+                        patch.object(store, 'register', side_effect=signal_registration):
+                    worker.start()
                     try:
-                        url = f'http://127.0.0.1:{httpd.server_port}'
-                        headers = {'Origin': url, 'X-Codex-Mobile': '1',
-                                   'Cookie': auth.COOKIE + '=' + auth.session_value()}
-                        engage = dict(session='%9', id=ask['id'], nonce=ask['nonce'])
-                        for changed, expected in [({'Cookie': ''}, 401),
-                                                  ({'Origin': 'https://evil.test'}, 403),
-                                                  ({'X-Codex-Mobile': '0'}, 403), ({}, 200)]:
-                            connection.request('POST', bridge.ENGAGE_PATH, json.dumps(engage),
-                                               headers=dict(headers, **changed))
-                            response = connection.getresponse()
-                            self.assertEqual(response.status, expected)
-                            body = json.loads(response.read())
-                            if expected == 200:
-                                self.assertEqual(set(body), {'expires'})
-                                self.assertGreater(body['expires'], ask['expires'])
-                                self.assertEqual(store.attention(entry)['expires'], body['expires'])
-                        connection.request('POST', bridge.ANSWER_PATH, json.dumps(dict(session='%9', id=ask['id'], nonce=ask['nonce'],
-                            answers=ANSWERS, requestId='http-tap')), headers=headers)
-                        response = connection.getresponse()
-                        self.assertEqual(response.status, 200)
-                        self.assertEqual(json.loads(response.read()), {'status': 'submitted'})
+                        with subprocess.Popen([sys.executable, bridge.__file__], stdin=subprocess.PIPE,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as process:
+                            try:
+                                process.stdin.write(json.dumps(BASH))
+                                process.stdin.close()
+                                process.stdin = None
+                                while not ready.wait(.02) and process.poll() is None:
+                                    pass
+                                self.assertTrue(ready.is_set(), f'hook exited without registering (code {process.returncode})')
+                                card = store.attention(entry)
+                                self.assertIsNotNone(card)
+                                conn = HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
+                                try:
+                                    url = f'http://127.0.0.1:{httpd.server_port}'
+                                    conn.request('POST', bridge.ANSWER_PATH, json.dumps(dict(
+                                        session=ENTRY['id'], id=card['id'], nonce=card['nonce'],
+                                        choice='allow:0', requestId='http-tap')), headers={
+                                        'Origin': url, 'X-Codex-Mobile': '1',
+                                        'Cookie': auth.COOKIE + '=' + auth.session_value()})
+                                    response = conn.getresponse()
+                                    self.assertEqual(response.status, 200)
+                                    self.assertEqual(json.loads(response.read()), {'status': 'submitted'})
+                                finally:
+                                    conn.close()
+                                stdout, stderr = process.communicate()
+                                self.assertEqual((process.returncode, stderr), (0, ''))
+                                self.assertEqual(json.loads(stdout), output({'behavior': 'allow',
+                                                                             'updatedPermissions': BASH['permission_suggestions']}))
+                                self.alive.return_value = False
+                                store.attention(entry)
+                                self.assertEqual(store.records[card['id']]['state'], 'closing')  # Claude may not have redrawn yet
+                                self.now += bridge.SETTLE_SECONDS
+                                store.attention(entry)
+                                self.assertEqual(store.records[card['id']]['state'], 'retired')
+                                self.assertEqual(len(answered), 2)
+                                self.assertEqual(*answered)
+                                self.assertGreaterEqual(len(hook_posts), 4)
+                                polls = [(headers, raw, json.loads(raw)) for headers, raw in hook_posts
+                                         if json.loads(raw)['action'] == 'poll'][-2:]
+                                self.assertNotEqual(polls[0][2]['challenge'], polls[1][2]['challenge'])
+                                self.assertLess(polls[0][2]['ts'], polls[1][2]['ts'])
+                                conn = HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
+                                try:
+                                    headers, raw, _ = polls[0]
+                                    conn.request('POST', bridge.HOOK_PATH, raw, dict(headers))
+                                    replay = conn.getresponse()
+                                    self.assertEqual((replay.status, json.loads(replay.read())), (403, {}))
+                                finally:
+                                    conn.close()
+                                for headers, _ in hook_posts:
+                                    self.assertIn('X-Tether-Hook-Mac', headers)
+                                    for unused in ('Cookie', 'Origin', 'X-Codex-Mobile', 'X-Tether-Hook'):
+                                        self.assertNotIn(unused, headers)
+                                self.assertEqual(files(), before)
+                            finally:
+                                if process.poll() is None:
+                                    process.kill()
                     finally:
-                        connection.close()
-                    # The hook exits on the answer or at its own deadline (see the deadline tests above).
-                    stdout, stderr = process.communicate()
-                    self.assertEqual((process.returncode, stderr), (0, ''))
-                    self.assertEqual(json.loads(stdout)['hookSpecificOutput']['updatedInput']['answers']['Which features?'], 'Search, Export')
-                    self.assertIsNone(store.attention(entry))
-                    self.assertEqual(set(p.name for p in home.iterdir()), {'token', 'install.json'})
-                finally:
-                    if process and process.poll() is None:
-                        process.kill()
-                        process.communicate(timeout=3)
-                    httpd.shutdown()
-                    httpd.server_close()
-                    worker.join(timeout=3)
-                    self.assertFalse(worker.is_alive())
+                        httpd.shutdown()
+                        worker.join()
 
 
 if __name__ == '__main__':

@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+from sys import float_info
 import threading
 import time
 from urllib.parse import urlsplit
@@ -168,8 +169,11 @@ class Connection:
         self.read_fd, self.write_fd = read_fd, write_fd
         self.on_event, self.on_close = on_event, on_close
         self.lock = threading.Lock()
+        # Keep session tracking and its matching reply callbacks in sync without blocking the reader on pipe I/O.
+        self.pending_lock = threading.Lock()
         self.next_id = 0
         self.waiting = {}
+        self.pending_sessions = {}
         self.sinks = {}
         self.closed = False
         self.reader = threading.Thread(target=self._read, daemon=True, name='browser-cdp-reader')
@@ -186,8 +190,7 @@ class Connection:
             message['sessionId'] = session
         ident = self.forward(message, reply)
         if not slot['event'].wait(timeout):
-            with self.lock:
-                self.waiting.pop(ident, None)
+            self._pop_waiting(ident)
             raise BrowserError('The browser did not answer (%s).' % method)
         if 'error' in slot:
             raise BrowserError(str(slot['error'].get('message') or 'The browser refused %s.' % method))
@@ -195,25 +198,38 @@ class Connection:
 
     def forward(self, message, reply):
         """Assign a pipe-global id and deliver the raw reply to a callback on the reader thread.
-        Callbacks and session sinks must not wait for CDP replies or take Browser.lock."""
+        The reader must not take self.lock, which stays held during pipe writes. Callbacks and session sinks
+        must not wait for CDP replies or take Browser.lock."""
         with self.lock:
             if self.closed:
                 raise BrowserError('The browser stopped.')
             self.next_id += 1
             ident = self.next_id
-            self.waiting[ident] = reply
             message = dict(message, id=ident)
             data = json.dumps(message).encode() + b'\0'
+            session = message.get('sessionId')
+            with self.pending_lock:
+                if self.closed:  # _shut sets it under pending_lock only, so check again here
+                    raise BrowserError('The browser stopped.')
+                self.waiting[ident] = reply
+                if session is not None:
+                    self.pending_sessions[ident] = session
             try:
                 while data:
                     data = data[os.write(self.write_fd, data):]
             except OSError:
-                self.waiting.pop(ident, None)
+                if self._pop_waiting(ident) is None:
+                    return ident  # a detach or _shut already answered this command; answer it only once
                 raise BrowserError('The browser stopped.')
         return ident
 
+    def _pop_waiting(self, ident):
+        with self.pending_lock:
+            self.pending_sessions.pop(ident, None)
+            return self.waiting.pop(ident, None)
+
     def register_sink(self, session, sink):
-        # Dict operations are atomic, as for waiting.pop below. The reader must never wait on a pipe writer.
+        # A sink update is a single dict operation. The reader must never wait on a pipe writer.
         self.sinks[session] = sink
 
     def unregister_sink(self, session):
@@ -251,7 +267,7 @@ class Connection:
         except ValueError:
             return
         if 'id' in message:
-            reply = self.waiting.pop(message['id'], None)
+            reply = self._pop_waiting(message['id'])
             if reply is not None:
                 try:
                     reply(message)
@@ -259,30 +275,60 @@ class Connection:
                     pass
         elif 'method' in message:
             try:
-                sink = self.sinks.get(message.get('sessionId'))
+                method, params = message['method'], message.get('params') or {}
+                session = message.get('sessionId')
+                if method == 'Target.detachedFromTarget' and (detached := params.get('sessionId')) is not None:
+                    self._fail_detached(detached)
+                sink = self.sinks.get(session)
                 if sink:
                     sink(message)
-                self.on_event(message['method'], message.get('params') or {}, message.get('sessionId'))
+                self.on_event(method, params, session)
             except Exception:  # an event handler bug must not kill the reader
                 pass
 
+    def _fail_detached(self, session):
+        """Chromium drops the commands that are in flight on a session when it detaches, and never answers them.
+        Fail them now, with the error Chromium gives a command sent after the detach, so no caller waits CALL_TIMEOUT."""
+        with self.pending_lock:
+            idents = [ident for ident, pending in self.pending_sessions.items() if pending == session]
+            replies = [(ident, self.waiting.pop(ident, None)) for ident in idents]
+            for ident in idents:
+                del self.pending_sessions[ident]
+        for ident, reply in replies:
+            if reply is None:
+                continue
+            try:
+                reply({'id': ident, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
+            except Exception:
+                pass
+
     def _shut(self):
-        with self.lock:
+        """Mark the connection closed and fail every pending command at once, without self.lock: a writer may hold it
+        in a blocked os.write. Only closing the descriptors waits for that writer, and never on the reader thread."""
+        with self.pending_lock:
             if self.closed:
                 return
             self.closed = True
             pending, self.waiting = self.waiting, {}
+            self.pending_sessions.clear()
             self.sinks = {}
         for ident, reply in pending.items():
             try:
                 reply({'id': ident, 'error': {'code': -32000, 'message': 'The browser stopped.'}})
             except Exception:
                 pass
-        for fd in (self.read_fd, self.write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if threading.current_thread() is self.reader:
+            threading.Thread(target=self._close_fds, daemon=True, name='browser-cdp-close').start()
+        else:
+            self._close_fds()
+
+    def _close_fds(self):
+        with self.lock:  # never close write_fd under a writer that is still in os.write
+            for fd in (self.read_fd, self.write_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if self.on_close:
             self.on_close()
 
@@ -365,10 +411,13 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.input_lock = threading.Lock()
+        self.input_scale = 1  # the last successful layout lookup's scale times zoom
         self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
         self.parked = False  # the tab's window is minimized because nobody watches it
+        self.window_id = None  # Chromium window, from Browser.getWindowForTarget (container only)
 
     def row(self):
         preset = PRESETS[self.preset]
@@ -395,6 +444,9 @@ class Browser:
         self.profile = profile if profile is not None or signed else PROFILE
         self.signed = signed
         self.window_view = False
+        self.window_watched = 0.0  # Last time Mak's panel showed the whole window, where any tab can be in front.
+        # A toggle is under way or failed: a window may show the tab strip until show() brings a known one to the front.
+        self.window_unsure = False
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
@@ -407,6 +459,7 @@ class Browser:
         self.order = []
         self.by_session = {}
         self.front = None
+        self.covers = []  # Agent targets brought to the front, oldest first.
         self.hidden_targets = set()
         self.version = 0
         self.user_agent = ''
@@ -494,10 +547,11 @@ class Browser:
             self._reset()
 
     def _reset(self):
-        self.window_view = False
-        self.front = None
+        self.window_view = self.window_unsure = False
         self.hidden_targets = set()
         with self.popup_lock:
+            self.front = None
+            self.covers = []
             for tab in self.by_session.values():
                 if tab.popup_timer:
                     tab.popup_timer.cancel()
@@ -554,9 +608,43 @@ class Browser:
             self.popup_changed.wait_for(lambda: self.popup_version > version, timeout=POPUP_WAIT)
 
     def _set_front(self, target):
-        if self.front != target:
-            self.front = target
-            self._bump_popup()
+        with self.popup_lock:
+            changed = self.front != target
+            if target is not None and self.covers:
+                self.covers.clear()
+                changed = True
+            if changed:
+                self.front = target
+                self._bump_popup()
+
+    def _cover(self):
+        for target in reversed(self.covers):
+            tab = self.tabs.get(target)
+            if tab is not None and tab.mode == 'agent' and target != self.front:
+                return target
+        return None
+
+    def agent_front(self, target):
+        """Record an agent foreground change without blocking the CDP reader on Browser.lock."""
+        if self.container is None:
+            return
+        with self.popup_lock:
+            before = self._cover()
+            if target == self.front:
+                self.covers.clear()
+            else:
+                if target in self.covers:
+                    self.covers.remove(target)
+                self.covers.append(target)
+            if self._cover() != before:
+                self._bump_popup()
+
+    def agent_released(self, targets):
+        with self.popup_lock:
+            if self.covers and self.covers[-1] in targets:
+                self._set_front(self.covers[-1])
+            else:
+                self.covers = [target for target in self.covers if target not in targets]
 
     def _read_front(self, preferred=None):
         """Read Chromium's focused page after it activates another tab. Only panel tabs: agent pages stay untouched."""
@@ -588,9 +676,12 @@ class Browser:
         if info:
             tab.url, tab.title = info.get('url') or tab.url, info.get('title') or ''
             tab.opener = info.get('openerId')
-        self.tabs[target] = tab
         with self.popup_lock:
+            self.tabs[target] = tab
             self.by_session[session] = tab
+            # A create reply can report the foreground before the worker registers the tab.
+            if target in self.covers and self._cover() == target:
+                self._bump_popup()
         self.order.append(target)
         try:
             self.conn.call('Page.enable', session=session)
@@ -636,6 +727,7 @@ class Browser:
         window = self.conn.call('Browser.getWindowForTarget', {'targetId': tab.target})
         if 'windowId' not in window:
             raise BrowserError('That tab has no browser window.')
+        tab.window_id = window['windowId']
         current = window.get('bounds', {}).get('windowState')
         wanted = 'maximized' if window_view else 'fullscreen'
         if current == wanted:
@@ -653,6 +745,9 @@ class Browser:
         self.ensure()
         with self.lock:
             tab = self.tab(target)
+            # Until the window is known to match window_view again, any tab can show: polls count as whole-window.
+            self.window_unsure = True
+            self.mark_window_watched()
             try:
                 if not enabled:
                     self.conn.call('Target.activateTarget', {'targetId': tab.target})
@@ -666,8 +761,12 @@ class Browser:
                         self._apply_preset(tab, tab.preset)
                 except BrowserError:
                     pass  # the window may have closed
+                # A command that timed out can still land after the restore: window_unsure stays until show().
+                self.mark_window_watched()
                 raise
             self.window_view = enabled
+            self.window_unsure = False
+            self.mark_window_watched()
             if not enabled:
                 self._set_front(tab.target)
             self._bump()
@@ -684,6 +783,7 @@ class Browser:
                     self._apply_preset(tab, tab.preset)
             self.conn.call('Target.activateTarget', {'targetId': tab.target})
             self.conn.call('Page.bringToFront', session=tab.session)
+            self.window_unsure = False  # this window is set and on top, so it covers any other
             self._set_front(tab.target)
             tab.last_input = tab.watched = self.clock()
         return {'ok': True}
@@ -691,6 +791,13 @@ class Browser:
     def mark_watched(self, tab):
         """Mak's panel shows this tab now (the live view polls it every 2 s while it is open)."""
         tab.watched = self.clock()
+
+    def mark_window_watched(self):
+        self.window_watched = self.clock()
+
+    def shows_whole_window(self):
+        """The live view may show Chromium's tab strip: the whole-window view is on, or a toggle has not settled."""
+        return self.window_view or self.window_unsure
 
     def tab(self, target):
         tab = self.tabs.get(target)
@@ -703,7 +810,8 @@ class Browser:
             with self.popup_lock:
                 version = self.version
                 rows = [self.tabs[target].row() for target in self.order if target in self.tabs]
-            state = {'running': self.running(), 'version': version, 'front': self.front,
+                cover = self._cover()
+            state = {'running': self.running(), 'version': version, 'front': self.front, 'cover': cover,
                      **({'live': browser_container.LIVE_PREFIX, 'live_port': self.container.live_port, 'live_run': self.container.run_id}
                         if self.container is not None else {}),
                     'tabs': rows,
@@ -748,8 +856,14 @@ class Browser:
             return self.state()
 
     def _forget(self, tab):
-        self.tabs.pop(tab.target, None)
         with self.popup_lock:
+            before = self._cover()
+            self.tabs.pop(tab.target, None)
+            removed_cover = tab.target in self.covers
+            if removed_cover:
+                self.covers.remove(tab.target)
+            # Only adopted pages count: a page that closed before adoption never reaches _forget.
+            covered = any(target in self.tabs for target in self.covers)
             self.by_session.pop(tab.session, None)
             if tab.popup_timer:
                 tab.popup_timer.cancel()
@@ -764,17 +878,46 @@ class Browser:
             opener = self.tabs.get(tab.opener)
             front = None
             if self.running():
-                if opener is not None:
+                if opener is not None and not covered:
                     try:
                         self.conn.call('Page.bringToFront', session=opener.session, timeout=1)
                         front = opener.target
                     except BrowserError:
                         pass  # The opener may have closed too.
-                if front is None:
+                if front is None and covered:
                     front = self._read_front()
             self._set_front(front)
+            if front is None and not covered and self.running():
+                self._shown_after_close(tab)  # sets front or a cover when it can tell
+        elif removed_cover and not covered and self.running():
+            self._shown_after_close(tab)
+        with self.popup_lock:
+            if self._cover() != before:
+                self._bump_popup()
         self._popup_log(tab.target, 'closed')
         self._bump()
+
+    def _shown_after_close(self, closed):
+        """The page on top closed: report what Chromium shows now. Closing a tab never moves its window in the stack,
+        so while that window holds only agent tabs, one of them is on top: the opener first, else the newest. The
+        window id comes from Browser.getWindowForTarget, and focus is read in user tabs only: no script runs in agent
+        pages. Focus is unreliable on the Selkies compositor right after a close, so it decides only when the window
+        is gone or also holds user tabs (signed: one window). Leave front and cover alone when nothing settles it."""
+        same = [] if closed.window_id is None else [
+            target for target in self.order if target in self.tabs and target != closed.target
+            and self.tabs[target].window_id == closed.window_id]
+        shown = (closed.opener if closed.opener in same else same[-1]) if same else None
+        if same and all(self.tabs[target].mode == 'agent' for target in same):
+            front = None
+        else:
+            front = self._read_front()
+        with self.popup_lock:
+            if self.covers:
+                return  # A newer agent reply recorded a foreground change during the focus read.
+            if front is not None:
+                self._set_front(front)
+            elif shown is not None and self.tabs[shown].mode == 'agent':
+                self.covers.append(shown)
 
     def _forget_locked(self, tab):
         with self.lock:
@@ -961,20 +1104,42 @@ class Browser:
 
     # input -----------------------------------------------------------------------------------------------------
     def input(self, target, events):
-        """Replay a batch of panel events. Coordinates are CSS pixels of the page viewport."""
+        """Replay panel events with positions in displayed, device-independent visual viewport pixels."""
         if not isinstance(events, list) or len(events) > 200:
             raise ValueError('Invalid input.')
         self.ensure()
         tab = self.tab(target)
-        tab.last_input = self.clock()
-        touch = PRESETS[tab.preset]['mobile']
-        for event in events:
-            method, params = input_command(event)
-            if touch:
-                method, params = as_touch(method, params)
-                if method is None:
+        conn = self.conn
+        with tab.input_lock:
+            tab.last_input = self.clock()
+            commands = [input_command(event) for event in events]
+            layout_error = None
+            if any('x' in params for _, params in commands):
+                try:
+                    metrics = conn.call('Page.getLayoutMetrics', session=tab.session, timeout=5)
+                except BrowserError as exc:
+                    layout_error = exc
+                else:
+                    viewport = metrics.get('cssVisualViewport') or {}
+                    tab.input_scale = _positive_scale(viewport.get('scale')) * _positive_scale(viewport.get('zoom'))
+            touch = PRESETS[tab.preset]['mobile']
+            for method, params in commands:
+                if layout_error is not None and params.get('type') not in ('mouseReleased', 'keyUp'):
                     continue
-            self.conn.call(method, params, tab.session, timeout=5)
+                if 'x' in params:
+                    params['x'], params['y'] = displayed_to_cdp(params['x'], params['y'], tab.input_scale)
+                if touch:
+                    method, params = as_touch(method, params)
+                    if method is None:
+                        continue
+                try:
+                    conn.call(method, params, tab.session, timeout=5)
+                except BrowserError:
+                    if layout_error is None:
+                        raise
+                    # Try the rest of the releases and report the original lookup error.
+            if layout_error is not None:
+                raise layout_error
         return {'ok': True}
 
     # screencast ------------------------------------------------------------------------------------------------
@@ -1315,6 +1480,8 @@ class Browser:
                 try:
                     tab = self._adopt(info['targetId'], info, 'agent', info.get('browserContextId'), {'pane': client.pane})
                     tab.agent_client = client
+                    if info.get('openerId'):
+                        self.agent_front(tab.target)
                 except BrowserError:
                     pass
 
@@ -1346,6 +1513,15 @@ def _windows_virtual_key_code(key, code):
     if len(key) == 1 and ('a' <= key <= 'z' or 'A' <= key <= 'Z' or '0' <= key <= '9'):
         return ord(key.upper())
     return PUNCTUATION_VK.get(key, 0)
+
+
+def _positive_scale(value):
+    return value if type(value) in (int, float) and 0 < value <= float_info.max else 1
+
+
+def displayed_to_cdp(x, y, scale):
+    """Undo Chromium's input scaling about the visual viewport origin."""
+    return x / scale, y / scale
 
 
 def as_touch(method, params):

@@ -281,11 +281,15 @@ class Attention:
                     urgent=ask.get('urgent', False),
                     later={key: later.get(key) for key in ('at', 'by', 'entry')} if later else None)
 
-    def ask(self, pane, thread=None):
+    def ask(self, pane, thread=None, *, nonblocking=False):
         """The pane's ask for the session list, or None. Snoozed asks are included; snoozed_until says until when."""
-        with self.lock:
+        if not self.lock.acquire(blocking=not nonblocking):
+            raise RuntimeError('Tether could not check the open question. Try again.')
+        try:
             ask = self.asks.get(pane)
             return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
+        finally:
+            self.lock.release()
 
     @contextmanager
     def holding(self, pane, thread, ask_id, *, due=False):

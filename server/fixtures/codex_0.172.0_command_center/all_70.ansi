@@ -1,0 +1,40 @@
+  [1mAgent command center[0;2m  Group: Project  g[0m
+  [1;4m All 20 [0m [2m Needs you 0 [0m [2m Working 0 [0m [2m Ready 1 [0m [2m Inactive 19 [0m
+  [2m──────────────────────────────────────────────────────────────────[0m
+      [2mTasks[0m                                  [2mStatus[0m         [2mUpdated[0m
+  [2m~/apps/tether  17[0m
+    [38;5;244m○[39m [38;2;203;166;247mBuild B824 top row                   [39m  Inactive     [2m   8s ago[0m
+    [38;5;244m○[39m [38;2;249;226;175mImplement the spec in /srv/work/apps…[39m  Inactive     [2m  45s ago[0m
+    [38;5;244m○[39m [38;2;137;220;235mBuild iPad tab row                   [39m  Inactive     [2m  46s ago[0m
+    [38;5;244m○[39m [38;2;116;199;236mRead and implement the spec in /srv/…[39m  Inactive     [2m  51s ago[0m
+    [38;5;244m○[39m [38;2;148;226;213mBuild B774 auto-grant cap            [39m  Inactive     [2m  53s ago[0m
+    [38;5;244m○[39m [38;2;242;205;205mReview Antigravity task launch       [39m  Inactive     [2m   2m ago[0m
+    [38;5;244m○[39m [38;2;250;179;135mReview B774 and B672                 [39m  Inactive     [2m   4m ago[0m
+    [38;5;244m○[39m [38;2;180;190;254mReview B507 round 7                  [39m  Inactive     [2m   5m ago[0m
+    [38;5;244m○[39m [38;2;137;220;235mReview evidence and decide           [39m  Inactive     [2m   5m ago[0m
+    [38;5;244m○[39m [38;2;148;226;213mAssess agent decision evidence       [39m  Inactive     [2m   6m ago[0m
+    [38;5;33m●[39m [38;2;243;139;168mImplement /srv/work/apps/tether-note…[39m  Inactive     [2m  12m ago[0m
+    [38;5;244m○[39m [38;2;245;194;231mReview B506 Friday consent words     [39m  Inactive     [2m  25m ago[0m
+    [38;5;33m●[39m [38;2;203;166;247mRead and implement the spec in /srv/…[39m  Inactive     [2m  33m ago[0m
+    [38;5;244m○[39m [38;2;243;139;168mReview B805 Claude canary            [39m  Inactive     [2m  44m ago[0m
+    [38;5;33m●[39m [38;2;203;166;247mImplement /srv/work/apps/tether/.rel…[39m  Inactive     [2m  51m ago[0m
+    [38;5;33m●[39m [38;2;245;224;220mRead and implement the spec at /srv/…[39m  Inactive     [2m  54m ago[0m
+    [38;5;33m●[39m [38;2;137;180;250mImplement /srv/work/apps/tether-note…[39m  Inactive     [2m   1h ago[0m
+
+  [2m~/apps/tether/ui  1[0m
+    [38;5;244m○[39m [38;2;243;139;168mReview B649 offline outbox           [39m  Inactive     [2m   1h ago[0m
+
+  [2m/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/  1[0m
+    [38;5;244m○[39m [38;2;203;166;247mReply ready                          [39m  Ready        [2m  53s ago[0m
+
+  [2m/tmp/agent-00000/s/923261210346/scratchpad  1[0m
+    [38;5;244m○[39m [38;2;166;227;161mRun live input test                  [39m  Inactive     [2m  18m ago[0m
+
+  [1;7m›   Show more                                                     [0m
+
+
+
+
+
+
+  [1m?[0m help[2m  [0;1mesc[0m back[2m  [0;1m↑/↓[0m move[2m  [0;1menter[0m open[2m  [0;1mn[0m new

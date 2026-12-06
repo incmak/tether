@@ -2160,9 +2160,11 @@ class AnswerEndpointTest(unittest.TestCase):
         self.clear.assert_not_called()
 
     def test_type_clears_only_when_submitted(self):
-        self.assertEqual(self.post('type', text='Default', enter=False), 200)
+        self.assertEqual(self.post('type', text='Default', enter=False), 409)  # B695: Claude types only a bound sign-in code
         self.clear.assert_not_called()
-        self.assertEqual(self.post('type', text='Default', enter=True), 200)
+        self.assertEqual(self.post('type', text='Default', enter=True), 409)
+        self.clear.assert_not_called()
+        self.assertEqual(self.post('type', text='Default', enter=True, login_url='https://example.test/oauth'), 200)
         self.clear.assert_called_once_with('%1', 't1')
 
     def test_menu_preserves_the_free_text_answer_and_clears(self):
@@ -2172,11 +2174,13 @@ class AnswerEndpointTest(unittest.TestCase):
         self.clear.assert_called_once_with('%1', 't1')
 
     def test_approval_preserves_optional_typed_feedback_and_clears(self):
-        self.assertEqual(self.post('approval', action='approve'), 200)
+        self.assertEqual(self.post('approval', action='approve'), 409)
+        self.clear.assert_not_called()
+        self.assertEqual(self.post('approval', approval='visible', action='approve'), 200)
         self.clear.assert_called_once_with('%1', 't1')
         self.clear.reset_mock()
-        self.assertEqual(self.post('approval', action='reject', feedback='Use the safer plan'), 200)
-        self.respond_approval.assert_called_with(self.config, None, 'reject', choice=None, feedback='Use the safer plan',
+        self.assertEqual(self.post('approval', approval='visible', action='reject', feedback='Use the safer plan'), 200)
+        self.respond_approval.assert_called_with(self.config, 'visible', 'reject', choice=None, feedback='Use the safer plan',
                                                 on_answer=mock.ANY)
         self.clear.assert_called_once_with('%1', 't1')
 

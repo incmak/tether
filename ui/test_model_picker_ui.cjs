@@ -13,8 +13,8 @@ const OPTIONS = { agent: 'claude', efforts: ['low', 'medium', 'high', 'xhigh', '
   models: [{ id: 'default', label: 'Default (recommended)', current: false }, { id: 'opus', label: 'Opus 5.5', current: true }, { id: 'opus1m', label: 'Opus 5.5 with 1M context (billed as extra usage)', current: false }, { id: 'sonnet', label: 'Sonnet 5.5', current: false }, { id: 'haiku', label: 'Haiku 5.5', current: false, effort: false }] }
 const fixture = {
   sessions: { sessions: [owner], default_thread: 't1' },
-  chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
-  footer: { observed: true, model: 'Opus 5.5', effort: 'medium', mode: 'default', notices: [], advisor: null },
+  chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null, holdEpoch: 'boot:2' },
+  footer: { observed: true, holdEpoch: 'boot:1', model: 'Opus 5.5', effort: 'medium', mode: 'default', notices: [], advisor: null },
   'model-options': OPTIONS,
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
@@ -27,8 +27,8 @@ const fixture = {
 
 async function main() {
   let browser, page, server, failed = 0
-  const pageErrors = [], applied = []
-  let optionReads = 0, nextApply = null, holdOptions = null
+  const pageErrors = [], applied = [], optionBodies = []
+  let optionReads = 0, nextApply = null, holdOptions = null, holdApply = null
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -60,11 +60,12 @@ async function main() {
         if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
-        if (endpoint === 'model-options') { optionReads++; if (holdOptions) await holdOptions }
+        if (endpoint === 'model-options') { optionReads++; optionBodies.push(route.request().postDataJSON()); if (holdOptions) await holdOptions }
         if (endpoint === 'model') {
           applied.push(route.request().postDataJSON())
           const answer = nextApply ?? { json: { message: 'Model changed.' } }
           nextApply = null
+          if (holdApply) await holdApply
           return route.fulfill(answer)
         }
         return fixture[endpoint] ? route.fulfill({ json: fixture[endpoint] }) : route.fulfill({ status: 404, json: { error: 'Not in this test.' } })
@@ -99,6 +100,7 @@ async function main() {
     await page.setViewportSize({ width: 1280, height: 900 })
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
     await openPicker()
+    check('model-options uses the newer chat epoch', optionBodies.at(-1)?.holdEpoch === 'boot:2', JSON.stringify(optionBodies.at(-1)))
     const box = await picker.boundingBox(), composer = await page.locator('form.composer').boundingBox()
     check('1280: a popover, not a sheet', await picker.evaluate(node => node.classList.contains('popover')))
     check('1280: opens above the message box', box && composer && box.y + box.height <= composer.y + 1, JSON.stringify({ box, composer }))
@@ -138,14 +140,18 @@ async function main() {
     nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with xhigh effort' } }
     await effort('Xhigh').click()
     await picker.getByText('with xhigh effort').waitFor()
-    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', label: 'Opus 5.5', active: true, effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
+    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', holdEpoch: 'boot:2', model: 'opus', label: 'Opus 5.5', active: true, effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
     check('effort pick: Xhigh pressed, popover stays open', await effort('Xhigh').getAttribute('aria-pressed') === 'true' && await picker.count() === 1)
     check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
 
     // A model pick sends no effort; the agent keeps its own level for that model.
-    nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only' } }
+    const switchResult = { message: 'Set model to Sonnet 5.5 for this session only',
+      note: 'Claude re-reads the whole conversation on the next reply.' }
+    const switchFeedback = `${switchResult.message} · ${switchResult.note}`
+    nextApply = { json: switchResult }
     await row('Sonnet 5.5').click()
-    await picker.getByText('Set model to Sonnet 5.5').waitFor()
+    await picker.getByText(switchFeedback, { exact: true }).waitFor()
+    await page.screenshot({ path: path.join(SHOTS, 'switch-note-1280.png') })
     check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).label === 'Sonnet 5.5' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
     check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Opus 5.5').getAttribute('aria-current') !== 'true')
 
@@ -232,8 +238,26 @@ async function main() {
       check(`320: ${name} is at least 24 px tall and inside the screen`, size && size.height >= 24 && size.x >= 0 && size.x + size.width <= 320, JSON.stringify(size))
     }
     await page.screenshot({ path: path.join(SHOTS, 'model-320.png') })
-    await picker.getByRole('button', { name: 'Close' }).click()
-    await picker.waitFor({ state: 'detached' })
+    // If the sheet closes during the switch, the same receipt and note appear in the chat toast.
+    let finishApply
+    holdApply = new Promise(resolve => { finishApply = resolve })
+    nextApply = { json: switchResult }
+    try {
+      await row('Sonnet 5.5').click()
+      await picker.getByRole('status').filter({ hasText: 'Switching model' }).waitFor()
+      await picker.getByRole('button', { name: 'Close' }).click()
+      await picker.waitFor({ state: 'detached' })
+    } finally {
+      finishApply()
+      holdApply = null
+    }
+    const toast = page.locator('.notice-card[role="status"]').filter({ hasText: switchFeedback })
+    await toast.waitFor()
+    check('320: switch toast shows the whole note', await toast.evaluate(node => {
+      const box = node.getBoundingClientRect(), text = node.querySelector('.notice-text')
+      return box.left >= 0 && box.right <= innerWidth && text.scrollWidth <= text.clientWidth + 1
+    }))
+    await page.screenshot({ path: path.join(SHOTS, 'switch-toast-320.png') })
 
     // Codex: six levels (Max and Ultra too) fit one track at both widths, and an Ultra pick reads its level from the
     // Codex receipt ("… gpt-6.2-sol ultra for this session only").

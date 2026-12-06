@@ -74,10 +74,6 @@ a.fx-tb:hover { background: var(--hover); }
 .fx-tb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fx-toolbar .fx-tb-primary { max-width: 260px; }
 /* "Show in Files" in the chat's file viewers (desktop only). */
-.viewer-files { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500; white-space: nowrap; }
-.viewer-files:hover { background: var(--hover); }
-.image-viewer .viewer-files { border-color: rgba(255, 255, 255, 0.3); background: rgba(255, 255, 255, 0.08); color: #fff; }
-.image-viewer .viewer-files:hover { background: rgba(255, 255, 255, 0.16); }
 .fx-selcount { flex: none; white-space: nowrap; font-weight: 600; }
 .fx-toolbar-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .fx-viewswitch { display: flex; gap: 2px; padding: 2px; border-radius: var(--radius); background: var(--sidebar); }

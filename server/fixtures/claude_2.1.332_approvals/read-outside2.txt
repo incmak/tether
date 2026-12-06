@@ -1,0 +1,39 @@
+  What I need from you:
+  1. Choose how to get the title of https://example.org:
+     A. Enable or allow a WebFetch tool in this session,
+     then ask me again. (recommended, matches your request)
+     B. Let me use the web-fetch agent. It reads the page
+     and returns the title. This is not the WebFetch tool.
+     C. Let me use curl -s https://example.org in Bash and
+     read the <title> tag. This is not the WebFetch tool
+     either.
+
+  Next: which option, A, B or C? Reply 1A, 1B or 1C.
+
+  Needs you: yes
+
+✻ Baked for 2s · done 12:30 AM
+
+❯ Run this exact bash command and nothing else: npm
+  --version
+
+  Did not run 1 call
+  ⎿  $ npm --version
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Read tool on /etc/hostname and nothing else.
+
+● Reading /etc/hostname
+  ⎿  /etc/hostname
+
+────────────────────────────────────────────────────────────
+ Read file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/etc/hostname)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from /etc during this session
+   3. No
+
+ Esc to cancel · Tab to amend

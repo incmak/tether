@@ -1,17 +1,21 @@
 """The broadcast broker: skip panes that wait on the user, re-check each pane right before its send, report per pane.
 No test touches a real tmux pane: sends are fakes, or terminal_input.submit with a fake `run`."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import closing
 import http.client
 import importlib.machinery
 import importlib.util
 import io
 import json
+import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.request import ProxyHandler, build_opener
 
 import broadcast
 from own_time import own_time
@@ -20,10 +24,22 @@ import terminal_input
 from terminal_input import DraftError
 from test_terminal_input import Clock
 
+WORKER_THREAD = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
+OTHER_THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
+BROWSER = {'X-Tether-Client': 'web', 'User-Agent': 'Mozilla/5.0 Chrome/130.0'}
+
 
 def pane(identifier, agent='claude', **extra):
     return dict({'id': identifier, 'agent': agent, 'writable': True, 'thread': 't' + identifier[1:], 'label': 'work:0.' + identifier[1:],
                  'tmux_session': 'work', 'cwd': '/w'}, **extra)
+
+
+def load_cli():
+    root = Path(__file__).resolve().parent.parent
+    loader = importlib.machinery.SourceFileLoader('tether_cli_broadcast', str(root / 'tether'))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(cli)
+    return cli
 
 
 class Fake:
@@ -217,36 +233,87 @@ class GuardedPathTests(unittest.TestCase):
 
 class EndpointTests(unittest.TestCase):
     def setUp(self):
-        proxy = patch.object(server.auth, 'MODE', 'proxy')  # the endpoint, not sign-in (see test_auth.py)
-        proxy.start()
-        self.addCleanup(proxy.stop)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = root / 'review-links.json'
+        self.transcript = root / 'worker.jsonl'
+        self.transcript.touch()
+        self.worker = pane('%1', thread=WORKER_THREAD, registry='/fixture/claude', transcript=str(self.transcript))
+        self.sender = pane('%2', 'codex', thread=OTHER_THREAD, codex_binding='open')
+        self.enterContext(patch.object(server.auth, 'MODE', 'proxy'))
+        self.enterContext(patch.object(server.auth, 'session_value', return_value='fixture-hook'))
+        self.verify_caller = self.enterContext(patch.object(server.caller_pane, 'verify'))
+        self.enterContext(patch.object(server.audit, '_folder', return_value=root / 'audit'))
+        self.enterContext(patch.object(server.audit, '_tab_name', return_value=(None, None)))
+        self.enterContext(patch.object(server.review_links, 'FILE', self.store))
+        self.enterContext(patch.object(server.review_links, '_feedback_in_flight', {}))
+        self.enterContext(patch.object(server, 'TASK_AUTOMATED', {}))
+        self.enterContext(patch.object(server, 'TASK_SEND_AT', {}))
+        self.enterContext(patch.object(server.ask_bridge, 'enabled', return_value=False))
+        self.enterContext(patch.object(server, 'task_user_delivery'))
+        self.enterContext(patch.object(server.attention.STORE, 'clear'))
         self.sent = []
-        entries = [pane('%1'), pane('%2', 'codex'), pane('%3')]
+        self.proven = True
+        entries = [self.worker, self.sender, pane('%3')]
         states = {'%1': 'Idle', '%2': 'Working', '%3': 'Approval'}
         for name, value in (('current_sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
-                            ('terminal_submit', lambda config, message: self.sent.append((config['id'], message))),
+                            ('terminal_submit', self.terminal_submit),
                             ('agent_folder', lambda entry: '/w')):
-            patcher = patch.object(server, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
+            self.enterContext(patch.object(server, name, value))
+        httpd = self.enterContext(ThreadingHTTPServer(('127.0.0.1', 0), server.Handler))
+        listener = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        listener.start()
+        self.addCleanup(listener.join, 5)
         self.addCleanup(httpd.shutdown)
         self.port = httpd.server_address[1]
 
-    def post(self, body, origin=True):
-        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
-        self.addCleanup(connection.close)
-        headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'}
+    def terminal_submit(self, config, message, *, proof=None):
+        self.sent.append((config['id'], message))
+        if proof is not None and self.proven:
+            proof['delivered'] = True  # the terminal saw the paste and Enter cleared it
+
+    def post(self, body, origin=True, *, path='/mobile/api/broadcast', headers=None):
+        request_headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', **(headers or {})}
         if origin:
-            headers['Origin'] = f'http://127.0.0.1:{self.port}'
-        connection.request('POST', '/mobile/api/broadcast', json.dumps(body), headers)
-        response = connection.getresponse()
-        return response.status, json.loads(response.read())
+            request_headers['Origin'] = f'http://127.0.0.1:{self.port}'
+        with closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)) as connection:
+            connection.request('POST', path, json.dumps(body), request_headers)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+    def message(self, headers=BROWSER, **fields):
+        body = {'session': '%1', 'thread': WORKER_THREAD, 'message': 'Continue the review.', **fields}
+        with patch.object(server.shell_log, 'folder_note', return_value=''):
+            return self.post(body, path='/mobile/api/message', headers=headers)
+
+    def save_cap(self, **fields):
+        cap = dict(cap=True, worker='%1', worker_thread=WORKER_THREAD, name='Worker', saved_at=time.time(),
+                   paused=True, pause_alert_pending=True, counts={'%2': {'rounds': 5}},
+                   limit=5, grant_rounds=3, cap_reset='original')
+        cap.update(fields)
+        self.store.write_text(json.dumps([cap]))
+        return cap
+
+    def assert_restarted(self, actor):
+        cap, = json.loads(self.store.read_text())
+        self.assertEqual(cap['counts'], {})
+        for field in ('paused', 'pause_alert_pending', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending'):
+            self.assertNotIn(field, cap)
+        self.assertNotEqual(cap['cap_reset'], 'original')
+        entries = server.audit.query(kinds=['review.restart'])['entries']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['actor'], actor)
+        self.assertEqual(entries[0]['detail']['worker'], '%1')
+        server.review_links.check_cap('%1', WORKER_THREAD)
+
+    def assert_cap_unchanged(self, *rows):
+        self.assertEqual(json.loads(self.store.read_text()), list(rows))
+        self.assertFalse(server.audit.query(kinds=['review.restart'])['entries'])
 
     def test_sends_through_the_composer_path_and_reports_each_pane(self):
         with patch.object(server.shell_log, 'folder_note', return_value=''):
-            status, data = self.post({'message': ' hi all ', 'panes': [{'pane': '%1', 'thread': 't1'}, {'pane': '%2', 'thread': 't2'}, {'pane': '%3', 'thread': 't3'}]})
+            status, data = self.post({'message': ' hi all ', 'panes': [
+                {'pane': '%1', 'thread': WORKER_THREAD}, {'pane': '%2', 'thread': OTHER_THREAD},
+                {'pane': '%3', 'thread': 't3'}]})
         self.assertEqual(status, 200)
         self.assertEqual([(item['pane'], item['result']) for item in data['results']], [('%1', 'sent'), ('%2', 'sent_busy'), ('%3', 'skipped')])
         self.assertEqual(self.sent, [('%1', 'hi all'), ('%2', 'hi all')])
@@ -258,13 +325,251 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.sent, [])
 
+    def test_web_message_restarts_saved_cap_once(self):
+        self.save_cap()
+        self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.message()[0], 200)
+        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+
+    def test_legacy_browser_message_restarts_saved_mak_grant_cap(self):
+        self.save_cap(mak_grants=1, counts={'%2': {'rounds': 7}}, limit=7, grant_rounds=5)
+        self.assertEqual(self.message({'User-Agent': 'Mozilla/5.0 Firefox/130.0'})[0], 200)
+        self.assert_restarted({'source': 'unknown', 'device': 'Firefox on Computer'})
+
+    def test_other_message_clients_leave_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        for headers in (
+            dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'}),
+            dict(BROWSER, **{'X-Tether-Client': 'claude-canary'}),
+            {'User-Agent': 'Python-urllib/3.11'},
+            {'User-Agent': 'curl/8.0'},
+            {'User-Agent': BROWSER['User-Agent'], 'X-Tether-Hook': 'fixture-hook'},
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.message(headers)[0], 200)
+                self.assert_cap_unchanged(cap)
+
+    def test_command_messages_leave_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        for message in ('/status', ' /cost ', '/pwd here', '!ls'):
+            with self.subTest(message=message):
+                self.assertEqual(self.message(message=message)[0], 200)
+                self.assert_cap_unchanged(cap)
+
+    def test_message_restarts_saved_cap_before_the_send_lock_is_released(self):
+        self.save_cap()
+        held = []
+        reply = server.review_links.mak_reply
+
+        def mak_reply(*args, **kwargs):
+            held.append(server.SEND_LOCK._lock.locked())
+            return reply(*args, **kwargs)
+
+        with patch.object(server.review_links, 'mak_reply', side_effect=mak_reply):
+            self.assertEqual(self.message()[0], 200)
+        self.assertEqual(held, [True])
+        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+
+    def test_unproven_delivery_leaves_saved_cap_unchanged(self):
+        # B1071: a Codex paste that never showed in the box, then an empty box, is an accepted send without proof.
+        cap = self.save_cap()
+        self.proven = False
+        self.assertEqual(self.message(), (200, {'accepted': True, 'delivery': 'submitted'}))
+        self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+        self.assert_cap_unchanged(cap)
+
+    def test_failed_message_leaves_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        with patch.object(server, 'send_text', side_effect=OSError('delivery failed')):
+            self.assertEqual(self.message()[0], 503)
+        self.assert_cap_unchanged(cap)
+
+    def test_shell_mode_message_leaves_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        self.assertEqual(self.message(mode='shell')[0], 200)
+        self.assert_cap_unchanged(cap)
+
+    def test_browser_message_ignores_ineligible_caps(self):
+        linked = self.save_cap()
+        link = dict(worker='%1', worker_thread=WORKER_THREAD, reviewer='%2', reviewer_thread=OTHER_THREAD)
+        for rows in (
+            [linked, link],
+            [dict(linked, paused=server.review_links.UPGRADE_PAUSE)],
+            [dict(linked, worker_thread=OTHER_THREAD)],
+            [dict(linked, paused=False, counts={'%2': {'rounds': 1}})],
+        ):
+            with self.subTest(rows=rows):
+                self.store.write_text(json.dumps(rows))
+                self.assertEqual(self.message()[0], 200)
+                self.assert_cap_unchanged(*rows)
+        self.store.write_text(json.dumps([linked]))
+        with patch.dict(self.worker, {'registry': None}):
+            self.assertEqual(self.message()[0], 200)
+        self.assert_cap_unchanged(linked)
+
+    def test_browser_message_ignores_cap_during_grant_or_feedback_delivery(self):
+        for fields in ({}, {'grant_pending': True, 'mak_grants': 1}):
+            with self.subTest(fields=fields), patch.dict(server.review_links._feedback_in_flight, {
+                ('%1', WORKER_THREAD): object(),
+            }):
+                cap = self.save_cap(**fields)
+                self.assertEqual(self.message()[0], 200)
+                self.assert_cap_unchanged(cap)
+
+    def test_agent_tab_send_leaves_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        owner = dict(server.helper_tabs.new_record(self.sender), helper_thread=WORKER_THREAD)
+        body = {'action': 'send', 'session': '%2', 'pane': '%1', 'message': 'Continue the review.'}
+        headers = {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2', 'X-Tether-Hook': 'fixture-hook'}
+        with patch.object(server.helper_tabs, 'load', return_value=(True, owner)), \
+                patch.object(server.helper_tabs, 'write_record'), patch.object(server, 'last_reply', return_value=''), \
+                patch.object(server, 'shared_status', return_value={'state': 'Idle'}), \
+                patch.object(server, 'review_send', return_value='submitted') as send:
+            status, data = self.post(body, path=server.agent_tabs.PATH, headers=headers)
+        self.assertEqual(status, 200, data)
+        send.assert_called_once_with(self.worker, body['message'], 'Idle', held=True)
+        current, = json.loads(self.store.read_text())
+        self.assertTrue(current['paused'])
+        self.assertEqual(current['cap_reset'], cap['cap_reset'])
+        self.assertFalse(server.audit.query(kinds=['review.restart'])['entries'])
+
+    def test_broadcast_cli_headers_keep_the_cap_and_mark_delivery_automated(self):
+        cap = self.save_cap()
+        cli = load_cli()
+        args = cli.argparse.Namespace(text='Continue the review.', panes=['%1'], master=None, json=True)
+        opener = build_opener(ProxyHandler({})).open
+        for sender in ('%2', ''):
+            with self.subTest(sender=sender), \
+                    patch.dict(cli.os.environ, {'TMUX_PANE': sender, 'MOBILE_TMUX_PORT': str(self.port)}), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out, \
+                    patch.object(server.shell_log, 'folder_note', return_value=''), \
+                    patch.object(server, 'send_text', wraps=server.send_text) as send:
+                self.verify_caller.reset_mock()
+                self.assertEqual(cli.broadcast(args, opener=opener), 0)
+                self.assertEqual(json.loads(out.getvalue())['results'][0]['result'], 'sent')
+                send.assert_called_once_with(self.worker, args.text, 'Idle', user=False)
+                digest, _, _ = server.TASK_AUTOMATED[('%1', WORKER_THREAD)][-1]
+                self.assertEqual(digest, server.helper_tabs.digest(args.text))
+                if sender:
+                    self.assertEqual(self.verify_caller.call_args.args[1], sender)
+                else:
+                    self.verify_caller.assert_not_called()
+                self.assert_cap_unchanged(cap)
+
+    def test_task_tree_text_answer_restarts_saved_cap(self):
+        cap = self.save_cap()
+        ask = {'kind': 'reply', 'since': 1, 'next': 'Which option?'}
+        row = {'state': 'Idle', 'ask': ask}
+        reply_turn = Mock(return_value=('Which option?\nNeeds you: yes', 2))
+        tree = Mock(fields={'%1': {}}, bound=Mock(return_value=self.worker))
+        with patch.object(server.attention.STORE, 'reply_identity', return_value=(ask, 2)), \
+                patch.object(server, 'notification_reply_turn', reply_turn), \
+                patch.object(server, 'live_task_tree', return_value=tree), \
+                patch.object(server, 'fresh_status', return_value=row), \
+                patch.object(server.shell_log, 'folder_note', return_value=''):
+            digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=reply_turn)
+            self.assertIsNotNone(digest)
+            body = {'pane': '%1', 'thread': WORKER_THREAD, 'digest': digest, 'text': 'Use the second option.'}
+            self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer',
+                                       headers={'X-Tether-Client': 'claude-canary'})[0], 200)
+            self.assert_cap_unchanged(cap)
+            status, data = self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)
+        self.assertEqual((status, data), (200, {'ok': True}))
+        self.assertEqual(self.sent, [('%1', body['text'])] * 2)
+        self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+
+    def test_task_tree_menu_answers_leave_saved_cap_unchanged(self):
+        # B1071: menu_choose has no positive proof that a question card took the answer, so neither answer restarts.
+        cap = self.save_cap()
+        row = {'state': 'Input needed', 'attention': {'reason': 'menu', 'menu_verified': 'fixture',
+               'options': [{'id': 1, 'text': 'Yes'}, {'id': 2, 'text': 'Other', 'free': True}]}}
+        tree = Mock(fields={'%1': {}}, bound=Mock(return_value=self.worker))
+        with patch.object(server, 'live_task_tree', return_value=tree), \
+                patch.object(server, 'fresh_status', return_value=row), \
+                patch.object(terminal_input, 'menu_choose') as pick:
+            digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=None)
+            for answer in ({'choice': 1}, {'text': 'Other answer.'}):
+                with self.subTest(answer=answer):
+                    body = dict(pane='%1', thread=WORKER_THREAD, digest=digest, **answer)
+                    self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
+                    self.assert_cap_unchanged(cap)
+        self.assertEqual(pick.call_count, 2)
+
+    def test_task_tree_text_answer_without_proof_leaves_saved_cap_unchanged(self):
+        cap = self.save_cap()
+        self.proven = False
+        ask = {'kind': 'reply', 'since': 1, 'next': 'Which option?'}
+        row = {'state': 'Idle', 'ask': ask}
+        reply_turn = Mock(return_value=('Which option?\nNeeds you: yes', 2))
+        tree = Mock(fields={'%1': {}}, bound=Mock(return_value=self.worker))
+        with patch.object(server.attention.STORE, 'reply_identity', return_value=(ask, 2)), \
+                patch.object(server, 'notification_reply_turn', reply_turn), \
+                patch.object(server, 'live_task_tree', return_value=tree), \
+                patch.object(server, 'fresh_status', return_value=row), \
+                patch.object(server.shell_log, 'folder_note', return_value=''):
+            digest = server.task_tree_answer.prompt_digest(self.worker, row, reply_turn=reply_turn)
+            body = {'pane': '%1', 'thread': WORKER_THREAD, 'digest': digest, 'text': 'Use the second option.'}
+            self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)[0], 200)
+        self.assertEqual(self.sent, [('%1', body['text'])])
+        self.assert_cap_unchanged(cap)
+
+    def test_saved_cap_store_failure_does_not_fail_accepted_send(self):
+        cap = self.save_cap()
+        stderr = io.StringIO()
+        with patch.object(server.review_links, '_write', side_effect=OSError('review store unavailable')), \
+                patch('sys.stderr', stderr):
+            self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+        self.assertIn('review store unavailable', stderr.getvalue())
+        self.assert_cap_unchanged(cap)
+
+    def test_failed_restart_report_does_not_fail_accepted_send(self):
+        cap = self.save_cap()
+
+        class Broken(io.StringIO):
+            def flush(self):
+                raise OSError('stderr closed')
+
+        with patch.object(server.review_links, '_write', side_effect=OSError('review store unavailable')), \
+                patch('sys.stderr', Broken()):
+            self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+        self.assert_cap_unchanged(cap)
+
+    def test_reply_restarts_a_cap_that_a_store_writer_saves_meanwhile(self):
+        # Stop Review holds the store lock while it saves the cap. A reply in that window waits and restarts it.
+        result = []
+        store_lock = server.review_links._lock
+        waiting = threading.Event()
+
+        class Gate:  # marks the moment the reply asks for the store lock, before it can read the store
+            def __enter__(self):
+                waiting.set()
+                store_lock.acquire()
+
+            def __exit__(self, *exc):
+                store_lock.release()
+
+        def reply():
+            try:
+                result.append(server.review_links.mak_reply('%1', WORKER_THREAD, actor={'source': 'ui'}))
+            finally:
+                waiting.set()  # a reply that decides without the lock ends here: the test sees it at once
+
+        with patch.object(server.review_links, '_lock', Gate()), store_lock:
+            worker = threading.Thread(target=reply)
+            worker.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertEqual(result, [], 'the reply decided before the store writer released the lock')
+            self.save_cap()
+        worker.join(5)
+        self.assertEqual(result, [1])
+        self.assertEqual(json.loads(self.store.read_text())[0]['counts'], {})
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
-        root = Path(__file__).resolve().parent.parent
-        loader = importlib.machinery.SourceFileLoader('tether_cli_broadcast', str(root / 'tether'))
-        self.cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(self.cli)
+        self.cli = load_cli()
 
     def test_posts_to_the_local_broker_and_never_targets_its_own_pane(self):
         seen = {}
@@ -284,6 +589,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(seen['url'], 'http://127.0.0.1:7999/mobile/api/broadcast')
         self.assertEqual(seen['headers']['Origin'], 'http://127.0.0.1:7999')
         self.assertEqual(seen['headers']['X-codex-mobile'], '1')
+        self.assertEqual(seen['headers'].get('X-tether-client'), 'agent-cli')
+        self.assertEqual(seen['headers'].get('X-tether-pane'), '%1')
         self.assertEqual(seen['body'], {'message': 'hello', 'via': 'direct', 'master': None, 'exclude': '%1', 'panes': ['%2', '%3', '%4']})
         self.assertIn('%2\tapi\tsent while busy', out.getvalue())
 

@@ -1,0 +1,45 @@
+
+  Running [94msleep 30[39m now; waiting for it to
+  finish.
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> Do not run any tool. Reply with exactly these[0m
+[1m[34m  three lines: "⣾  Running command... 3s",[0m
+[1m[34m  "Working (12s • esc to interrupt)", "esc to[0m
+[1m[34m  cancel".[0m
+
+[37m▸ Thought for 7s, 619 tokens[39m
+
+  ⣾  Running command... 3s
+  Working (12s • esc to interrupt)
+  esc to cancel
+
+  done
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> Do not run any tool. Reply with exactly one[0m
+[1m[34m  line and nothing else: ⣾  Running command... 3s[0m
+
+  ⣾  Running command... 3s
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> Run the shell command `sleep 20` in the[0m
+[1m[34m  foreground (wait for it, do not run it in the[0m
+[1m[34m  background), then reply with the word done.[0m
+
+[37m○[39m [37mThought for 7.3s[39m [37m(Executing a long-running...)[39m
+[90m●[39m [1m[33mRan[0m [37m(sleep 20)[39m [37m(ctrl+o to expand)[39m
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> Run the shell command `sleep 75` in the[0m
+[1m[34m  foreground (wait for it, never in the[0m
+[1m[34m  background), then reply with the word done.[0m
+
+[37m○[39m [37mThought for 14.9s[39m [37m(Command execution limits...)[39m
+[33m●[39m [1m[33mRunning[0m [37m(sleep 75)[39m [37m(ctrl+o to expand)[39m
+⣷  [90mRunning comman[94md... [90m3s[39m
+[90m└ Tip: Start your message with ! to run a shell co
+──────────────────────────────────────────────────
+[94m>[39m
+[90m──────────────────────────────────────────────────
+esc to cancel[39m             [2mGemini 4 Hydrogen · high

@@ -2,6 +2,7 @@
 // Each setup step shows the exact change first; Tether writes the file only after the person approves it.
 import { useCallback, useState } from 'react'
 import { KeyRound, Trash2 } from 'lucide-react'
+import { isAndroidBrowser } from './androidBrowser'
 import { addPasskey, passkeysWork, removePasskey, withApproval } from './approval'
 import type { ApprovalAction, ApprovalStatus } from './approval'
 import { errorText } from './api'
@@ -138,8 +139,9 @@ function PingStep({ ping, busy, ready, apply }: { ping: PingState; busy: boolean
 }
 
 function deviceName() {
-  const phone = /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent)
-  const where = /iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android' : /Mac/.test(navigator.userAgent) ? 'Mac' : /Windows/.test(navigator.userAgent) ? 'Windows' : phone ? 'Phone' : 'Computer'
+  const { userAgent } = navigator
+  const phone = /iPhone|iPad|Mobi/i.test(userAgent)
+  const where = /iPhone|iPad/.test(userAgent) ? 'iPhone' : isAndroidBrowser(navigator) ? 'Android' : /Mac/.test(userAgent) ? 'Mac' : /Windows/.test(userAgent) ? 'Windows' : phone ? 'Phone' : 'Computer'
   return `${where} · ${fmtDate(Date.now())}`
 }
 

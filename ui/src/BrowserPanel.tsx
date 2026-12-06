@@ -3,7 +3,7 @@ import { Spinner } from './Skeleton'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, Gauge, HatGlasses, Image, Keyboard, KeyRound, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Star, StarOff, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
+import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, Gauge, HatGlasses, Image, Keyboard, KeyRound, Layers, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Star, StarOff, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
 import { errorText } from './api'
 import { useBackStep } from './backNav'
 import type { Api, BrowserAvailability, BrowserId, Pane } from './api'
@@ -33,7 +33,7 @@ type Mode = 'private' | 'saved'
 // (controller 'user'); Stop gives the agent its own viewport back.
 interface BrowserTab { id: string; url: string; title: string; preset: string; mode: Mode | 'agent'; width: number; height: number; touch: boolean; owner?: { pane: string | null } | null; controller?: 'user' | 'agent'; blocked_popup_at?: number | null; opener?: string | null }
 interface Preset { id: string; label: string; width: number; height: number; touch: boolean }
-interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean; front?: string | null; version?: number }
+interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean; front?: string | null; cover?: string | null; version?: number }
 interface Bookmark { id: string; url: string; title: string; added: number }
 interface BookmarkList { bookmarks: Bookmark[] }
 interface FrameMessage { seq: number; width: number; height: number; jpeg: string; scrollOffsetX?: number; scrollOffsetY?: number }
@@ -302,6 +302,8 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
   const retryLiveFocus = useRef(false)
   const [typing, setTyping] = useState(false)
   const [windowView, setWindowView] = useState(false)
+  // An agent page on top of the live display (server/browser.py covers). The panel does not follow it (B728).
+  const [cover, setCover] = useState<string | null>(null)
   const [changingWindow, setChangingWindow] = useState(false)
   const [dismissedPopups, setDismissedPopups] = useState<Set<string>>(() => new Set())
   const [draft, setDraft] = useState<string | null>(null)
@@ -349,6 +351,8 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
   const pendingPicture = useRef<Picture | null>(null)
   useLayoutEffect(() => { if (watching && document.activeElement === liveFrameRef.current) liveFrameRef.current?.blur() }, [watching])
   const owner = usePaneLabel(tab?.owner?.pane)
+  const coverTab = cover != null && cover !== tabId ? tabs.find(item => item.id === cover) ?? null : null
+  const coverOwner = usePaneLabel(coverTab?.owner?.pane)
   const liveMode = !!liveBase && !!tab
   const liveView = liveMode && !noting
   const liveOffline = liveView && liveReach === 'down'
@@ -408,6 +412,7 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
     if (next && previous !== next) choose(next)
     else if (state.nav) setNav(state.nav)
     setWindowView(state.window_view === true)
+    setCover(state.cover ?? null)
     setTabs(state.tabs)
     if (state.presets) setPresets(state.presets)
     if (state.browsers) setBrowsers(state.browsers)
@@ -1292,6 +1297,11 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
         </span>
         <button type="button" className="browser-popup-dismiss" aria-label="Dismiss" title="Dismiss"
           onClick={() => setDismissedPopups(old => new Set(old).add(popupKey))}><X size={14} aria-hidden="true" /></button>
+      </p>}
+      {liveMode && coverTab && <p className="browser-cover">
+        <Layers size={13} aria-hidden="true" />
+        <span>The view shows a page from {coverOwner ?? 'an agent'}, not this tab.</span>
+        <button type="button" className="browser-text-button" onClick={() => { if (tabId) void pickTab(tabId) }}>Show this tab</button>
       </p>}
     </div>
     {!popupNotice && (windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />

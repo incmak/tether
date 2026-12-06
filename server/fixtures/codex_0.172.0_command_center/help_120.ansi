@@ -1,0 +1,40 @@
+  [1mAgent command center[0;2m  Group: Project  g[0m
+  [1;4m All 10 [0m [2m Needs you 0 [0m [2m Working 0 [0m [2m Ready 1 [0m [2m Inactive 9 [0m                                       [1mtab/shift+tab[0m filter
+  [2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+  [1mTask shortcuts[0m
+
+  [1mNavigate[0m                   [1mTasks[0m                      [1mView[0m
+  [38;5;75m↑[39m        Up                [38;5;75mn[39m          New             [38;5;75mtab/shift+tab[39m  Filter
+  [38;5;75m↓[39m        Down              [38;5;75mw[39m          New worktree    [38;5;75mf3[39m             Search
+  [38;5;75menter[39m    Open              [38;5;75mo[39m          Resume          [38;5;75mg[39m              Group
+  [38;5;75mpgup[39m     Page up           [38;5;75mf[39m          Fork
+  [38;5;75mpgdn[39m     Page down         [38;5;75mr[39m          Rename
+  [38;5;75mshift+↓[39m  Next group        [38;5;75mx[39m          Stop
+  [38;5;75mshift+↑[39m  Previous group    [38;5;75ma[39m          Archive
+  [38;5;75m^c[39m       Quit              [38;5;75mh[39m          Hide
+                             [38;5;75mbackspace[39m  Delete
+                             [38;5;75mp[39m          Pin/unpin
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [1mesc[0m back

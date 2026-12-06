@@ -9,11 +9,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import advisor_log
 import backlog
+import op_log
 import projects
 
 PREFIX = '/mobile/api/projects/'
 BODY_LIMIT = 262144
-BACKLOG_BODY_LIMIT = 2 << 20  # the whole backlog text in one save (backlog.LIMIT)
+BACKLOG_BODY_LIMIT = 4 << 20  # the whole backlog text in one save (backlog.LIMIT)
 NOTE_BODY_LIMIT = 12 * projects.NOTE_LIMIT + 4096  # JSON can use two six-byte escapes per Unicode character
 # Who added an item from the browser: the chat where the text was selected (agent_backlog_cli.py source).
 SOURCE = re.compile(r"(claude|codex)(?: · (?:tmux \$[0-9]+|pane %[0-9]+|chat [A-Za-z0-9_-]{1,80}))*")
@@ -23,15 +24,19 @@ def handles(path):
     return path.startswith(PREFIX)
 
 
-def _answer(handler, work):
+def _result(work):
     try:
-        handler.respond(200, work())
+        return 200, work()
     except projects.ProjectError as exc:
-        handler.respond(exc.status, {'error': str(exc)})
+        return exc.status, {'error': str(exc)}
     except (ValueError, UnicodeError) as exc:
-        handler.respond(400, {'error': str(exc) or 'Invalid request.'})
+        return 400, {'error': str(exc) or 'Invalid request.'}
     except OSError:
-        handler.respond(500, {'error': 'Tether could not read or write the project folder.'})
+        return 500, {'error': 'Tether could not read or write the project folder.'}
+
+
+def _answer(handler, work):
+    handler.respond(*_result(work))
 
 
 def get(handler, run=subprocess.run, home=None):
@@ -65,7 +70,7 @@ def get(handler, run=subprocess.run, home=None):
 def post(handler, home=None):
     name = handler.path.split('?', 1)[0][len(PREFIX):]
 
-    def work():
+    def read_body():
         size = int(handler.headers.get('Content-Length', '0') or 0)
         limit = {'backlog': BACKLOG_BODY_LIMIT, 'note': NOTE_BODY_LIMIT}.get(name, BODY_LIMIT)
         if not 0 < size <= limit:
@@ -73,17 +78,42 @@ def post(handler, home=None):
         body = json.loads(handler.rfile.read(size))
         if not isinstance(body, dict):
             raise ValueError('Invalid request.')
-        if name == 'backlog':  # one list for the app, with no project id or revision
-            return backlog.save(body.get('text'), body.get('version'))
-        if name == 'backlog-add':  # Friday, or a selection in a chat: one item to the inbox, with no version to race on
+        return body
+
+    status, body = _result(read_body)
+    if status != 200:
+        handler.respond(status, body)
+        return
+
+    if name == 'backlog-add':
+        def prepare():
             source, details = body.get('source', ''), body.get('details', [])
             if not isinstance(source, str) or source and not SOURCE.fullmatch(source):
                 raise ValueError('Invalid source.')
             if not isinstance(details, list) or len(details) > 20 or not all(isinstance(text, str) for text in details):
                 raise ValueError('Invalid details.')
-            line = backlog.add(body.get('text'), source, details=details)
-            found = backlog.ID.search(line)
-            return {'line': line, 'ref': f'B{found[1]}' if found else ''}
+            return body.get('text'), source, details
+
+        def add():
+            item, source, details = prepare()
+            return backlog.add_reply(backlog.add(item, source, details=details))
+
+        def write(op):
+            if op is None:
+                return _result(add)
+            status, result = _result(lambda: backlog.add_queued(op, prepare))
+            return result if status == 200 else (status, result)
+
+        status, result = op_log.apply(handler, body, write)
+        # Legacy receipts passed through the old add route, which allowed an empty reference.
+        if status == 200 and not backlog.valid_add_reply(result):
+            status, result = 500, {'error': backlog.MISSING_REF}
+        handler.respond(status, result)
+        return
+
+    def work():
+        if name == 'backlog':  # one list for the app, with no project id or revision
+            return backlog.save(body.get('text'), body.get('version'), key=body.get('save'))
         if name == 'backlog-start':  # Friday sent an item to a chat: mark who works on it
             return {'line': backlog.start(body.get('item'), body.get('who'))}
         pid = body.get('project')

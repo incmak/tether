@@ -167,6 +167,67 @@ class StartupBannerTests(unittest.TestCase):
         self.assertIn('Verbosity now defaults to medium', text)
         self.assertNotIn('@', text)
 
+    def test_agy_trust_prompt_is_not_a_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        for width in (120, 50, 36):
+            with self.subTest(width=width):
+                screen = (fixtures / f'trust_{width}.txt').read_text()
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_banner_after_trusting_folder(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        text = terminal_replies.banner_text('antigravity', (fixtures / 'after_yes_120.txt').read_text())
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
+        self.assertNotIn('@', text)
+
+    def test_agy_trust_folder_name_does_not_start_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures')
+        screen = (fixtures / 'antigravity_1.5.25_trust' / 'trust_50.txt').read_text()
+        for folder in ('/workspace/Antigravity CLI 1.5.25', '/workspace/\nAntigravity CLI 1.5.25'):
+            with self.subTest(folder=folder):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('/workspace/probe', folder)), '')
+        older = (fixtures / 'antigravity_1.5.24_trust' / 'trust_50.txt').read_text()
+        self.assertEqual(terminal_replies.banner_text('antigravity', older), '')
+
+    def test_agy_banner_requires_exact_header_and_adjacent_logo(self):
+        import terminal_replies
+        for screen in (
+            self.AGY.replace('CLI 1.4.0', 'CLI 1.4.0 notes'),
+            self.AGY.replace('Antigravity CLI 1.4.0', '/workspace/Antigravity CLI 1.4.0'),
+            '  ▄▀▀▄\n\n  /workspace/\n\n  Antigravity CLI 1.5.25\n',
+        ):
+            with self.subTest(screen=screen):
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_full_trust_card_suppresses_a_valid_banner_header(self):
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'trust_50.txt'
+        self.assertEqual(terminal_replies.banner_text('antigravity', self.AGY + '\n' + fixture.read_text()), '')
+
+    def test_agy_banner_survives_trust_text_outside_a_card(self):
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'after_yes_120.txt'
+        screen = fixture.read_text()
+        expected = 'Antigravity CLI 1.5.25\nGemini 4 Hydrogen (High)\n/workspace/probe'
+        for text in ('> Explain the prompt "Do you trust the contents of this project?"', '  ❯ No, exit'):
+            with self.subTest(text=text):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('\n>\n', '\n' + text + '\n')), expected)
+
+    def test_agy_narrow_banner_with_logo_on_preceding_row(self):
+        import prompt_actions
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_busy' / 'busy_narrow50.ansi'
+        text = terminal_replies.banner_text('antigravity', prompt_actions.plain(fixture.read_text()))
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
+        self.assertNotIn('@', text)
+
     def test_no_banner_on_other_screens(self):
         import terminal_replies
         self.assertEqual(terminal_replies.banner_text('codex', 'just some output'), '')

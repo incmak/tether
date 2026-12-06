@@ -21,18 +21,22 @@ import subprocess
 import sys
 import threading
 import time
+from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
 
 import auto_resume
+import backlog_release
 import coordinator
 import groups
 import helper_close
 import helper_tabs
+import pane_transition
 import paths
 import prefs_sync
 import projects
 import review_links
+import sleep_state
 import task_tree
 import tmux_merge
 import undo_store
@@ -46,6 +50,9 @@ AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity
 
 class Refused(ValueError):
     """The undo or redo cannot run now. The message says why."""
+
+
+Applied = namedtuple('Applied', ['warning', 'restart'])
 
 
 def _tmux(run, *args):
@@ -260,10 +267,20 @@ def record_session_name(session_id, old, new):
 
 # Tabs and sessions
 
+def claim_chat(entry):
+    """Return the chat only when the pane itself proves which chat it holds."""
+    if not entry or entry.get('agent') not in ('claude', 'codex'):
+        return None
+    if entry['agent'] == 'codex' and entry.get('codex_binding') not in ('open', 'title'):
+        return None
+    return helper_tabs.verified_thread(entry)
+
+
 def capture(pane, run=subprocess.run, entry=None):
     """What a reopen needs, read before the pane closes: the auto-resume record when Tether has one (Claude and Codex
-    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'shell', or another
-    agent that cannot resume."""
+    with a conversation), else the pane's folder, names and stack. agent: 'claude', 'codex', 'antigravity', 'shell',
+    or '' when unknown. Without a record or an entry, the pane's process tree decides, as in agents.discover: a pane
+    with no agent process is a shell, whatever its foreground program (B593: a shell still in its profile is a shell)."""
     fields = _show(run, pane, '\t'.join(['#{session_name}', '#{session_id}', '#{pane_current_path}', '#{window_index}',
                                          '#{pane_index}', *('#{' + o + '}' for o in auto_resume.OPTIONS),
                                          *('#{' + o + '}' for o in auto_resume.SESSION_OPTIONS)]))
@@ -272,12 +289,16 @@ def capture(pane, run=subprocess.run, entry=None):
     session, session_id, folder, window, index = fields[:5]
     values = fields[5:]
     options = {o: v for o, v in zip(auto_resume.OPTIONS, values) if v}
+    options.pop(sleep_state.OPTION, None)  # Undo reopens the original agent.
     session_options = {o: v for o, v in zip(auto_resume.SESSION_OPTIONS, values[len(auto_resume.OPTIONS):]) if v}
     tab = {'pane': pane, 'session': session, 'session_id': session_id, 'folder': folder, 'options': options,
            'session_options': session_options, 'name': options.get('@chat_name', ''), 'order': [int(window), int(index)],
            'agent': '', 'thread': '', 'profile': None, 'transcript': '', 'server': _server(run)}
     saved = auto_resume.saved_tab(pane)
-    if saved and (entry is None or (saved['thread'] == helper_tabs._thread(entry)
+    if entry and (asleep := entry.get('sleeping')):
+        tab.update(agent=asleep['agent'], thread=asleep['thread'], profile=asleep['profile'],
+                   transcript=asleep['transcript'], folder=asleep['cwd'])
+    elif saved and (entry is None or (saved['thread'] == helper_tabs._thread(entry)
                                      and saved['agent'] == entry.get('agent'))):
         tab.update(agent=saved['agent'], thread=saved['thread'], profile=saved.get('profile'),
                    transcript=saved.get('transcript') or '', folder=saved.get('folder') or folder)
@@ -288,8 +309,28 @@ def capture(pane, run=subprocess.run, entry=None):
             tab.update(thread=thread, profile=entry.get('codex_profile'), transcript=entry.get('transcript') or '',
                        folder=entry.get('thread_cwd') or folder)
     if not tab['agent']:
-        command = _show(run, pane, '#{pane_current_command}')
-        tab['agent'] = 'shell' if command and command[0] in ('bash', 'zsh', 'sh', 'fish', 'dash', 'ksh') else ''
+        import agents
+        import procinfo
+
+        pid = _show(run, pane, '#{pane_pid}')
+        if pid and pid[0].isdigit():
+            try:
+                pane_pid = int(pid[0])
+                processes = procinfo.table(fresh=True)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+            else:
+                if pane_pid in processes:
+                    tree = agents.descendants(pane_pid, processes)
+                    registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)
+                    owner, agent = agents._pane_agent(pane_pid, processes, tree, registered)
+                    if owner is None:
+                        tab['agent'] = 'shell'
+                    else:
+                        tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
+    if chat := claim_chat(entry):
+        if claims := backlog_release.capture(pane, chat):
+            tab['claims'] = claims
     if reviews := review_links.capture_close(pane):
         tab['reviews'] = reviews
     label = options.get('@group')
@@ -298,6 +339,27 @@ def capture(pane, run=subprocess.run, entry=None):
     except groups.GroupError:
         tab['peers'] = []  # then a stack the close dissolves comes back with this tab only
     return tab
+
+
+def release_claims(*tabs):
+    """Release the claims of confirmed closes under one backlog lock."""
+    claims = []
+    for tab in tabs:
+        saved = tab.get('claims')
+        if isinstance(saved, (list, tuple)):
+            claims.extend(claim for claim in saved if isinstance(claim, dict)
+                          and isinstance(claim.get('id'), str) and isinstance(claim.get('doing'), str))
+    backlog_release.release(claims)
+
+
+def _carry_restored_claims(tab, previous, entry):
+    """Save rebound lines for the next reopen when this capture cannot prove the chat."""
+    restored = (previous or {}).get('restored_claims') or {}
+    if restored.get('pane') != tab['pane'] or claim_chat(entry) or not restored.get('claims'):
+        return tab
+    # Discovery can have no entry for the chat we just reopened. Keep its resume target with its claims.
+    return dict(tab, claims=restored['claims'], agent=previous['agent'], thread=previous['thread'],
+                profile=previous.get('profile'), transcript=previous.get('transcript', ''))
 
 
 def note_released(tab, run=subprocess.run):
@@ -358,6 +420,7 @@ class CloseInterrupted(RuntimeError):
     def __init__(self, error, members, identifier, label, *, stale=False, without_undo=(), unknown=()):
         super().__init__(error)
         self.status = 409 if stale else 503
+        self.stale = stale
         self.members = members
         self.undo = identifier
         self.label = label
@@ -483,14 +546,19 @@ def close_tab(pane, run, tab, title, *, close=None, server=None):
         auto_resume.forget_pane(pane, run=run)
         helper_close.release_reviews(pane)
 
+    def after():
+        if tab:
+            release_claims(tab)
+            note_released(tab, run)
+
     return _journal_close(pane, run, title, label, server or (tab or {}).get('server'),
                           dict(kind='tab.close', tab=tab) if tab else None,
-                          close or (lambda: helper_close.close_pane(pane, run)), recover,
-                          lambda: note_released(tab, run) if tab else None)
+                          close or (lambda: helper_close.close_pane(pane, run)), recover, after)
 
 
 def record_tab_close(tab, run=subprocess.run):
     if tab:
+        release_claims(tab)
         try:
             note_released(tab, run)
         except Exception as error:  # noqa: BLE001 - as capture_safe: the close happened, so record it all the same
@@ -517,6 +585,7 @@ def record_task_tree_close(closed, kept, run):
         for entry, before, after in kept:
             record_task_tree_move(entry, before, after)
         return
+    release_claims(*(tab for tab, _ in closed))
     for tab, _ in closed:
         try:
             note_released(tab, run)
@@ -546,6 +615,19 @@ def record_session_close(saved):
                           saved=saved)
 
 
+def session_closing_panes(session_id, run):
+    """Only panes whose windows are not linked to another session will close."""
+    return run([paths.TMUX, 'list-panes', '-s', '-t', session_id + ':',
+                '-f', '#{==:#{window_linked_sessions},1}', '-F', '#{pane_id}'],
+               check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
+
+
+def _release_session_claims(saved, panes):
+    if saved:
+        closing = set(panes)
+        release_claims(*(tab for tab in saved['tabs'] if tab['pane'] in closing))
+
+
 def close_session(session_id, run, saved, panes, close):
     title = saved['name'] if saved else session_id
     count = len(saved['tabs']) if saved else 0
@@ -562,7 +644,7 @@ def close_session(session_id, run, saved, panes, close):
 
     return _journal_close(session_id, run, title, label, server,
                           dict(kind='session.close', saved=saved, removed_panes=panes) if saved else None,
-                          kill, release, lambda: None, session=True)
+                          kill, release, lambda: _release_session_claims(saved, panes), session=True)
 
 
 def record_tab_start(pane, run=subprocess.run):
@@ -1093,7 +1175,7 @@ class SessionName:
 
 # Close and reopen: the shared parts of tab and session steps.
 
-def _close_effects(pane, env, name=None, agent=None):
+def _close_effects(pane, env, name=None, agent=None, *, tab=None):
     entry = env.entry(pane)
     title = name or (entry or {}).get('pane_name') or (entry or {}).get('agent_name') or _pane_name(pane, env.run)
     agent = AGENT_NAMES.get((entry or {}).get('agent') or agent)
@@ -1121,6 +1203,9 @@ def _close_effects(pane, env, name=None, agent=None):
         lines.append(f'Its message box in Tether has unsent text: “{web.strip()[:80]}”.')
     if entry is not None and entry.get('agent') in ('claude', 'codex') and entry.get('thread') and not entry.get('pending_conversation'):
         lines.append('Tether keeps the conversation. Redo opens it again.')
+    restored = (tab or {}).get('restored_claims', {})
+    if restored.get('pane') == pane and (chat := claim_chat(entry)) and chat == tab['thread']:
+        lines.append(f'Its backlog claim on {_claim_refs(restored["ids"])} is released.')
     return lines
 
 
@@ -1148,8 +1233,13 @@ def _reopen_check(tab, env, session_ok=True):
     if tab['agent'] in ('claude', 'codex'):
         if not tab.get('thread'):
             raise Refused(f'Tab {_q(tab["name"] or tab["session"])} had no conversation yet, so there is nothing to resume.')
-        holder = next((entry for entry in env.live() if entry.get('id') != 'saved'
-                       and entry.get('thread') == tab['thread']), None)
+        entries = env.live()
+        try:
+            sleep_state.check_thread_owner(tab['thread'], entries, run=env.run)
+        except pane_transition.Conflict as exc:
+            raise Refused(str(exc)) from exc
+        holder = next((entry for entry in entries if entry.get('id') != 'saved'
+                       and sleep_state.identity(entry) == (tab['agent'], tab['thread'])), None)
         if holder is not None:
             raise Refused(f'That conversation is open in tab {_q(holder.get("pane_name") or holder.get("label"))}.')
         import history  # slow import: only when a reopen is checked
@@ -1206,6 +1296,11 @@ def _reopen(tab, env, after=None):
     """Start the tab again: after the given pane (a session coming back), else in its own session at its old place
     (_target_session), else in a new session with its old name. Returns the new pane."""
     run = env.run
+    if tab['agent'] in ('claude', 'codex'):
+        try:
+            sleep_state.check_thread_owner(tab['thread'], env.fresh(), run=run)
+        except pane_transition.Conflict as exc:
+            raise Refused(str(exc)) from exc
     session_id = None if after else _target_session(tab, run)
     front = False
     if session_id:
@@ -1226,11 +1321,18 @@ def _reopen(tab, env, after=None):
         _unarchive_stack(tab)
         if tab['agent'] in ('claude', 'codex'):
             command = resume_command(tab['thread'], agent=tab['agent'], profile=tab.get('profile'))
-            _tmux(run, 'send-keys', '-t', pane, '-l', command)
-            _tmux(run, 'send-keys', '-t', pane, 'Enter')
+            sleep_state.send_resume(run, pane, tab['thread'], command)
     except Exception:
         _tmux(run, 'kill-pane', '-t', pane)
         raise
+    tab.pop('restored_claims', None)
+    if claims := tab.get('claims'):
+        old_pane = tab.get('claims_pane', tab['pane'])
+        restored = backlog_release.restore(claims, old_pane, pane, session_id)
+        if restored:
+            rebound = [dict(claim, doing=backlog_release.rebind_doing(claim['doing'], old_pane, pane, session_id))
+                       for claim in claims if claim['id'] in restored]
+            tab['restored_claims'] = {'pane': pane, 'ids': restored, 'claims': rebound}
     env.forget()
     return pane
 
@@ -1334,12 +1436,22 @@ def _unarchive_stack(tab):
             _bundle_back(group)
 
 
-def _reopen_effects(tab):
+def _claim_refs(ids):
+    return ' and '.join(filter(None, (', '.join(ids[:-1]), ids[-1])))
+
+
+def _reopen_effects(tab, *, include_turn_warning=True):
     name = _q(tab['name'] or tab['session'])
     if tab['agent'] == 'shell':
-        return [f'Opens a new shell tab {name} in {tab["folder"]}. Its old output does not come back.']
-    return [f'Starts {AGENT_NAMES[tab["agent"]]} again in tab {name} and resumes its conversation.',
-            'A turn that was running when it closed does not continue.']
+        lines = [f'Opens a new shell tab {name} in {tab["folder"]}. Its old output does not come back.']
+    else:
+        lines = [f'Starts {AGENT_NAMES[tab["agent"]]} again in tab {name} and resumes its conversation.']
+        if include_turn_warning:
+            lines.append('A turn that was running when it closed does not continue.')
+    if claims := tab.get('claims'):
+        refs = _claim_refs([claim['id'] for claim in claims])
+        lines.append(f'Its backlog claim on {refs} comes back if no other tab took it.')
+    return lines
 
 
 def _check_pending_close(action, target, server, run, *, session=False):
@@ -1415,13 +1527,16 @@ class TabClose:
             return _restore_reviews([tab], {tab['pane']: a['reopened']}, env)
         else:
             pane = a['reopened']
-            tab = capture(pane, env.run, env.entry(pane))
+            entry = env.entry(pane)
+            tab = capture(pane, env.run, entry)
             if tab is None:
                 raise Refused('Tether could not save the reopened tab for Undo.')
+            saved = _carry_restored_claims(tab, a['tab'], entry)
             interrupted = _redo_kill(pane, a['reopened_server'], env, lambda: _close(pane, env),
                                      lambda: _redo_pane_cleanup(pane, env),
-                                     checkpoint, None, dict(a, tab=tab, pending=True))
-            a['tab'] = tab
+                                     checkpoint, None, dict(a, tab=saved, pending=True))
+            a['tab'] = saved
+            release_claims(tab)
             note_released(a['tab'], env.run)
             checkpoint(a)
             if interrupted:
@@ -1431,7 +1546,7 @@ class TabClose:
     def effects(a, d, env):
         if d == 'undo':
             return _reopen_effects(a['tab'])
-        return _close_effects(a['reopened'], env, a['tab']['name'], a['tab'].get('agent'))
+        return _close_effects(a['reopened'], env, a['tab']['name'], a['tab'].get('agent'), tab=a['tab'])
 
 
 def _tree_snapshot(env, ctx):
@@ -1593,6 +1708,7 @@ class TaskTreeClose:
         tabs = [member['tab'] for member in a['closed']]
         new_session = _target_session(tabs[0], run) is None
         panes, attached, after = {}, [], None
+        by_pane = {tab['pane']: tab for tab in tabs}
         try:
             for tab in sorted(tabs, key=lambda tab: tab['order']):
                 pane = _reopen(tab, env, after=after)
@@ -1619,11 +1735,14 @@ class TaskTreeClose:
                     helper_tabs.write_record(change['pane'], _remap_helper(change['before'], panes), expected, run)
                 except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                     failed.append(change['pane'])
-            for pane in reversed(list(panes.values())):
+            for old, pane in reversed(list(panes.items())):
+                restored = by_pane[old].get('restored_claims') or {}
                 try:
                     _close(pane, env)
                 except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                     failed.append(pane)
+                else:
+                    backlog_release.release(restored.get('claims'))
             if failed:
                 raise Refused(f'Tether could not restore the task. Check tabs {", ".join(failed)} before retrying.') from None
             raise
@@ -1651,10 +1770,15 @@ class TaskTreeClose:
             old = member['tab']['pane']
             if old in redone:
                 continue
-            tab = capture(panes[old], run, env.entry(panes[old]))
+            pane = panes[old]
+            entry = env.entry(pane)
+            tab = capture(pane, run, entry)
             if tab is None or tab['thread'] != member['tab']['thread'] or tab['agent'] != member['tab']['agent']:
-                raise Refused(f'Tether could not save tab {panes[old]} for undo. Try again.')
-            captures.append((member, old, dict(tab, pane=old)))
+                raise Refused(f'Tether could not save tab {pane} for undo. Try again.')
+            saved = dict(_carry_restored_claims(tab, member['tab'], entry), pane=old)
+            if pane != old and saved.get('claims'):
+                saved['claims_pane'] = pane  # The task record still uses its original pane IDs.
+            captures.append((member, old, tab, saved))
 
         def projection(*, pending=None):
             # A partial Undo has to restore relationships to the panes that stayed open during Redo.
@@ -1680,15 +1804,16 @@ class TaskTreeClose:
                     detached.append(pane)
                     a['detached'] = detached
                     checkpoint(projection())
-            for member, old, tab in captures:
+            for member, old, tab, saved in captures:
                 pane = panes[old]
                 interrupted = _redo_kill(pane, a['reopened_server'], env, lambda: _close(pane, env),
                                          lambda: _redo_pane_cleanup(pane, env),
-                                         checkpoint, projection(), projection(pending=(member, old, tab)))
-                member['tab'] = tab
+                                         checkpoint, projection(), projection(pending=(member, old, saved)))
+                member['tab'] = saved
                 redone.append(old)
                 a['redone'] = redone
-                note_released(tab, run)
+                release_claims(tab)
+                note_released(saved, run)
                 checkpoint(projection())
                 if interrupted:
                     if len(redone) != len(a['closed']):
@@ -1723,7 +1848,7 @@ class TaskTreeClose:
             return reopened + ['Restores the task placement of the helpers that stayed open.'] if a['kept'] else reopened
         return [effect for member in a['closed'] if member['tab']['pane'] not in a.get('redone', ())
                 for effect in _close_effects(a['reopened'][member['tab']['pane']], env, member['tab']['name'],
-                                             member['tab']['agent'])]
+                                             member['tab']['agent'], tab=member['tab'])]
 
 
 class TabStart:
@@ -1743,9 +1868,13 @@ class TabStart:
     @staticmethod
     def apply(a, d, env):
         if d == 'undo':
-            a['tab'] = capture(a['pane'], env.run, env.entry(a['pane']))
-            _close(a['pane'], env)
-            if a['tab']:
+            pane = a['pane']
+            entry = env.entry(pane)
+            tab = capture(pane, env.run, entry)
+            a['tab'] = _carry_restored_claims(tab, a.get('tab'), entry) if tab else None
+            _close(pane, env)
+            if tab:
+                release_claims(tab)
                 note_released(a['tab'], env.run)
         else:
             a['pane'] = _reopen(a['tab'], env)
@@ -1756,7 +1885,7 @@ class TabStart:
     @staticmethod
     def effects(a, d, env):
         if d == 'undo':
-            return _close_effects(a['pane'], env)
+            return _close_effects(a['pane'], env, tab=a.get('tab'))
         return _reopen_effects(a['tab'])
 
 
@@ -1769,7 +1898,11 @@ def _reopen_session(saved, env):
             _reopen_check(tab, env)
         except Refused:
             continue
-        after = _reopen(dict(tab, session=saved['name'], session_id=''), env, after=after)
+        reopening = dict(tab, session=saved['name'], session_id='')
+        after = _reopen(reopening, env, after=after)
+        tab.pop('restored_claims', None)
+        if restored := reopening.get('restored_claims'):
+            tab['restored_claims'] = restored
         opened.append(after)
     return opened
 
@@ -1792,18 +1925,18 @@ def _session_reopen_effects(saved, env):
     for tab in saved['tabs']:
         try:
             _reopen_check(tab, env)
-            lines += _reopen_effects(tab)[:1]
+            lines += _reopen_effects(tab, include_turn_warning=False)
         except Refused as exc:
             skipped.append(f'Skips tab {_q(tab["name"] or tab["session"])}: {exc}')
     return lines + skipped
 
 
-def _session_close_effects(session_id, env):
-    listed = _tmux(env.run, 'list-panes', '-s', '-t', session_id + ':', '-F', '#{pane_id}')
+def _session_close_effects(session_id, env, tabs):
     name = _session_alive(session_id, env.run)
     lines = [f'Closes session {_q(name)} and every tab in it.']
-    for pane in listed.stdout.split():
-        lines += _close_effects(pane, env)
+    restored = {tab['restored_claims']['pane']: tab for tab in tabs if tab.get('restored_claims')}
+    for pane in session_closing_panes(session_id, env.run):
+        lines += _close_effects(pane, env, tab=restored.get(pane))
     return [line for line in lines if not line.startswith('Tether keeps')] + [
         'Tether keeps the conversations. Redo opens them again.']
 
@@ -1839,12 +1972,18 @@ class SessionClose:
             a.pop('release_reviews', None)
         else:
             session = a['reopened']
-            saved = capture_session(session, env.run, env.live())
-            if saved is None:
+            entries = env.live()
+            captured = capture_session(session, env.run, entries)
+            if captured is None:
                 raise Refused('Tether could not save the reopened session for Undo.')
-            panes = [tab['pane'] for tab in saved['tabs']]
+            panes = session_closing_panes(session, env.run)
+            previous = {tab['restored_claims']['pane']: tab for tab in a['saved']['tabs'] if tab.get('restored_claims')}
+            by_pane = {entry['id']: entry for entry in entries}
+            saved = dict(captured, tabs=[_carry_restored_claims(tab, previous.get(tab['pane']), by_pane.get(tab['pane']))
+                                        if tab['pane'] in panes else tab for tab in captured['tabs']])
 
             def release():
+                _release_session_claims(captured, panes)
                 for pane in panes:
                     helper_close.release_reviews(pane)
                 env.forget()
@@ -1863,7 +2002,7 @@ class SessionClose:
     def effects(a, d, env):
         if d == 'undo':
             return _session_reopen_effects(a['saved'], env)
-        return _session_close_effects(a['reopened'], env)
+        return _session_close_effects(a['reopened'], env, a['saved']['tabs'])
 
 
 class MergePane:
@@ -1929,7 +2068,7 @@ class MergePane:
                 moved = tmux_merge.break_out(pane, run)
             a['frm_root_stacks'] = root_stacks
             a['to'] = moved['session']
-            return moved.get('warning')
+            return Applied(moved.get('warning'), moved.get('restart'))
         if _session_alive(a['frm'], run) is None:  # closed between the check and now
             raise Refused(f'Session {_q(a["frm_name"])} closed after this move, so the tab cannot go back.')
         source, stack = a['frm'], a.get('frm_stack')
@@ -1937,7 +2076,8 @@ class MergePane:
         was_root = stack and stack.get('root') == pane
         # Older entries recorded only the pane's own stack.
         root_stacks = set(a.get('frm_root_stacks', [stack['id']] if was_root else []))
-        tmux_merge.move_pane(pane, source, run)
+        moved = tmux_merge.move_pane(pane, source, run)
+        applied = Applied(None, moved.get('restart'))
         if restack:
             saved = dict(stack)
             if was_root or saved['id'] in root_stacks:
@@ -1964,8 +2104,9 @@ class MergePane:
             try:
                 coordinator._check_outside_task(pane, run)
             except ValueError:
-                return  # A placement made after the move takes precedence.
+                return applied  # A placement made after the move takes precedence.
             coordinator._set(run, pane, 'all' if role == 'coordinator' else role.removeprefix('coordinator-'))
+        return applied
 
     @staticmethod
     def effects(a, d, env):
@@ -2253,6 +2394,7 @@ def _run(direction, entry_id, env, confirmed):
                 'effects': effects, 'token': token(entry, direction, effects)}
     done, at = 0, time.time()  # the time of this change, under the locks: undo_store orders and ends redo by it
     warnings, applied = [], []
+    restart = None
 
     def checkpoint(action, *, pending=None):
         actions = applied + ([action] if action is not None else [])
@@ -2272,7 +2414,7 @@ def _run(direction, entry_id, env, confirmed):
 
         undo_store.edit(update)
 
-    with undo_store.quiet():
+    with undo_store.quiet(), backlog_release.budget():
         try:
             for action in _ordered(entry, direction):
                 apply = KINDS[action['kind']].apply
@@ -2280,6 +2422,10 @@ def _run(direction, entry_id, env, confirmed):
                     warning = apply(action, direction, env, checkpoint=checkpoint)
                 else:
                     warning = apply(action, direction, env)
+                if isinstance(warning, Applied):
+                    warning, offer = warning
+                    if offer:
+                        restart = {**offer, 'pane': action['pane']}
                 if warning:
                     warnings.append(warning)
                 applied.append(action)
@@ -2321,4 +2467,6 @@ def _run(direction, entry_id, env, confirmed):
               'state': 'undone' if direction == 'undo' else 'done'}
     if warnings:
         result['warnings'] = warnings
+    if restart:
+        result['restart'] = restart
     return result

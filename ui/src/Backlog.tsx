@@ -20,6 +20,8 @@ import { rememberCount, rememberedCount } from './skeletonCounts'
 import { sessionName } from './Sidebar'
 import './Backlog.css'
 import { wheelSideways } from './wheelSideways'
+import { BACKLOG_CHANGED, useOutbox, useOutboxNotice } from './outbox'
+import { OutboxFeedback } from './OutboxFeedback'
 
 // The app's one backlog (server: backlog.py). People use the checklist or the text; agents use a command. Every save
 // carries the version the person last saw. A checklist change applies itself again to a newer file, so only rewriting
@@ -289,8 +291,10 @@ function BacklogBones() {
 }
 
 interface Undo { label: string; change: Change }
-/** Save the text before leaving, or ask before discarding unsaved changes. */
+/** Wait for saves before leaving, or ask before discarding unsaved changes. */
 type BacklogGuard = RefObject<(leave: () => void, confirm?: () => void) => void>
+/** Reports whether the backlog holds work a full-page Sign in would lose. `check` reads it at once, for typed text that renders nothing here. */
+export type BacklogHold = (held: boolean, check: () => boolean) => void
 
 // The order and "Added by" stay per browser. Search, status and project start fresh each time.
 // A search from the command menu ignores the saved "Added by", so the item it names is not hidden.
@@ -322,7 +326,7 @@ const projectValue = (project: string | null) => project === null ? ALL : projec
 const projectOf = (value: string) => value === ALL ? null : value === INBOX ? '' : value.slice(2)
 const STATUS_ICONS: Record<StatusFilter, LucideIcon> = { open: Inbox, doing: Timer, done: CircleCheck, all: Layers }
 
-export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '' }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string }) {
+export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold }) {
   const page = layout === 'page'
   const [previousQuery, setPreviousQuery] = useState(initialQuery)
   const [view, setViewState] = useState(() => readView(initialQuery))
@@ -335,11 +339,12 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const [saved, setSaved] = useState<Saved | null>(null)
   const [changes, setChanges] = useState<Change[]>([])  // made in the checklist, not saved yet
   const [draft, updateDraft] = useState<string | null>(null)  // the text while the person edits it as text
-  const [item, setItem] = useState('')
+  const [item, updateItem] = useState('')
   const [itemVoice, setItemVoice] = useState(false)
   const [textVoice, setTextVoice] = useState(false)
   const [error, setError] = useState('')
   const [failed, updateFailed] = useState('')  // saving failed for a reason that a retry can fix
+  const [failedSignedOut, setFailedSignedOut] = useState(false)
   const [saving, setSaving] = useState(false)
   const [editingRow, setEditingRow] = useState<string | null>(null)
   const [showDone, setShowDone] = useState(false)
@@ -367,16 +372,23 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const list = useRef<HTMLDivElement>(null)
   const refocus = useRef<string | null>(null)
   const reveal = useRef<string | null>(null)
-  const queue = useRef<Change[]>([])
-  const working = useRef(false)
+  const queue = useRef<{ change: Change; key: string }[]>([])
+  const queueRun = useRef<Promise<boolean> | null>(null)
   const saves = useRef(0)  // a load that started before a save has old text
+  const loads = useRef(0)
   const current = useRef<Saved | null>(null)
   const draftSave = useRef<Promise<boolean> | null>(null)
-  const latest = useRef({ draft, conflict, failed })
+  const draftAttempt = useRef<{ value: string; key: string } | null>(null)
+  const latest = useRef({ draft, conflict, failed, item })
   // A save reply can arrive before React commits the last edit or error.
   const setDraft = useCallback((value: string | null) => { latest.current.draft = value; updateDraft(value) }, [])
   const setConflict = useCallback((value: Saved | null) => { latest.current.conflict = value; updateConflict(value) }, [])
-  const setFailed = useCallback((value: string) => { latest.current.failed = value; updateFailed(value) }, [])
+  const setItem = useCallback((value: string) => { latest.current.item = value; updateItem(value) }, [])
+  const setFailed = useCallback((value: string, cause?: unknown) => {
+    latest.current.failed = value
+    updateFailed(value)
+    setFailedSignedOut(cause instanceof ApiError && cause.status === 401)
+  }, [])
 
   const shown = saved ? changes.reduce((text, change) => change(text) ?? text, saved.text) : ''
   const dirty = !!saved && draft !== null && draft !== saved.text
@@ -386,58 +398,77 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const remember = useCallback((next: Saved) => { current.current = next; setSaved(next) }, [])
   const fetchLatest = useCallback((signal?: AbortSignal) => api<Saved>(PATH, undefined, signal), [api])
 
-  const work = useCallback(async () => {
-    if (working.current) return
-    working.current = true
+  // The same typed text the Close guard asks about, plus every save in flight or held.
+  const holding = useCallback(() => {
+    const { item, draft, conflict, failed } = latest.current
+    const text = current.current?.text
+    return !!item.trim() || !!typedRow.current.trim() || queue.current.length > 0 || !!queueRun.current || !!draftSave.current
+      || (draft !== null && (draft !== text || !!conflict || !!failed))
+  }, [])
+
+  const work = useCallback(() => {
+    if (queueRun.current) return queueRun.current
+    // Publish the hold before the first request can report a 401.
+    onHold?.(true, holding)
     setSaving(true)
-    try {
-      while (queue.current.length && current.current) {
-        const change = queue.current[0]
-        let base: Saved = current.current
-        let settled = false
-        for (let attempt = 0; attempt < RETRIES && !settled; attempt += 1) {
-          const value = change(base.text)
-          if (value === null) { setError('That item was changed elsewhere, so your change was not applied.'); settled = true; break }
-          if (value === base.text) { settled = true; break }
-          try {
-            remember(await api<Saved>(PATH, { text: value, version: base.version }))
-            saves.current += 1
-            settled = true
-          } catch (failure) {
-            if (failure instanceof ApiError && failure.status === 409) {
-              base = await fetchLatest()
-              remember(base)
-            } else if (failure instanceof ApiError && failure.status < 500 && failure.status !== 401 && failure.status !== 403) {
-              setError(errorText(failure))
+    const pending = (async () => {
+      let applied = true
+      try {
+        while (queue.current.length && current.current) {
+          const { change, key } = queue.current[0]
+          let base: Saved = current.current
+          let settled = false
+          for (let attempt = 0; attempt < RETRIES && !settled; attempt += 1) {
+            const value = change(base.text)
+            if (value === null) {
+              setError('That item was changed elsewhere, so your change was not applied.')
+              applied = false
               settled = true
-            } else throw failure
+              break
+            }
+            if (value === base.text) { settled = true; break }
+            try {
+              remember(await api<Saved>(PATH, { text: value, version: base.version, save: key }))
+              saves.current += 1
+              settled = true
+            } catch (failure) {
+              if (failure instanceof ApiError && failure.status === 409) {
+                base = await fetchLatest()
+                remember(base)
+              } else if (failure instanceof ApiError && failure.status < 500 && failure.status !== 401 && failure.status !== 403) {
+                setError(errorText(failure))
+                applied = false
+                settled = true
+              } else throw failure
+            }
           }
+          if (!settled) throw new Error('The backlog keeps changing. Your change is not saved yet.')
+          queue.current.shift()
+          setChanges(queue.current.map(queued => queued.change))
         }
-        if (!settled) throw new Error('The backlog keeps changing. Your change is not saved yet.')
-        queue.current.shift()
-        setChanges([...queue.current])
+        setFailed('')
+        return applied && queue.current.length === 0
+      } catch (failure) {
+        setFailed(saveProblem(failure), failure)
+        return false
       }
-      setFailed('')
-    } catch (failure) {
-      setFailed(saveProblem(failure))
-    } finally {
-      working.current = false
-      setSaving(false)
-    }
-  }, [api, fetchLatest, remember, setFailed])
+    })().finally(() => { queueRun.current = null; setSaving(false) })
+    queueRun.current = pending
+    return pending
+  }, [api, fetchLatest, holding, onHold, remember, setFailed])
 
   /** Show a checklist change now and save it in order. false: it cannot be made, and nothing changed. */
   const change = useCallback((made: Change, offer?: Undo) => {
     if (!current.current) return false
     // The server numbers new items. Numbering here too shows the saved lines, so a later change finds them.
     const next: Change = text => { const value = made(text); return value === null ? null : withIds(value, current.current?.next_id) }
-    const text = queue.current.reduce((value, queued) => queued(value) ?? value, current.current.text)
+    const text = queue.current.reduce((value, queued) => queued.change(value) ?? value, current.current.text)
     const value = next(text)
     if (value === null) { setError('That item was changed elsewhere. Check the list and try again.'); return false }
     if (keptLength(value) > current.current.limit) { setError(`The backlog is full (${current.current.limit.toLocaleString()} characters). Delete some items first.`); return false }
     setError('')
-    queue.current.push(next)
-    setChanges([...queue.current])
+    queue.current.push({ change: next, key: crypto.randomUUID() })
+    setChanges(queue.current.map(queued => queued.change))
     setUndo(offer ?? null)
     void work()
     return true
@@ -449,11 +480,15 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     const base = over ?? current.current
     if (!base || value === null || (conflict && !over) || keptLength(value) > base.limit) return Promise.resolve(false)
     if (value === base.text && !failed && !over) return Promise.resolve(true)
+    const attempt = draftAttempt.current?.value === value ? draftAttempt.current : { value, key: crypto.randomUUID() }
+    draftAttempt.current = attempt
+    onHold?.(true, holding)
     setSaving(true)
     saves.current += 1
     const pending = (async () => {
       try {
-        const next = await api<Saved>(PATH, { text: value, version: base.version })
+        const next = await api<Saved>(PATH, { text: value, version: base.version, save: attempt.key })
+        draftAttempt.current = null
         saves.current += 1
         remember(next); setConflict(null); setFailed('')
         // The server numbered new items. Show the numbers only if this is still the same draft.
@@ -465,21 +500,25 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
         return true
       } catch (failure) {
         if (failure instanceof ApiError && failure.status === 409) {
-          try { setConflict(await fetchLatest()) } catch (again) { setFailed(saveProblem(again)) }
-        } else setFailed(saveProblem(failure))
+          try {
+            setConflict(await fetchLatest())
+            setFailed('')
+          } catch (again) { setFailed(saveProblem(again), again) }
+        } else setFailed(saveProblem(failure), failure)
         return false
       }
     })().finally(() => { draftSave.current = null; setSaving(false) })
     draftSave.current = pending
     return pending
-  }, [api, fetchLatest, remember, setConflict, setDraft, setFailed])
+  }, [api, fetchLatest, holding, onHold, remember, setConflict, setDraft, setFailed])
 
   const load = useCallback(async (signal: AbortSignal) => {
     const started = saves.current
+    const sequence = ++loads.current
     try {
       const next = await fetchLatest(signal)
       const now = latest.current
-      if (signal.aborted || started !== saves.current || working.current || draftSave.current || now.conflict) return
+      if (signal.aborted || sequence !== loads.current || started !== saves.current || queueRun.current || draftSave.current || now.conflict) return
       if (now.failed) {
         if (queue.current.length) void work()
         else if (now.draft !== null) void saveDraft()
@@ -490,20 +529,34 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
       if (now.draft === null) remember(next)
       else if (now.draft === current.current.text) { remember(next); setDraft(next.text) }
     } catch (failure) {
-      if (!signal.aborted && !current.current) setError(errorText(failure))
+      if (!signal.aborted && sequence === loads.current && !current.current) setError(errorText(failure))
     }
   }, [fetchLatest, remember, saveDraft, setDraft, work])
   usePanelPoll(load, POLL_MS, active)
+  const waiting = useOutbox('projects')
+  const [outboxNotice, setOutboxNotice] = useState('')
+  useOutboxNotice('projects', setOutboxNotice)
+  useEffect(() => {
+    if (!active) return
+    let controller: AbortController | undefined
+    const changed = () => {
+      controller?.abort()
+      controller = new AbortController()
+      void load(controller.signal)
+    }
+    window.addEventListener(BACKLOG_CHANGED, changed)
+    return () => { controller?.abort(); window.removeEventListener(BACKLOG_CHANGED, changed) }
+  }, [active, load])
 
-  const finishDraft = useCallback(async (leave: () => void) => {
+  const settle = useCallback(async (leave: () => void, blocked?: () => boolean) => {
     for (;;) {
-      const pending = draftSave.current
+      const pending = queueRun.current ?? draftSave.current
       if (pending) {
         if (!await pending) return
         continue
       }
       const { draft, conflict, failed } = latest.current
-      if (conflict) return
+      if (blocked?.() || queue.current.length || conflict) return
       if (draft === null || (!failed && draft === current.current?.text)) { leave(); return }
       // A newer edit uses the version returned by the last successful save.
       if (!await saveDraft()) return
@@ -531,11 +584,21 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   useLayoutEffect(() => {
     if (!guardRef) return
     guardRef.current = (leave, confirm) => {
-      const blocked = !draftSave.current && (latest.current.conflict || (latest.current.failed && unsaved))
-      if (item.trim() || typedRow.current.trim() || tooLong || blocked) confirm?.()
-      else void finishDraft(leave)
+      void settle(leave, () => {
+        const { item, draft, conflict, failed } = latest.current
+        const tooLong = current.current && draft !== null && keptLength(draft) > current.current.limit
+        const blocked = queue.current.length > 0 || conflict || (failed && draft !== null)
+        if (!item.trim() && !typedRow.current.trim() && !tooLong && !blocked) return false
+        confirm?.()
+        return true
+      })
     }
-  }, [finishDraft, guardRef, item, tooLong, unsaved])
+  }, [settle, guardRef])
+
+  useEffect(() => {
+    onHold?.(holding(), holding)
+  })
+  useEffect(() => () => onHold?.(false, () => false), [onHold])
 
   // A page close can stop a save that has not reached the server.
   useEffect(() => {
@@ -748,12 +811,12 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     change(remove, { label: `Cleared ${done.length} done`, change: restore })
     setShowDone(false)
   }
-  const leaveText = () => finishDraft(() => {
+  const leaveText = () => settle(() => {
     if (document.activeElement === textBox.current) modeButton.current?.focus()
     setDraft(null)
   })
   const retry = () => {
-    if (inText) void saveDraft()
+    if (inText) void saveDraft(conflict ?? undefined)
     else { setFailed(''); void work() }
   }
 
@@ -798,7 +861,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   </nav>
 
   // Save errors, retries and Undo. On a narrow screen the detail pane covers the list, so it shows them instead.
+  const saveError = !tooLong && failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong>{' '}
+    {failedSignedOut ? <>You are signed out. <a href="/mobile/login?next=/chat/" target="_blank" rel="noopener" className="link-button">Sign in</a> in a new tab, then </>
+      : <>{failed} {!conflict && 'Tether will keep trying. '}</>}
+    <button type="button" className="link-button" disabled={saving} onClick={retry}>Try now</button>{failedSignedOut && '.'}
+  </p> : null
   const feedback = <>
+    <p className="outbox-status outbox-notice" role="status">{outboxNotice}</p>
     {sent && !undo && !inText && <div className="backlog-undo" role="status"><span>{sent.label}</span>{sent.pane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(sent.pane!)}>Open</button>}<button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setSent(null)}><X size={14} /></button></div>}
     {undo && !inText && <div className="backlog-undo" role="status"><span>{undo.label}</span><button type="button" className="link-button" onClick={() => { const back = undo.change; setUndo(null); change(back) }}>Undo</button><button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setUndo(null)}><X size={14} /></button></div>}
     {conflict ? <div className="confirm-box" role="alertdialog" aria-labelledby="backlog-conflict">
@@ -809,9 +878,11 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
         <button type="button" className="secondary danger-text" disabled={saving || tooLong} onClick={() => void saveDraft(conflict)}>Keep mine</button>
       </div>
     </div>
-    : !tooLong && failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong> {failed} Tether will keep trying. <button type="button" className="link-button" disabled={saving} onClick={retry}>Try now</button></p>
-    : !tooLong && error ? <p className="error" role="alert">{error} <button type="button" className="link-button" onClick={() => setError('')}>Dismiss</button></p>
-    : <p className={`backlog-status${tooLong ? ' error' : ''}${saved ? '' : ' loading'}`} role="status">{status}{!plain && saved && !inText && !overlay && <> · <button type="button" className="link-button" onClick={clearFilters}>Clear filters</button></>}</p>}
+    : saveError ?? (
+      !tooLong && error ? <p className="error" role="alert">{error} <button type="button" className="link-button" onClick={() => setError('')}>Dismiss</button></p>
+      : <p className={`backlog-status${tooLong ? ' error' : ''}${saved ? '' : ' loading'}`} role="status">{status}{!plain && saved && !inText && !overlay && <> · <button type="button" className="link-button" onClick={clearFilters}>Clear filters</button></>}</p>
+    )}
+    {conflict && saveError}
   </>
 
   return <div className={['backlog', page && 'page', detailOpen && 'with-detail'].filter(Boolean).join(' ')} onKeyDown={page ? pageKeys : undefined}>
@@ -830,9 +901,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     {tools}
     {inText
       ? <VoiceField label="backlog text" onBusyChange={setTextVoice} value={draft} setValue={setDraft} multiline fieldRef={textBox} field={{ 'aria-label': 'Backlog text', className: 'backlog-text', readOnly: !!conflict, spellCheck: true }} />
-      : <div className="backlog-list" ref={list} aria-busy={!saved && !error}>
+      : <div className="backlog-list" ref={list} aria-busy={!saved && !error && !waiting.length}>
+          {waiting.length > 0 && <ul aria-label="Backlog items saved on this device">{waiting.map(entry => <li className="backlog-row backlog-waiting" key={entry.op}>
+            <div className="backlog-text-line">{entry.label}</div>
+            <OutboxFeedback entry={entry} />
+          </li>)}</ul>}
           {!saved && !error && <BacklogBones />}
-          {saved && !rows.length && <div className="backlog-empty"><ClipboardList size={26} aria-hidden="true" /><p><strong>Nothing here yet</strong></p><p>Add what you want to remember. Agents add follow-ups they find, and fill in items you point them to.</p></div>}
+          {saved && !rows.length && !waiting.length && <div className="backlog-empty"><ClipboardList size={26} aria-hidden="true" /><p><strong>Nothing here yet</strong></p><p>Add what you want to remember. Agents add follow-ups they find, and fill in items you point them to.</p></div>}
           {saved && plain && !!rows.length && !openItems.length && <p className="backlog-clear"><Check size={16} aria-hidden="true" />All done.</p>}
           {saved && !plain && !shownCount && <div className="backlog-empty" role="status"><Search size={24} aria-hidden="true" /><p><strong>Nothing matches</strong></p>
             <p>{view.query.trim() ? <>No {view.status === 'all' ? '' : `${STATUS_LABELS[view.status].toLowerCase()} `}item has “{view.query.trim()}”.</> : 'No item fits these filters.'}{doneList.length > 0 && ` ${doneList.length} done below.`}</p>
@@ -944,15 +1019,27 @@ function SheetResize({ sheet, sizing, resized }: { sheet: RefObject<HTMLDialogEl
 }
 
 /** The backlog as a sheet, or as a full page with a side list of views and projects. Closing asks first only when text would be lost. */
-export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, query = '', onResize }: {
+export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, query = '', onResize, onHold }: {
   api: Api; onClose: () => void; panes?: Pane[]; onOpenPane?: (pane: Pane) => void
-  page?: boolean; query?: string; onResize?: () => void
+  page?: boolean; query?: string; onResize?: () => void; onHold?: BacklogHold
 }) {
   const guard: BacklogGuard = useRef(leave => leave())
   // What waits for "Leave anyway": closing. The switch between the sheet and the page keeps this component, so nothing is lost.
   const [asking, setAsking] = useState<null | (() => void)>(null)
-  const close = () => guard.current(onClose, () => setAsking(() => onClose))
+  const close = useCallback(() => guard.current(onClose, () => setAsking(() => onClose)), [onClose])
   const modal = useModal(true, close, undefined, { view: page ? 'backlog:page' : 'backlog:sheet' })
+  useEffect(() => {
+    // Repeated Escape can make the native cancel event non-cancelable. Route the key through Close first.
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || !modal.ref.current?.open) return
+      if ([...document.querySelectorAll('dialog[open]')].pop() !== modal.ref.current) return
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [close, modal.ref])
   const sizing = useSheetSize()
   const resized = useRef(0)
   // A resize that ends outside the sheet sends its click to the backdrop. That click must not close the sheet.
@@ -967,7 +1054,7 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
       </span>
     </div>
     <p className="sheet-sub">One list for all your sessions</p>
-    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onOpenPane={onOpenPane && (pane => { guard.current(onClose); onOpenPane(pane) })} />
+    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onOpenPane={onOpenPane && (pane => { guard.current(onClose); onOpenPane(pane) })} />
     {asking && <div className="confirm-box backlog-leave" role="alertdialog" aria-labelledby="backlog-leave">
       <p id="backlog-leave"><strong>Some text is not saved.</strong> Leave and lose it?</p>
       <div className="sheet-buttons">
@@ -981,11 +1068,16 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
 /** The sidebar's way in: how many items are open, and how many agents added since you last looked. */
 export function BacklogButton({ api, onOpen }: { api: Api; onOpen: () => void }) {
   const { open, fresh } = useBacklogNews(api)
-  const label = ['Backlog', open && `${open} open`, fresh.length && `${fresh.length} new from agents`].filter(Boolean).join(', ')
+  const entries = useOutbox('projects')
+  const waiting = entries.filter(entry => entry.state === 'pending').length
+  const failed = entries.length - waiting
+  const label = ['Backlog', open && `${open} open`, fresh.length && `${fresh.length} new from agents`, waiting && `${waiting} waiting`, failed && `${failed} not sent`].filter(Boolean).join(', ')
   return <button type="button" className="sidebar-backlog" aria-label={label} onClick={onOpen}>
     <ClipboardList size={16} aria-hidden="true" /><span>Backlog</span>
     {fresh.length > 0 && <span className="sidebar-backlog-new" title={`${fresh.length} new from agents`}>{fresh.length} new</span>}
     {open > 0 && <span className="sidebar-backlog-count">{open}</span>}
+    {waiting > 0 && <span className="sidebar-backlog-count">+{waiting} waiting</span>}
+    {failed > 0 && <span className="sidebar-backlog-count">{failed} not sent</span>}
   </button>
 }
 

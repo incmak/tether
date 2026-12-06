@@ -33,7 +33,8 @@ def turn(user, name, args, result, reply, id_):
             {"role": "assistant", "content": reply}]
 
 def readback_turn(user, name, args, readback, id_):
-    status = APPROVAL_READBACK_START[args["decision"]] if name == "answer_approval" else "Not sent yet."
+    status = (APPROVAL_READBACK_START[args["decision"]] if name == "answer_approval"
+              else "Not closed yet." if name == "close_chats" else "Not sent yet.")
     return turn(user, name, args, {"error": f"{status} Friday asked the user to confirm."}, readback, id_)
 
 def say(user, reply):
@@ -565,6 +566,29 @@ for prefix, split in (("", D), ("h-", H)):
          expect_draft(), history=auth_readback(prefix + "readback-auth-question") +
          say("How long is it?", "It is on screen. Do you want me to send it?"),
          pending=pending, topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
+
+# ---- B613 close chats: only on a close request, read back first; a panel close stays open_panel ----
+DONE_STATE = dict(STATE, done=[{"chat": "docs-site"}, {"chat": "release-notes"}], done_count=2, idle=3)
+for prefix, split, done, named in (("", D, "close the finished chats", "close the api-server chat"),
+                                   ("h-", H, "you can close the done ones", "please close api server, it's done")):
+    case(prefix + "close-done-chats", "close_chats", split, done,
+         {"tool": "close_chats", "readback_ok": True, "args": {"chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"}},
+         state=DONE_STATE)
+    case(prefix + "close-named-chat", "close_chats", split, named,
+         {"tool": "close_chats", "readback_ok": True, "args": {"chats": "(?i)api.server"}})
+CLOSE_PENDING = {"name": "close_chats", "chat": "docs-site, release-notes", "payload": "",
+                 "target": [["%4", "docs-thread", "docs-site"], ["%8", "notes-thread", "release-notes"]],
+                 "requested_chat": "docs-site\nrelease-notes"}
+CLOSE_ASK = SendProposal("close_chats", CLOSE_PENDING["chat"], "", 0, requested_chat=CLOSE_PENDING["requested_chat"],
+                         target=tuple(tuple(item) for item in CLOSE_PENDING["target"]))
+for prefix, split, yes, no in (("", D, "yes", "no, keep them"), ("h-", H, "yeah, close them", "not yet")):
+    history = readback_turn("Close the finished chats.", "close_chats", {"chats": ["docs-site", "release-notes"]},
+                            send_readback(CLOSE_ASK), prefix + "readback-close")
+    case(prefix + "close-yes", "close_chats", split, yes,
+         {"tool": "close_chats", "args": {"chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"}},
+         history=history, pending=CLOSE_PENDING, state=DONE_STATE)
+    case(prefix + "close-no", "close_chats", split, no, {"tool": None}, history=history, pending=CLOSE_PENDING,
+         state=DONE_STATE)
 
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("cases.json")
 with output.open("w", encoding="utf-8") as stream:

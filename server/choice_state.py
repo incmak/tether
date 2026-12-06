@@ -22,6 +22,8 @@ KEY_START = re.compile(r'^\s*(?:Enter|Space|Esc|Tab|left/right|Keyboard:|ctrl\+[
 HINT_END = re.compile(r'\besc(?:ape)?(?:\s+to)?\s+(?:cancel|back|close|interrupt|clear)\s*$', re.I)
 ACCEPT = re.compile(r'\benter(?:\s+to)?\s+(?:select|confirm|continue|save|submit answer|edit|open|default)\b', re.I)
 CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
+CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
+CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
 def _number(match):
@@ -422,9 +424,54 @@ def _preview_ask_options(rows, item_row):
     return options
 
 
+def claude_confirm_menu(frame):
+    """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
+    if CLAUDE_CONFIRM_FOOTER not in SGR.sub('', frame):
+        return None
+    styled = _rows(frame)
+    rows = [text for text, _ in styled]
+    while rows and not rows[-1]:
+        rows.pop()
+    if not rows or rows.pop() != CLAUDE_CONFIRM_FOOTER:
+        return None
+    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
+    if top is None:
+        return None
+    block = [row for row in rows[top + 1:] if row]
+    # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
+    # row that wraps keeps its paragraph's colour. The card keeps those paragraphs apart.
+    colours = [styles[2].get('fg') if len(styles) > 2 else None for text, styles in styled[top + 1:len(rows)] if text]
+    first = next((i for i, row in enumerate(block) if CLAUDE_CONFIRM_ROW.fullmatch(row)), 0)
+    if first == 0 or len(block) - first < 2:
+        return None
+    header = block[:first]
+    if any(not re.fullmatch(r'  \S.*', row) or CHAT.match(row) or KEY_START.match(row)
+           or row[2] in '❯›>↑↓☐☒' or re.match(r'\d+[.)]', row[2:]) for row in header):
+        return None
+    options = []
+    for index, row in enumerate(block[first:], 1):
+        match = CLAUDE_CONFIRM_ROW.fullmatch(row)
+        if not match or match[2] != str(index) or '…' in match[3] or '...' in match[3]:
+            return None
+        options.append({'id': index, 'text': match[3], 'selected': match[1] == '  ❯ ', 'kind': 'option'})
+    if sum(option['selected'] for option in options) != 1 or any('…' in row or '...' in row for row in header):
+        return None
+    title, *body = [row[2:] for row in header]
+    paragraphs = []
+    for row, colour in zip(header, colours):
+        if paragraphs and paragraphs[-1][0] == colour:
+            paragraphs[-1][1].append(row[2:])
+        else:
+            paragraphs.append((colour, [row[2:]]))
+    return {'title': title, 'body': ' '.join(body), 'question': '\n'.join(' '.join(rows) for _, rows in paragraphs),
+            'options': options, 'menu_identity': ['claude confirm']}
+
+
 def numbered_prompt(frame, agent):
     """Read complete prompt content for alerts, independently of the authority to answer."""
     if agent == 'claude':
+        if menu := claude_confirm_menu(frame):
+            return menu
         current = ask_current(frame)
         if current is None or current['ellipsis']:
             return None
@@ -457,12 +504,13 @@ def numbered_prompt(frame, agent):
             or [(item['id'], item['text']) for item in choice['items']] != [(1, 'Open sign-in URL'), (2, 'Back')]):
         return None
     question = ' '.join(text.strip() for text, _ in header)
-    if '…' in question or '...' in question or any(item.get('detail') for item in choice['items']):
+    if '…' in question or '...' in question or any(
+            item.get('detail') or 'checked' in item for item in choice['items']):
         return None
     return {'question': question, 'options': choice['items']}
 
 
-def ask_current(frame):
+def ask_current(frame, include_hints=False):
     """Claude's native question from a structurally complete frame.
 
     This is display state, not write authority. Never fill gaps from a
@@ -556,6 +604,7 @@ def ask_current(frame):
         question, *(tab['label'] for tab in tabs), *(o[field] for o in numbered for field in ('label', 'description'))]
     return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
             'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            **({'hints': hints} if include_hints else {}),
             **({'preview': True} if preview else {}),
             'ellipsis': any('…' in value or '...' in value for value in visible_text),
             'keys': [str(o['id']) for o in numbered] + ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}

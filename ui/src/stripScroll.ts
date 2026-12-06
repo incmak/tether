@@ -21,6 +21,9 @@ export const BAND = 10
 export const QUIET_MS = 160
 const LINE = 16, PAGE = 400
 
+/** Pending frames for the tab strip's swipe scroll. Keyboard focus can interrupt it. */
+export const scrollTween = new WeakMap<HTMLElement, number>()
+
 /** The scrollable stack row and tab strip, including the strip inside the compact header. */
 export const STRIPS = ':scope > .group-row, :scope > .pane-tabs, :scope > .group-strip > .pane-tabs, :scope > .chat-header .pane-tabs'
 /** The header parts, children of the chat panel, that listen. A swipe there outside the strips' zone does nothing
