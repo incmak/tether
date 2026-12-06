@@ -273,6 +273,9 @@ class EmbeddedWorkTests(unittest.TestCase):
     def assert_uncertain(self, pattern):
         self.assertRegex(' '.join(self.check()['uncertain']), pattern)
 
+    def assert_blocked(self, pattern):
+        self.assertRegex(' '.join(self.check()['blocked']), pattern)
+
     @staticmethod
     def records(path):
         return [json.loads(line) for line in path.read_text().splitlines()]
@@ -457,7 +460,7 @@ class EmbeddedWorkTests(unittest.TestCase):
                 if has_row:
                     with sqlite3.connect(self.db_path) as db:
                         db.execute("INSERT INTO threads VALUES (?, NULL, 0, 'subagent')", (self.subagent,))
-                self.assert_uncertain('subagent history')
+                self.assert_blocked('subagent history')
 
     def test_missing_writer_for_a_grandchild_reads_its_rollout(self):
         del self.paths['80']
@@ -471,12 +474,13 @@ class EmbeddedWorkTests(unittest.TestCase):
             db.execute("INSERT INTO threads VALUES (?, ?, 0, 'subagent')", (self.subagent, str(self.child)))
         self.assert_uncertain('open subagent turn without a writer')
         self.child.unlink()
-        self.assert_uncertain('indexed Codex subagent history file is missing')
+        self.assert_blocked('indexed Codex subagent history file is missing')
 
     def test_capture_shows_running_subagent_and_yield_with_no_async_hooks(self):
         self.assertEqual(self.check(), {
             'terminals': [], 'subagents': [{'thread': self.subagent, 'name': 'Archimedes'}],
             'cells': [{'thread': self.thread, 'name': None, 'cell': '1'}], 'hooks': [], 'uncertain': [self.untracked],
+            'blocked': [],
         })
 
     def test_finished_subagent_clears_but_uncollected_cell_stays_busy(self):
@@ -484,6 +488,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.assertEqual(self.check(), {
             'terminals': [], 'subagents': [],
             'cells': [{'thread': self.thread, 'name': None, 'cell': '1'}], 'hooks': [], 'uncertain': [self.untracked],
+            'blocked': [],
         })
 
     def test_finished_subagent_clears_even_with_an_inherited_unmatched_start(self):
@@ -495,7 +500,8 @@ class EmbeddedWorkTests(unittest.TestCase):
     def test_collected_cell_and_finished_subagent_clear(self):
         self.load_after_capture()
         self.root.write_bytes((BUSY / 'rollout-root-collected.jsonl').read_bytes())
-        self.assertEqual(self.check(), {'terminals': [], 'subagents': [], 'cells': [], 'hooks': [], 'uncertain': [self.untracked]})
+        self.assertEqual(self.check(), {'terminals': [], 'subagents': [], 'cells': [], 'hooks': [],
+                                        'uncertain': [self.untracked], 'blocked': []})
 
     def test_end_from_another_turn_refuses_and_running_subagent_uses_its_path(self):
         records = self.records(self.child)
@@ -667,7 +673,8 @@ class EmbeddedWorkTests(unittest.TestCase):
             self.append(self.root, 'event_msg', dict(type='item_completed', turn_id='review',
                                                     item=dict(type=item_type)))
         self.append(self.root, 'event_msg', dict(type='task_complete', turn_id='review'))
-        self.assertEqual(self.check(), {'terminals': [], 'subagents': [], 'cells': [], 'hooks': [], 'uncertain': [self.untracked]})
+        self.assertEqual(self.check(), {'terminals': [], 'subagents': [], 'cells': [], 'hooks': [],
+                                        'uncertain': [self.untracked], 'blocked': []})
 
     def test_code_mode_output_without_its_call_refuses(self):
         records = self.records(self.root)
@@ -718,7 +725,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 saved = path.read_bytes()
                 path.write_bytes(prefix + b'{"type":"event_msg","payload":{"type":"task_started"')
-                self.assert_uncertain('incomplete record')
+                self.assert_blocked('incomplete record')
                 path.write_bytes(saved)
 
     def test_partial_child_history_preserves_a_recorded_cell(self):
@@ -727,7 +734,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             stream.write(b'{"type":"event_msg"')
         work = self.check()
         self.assertEqual(work['cells'], [{'thread': self.thread, 'name': None, 'cell': '1'}])
-        self.assertRegex(' '.join(work['uncertain']), 'incomplete record')
+        self.assertRegex(' '.join(work['blocked']), 'incomplete record')
 
     def test_partial_indexed_child_history_preserves_a_live_hook(self):
         self.load_after_capture()
@@ -738,7 +745,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.rows[99] = dict(ppid=self.owner, state='S', comm='hook', sid=99, start_ticks=0, tags={})
         work = self.check()
         self.assertEqual(work['hooks'], [{'pid': 99, 'command': 'hook'}])
-        self.assertRegex(' '.join(work['uncertain']), 'incomplete record')
+        self.assertRegex(' '.join(work['blocked']), 'incomplete record')
 
     def test_incomplete_histories_do_not_hide_work_in_later_rollouts(self):
         self.load_after_capture()
@@ -757,7 +764,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.child.write_bytes(b'{"type":"session_meta"')
         work = self.check()
         self.assertEqual([(item['thread'], item['cell']) for item in work['cells']], [(grandchild, '1')])
-        self.assertEqual(sum('incomplete record' in reason for reason in work['uncertain']), 1)
+        self.assertEqual(sum('incomplete record' in reason for reason in work['blocked']), 1)
 
     def test_partial_rollout_keeps_cells_before_the_incomplete_record(self):
         self.load_after_capture()
@@ -765,7 +772,7 @@ class EmbeddedWorkTests(unittest.TestCase):
             stream.write(b'{"type":"event_msg"')
         work = self.check()
         self.assertEqual(work['cells'], [{'thread': self.thread, 'name': None, 'cell': '1'}])
-        self.assertRegex(' '.join(work['uncertain']), 'incomplete record')
+        self.assertRegex(' '.join(work['blocked']), 'incomplete record')
 
     def test_interrupted_exec_does_not_hide_a_later_yield_in_the_same_rollout(self):
         self.load_after_capture()
@@ -799,7 +806,7 @@ class EmbeddedWorkTests(unittest.TestCase):
         self.child.write_text('This must never be read.\n')
         self.assertEqual(self.check()['subagents'], [])
         (self.fdinfo / '80').write_text('pos:\t0\n')
-        self.assert_uncertain('could not read an open Codex history')
+        self.assert_blocked('could not read an open Codex history')
 
     def test_capture_counts_python_hook_but_excludes_partial_inhibitor_argv(self):
         capture = json.loads((BUSY / 'hook.json').read_text())

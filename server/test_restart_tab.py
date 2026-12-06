@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -45,9 +46,10 @@ class RestartTests(unittest.TestCase):
         self.events.cwd.return_value = str(self.folder)
         self.events.saved_tab.return_value = None
         self.events.launch_profile.return_value = None
+        self.real_background_work = restart_tab.codex_tasks.background_work
         self.work = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_work',
                                                  return_value=dict(terminals=[], subagents=[], cells=[], hooks=[],
-                                                                   uncertain=[])))
+                                                                   uncertain=[], blocked=[])))
         self.enterContext(patch.object(restart_tab.procinfo, 'cwd', self.events.cwd))
         self.enterContext(patch.object(restart_tab.audit, 'record', self.events.audit))
         self.enterContext(patch.object(restart_tab.auto_resume, 'saved_tab', self.events.saved_tab))
@@ -193,7 +195,7 @@ class RestartTests(unittest.TestCase):
 
     def test_codex_refusals_report_the_first_kind_of_background_work(self):
         self.ready_codex()
-        self.work.return_value['uncertain'] = ['Codex history has an incomplete record. Try again.']
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
         token = self.offer()
         for work, message in [
             ({'turn': True}, 'Codex is running a turn. Wait until it finishes, then try again.'),
@@ -221,7 +223,7 @@ class RestartTests(unittest.TestCase):
 
     def test_unchecked_codex_work_refuses_restart_with_the_chat_version(self):
         self.ready_codex()
-        self.work.return_value['uncertain'] = ['Codex history has an incomplete record. Try again.']
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
         token = self.offer()
         reason = 'Tether could not read the Codex process or history. Try again.'
         self.work.side_effect = restart_tab.codex_tasks.Unchecked(reason)
@@ -232,9 +234,131 @@ class RestartTests(unittest.TestCase):
                 self.assert_refused(message)
                 self.assert_refused(message, body=dict(REQUEST, confirmed=token))
 
+    def recorded_work(self, *children):
+        """Use the real rollout scan with a fake process and index."""
+        self.ready_codex()
+        self.entry['agent_version'] = '0.172.0'
+        index = self.folder / 'state.sqlite'
+        with sqlite3.connect(index) as db:
+            db.executescript('CREATE TABLE threads (id TEXT, rollout_path TEXT);'
+                             'CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);')
+            for thread, parent, data in children:
+                path = self.folder / f'rollout-{thread}.jsonl'
+                if data is not None:
+                    path.write_bytes(data)
+                db.execute('INSERT INTO threads VALUES (?, ?)', (thread, str(path)))
+                db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent, thread))
+        root = Path(self.entry['transcript'])
+        root.write_bytes(self.record('session_meta', id=THREAD, cli_version='0.172.0'))
+        owner = self.entry['owner_pid']
+        self.enterContext(patch.object(restart_tab.codex_tasks, '_process_table', return_value={owner: (1, 'S')}))
+        self.enterContext(patch.object(restart_tab.procinfo, 'environ', return_value=[]))
+        self.enterContext(patch.object(restart_tab.procinfo, 'fd_targets',
+                                       return_value=[('7', str(self.folder / f'rollout-{THREAD}.jsonl'))]))
+        self.enterContext(patch.object(restart_tab.procinfo, 'fd_flags', return_value=1))
+        self.enterContext(patch.object(restart_tab.codex_tasks.agents, 'codex_database',
+                                       side_effect=lambda: sqlite3.connect(index)))
+        self.open_rollout = self.enterContext(patch.object(restart_tab.procinfo, 'open_fd_file',
+                                                          side_effect=lambda *_: root.open('rb')))
+        self.work.side_effect = self.real_background_work
+        return root
+
+    @staticmethod
+    def record(kind, **payload):
+        return json.dumps({'type': kind, 'timestamp': '2026-12-05T07:00:00Z', 'payload': payload}).encode() + b'\n'
+
+    def yielding_turn(self, middle=b''):
+        return b''.join((self.record('event_msg', type='task_started', turn_id='turn'), middle,
+                         self.record('response_item', type='custom_tool_call', name='exec', call_id='exec'),
+                         self.record('response_item', type='custom_tool_call_output', call_id='exec',
+                                     output='Script running with cell ID 7'),
+                         self.record('event_msg', type='task_complete', turn_id='turn')))
+
+    def assert_recorded_cell_refuses(self, thread, *, blocked=False):
+        work = self.work(self.entry)
+        self.assertEqual([(item['thread'], item['cell']) for item in work['cells']], [(thread, '7')])
+        self.assertEqual(bool(work.get('blocked')), blocked)
+        identity = (REQUEST['pane'], THREAD, PROJECT, REQUEST['session'])
+        token = restart_tab._confirm_token(identity, work['uncertain'], '0-000000000000')
+        with patch.object(restart_tab, '_USED_CONFIRMS', {}):
+            self.assertTrue(restart_tab._consume_confirm(token, identity, work['uncertain']))
+        with patch.object(restart_tab, '_consume_confirm', wraps=restart_tab._consume_confirm) as consume:
+            with self.assertRaises(restart_tab.Refused) as raised:
+                self.restart(dict(REQUEST, confirmed=token))
+            self.assertEqual(raised.exception.status, 409)
+            self.assertIn('has not collected Code Mode cell 7', str(raised.exception))
+            consume.assert_not_called()
+        self.assertEqual(self.writes(), [])
+        return work
+
+    def test_unreadable_root_preserves_indexed_child_cell(self):
+        child = self.record('session_meta', id='child') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, child))
+        self.open_rollout.side_effect = PermissionError
+        work = self.assert_recorded_cell_refuses('child', blocked=True)
+        self.assertIn('could not read an open Codex history', ' '.join(work['blocked']))
+
+    def test_unreadable_child_preserves_indexed_grandchild_cell(self):
+        grandchild = self.record('session_meta', id='grandchild') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, None), ('grandchild', 'child', grandchild))
+        work = self.assert_recorded_cell_refuses('grandchild', blocked=True)
+        self.assertIn('indexed Codex subagent history file is missing', ' '.join(work['blocked']))
+
+    def test_complete_bad_record_preserves_later_cells(self):
+        root = self.recorded_work()
+        meta = root.read_bytes()
+        for records, reason in (
+            (self.record('new_record') + self.yielding_turn(), 'unrecognised record type'),
+            (b'{invalid json}\n' + self.yielding_turn(), 'unreadable or invalid record'),
+            (self.yielding_turn(self.record('event_msg', type='new_event', turn_id='turn')),
+             'unrecognised event type'),
+            (self.yielding_turn(self.record('response_item', type='new_item')), 'unrecognised response item type'),
+            (self.record('response_item', type='message') + self.yielding_turn(), 'records outside a known turn'),
+            (self.record('event_msg', type='item_started', turn_id='missing') + self.yielding_turn(),
+             'events outside a known turn'),
+        ):
+            with self.subTest(reason=reason):
+                root.write_bytes(meta + records)
+                work = self.assert_recorded_cell_refuses(THREAD)
+                self.assertIn(reason, ' '.join(work['uncertain']))
+
+    def test_unknown_record_with_no_cell_still_offers_confirmation(self):
+        root = self.recorded_work()
+        with root.open('ab') as stream:
+            stream.write(self.record('new_record') + self.record('response_item', type='new_item'))
+        reply = self.restart()
+        self.assertEqual(reply['status'], 'confirm')
+        self.assertRegex(' '.join(reply['reasons']), 'unrecognised record type.*outside a known turn')
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(self.restart(dict(REQUEST, confirmed=reply['token']))['started'])
+
+    def test_partial_tail_blocks_restart_even_with_a_token(self):
+        root = self.recorded_work()
+        token = self.restart()['token']
+        with root.open('ab') as stream:
+            stream.write(b'{"type":"event_msg"')
+        message = ('Tether could not read all Codex history for this tab: '
+                   'Codex history has an incomplete record. Try again. (Codex 0.172.0)')
+        self.assert_refused(message)
+        self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+
+    def test_mid_read_failure_keeps_scanned_cells_and_blocks_restart(self):
+        class BrokenRollout(BytesIO):
+            def __next__(self):
+                line = self.readline()
+                if not line:
+                    raise OSError('injected read failure')
+                return line
+
+        root = self.recorded_work()
+        data = root.read_bytes()
+        self.open_rollout.side_effect = lambda *_: BrokenRollout(data + self.yielding_turn())
+        work = self.assert_recorded_cell_refuses(THREAD, blocked=True)
+        self.assertIn('could not finish reading a Codex history', ' '.join(work['blocked']))
+
     def test_uncertain_codex_restart_needs_a_single_use_confirmation_and_audits_override(self):
         self.ready_codex()
-        self.work.return_value['uncertain'] = ['Temporary chats may be active.', 'An indexed history is missing.']
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.', 'A turn may be open.']
         body = dict(REQUEST, confirmed=self.offer())
         self.work.return_value['uncertain'].reverse()
         self.assertEqual(self.restart(body), dict(REPLY, agent='codex', started=True))
@@ -260,7 +384,7 @@ class RestartTests(unittest.TestCase):
         self.ready_codex()
         self.work.return_value['uncertain'] = ['Temporary chats may be active.']
         token = self.offer()
-        self.work.return_value['uncertain'].append('An indexed history is missing.')
+        self.work.return_value['uncertain'].append('A turn may be open.')
         body = dict(REQUEST, confirmed=token)
         replacement = self.offer(body, changed=True)
         self.clock = 120

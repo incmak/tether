@@ -168,6 +168,9 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                                f'Ask Codex to wait for cell {cell}, then restart.')
         if work['hooks']:
             raise Refused(409, 'A Codex hook is still running: a restart ends it. Try again when it finishes.')
+        if reasons := work['blocked']:
+            version = terminal_input._agent_version(entry) or 'unknown'
+            raise Refused(409, f'Tether could not read all Codex history for this tab: {reasons[0]} (Codex {version})')
         if reasons := work['uncertain']:
             identity = (pane, thread, project, session)
             override = _consume_confirm(confirmed, identity, reasons)
