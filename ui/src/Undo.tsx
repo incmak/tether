@@ -28,6 +28,12 @@ interface Action { label: string; run: () => void }
 /** restart: the toast asks for a tab restart. It stays until the person acts or dismisses it, and lays out on two rows. */
 interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean; started?: StartedTab }
 interface Restarted { started: boolean; warning?: string }
+/** restart-tab's answer when Tether could not check a Codex tab for all of its work (server/restart_tab.py). Nothing
+ *  restarted; the same request with confirmed: token restarts once. changed: the reasons differ from the last answer. */
+interface RestartAsk { status: 'confirm'; reasons: string[]; token: string; changed?: boolean }
+/** The restart the person may confirm: the offer, the chat the token was made for, and the server's answer. */
+interface RestartHold { offer: RestartOffer; thread: string; ask: RestartAsk }
+const isRestartAsk = (result: Restarted | RestartAsk): result is RestartAsk => (result as RestartAsk).status === 'confirm'
 
 /** The toast text. A tab that New task started shows its name in bold. Step labels quote names in backticks
  *  (server/undo.py _q) without escaping, so only the exact label for the known name is rewritten; any other label
@@ -88,6 +94,23 @@ function Confirm({ ask, busy, onYes, onClose }: { ask: Ask; busy: boolean; onYes
   </dialog>
 }
 
+/** Restart a tab that Tether could not fully check. Cancel has the focus: the safe answer is the default. */
+function RestartConfirm({ hold, busy, onYes, onClose }: { hold: RestartHold; busy: boolean; onYes: () => void; onClose: () => void }) {
+  const modal = useModal(true, onClose)
+  useReturnFocus()
+  const described = `${hold.ask.changed ? 'restart-confirm-changed ' : ''}restart-confirm-reasons restart-confirm-warning`
+  return <dialog {...modal} className="sheet undo-confirm" role="alertdialog" aria-labelledby="restart-confirm-title" aria-describedby={described}>
+    <div className="sheet-heading"><h2 id="restart-confirm-title">Restart without a full check?</h2></div>
+    {hold.ask.changed && <p id="restart-confirm-changed" className="hint">Tether checked the tab again. Read the reasons again.</p>}
+    <ul id="restart-confirm-reasons" className="undo-effects">{hold.ask.reasons.map(line => <li key={line}>{line}</li>)}</ul>
+    <p id="restart-confirm-warning" className="restart-warning">If a temporary side chat, a reviewer or a script still runs in this tab, the restart ends it.</p>
+    <div className="sheet-buttons">
+      <button type="button" className="secondary" autoFocus disabled={busy} onClick={onClose}>Cancel</button>
+      <button type="button" className="danger" disabled={busy} onClick={onYes}>{busy ? 'Restarting…' : 'Restart anyway'}</button>
+    </div>
+  </dialog>
+}
+
 function HistorySheet({ api, busy, onRun, onClose, version }: { api: Api; busy: boolean; onRun: (direction: Direction, id: string) => void; onClose: () => void; version: number }) {
   useTetherZone()
   const modal = useModal(true, onClose)
@@ -129,12 +152,13 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
 }) {
   const [toast, setToast] = useState<Toast | null>(null)
   const [ask, setAsk] = useState<Ask | null>(null)
+  const [hold, setHold] = useState<RestartHold | null>(null)
   const [busy, setBusy] = useState(false)
   const [version, setVersion] = useState(0)
   const running = useRef(false)
   // The toast's Redo or Undo runs the same function again; a ref, because run cannot name itself.
   const again = useRef<(direction: Direction, id?: string) => Promise<void>>(async () => {})
-  const retry = useRef<(offer: RestartOffer) => Promise<void>>(async () => {})
+  const retry = useRef<(offer: RestartOffer, confirmed?: { thread: string; token: string }) => Promise<void>>(async () => {})
   const latest = useRef({ api, onChanged })
   useEffect(() => { latest.current = { api, onChanged } })
 
@@ -170,7 +194,8 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
   }, [])
   useEffect(() => { again.current = run }, [run])
 
-  const restart = useCallback(async (offer: RestartOffer) => {
+  /** confirmed: the chat and token of a "Restart anyway" the person said yes to. */
+  const restart = useCallback(async (offer: RestartOffer, confirmed?: { thread: string; token: string }) => {
     if (running.current) return
     running.current = true
     setBusy(true)
@@ -178,7 +203,7 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
     try {
       // A new chat gets its id with its first message, after the move: read the tab's chat now. Until then
       // the session list holds a "pending-…" placeholder, which is not a chat id.
-      let thread = offer.thread
+      let thread = confirmed?.thread ?? offer.thread
       if (!thread || !CHAT_ID.test(thread)) {
         const tab = (await latest.current.api<SessionsData>('sessions')).sessions.find(item => item.id === offer.pane)
         if (!tab) { setToast({ text: 'That tab has closed.', at: Date.now() }); return }
@@ -188,11 +213,22 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
         setToast({ text: `Send this tab's first message, then restart it to load project ${offer.name}.`, at: Date.now(), action: again, restart: true })
         return
       }
-      const result = await latest.current.api<Restarted>('restart-tab', { pane: offer.pane, thread, project: offer.project, session: offer.session },
-        undefined, undefined, 20000)
+      const result = await latest.current.api<Restarted | RestartAsk>('restart-tab', { pane: offer.pane, thread, project: offer.project,
+        session: offer.session, ...(confirmed ? { confirmed: confirmed.token } : {}) }, undefined, undefined, 20000)
+      if (isRestartAsk(result)) {
+        const next = { offer, thread, ask: result }
+        // After a yes, a new answer (other reasons, or the token ran out) keeps the dialog open with the new reasons.
+        if (confirmed) { setHold(next); return }
+        const more = result.reasons.length > 1 ? ` (${result.reasons.length - 1} more)` : ''
+        setToast({ text: `Tether could not fully check this tab. ${result.reasons[0] ?? ''}${more}`, at: Date.now(), restart: true,
+          action: { label: 'Restart anyway…', run: () => setHold(next) } })
+        return
+      }
+      setHold(null)
       setToast({ text: result.started ? `Restarted. The tab now loads project ${offer.name}.` : result.warning || 'The tab restarted. Open it to check.', at: Date.now() })
       latest.current.onChanged()
     } catch (error) {
+      setHold(null)
       // A refusal (busy agent, unsent draft) keeps the offer, so the person can try again once the tab is ready.
       setToast({ text: errorText(error), at: Date.now(), action: again, restart: true })
     } finally {
@@ -278,6 +314,8 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
       </div>}
     </div>
     {ask && <Confirm ask={ask} busy={busy} onClose={() => setAsk(null)} onYes={() => void run(ask.direction, ask.id, ask.token)} />}
-    {history && !ask && <HistorySheet api={api} busy={busy} version={version} onClose={() => onHistory(false)} onRun={(direction, id) => void run(direction, id)} />}
+    {hold && !ask && <RestartConfirm hold={hold} busy={busy} onClose={() => setHold(null)}
+      onYes={() => void restart(hold.offer, { thread: hold.thread, token: hold.ask.token })} />}
+    {history && !ask && !hold && <HistorySheet api={api} busy={busy} version={version} onClose={() => onHistory(false)} onRun={(direction, id) => void run(direction, id)} />}
   </>
 }
