@@ -290,8 +290,8 @@ class Reviewers(Base):
         self.assertIn('with the strongest model and high effort.', default)
         self.assertIn('with its default model and medium effort.', default)
         self.assertIn('Do not start a reviewer tab. Review the change yourself.', default)
-        self.assertIn('\nReviewer effort: high at most, never xhigh or max.', default)
-        self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for small side jobs.', default)
+        self.assertIn('\nClaude reviewers use high effort, never xhigh or max.', default)
+        self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for side jobs.', default)
         self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
                       'deploy); later findings to the backlog.', default)
         self.assertIn(f'`/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '

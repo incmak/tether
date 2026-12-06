@@ -857,7 +857,12 @@ class AgentTabsTests(unittest.TestCase):
             self.assertFalse(server.SEND_LOCK.locked())
             return {'state': states[entry['id']]}
 
-        with patch.object(server, 'shared_status', side_effect=status) as shared:
+        def discover(**_):
+            self.assertFalse(server.SEND_LOCK.locked())  # discovery can wait on tmux: never under the write lock
+            return self.entries
+
+        with patch.object(server, 'shared_status', side_effect=status) as shared, \
+                patch.object(server, 'sessions', side_effect=discover) as sessions:
             self.assertEqual(self.request({'action': 'working'}), (200, {
                 'session': '$7',
                 'working': [{'pane': '%13', 'name': 'Claude worker', 'agent': 'claude'},
@@ -865,6 +870,7 @@ class AgentTabsTests(unittest.TestCase):
                 'unknown': [{'pane': '%15', 'name': 'Antigravity worker', 'agent': 'antigravity'}],
             }))
             self.assertEqual([call.args[0]['id'] for call in shared.call_args_list], list(states))
+            sessions.assert_called()
         self.assertEqual(review_links.reviewed_by(), {})
         self.run.assert_not_called()
 

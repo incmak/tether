@@ -401,8 +401,8 @@ REVIEWER_CHOICES = (
     'Light: docs, copy, styles and small fixes. Do not start a reviewer tab. Review the change yourself.',
 )
 REVIEWER_LIMITS = (
-    'Reviewer effort: high at most, never xhigh or max. Fable only when the user asks or for a critical review; Sonnet '
-    'only for small side jobs. Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, '
+    'Claude reviewers use high effort, never xhigh or max. Fable only when the user asks or for a critical '
+    'review; Sonnet only for side jobs. Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, '
     'security, deploy); later findings to the backlog.'
 )
 

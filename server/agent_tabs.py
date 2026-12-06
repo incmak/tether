@@ -345,6 +345,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         undo.record_tab_start(pane, run)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
         return
+    if body.get('action') == 'working':
+        # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.keep_sessions = True
+        handler.respond(200, _working_tabs(caller, entries, status))
+        return
     with lock:
         action = body.get('action')
         if action != 'done':
@@ -413,10 +422,6 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                 'reviewing': [row(worker, pane in held.get(worker, ()))
                               for worker, reviewers in links.items() if pane in reviewers],
                 'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])]}
-        elif action != 'working':
+        else:
             raise ValueError('Unknown action.')
-    if action == 'working':
-        # A miss in the shared status cache can wait on tmux. Do not hold the pane write lock for it.
-        handler.keep_sessions = True
-        result = 200, _working_tabs(caller, entries, status)
     handler.respond(*result)

@@ -364,6 +364,14 @@ class BacklogTests(unittest.TestCase):
             'B2 Inbox marked [priority]', 'B7 Marked [priority] [doing: codex]', 'B8 Also marked [priority]',
             'B1 Inbox first', 'B3 First'], 8))
 
+    def test_next_items_gives_ids_to_items_typed_without_one(self):
+        backlog.folder().mkdir(parents=True, exist_ok=True)
+        backlog._path().write_text('## tether\n- [ ] Typed by hand\n- [ ] Also typed\n  - Priority: yes\n')
+        priority, candidates = backlog.next_items('tether')
+        self.assertRegex(priority[0], r'^B[0-9]+ Also typed$')
+        self.assertRegex(candidates[0], r'^B[0-9]+ Typed by hand$')
+        self.assertIn(f' #{candidates[0].split()[0]}\n', backlog._path().read_text())  # hand finds it by this ID
+
     def test_next_items_only_returns_open_unclaimed_items_in_the_project(self):
         state = backlog.save('- [ ] Inbox\n  - Priority: yes\n'
                              '## tether\n- [ ] Claimed priority\n  - Priority: yes\n\n  - Doing: codex\n'

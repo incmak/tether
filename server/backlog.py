@@ -1264,8 +1264,8 @@ def show(query, project=''):
 
 
 def next_items(project=''):
-    """Open, unclaimed items in this project's section, split by priority."""
-    lines = _lines(read()['text'])
+    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID."""
+    lines = _lines(numbered()['text'])
     priority, candidates = [], []
     for at, _ in _open_items(lines, project, include_inbox=False):
         details = lines[at + 1:_item_end(lines, at)]
