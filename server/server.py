@@ -4042,7 +4042,8 @@ class Handler(BaseHTTPRequestHandler):
                                  last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
                                  status=shared_status, send=partial(review_send, held=True), timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
-                                 screen_write=screen_write, web_draft=partial(_web_draft, bounded=True))
+                                 screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                 user_prompt_at=task_user_prompt_at)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -4085,7 +4086,8 @@ class Handler(BaseHTTPRequestHandler):
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(send_text, held=True, resume_check=resume_check),
                                   last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
-                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True))
+                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                  user_prompt_at=task_user_prompt_at)
                 return
             if self.path == '/mobile/api/preview':
                 try:

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_tabs
+import auto_resume
 import backlog
 import backlog_release
 import helper_close
@@ -92,6 +94,12 @@ class FakeTmux:
             return subprocess.CompletedProcess(command, 0 if row else 1, stdout=identity)
         if command[1:] == ['display-message', '-p', '#{pid}:#{start_time}']:
             return subprocess.CompletedProcess(command, 0, stdout='10:20\n')
+        if command[1:4] == ['if-shell', '-F', '#{==:#{pid}:#{start_time},10:20}']:
+            kill, sep, mark = command[4].partition(' ; ')
+            assert sep and mark == 'display-message -p ' + auto_resume._DONE, command
+            assert command[5] == 'display-message -p ' + auto_resume._OTHER, command
+            self([command[0], *shlex.split(kill)])
+            return subprocess.CompletedProcess(command, 0, stdout=auto_resume._DONE + '\n')
         self.writes.append(command[1:])
         if command[1] == 'set-option':
             for part in ' '.join(command[1:]).split(' ; '):

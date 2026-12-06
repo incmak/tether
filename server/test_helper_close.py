@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import helper_close
+import helper_tabs
 import undo
 import undo_store
 from test_audit import fifo_watchdog
@@ -50,6 +51,58 @@ class Tmux:
             self.killed.append(args[-1])
             self.panes.pop(args[-1], None)
         return subprocess.CompletedProcess(args, 0, '', '')
+
+
+class MatchingPaneTests(unittest.TestCase):
+    def test_matching_close_binds_the_kill_and_journals_only_on_the_checked_server(self):
+        auto_resume = helper_close.auto_resume
+        pane = '%2'
+        entry = dict(id=pane, tmux_session='$1', agent='shell', pane_pid=22)
+        for current in ('10:20', '11:21'):
+            with (self.subTest(current=current),
+                  patch.object(helper_close.groups, 'closing', return_value=nullcontext()),
+                  patch.object(auto_resume, 'forget_pane') as forget,
+                  patch.object(helper_close, 'release_reviews') as release):
+                kills = []
+
+                def run(args, **kwargs):
+                    if args[-1] == helper_close.CLOSE_FORMAT:
+                        output = '10:20\t%2\t$1\t22\n'
+                    elif args[1] == 'if-shell':
+                        self.assertEqual(args[2:], [
+                            '-F', '#{==:#{pid}:#{start_time},10:20}',
+                            f"'kill-pane' '-t' '%2' ; display-message -p {auto_resume._DONE}",
+                            'display-message -p ' + auto_resume._OTHER])
+                        if current == '10:20':
+                            kills.append(pane)
+                            output = auto_resume._DONE + '\n'
+                        else:
+                            output = auto_resume._OTHER + '\n'
+                    elif args[1:] == ['kill-pane', '-t', pane]:
+                        kills.append(pane)
+                        output = ''
+                    else:
+                        self.fail(f'Unexpected tmux command {args}')
+                    return subprocess.CompletedProcess(args, 0, output, '')
+
+                def close():
+                    helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(entry),
+                                                    bucket='idle', server='10:20', fresh=lambda: [entry],
+                                                    status=lambda _: {'state': 'Shell'})
+
+                journal = undo.CloseJournal('Closed tab', '10:20')
+                if current == '10:20':
+                    journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+                    self.assertEqual((journal.closed, kills), ([pane], [pane]))
+                    forget.assert_called_once_with(pane, run=run)
+                    release.assert_called_once_with(pane)
+                else:
+                    with self.assertRaisesRegex(helper_tabs.Stale, helper_close.CLOSE_CHANGED):
+                        journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+                    self.assertEqual((journal.closed, kills), ([], []))
+                    forget.assert_not_called()
+                    release.assert_not_called()
+                self.assertIsNone(journal.pending)
 
 
 class CloserTests(unittest.TestCase):

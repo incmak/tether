@@ -10,6 +10,7 @@ A task helper stays until its owner is gone: its result can matter to the user.
 A tab that works, waits on a prompt, or that someone views stays open. Timers start fresh after a server restart.
 Each close writes a tab.close audit record with its reason.
 """
+from contextlib import nullcontext
 import re
 import subprocess
 import sys
@@ -35,14 +36,19 @@ CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
 
 
-def close_pane(pane, run, *, guard=None):
+def close_pane(pane, run, *, guard=None, hold=None, server=None):
     """The shared close: forget the resume record, end the pane, drop its review links."""
     if guard is None:
         auto_resume.forget_pane(pane, run=run)
+    kill = auto_resume._bound(run, server) if server is not None else run
     with groups.closing(pane, run):  # its auto stack goes when empty or root-only
-        if guard is not None:
-            guard()
-        run([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+        with (hold() if hold is not None else nullcontext()):
+            if guard is not None:
+                guard()
+            try:
+                kill([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
+            except auto_resume.ServerChanged as exc:
+                raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)
     release_reviews(pane)
@@ -63,7 +69,7 @@ def close_bucket(status):
     return 'idle' if task_tree.state(status) == 'idle' else 'working'
 
 
-def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None):
+def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None, hold=None):
     """Read the conversation and its state after Undo is ready, immediately before the kill."""
     def guard():
         entries = fresh()
@@ -82,7 +88,7 @@ def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, r
                 or current.get('pane_pid') is not None and identity[3] != str(current['pane_pid'])):
             raise helper_tabs.Stale(CLOSE_CHANGED)
 
-    close_pane(pane, run, guard=guard)
+    close_pane(pane, run, guard=guard, hold=hold, server=server)
 
 
 def release_reviews(pane):

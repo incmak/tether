@@ -2010,6 +2010,12 @@ class HookRouteTests(unittest.TestCase):
                     self.assertFalse(server.SEND_LOCK.locked())
             self.assertEqual(record.call_count, 2)
 
+    def test_tidy_routes_pass_user_prompt_lookup(self):
+        for action, reply in (('close', {'closed': '%2'}), ('dismiss', {'accepted': True})):
+            with self.subTest(action=action), patch.object(self.server.tab_tidy, 'act', return_value=reply) as act:
+                self.assertEqual(self.request(action), (200, reply))
+                self.assertIs(act.call_args.kwargs['user_prompt_at'], self.server.task_user_prompt_at)
+
     def test_coordinator_dismisses_the_verified_dialog_through_the_hook(self):
         server = self.server
         self.world.entries[1].update(agent='codex', agent_version='0.172.0')

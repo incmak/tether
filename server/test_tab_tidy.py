@@ -1,5 +1,6 @@
 """Fixture and mock coverage for tab tidy. No real tmux commands or agent processes."""
 import unittest_isolated  # noqa: F401
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import subprocess
@@ -10,7 +11,9 @@ from unittest.mock import Mock, patch
 import audit
 import auto_resume
 import helper_tabs
+import injected_prompts
 import pane_transition
+import prefs_sync
 import prompt_actions
 import tab_tidy
 import terminal_input
@@ -19,6 +22,7 @@ import undo
 CALLER_THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 TARGET_THREAD = '3c4a9a50-2c1e-4c5f-9b67-8d1f0e2a7b11'
 FIXTURES = Path(__file__).parent / 'fixtures'
+CENTERS_WITH_BACK = ('all_120.ansi', 'narrow_44.ansi', 'narrow_60.ansi', 'all_80.ansi', 'help_120.ansi')
 
 
 def read(folder, name):
@@ -29,8 +33,8 @@ def trust():
     return read('claude_2.1.337_trust', 'trust_80.ansi')
 
 
-def center():
-    return read('codex_0.172.0_command_center', 'no_thread_120.ansi')
+def center(name='no_thread_120.ansi'):
+    return read('codex_0.172.0_command_center', name)
 
 
 def signin(name='calling-bullet.ansi'):
@@ -45,7 +49,7 @@ class StuckScreenTests(unittest.TestCase):
              ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
               'tether_tab_120.txt', 'tether_tab_120.ansi')),
             ('codex', 'codex-command-center', 'codex_0.172.0_command_center',
-             ('all_120.ansi', 'narrow_44.ansi', 'narrow_60.ansi', 'no_thread_120.ansi')),
+             ('no_thread_120.ansi', 'reference_no_thread_120.ansi')),
             ('codex', 'codex-app-signin', 'codex_0.172.0_app_signin', ('calling-bullet.ansi', 'calling-circle.ansi')),
         )
         for agent, kind, folder, names in fixtures:
@@ -54,6 +58,11 @@ class StuckScreenTests(unittest.TestCase):
                     frame = read(folder, name)
                     self.assertEqual(tab_tidy.stuck_screen({'agent': agent, 'agent_version': '9.9.9'}, frame),
                                      {'kind': kind, 'digest': helper_tabs.digest(prompt_actions.plain(frame))})
+
+    def test_command_center_with_back_is_never_first_run(self):
+        for name in CENTERS_WITH_BACK:
+            with self.subTest(name=name):
+                self.assertIsNone(tab_tidy.stuck_screen({'agent': 'codex'}, center(name)))
 
     def test_rejects_nonmatching_screens(self):
         normal_approval = ('──────────────────────────────────────\n Bash command\n\n ls -la\n\n'
@@ -96,6 +105,7 @@ class TidyTests(unittest.TestCase):
         self.capture = Mock(return_value='ready')
         self.web_draft = Mock(return_value='')
         self.timeline = Mock(return_value={'finished': 10})
+        self.user_prompt_at = Mock(return_value=0)
         self.last_reply = Mock(return_value='Work finished.\nNeeds you: no')
         self.watching = Mock(return_value=False)
         self.draft = self.enterContext(patch.object(terminal_input, 'prompt_draft', return_value=[]))
@@ -112,6 +122,8 @@ class TidyTests(unittest.TestCase):
         self.processes = self.enterContext(patch.object(tab_tidy.procinfo, 'table', return_value={22: (1, 'zsh')}))
         self.save_undo = self.enterContext(patch.object(undo, 'capture_safe', return_value={'name': 'Worker'}))
         self.close = self.enterContext(patch.object(undo, 'close_tab', side_effect=lambda *_, close, **kw: close()))
+        self.on_kill = Mock()
+        self.real_choose = terminal_input.menu_choose
         self.choose = self.enterContext(patch.object(terminal_input, 'menu_choose'))
         self.clear = self.enterContext(patch.object(tab_tidy.attention.STORE, 'clear'))
 
@@ -125,7 +137,18 @@ class TidyTests(unittest.TestCase):
         elif verb == 'display-message' and fmt == '#{pane_id}\t#{pane_pid}\t#{pane_current_command}':
             output = '%2\t22\tzsh\n'
         elif verb == 'kill-pane' and args[-2:] == ['-t', '%2']:
+            self.on_kill()
             self.events.append('kill')
+            output = ''
+        elif verb == 'if-shell' and args[2:] == [
+                '-F', '#{==:#{pid}:#{start_time},17:30}',
+                f"'kill-pane' '-t' '%2' ; display-message -p {auto_resume._DONE}",
+                'display-message -p ' + auto_resume._OTHER]:
+            self.on_kill()
+            self.events.append('kill')
+            output = auto_resume._DONE + '\n'
+        elif verb == 'send-keys' and args[2:4] == ['-t', '%2']:
+            self.events.append(args[4])
             output = ''
         else:
             self.fail(f'Unexpected tmux command {args}')
@@ -145,11 +168,13 @@ class TidyTests(unittest.TestCase):
         return tab_tidy.act({'action': action, 'session': '%1', 'pane': pane}, via=via, lock=self.lock,
                             fresh=self.fresh, run=self.run_tmux, status=self.status, capture=self.capture,
                             timeline=self.timeline, last_reply=self.last_reply, watching=self.watching,
+                            user_prompt_at=self.user_prompt_at,
                             web_draft=self.web_draft, write_note=self.write_note, clock=lambda: 0,
                             screen_write=self.screen_write)
 
     def record_detail(self, outcome):
-        rows = [row.kwargs for row in self.audit.call_args_list if row.args[0] == 'tab.tidy']
+        rows = [row.kwargs for row in self.audit.call_args_list
+                if row.args[0] == 'tab.tidy' and row.kwargs['outcome'] != 'started']
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['outcome'], outcome)
         self.assertEqual(rows[0]['caller'], '%1')
@@ -187,6 +212,29 @@ class TidyTests(unittest.TestCase):
         self.timeline.return_value = {}
         self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD)}
         self.assertEqual(self.act(), {'closed': '%2'})
+
+    def test_coordinator_refuses_done_mark_older_than_user_prompt(self):
+        self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}
+        self.user_prompt_at.return_value = 13
+        self.last_reply.return_value = 'Please choose.\nNeeds you: yes'
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
+            self.act()
+        self.close.assert_not_called()
+
+    def test_coordinator_accepts_done_mark_after_user_prompt(self):
+        self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}
+        self.user_prompt_at.return_value = 11
+        self.last_reply.return_value = 'Please choose.\nNeeds you: yes'
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertEqual(self.user_prompt_at.call_count, 2)
+
+    def test_coordinator_refuses_when_done_mark_cannot_be_verified(self):
+        self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}
+        for error in (injected_prompts.ProvenanceUnknown(at=13), injected_prompts.ReceiptsUnreadable()):
+            with self.subTest(error=type(error)), self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
+                self.user_prompt_at.side_effect = error
+                self.act()
+        self.close.assert_not_called()
 
     def test_coordinator_closes_crashed_helper(self):
         self.shell()
@@ -274,6 +322,20 @@ class TidyTests(unittest.TestCase):
             self.act()
         self.close.assert_not_called()
 
+    def test_close_refuses_command_center_when_discovery_found_a_conversation(self):
+        for name in CENTERS_WITH_BACK + ('no_thread_120.ansi',):
+            with self.subTest(name=name):
+                self.first_run('codex')
+                self.target['codex_unresolved'] = True
+                self.capture.return_value = center(name)
+                with self.assertRaisesRegex(RuntimeError, 'That tab already has a conversation.'):
+                    self.act()
+        self.target.update(codex_unresolved=False, codex_candidates=[TARGET_THREAD])
+        with self.assertRaisesRegex(RuntimeError, 'That tab already has a conversation.'):
+            self.act()
+        self.close.assert_not_called()
+        self.on_kill.assert_not_called()
+
     def test_close_refuses_signin_with_dismiss_instruction(self):
         self.app_signin()
         with self.assertRaisesRegex(RuntimeError, 'dismiss --pane %2'):
@@ -319,7 +381,7 @@ class TidyTests(unittest.TestCase):
         self.close.assert_not_called()
 
     def test_writes_one_note_with_both_drafts_before_close(self):
-        self.draft.return_value = ['terminal draft', '```']
+        self.draft.return_value = ['', 'terminal draft ```', '  ']
         self.web_draft.return_value = 'web draft\n'
         self.assertEqual(self.act(), {'closed': '%2'})
         [(event, pid, note, text), kill] = self.events
@@ -328,13 +390,25 @@ class TidyTests(unittest.TestCase):
         self.assertTrue(text.startswith('# Unsent draft from tab Worker\n'))
         self.assertIn('Coordinator (%1, coordinator)', text)
         self.assertIn(TARGET_THREAD, text)
-        self.assertIn('````text\nterminal draft\n```\n````', text)
+        self.assertIn('````text\n\nterminal draft ```\n  \n````', text)
         self.assertIn('```text\nweb draft\n\n```', text)
         detail = self.record_detail('done')
         self.assertEqual(detail['note'], note)
         self.assertNotIn('draft\n', str(detail))
         self.assertNotIn('terminal draft', str(detail))
         self.assertNotIn('web draft', str(detail))
+
+    def test_refuses_terminal_draft_that_takes_multiple_rows(self):
+        for name in ('soft_wrap.ansi', 'hard_newline.ansi', 'long_token.ansi'):
+            with self.subTest(name=name):
+                frame = read('claude_2.1.336_wrapped_draft', name)
+                # Replay the captured composer through the real parser, while mocking the screen read.
+                self.draft.return_value = terminal_input._captured_draft(
+                    self.target, self.run_tmux, frame, read_only=True)
+                with self.assertRaisesRegex(RuntimeError, 'unsent terminal draft on more than one row'):
+                    self.act()
+        self.assertEqual(self.events, [])
+        self.close.assert_not_called()
 
     def test_refuses_missing_project_or_failed_note_write(self):
         self.web_draft.return_value = 'unsent text'
@@ -365,6 +439,88 @@ class TidyTests(unittest.TestCase):
             self.act()
         self.assertEqual(self.events, [])
 
+    def test_prefs_lock_covers_final_web_draft_read_and_kill(self):
+        def can_save():
+            if prefs_sync.LOCK.acquire(blocking=False):
+                prefs_sync.LOCK.release()
+                return True
+            return False
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            lock_checks = []
+
+            def web_draft(pane):
+                lock_checks.append(pool.submit(can_save).result(timeout=2))
+                return ''
+
+            self.web_draft.side_effect = web_draft
+            self.on_kill.side_effect = lambda: lock_checks.append(pool.submit(can_save).result(timeout=2))
+            self.assertEqual(self.act(), {'closed': '%2'})
+            self.assertEqual(lock_checks, [True, False, False])
+            self.assertTrue(pool.submit(can_save).result(timeout=2))
+
+    def test_prefs_lock_timeout_refuses_close(self):
+        with patch.object(prefs_sync, 'LOCK') as lock:
+            lock.acquire.return_value = False
+            with self.assertRaisesRegex(helper_tabs.Stale, 'Tether is saving a draft for that tab. Try again.'):
+                self.act()
+            lock.acquire.assert_called_once_with(timeout=2)
+            lock.release.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_close_and_dismiss_refuse_when_start_audit_fails(self):
+        self.audit.side_effect = lambda *args, **detail: None if detail.get('outcome') == 'started' else {}
+        with self.assertRaisesRegex(RuntimeError, 'Tether could not write the audit record, so it made no change.'):
+            self.act()
+        self.app_signin()
+        with self.assertRaisesRegex(RuntimeError, 'Tether could not write the audit record, so it made no change.'):
+            self.act('dismiss')
+        self.close.assert_not_called()
+        self.on_kill.assert_not_called()
+        self.choose.assert_not_called()
+        self.assertEqual([row.kwargs['outcome'] for row in self.audit.call_args_list],
+                         ['started', 'refused', 'started', 'refused'])
+
+    def test_start_audit_precedes_kill_and_final_audit_follows_it(self):
+        outcomes = []
+
+        def record(kind, summary, **detail):
+            if kind == 'tab.tidy':
+                outcomes.append(detail['outcome'])
+            return {}
+
+        self.audit.side_effect = record
+        self.on_kill.side_effect = lambda: outcomes.append('kill')
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertEqual(outcomes, ['started', 'kill', 'done'])
+
+    def test_interrupted_close_audits_unknown_outcome(self):
+        self.close.side_effect = undo.CloseInterrupted('Close uncertain', [], 'checkpoint', 'Closed tab Worker',
+                                                      unknown=['Worker'])
+        with self.assertRaises(undo.CloseInterrupted):
+            self.act()
+        self.assertEqual(self.record_detail('unknown')['error'], 'Close uncertain')
+
+    def test_dismiss_audits_value_error_as_refused_and_tmux_timeout_as_unknown(self):
+        self.app_signin()
+        self.choose.side_effect = ValueError('Invalid selection')
+        with self.assertRaises(ValueError):
+            self.act('dismiss')
+        self.assertEqual(self.record_detail('refused')['error'], 'Invalid selection')
+
+        def lose_key_ack(entry, choice, *, run, **_):
+            args = [tab_tidy.paths.TMUX, 'send-keys', '-t', '%2', 'Enter']
+            run(args)
+            raise subprocess.TimeoutExpired(args, 5)
+
+        self.audit.reset_mock()
+        self.events.clear()
+        self.choose.side_effect = lose_key_ack
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.act('dismiss')
+        self.record_detail('unknown')
+        self.assertEqual(self.events, ['screen lock', 'Enter'])
+
     def test_revoked_authority_after_capture_prevents_the_kill(self):
         self.links.side_effect = ({}, {'%7': ['%2']})
         with self.assertRaisesRegex(helper_tabs.Stale, 'That tab is a reviewer'):
@@ -391,12 +547,33 @@ class TidyTests(unittest.TestCase):
                 self.clear.reset_mock()
                 self.assertEqual(self.act(action='dismiss', via=via), {'accepted': True})
                 menu = terminal_input.verified_numbered_menu(self.target, signin(), app_signin=True)
-                self.choose.assert_called_once_with(self.target, 2, label='Back', revision=terminal_input.menu_digest(menu),
-                                                   run=self.run_tmux, app_signin=True)
+                self.choose.assert_called_once()
+                args, kwargs = self.choose.call_args
+                self.assertEqual(args, (self.target, 2))
+                self.assertTrue(callable(kwargs.pop('run')))
+                self.assertEqual(kwargs, dict(label='Back', revision=terminal_input.menu_digest(menu), app_signin=True))
                 self.clear.assert_called_once_with('%2', TARGET_THREAD)
                 self.assertEqual(self.record_detail('done')['screen'], 'codex-app-signin')
         self.assertEqual(self.events, ['screen lock', 'screen lock'])
         self.close.assert_not_called()
+
+    def test_dismiss_menu_change_is_unknown_only_after_a_key(self):
+        self.app_signin()
+        self.choose.side_effect = lambda *args, **kw: self.real_choose(*args, **kw, sleep=lambda _: None)
+        initial = signin()
+        changed = initial.replace('2. Back', '2. Continue')
+        for frames, outcome, events in (
+                ((initial, changed), 'refused', ['screen lock']),
+                ((initial, initial, changed), 'unknown', ['screen lock', 'Down'])):
+            with (self.subTest(outcome=outcome), patch.object(terminal_input, 'verify'),
+                  patch.object(terminal_input, 'capture', side_effect=frames)):
+                self.events.clear()
+                self.audit.reset_mock()
+                with self.assertRaises(terminal_input.MenuChanged):
+                    self.act('dismiss')
+                self.assertEqual(self.events, events)
+                self.record_detail(outcome)
+        self.clear.assert_not_called()
 
     def test_dismiss_refuses_other_screens(self):
         for agent, frame, version in [('claude', trust(), '2.1.337'), ('codex', center(), '0.172.0'),

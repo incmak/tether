@@ -224,14 +224,15 @@ def _before_helper_send(helper, run):
 
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None, fresh_status=None,
-           web_draft=None, watching=None, screen_write=None):
+           web_draft=None, watching=None, screen_write=None, user_prompt_at=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     send_lock = lock if send_lock is None else send_lock
     action = body.get('action')
     if tab_tidy.handles(body):
         tidy = dict(fresh=fresh or sessions, run=run, status=fresh_status or status, timeline=timeline,
-                    last_reply=last_reply, web_draft=web_draft, watching=watching, screen_write=screen_write)
+                    last_reply=last_reply, user_prompt_at=user_prompt_at, web_draft=web_draft,
+                    watching=watching, screen_write=screen_write)
         result = (close_tab(body, sessions=sessions, send_lock=send_lock, **tidy) if action == 'close'
                   else tab_tidy.act(body, via='owner', lock=send_lock, **tidy))
         handler.respond(200, result)

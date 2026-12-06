@@ -14,9 +14,11 @@ import codex_command_center
 import delegate
 import helper_close
 import helper_tabs
+import injected_prompts
 import needs
 import pane_transition
 import paths
+import prefs_sync
 import procinfo
 import projects
 import prompt_actions
@@ -60,7 +62,7 @@ def stuck_screen(entry, styled):
     if agent == 'claude' and _claude_trust(plain):
         kind = 'claude-trust'
     elif agent == 'codex' and (center := codex_command_center.parse(styled, allow_clipped=True)) and (
-            center['state'] in ('list', 'help')):
+            center['state'] == 'list' and center['back'] is False):
         kind = 'codex-command-center'
     elif agent == 'codex' and choice_state.numbered_prompt(styled, 'codex') and (
             terminal_input.verified_numbered_menu(entry, styled, app_signin=True)):
@@ -136,7 +138,7 @@ def _ready(caller, target):
             raise pane_transition.Conflict('This tab is asleep. Wake it first.')
 
 
-def close_case(target, info, screen, record, run, *, server, role, timeline, last_reply, watching, version):
+def close_case(target, info, screen, record, run, *, server, role, timeline, last_reply, user_prompt_at, watching, version):
     pane = target['id']
     if screen == 'codex-app-signin':
         raise RuntimeError(f"That tab shows Codex's app sign-in dialog. Run dismiss --pane {pane} first.")
@@ -145,6 +147,8 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
         raise RuntimeError('Someone views that tab now. Try again later.')
     if info['state'] == 'Working':
         raise RuntimeError('That tab is working. Close it after its work is done.')
+    if target.get('codex_unresolved') or target.get('codex_candidates'):
+        raise RuntimeError('That tab already has a conversation.')
     if target['agent'] == 'shell':
         # Moving a regular tab can create a placement record with the tab itself as opener.
         if not record or record['owner_pane'] == pane:
@@ -164,17 +168,21 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
     if info['state'] != 'Idle' or not thread:
         raise RuntimeError("Tether cannot confirm that tab's conversation and idle state right now. Try again in a moment.")
     # Owners and linked reviewers could already close a quiet, verified conversation on request.
-    if role == 'coordinator' and not _finished(target, info, run, timeline, last_reply):
+    if role == 'coordinator' and not _finished(target, info, run, timeline, last_reply, user_prompt_at):
         raise RuntimeError('Tether cannot confirm that tab finished without a question for the user.')
     return 'idle'
 
 
-def _finished(target, info, run, timeline, last_reply):
+def _finished(target, info, run, timeline, last_reply, user_prompt_at):
     pane = target['id']
     if needs.summary(info):
         return False
-    if task_tree.manual_mark(target, helper_tabs.read_panes(run).get(pane)):
-        return True
+    options = helper_tabs.read_panes(run).get(pane)
+    try:
+        if task_tree.manual_mark(target, options, user_prompt_at):
+            return True
+    except injected_prompts.ReceiptsUnreadable:  # includes ProvenanceUnknown
+        return False
     if not timeline(pane).get('finished'):
         return False
     reply = last_reply(target)
@@ -183,16 +191,19 @@ def _finished(target, info, run, timeline, last_reply):
 
 def _drafts(target, case, run, web_draft, version):
     try:
-        terminal = '\n'.join(terminal_input.prompt_draft(target, run, read_only=True)) if case == 'idle' else ''
+        rows = terminal_input.prompt_draft(target, run, read_only=True) if case == 'idle' else []
     except ERRORS as exc:
         raise RuntimeError('Tether could not read the unsent drafts. ' + _screen_refusal(target, version)) from exc
+    if sum(bool(row.rstrip()) for row in rows) > 1:
+        raise RuntimeError('That tab has an unsent terminal draft on more than one row. '
+                           'Tether cannot copy it exactly, so the tab stays open.')
     try:
         web = web_draft(target['id'])
         if not isinstance(web, str):
             raise ValueError('Invalid message-box draft.')
     except ERRORS as exc:
         raise RuntimeError('Tether could not read the unsent drafts in the Tether message box.') from exc
-    return terminal, web
+    return '\n'.join(rows), web
 
 
 def _save_drafts(caller, target, case, role, drafts, title, run, write_note, clock):
@@ -245,9 +256,25 @@ def _hold_resume():
         auto_resume.transition_lock.release()
 
 
+@contextmanager
+def _hold_prefs():
+    if not prefs_sync.LOCK.acquire(timeout=2):
+        raise helper_tabs.Stale('Tether is saving a draft for that tab. Try again.')
+    try:
+        yield
+    finally:
+        prefs_sync.LOCK.release()
+
+
+def _audit_start(detail):
+    if audit.record('tab.tidy', f'Tab {detail["action"]} started for {detail["target"]}',
+                    **dict(detail, outcome='started')) is None:
+        raise RuntimeError('Tether could not write the audit record, so it made no change.')
+
+
 @backlog_release.budget()
 def close(caller, target, record, role, detail, *, fresh, run, status, capture, timeline, last_reply,
-          watching, web_draft, write_note, clock):
+          user_prompt_at, watching, web_draft, write_note, clock):
     pane = target['id']
     kind, server = auto_resume.server_id(run=run)
     if kind != 'up':
@@ -261,7 +288,8 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     def inspect(target, info, record):
         _capture_screen(target, run, capture, detail)
         return close_case(target, info, detail['screen'], record, run, server=server, role=role, timeline=timeline,
-                          last_reply=last_reply, watching=watching, version=detail['version'])
+                          last_reply=last_reply, user_prompt_at=user_prompt_at, watching=watching,
+                          version=detail['version'])
 
     info = close_status(target)
     case = detail['case'] = inspect(target, info, record)
@@ -291,14 +319,17 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     def guarded_close():
         helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(target),
                                         bucket=helper_close.close_bucket(info), server=server, fresh=fresh,
-                                        status=close_status, recheck=recheck)
+                                        status=close_status, recheck=recheck, hold=_hold_prefs)
 
+    _audit_start(detail)
     try:
         undo.close_tab(pane, run, saved, title, close=guarded_close, server=server)
     except undo.CloseInterrupted as exc:
         if exc.members:
             detail['outcome'] = 'done'
             audit.record('tab.close', f'Closed tab {title}', pane=pane)
+        elif exc.unknown:
+            detail['outcome'] = 'unknown'
         raise
     audit.record('tab.close', f'Closed tab {title}', pane=pane)
     return {'closed': pane}
@@ -313,16 +344,29 @@ def dismiss(target, detail, *, run, capture, screen_write, body):
         if detail['screen'] != 'codex-app-signin' or not target.get('writable'):
             raise RuntimeError(_screen_refusal(target, detail['version']))
         menu = terminal_input.verified_numbered_menu(target, styled, app_signin=True)
+        revision = terminal_input.menu_digest(menu)
+        key_attempted = False
+
+        def menu_run(args, **kwargs):
+            nonlocal key_attempted
+            if args[1] == 'send-keys':
+                key_attempted = True  # a failed tmux acknowledgement can still mean the key was sent
+            return run(args, **kwargs)
+
+        _audit_start(detail)
         try:
-            terminal_input.menu_choose(target, 2, label='Back', revision=terminal_input.menu_digest(menu),
-                                       run=run, app_signin=True)
-        except terminal_input.MenuChanged as exc:
-            raise terminal_input.MenuChanged(_screen_refusal(target, detail['version'])) from exc
+            terminal_input.menu_choose(target, 2, label='Back', revision=revision, run=menu_run, app_signin=True)
+        except Exception as exc:
+            if key_attempted or not isinstance(exc, (terminal_input.MenuChanged, ValueError)):
+                detail['outcome'] = 'unknown'
+            if isinstance(exc, terminal_input.MenuChanged):
+                raise terminal_input.MenuChanged(_screen_refusal(target, detail['version'])) from exc
+            raise
     attention.STORE.clear(pane, target.get('thread'))
     return {'accepted': True}
 
 
-def act(body, *, via, lock, fresh, run, status, timeline, last_reply, watching, web_draft, screen_write,
+def act(body, *, via, lock, fresh, run, status, timeline, last_reply, user_prompt_at, watching, web_draft, screen_write,
         capture=None, write_note=None, clock=time.time):
     pane = helper_tabs._pane(body)
     action, source = body['action'], body.get('session')
@@ -354,7 +398,8 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_reply, watching, 
                 if target['agent'] == 'shell':
                     stack.enter_context(_hold_resume())
                 result = close(caller, target, record, role, detail, fresh=fresh, run=run, status=status,
-                               capture=capture, timeline=timeline, last_reply=last_reply, watching=watching,
+                               capture=capture, timeline=timeline, last_reply=last_reply,
+                               user_prompt_at=user_prompt_at, watching=watching,
                                web_draft=web_draft, write_note=write_note or projects.write_note, clock=clock)
             detail['outcome'] = 'done'
             return result

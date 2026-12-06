@@ -16,6 +16,7 @@ import agent_tab_cli as cli
 import agent_tabs
 import audit
 import auth
+import auto_resume
 import caller_pane
 import delegate
 import review_links
@@ -347,7 +348,8 @@ class AgentTabsTests(unittest.TestCase):
                     self.assertEqual(self.request(dict(body, session='%13'))[0], 400)
                     self.assertEqual(self.request(body)[0], 200)
             send.assert_called_once()
-            self.assertEqual([call.args[0][-1] for call in self.kills()], ['%15'])
+            self.assertEqual([args[4] for args in self.kills()],
+                             [f"'kill-pane' '-t' '%15' ; display-message -p {auto_resume._DONE}"])
 
     def test_start_refuses_invalid_placement_before_launch_or_worktree(self):
         self.mock_placement()
@@ -381,11 +383,13 @@ class AgentTabsTests(unittest.TestCase):
                 patch.object(agent_tabs.auto_resume, 'forget_pane'):
             self.assertEqual(self.request({'action': 'start', 'agent': 'claude', 'message': 'Task'}, headers)[0], 201)
             self.assertEqual(self.request({'action': 'close', 'pane': '%13'}, headers)[0], 200)
-            entries = {entry['kind']: entry for entry in audit.query()['entries']}
-            self.assertEqual(len(audit.query()['entries']), 3)
-        self.assertEqual(entries['tab.tidy']['detail'], dict(action='close', outcome='done', case='idle',
-                         screen=None, digest=agent_tabs.helper_tabs.digest('idle'), caller='%12', target='%13',
-                         authority='owner', agent='claude', version=None, note=None, error=None))
+            rows = audit.query()['entries']
+        self.assertCountEqual([entry['kind'] for entry in rows], ['tab.start', 'tab.close', 'tab.tidy', 'tab.tidy'])
+        entries = {entry['kind']: entry for entry in rows if entry['kind'] != 'tab.tidy'}
+        self.assertCountEqual([entry['detail'] for entry in rows if entry['kind'] == 'tab.tidy'], [
+            dict(action='close', outcome=outcome, case='idle', screen=None, digest=agent_tabs.helper_tabs.digest('idle'),
+                 caller='%12', target='%13', authority='owner', agent='claude', version=None, note=None, error=None)
+            for outcome in ('started', 'done')])
         for kind, summary in (('tab.start', 'Started tab Audit Log (claude)'), ('tab.close', 'Closed tab Reviewer')):
             self.assertEqual(entries[kind]['summary'], summary)
             self.assertEqual(entries[kind]['actor'], {'source': 'agent-cli', 'pane': '%12', 'tab': 'Source'})
@@ -857,6 +861,8 @@ class AgentTabsTests(unittest.TestCase):
                 output = '17:30\n'
             elif args[-1] == tab_tidy.helper_close.CLOSE_FORMAT:
                 output = f'17:30\t{args[4]}\t$1\t22\n'
+            elif args[1] == 'if-shell':
+                output = auto_resume._DONE + '\n'
             return subprocess.CompletedProcess(args, 0, output, '')
 
         self.run.side_effect = run
@@ -869,17 +875,22 @@ class AgentTabsTests(unittest.TestCase):
         return result, forget
 
     def kills(self):
-        return [call for call in self.run.call_args_list if 'kill-pane' in call.args[0]]
+        return [call.args[0] for call in self.run.call_args_list
+                if call.args[0][1] == 'if-shell' and call.args[0][4].startswith("'kill-pane' ")]
 
     def test_close_by_owner_kills_pane_forgets_resume_and_drops_links(self):
         self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
         self.link(worker='%13', reviewer='%14')
         record = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD}
-        result, forget = self.close(record=record)
+        with patch.object(tab_tidy, 'act', wraps=tab_tidy.act) as tidy:
+            result, forget = self.close(record=record)
+        self.assertIs(tidy.call_args.kwargs['user_prompt_at'], server.task_user_prompt_at)
         self.assertEqual(result, (200, {'closed': '%13'}))
         forget.assert_called_once_with('%13', run=self.run)
-        self.assertEqual(self.kills()[0].args[0][-3:], ['kill-pane', '-t', '%13'])
+        self.assertEqual([args[3:] for args in self.kills()], [[
+            '#{==:#{pid}:#{start_time},17:30}', f"'kill-pane' '-t' '%13' ; display-message -p {auto_resume._DONE}",
+            'display-message -p ' + auto_resume._OTHER]])
         self.assertEqual(review_links.reviewed_by(), {})
 
     def test_owner_closes_a_helper_without_a_conversation_on_either_first_run_screen(self):
