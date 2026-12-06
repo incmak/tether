@@ -22,6 +22,7 @@ class SubagentStoreTests(unittest.TestCase):
     stamp = fixtures.ProcessTasksTests.stamp
     record = fixtures.ProcessTasksTests.record
     write = fixtures.ProcessTasksTests.write
+    agent = fixtures.ProcessTasksTests.agent
     notification = fixtures.ProcessTasksTests.notification
     task_start = fixtures.ProcessTasksTests.task_start
     output = fixtures.ProcessTasksTests.output
@@ -106,6 +107,80 @@ class SubagentStoreTests(unittest.TestCase):
             payload['context' if kind == 'main' else 'refs'] = True
             with self.assertRaises(ValueError):
                 store.decode(kind, zlib.compress(json.dumps(payload).encode()))
+
+    def test_parse_codec_rejects_bad_rows(self):
+        value = subagents._parse(self.agent())
+        payload = json.loads(zlib.decompress(store.encode('parse', value)))
+        self.assertEqual(store.decode('parse', store.encode('parse', value)), value)
+        for fields in (
+            {'_offset': True}, {'_offset': -1}, {'tokens': True}, {'model': 123},
+            {'started': []}, {'ended': True}, {'prompt': {}}, {'report': []},
+            {'tools': -1}, {'_has_prompt': 1}, {'_assistant': 0}, {'steps_cut': 1},
+            {'tool_ids': [1]}, {'_results': {'read-1': 1}}, {'extra': None},
+            {'steps': [{'kind': 'text', 'text': 1}]},
+            {'steps': [{'kind': 'text', 'text': ''}] * 401},
+            {'steps': [dict(payload['steps'][1], is_error=0)]},
+            {'steps': [dict(payload['steps'][1], description=None)]},
+        ):
+            with self.subTest(fields=list(fields)):
+                invalid = zlib.compress(json.dumps(dict(payload, **fields)).encode())
+                with self.assertRaises(ValueError):
+                    store.decode('parse', invalid)
+
+    def test_route_reuses_stored_parse_and_reads_only_from_the_saved_offset_on_append(self):
+        path = self.agent(records=[
+            self.record('user', 'Saved prompt'),
+            self.record('assistant', [{'type': 'tool_use', 'id': 'read-1', 'name': 'Read'}], model='before'),
+        ])
+        notice = (json.dumps(self.record('user', [
+            {'type': 'tool_result', 'tool_use_id': 'read-1', 'content': 'Done'},
+        ])) + '\n').encode()
+        padding = (json.dumps({'type': 'system', 'ignored': 'x' * 1024}) + '\n').encode()
+        with path.open('ab') as stream:
+            stream.write(padding * (store.PERSIST_STEP // 1024))
+            offset = stream.tell()
+            stream.write(notice[:30])
+        self.enable()
+        before = self.route()
+        value = subagents._cache[str(path)][1]
+        self.assertTrue(subagents.flush())
+        self.assertEqual(self.sql('SELECT key, offset, size FROM scans WHERE key = ?', (f'parse\0\0{path}',)),
+                         [(f'parse\0\0{path}', offset, offset + 30)])
+
+        self.restart()
+        with patch.object(subagents, '_parse', wraps=subagents._parse) as parse:
+            self.assertEqual(self.route(), before)
+        parse.assert_not_called()
+        self.assertEqual(subagents._cache[str(path)][1], value)
+
+        self.restart()
+        with path.open('ab') as stream:
+            stream.write(notice[30:])
+            stream.write((json.dumps(self.record('assistant', 'New report', model='after')) + '\n').encode())
+        original = Path.open
+        parse = subagents._parse
+        opens = []
+
+        def open_path(log, *args, **kwargs):
+            stream = original(log, *args, **kwargs)
+            if log != path:
+                return stream
+            wrapped = Mock(wraps=stream)
+            wrapped.__enter__ = Mock(return_value=wrapped)
+            wrapped.__exit__ = Mock(side_effect=stream.__exit__)
+            opens.append(wrapped)
+            return wrapped
+
+        def read(log, previous):
+            with patch.object(Path, 'open', open_path):
+                return parse(log, previous)
+
+        with patch.object(subagents, '_parse', read):
+            agent, = self.route()['agents']
+        self.assertEqual(agent['model'], 'after')
+        self.assertEqual(len(opens), 1)
+        self.assertEqual(opens[0].seek.call_args.args, (offset,))
+        self.assertEqual(subagents._cache[str(path)][1], subagents._parse(path))
 
     def test_restart_resumes_both_route_scans_at_saved_offset(self):
         self.large_transcript()

@@ -34,7 +34,7 @@ KINDS = {
     'setting.learning': 'settings', 'setting.automation': 'settings',
     'passkey.add': 'settings', 'passkey.remove': 'settings',
     'tab.start': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
-    'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs',
+    'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',
     'review.hold': 'reviews', 'review.resume': 'reviews',
     'backlog.add': 'backlog', 'backlog.start': 'backlog', 'backlog.done': 'backlog',
@@ -540,7 +540,7 @@ def _build_entry(kind, summary, *, project, actor, detail, old=MISSING, new=MISS
         if not _detail_value(value) or any(word in key.casefold() for word in _SECRET_KEYS):
             continue
         safe[key] = clip(value, 200)
-        if len(safe) == 8:
+        if len(safe) == (12 if kind == 'tab.tidy' else 8):
             break
     if safe:
         entry['detail'] = safe

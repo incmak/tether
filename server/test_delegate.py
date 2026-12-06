@@ -655,6 +655,14 @@ class LaunchTests(unittest.TestCase):
                 self.assertGreater(first_send, 3)
                 self.assertFalse(any('@tether_helper' in args for args in calls))
 
+    def test_helper_start_records_the_launched_agent(self):
+        source = entry()
+        owner = delegate.helper_tabs.new_record(source)
+        run = self.placement_run('')
+        with patch.object(delegate.helper_tabs, 'write_record') as write:
+            delegate.start(source, body(agent='codex'), '/project', run=run, owner=owner)
+        write.assert_called_once_with('%13', None, dict(owner, agent='codex'), run)
+
     def test_failed_user_placement_removes_the_new_pane_without_launching(self):
         for group in ('g0123abcd', ''):
             with self.subTest(group=group):

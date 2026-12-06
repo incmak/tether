@@ -136,19 +136,23 @@ def _darwin_lsof(pid):
     return _parse_lsof(result.stdout)
 
 
-def _parse_socket_owner(text, local_port, remote_port, addresses=None):
+def _parse_socket_owner(text, local_port, remote_port, addresses=None, *, unique=False):
     names = {'127.0.0.1:%d->127.0.0.1:%d' % (local_port, remote_port),
              '[::1]:%d->[::1]:%d' % (local_port, remote_port)}
     if addresses is not None:
         local, remote = (f'[{host}]' if ':' in host else host for host in addresses)
         names = {f'{local}:{local_port}->{remote}:{remote_port}'}
-    pid = None
+    pid = found = None
     for line in text.splitlines():
         if line.startswith('p'):
             pid = int(line[1:]) if line[1:].isdigit() else None
         elif line.startswith('n') and line[1:] in names:
-            return pid
-    return None
+            if not unique or pid is None:
+                return pid
+            if found is not None:
+                return None
+            found = pid
+    return found
 
 
 def read_text(path):
@@ -420,6 +424,63 @@ def cwd(pid, proc=Path('/proc'), *, readlink=None):
     return (os.readlink if readlink is None else readlink)(proc / str(pid) / 'cwd')
 
 
+def proc_address(text):
+    """Decode a /proc TCP address. The kernel prints each 32-bit word in host byte order."""
+    raw = bytes.fromhex(text)
+    if len(raw) not in (4, 16):
+        raise ValueError(text)
+    if sys.byteorder == 'little':
+        raw = b''.join(raw[index:index + 4][::-1] for index in range(0, len(raw), 4))
+    return ipaddress.ip_address(raw)
+
+
+def unmapped_ip(address):
+    """Return the IPv4 address carried by an IPv4-mapped IPv6 address, if any."""
+    return getattr(address, 'ipv4_mapped', None) or address
+
+
+def tcp_peer_uid(client, server, *, read=read_text):
+    """Return the UID of the unique established client socket for these two TCP endpoints."""
+    try:
+        client_host, client_port = client[:2]
+        server_host, server_port = server[:2]
+        if DARWIN:
+            uid = os.getuid()
+            pid = socket_owner(client_port, server_port, uid, addresses=(client_host, server_host), unique=True)
+            return uid if pid is not None else None
+        if not sys.platform.startswith('linux'):
+            return None
+        client_ip, server_ip = (unmapped_ip(ipaddress.ip_address(host)) for host in (client_host, server_host))
+        client_suffix, server_suffix = f':{client_port:04X}', f':{server_port:04X}'
+        found = None
+        for table in ('tcp', 'tcp6'):
+            try:
+                lines = read(f'{ROOT}/net/{table}').splitlines()[1:]
+            except FileNotFoundError:
+                if table == 'tcp6':
+                    continue
+                raise
+            for line in lines:
+                fields = line.split()
+                if (len(fields) < 4 or fields[3] != '01'
+                        or not fields[1].endswith(client_suffix) or not fields[2].endswith(server_suffix)):
+                    continue
+                try:
+                    local = unmapped_ip(proc_address(fields[1].rpartition(':')[0]))
+                    remote = unmapped_ip(proc_address(fields[2].rpartition(':')[0]))
+                except ValueError:
+                    continue
+                if (local, remote) != (client_ip, server_ip):
+                    continue
+                # A row for this very socket must be complete, even if another row has a valid UID.
+                if found is not None or len(fields) < 10 or not fields[7].isascii() or not fields[7].isdecimal():
+                    return None
+                found = int(fields[7])
+        return found
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def _tcp_addresses(addresses, table):
     ips = [ipaddress.ip_address(host) for host in addresses]
     if table == 'tcp':
@@ -505,14 +566,14 @@ def foreground_differs(pid, proc=Path('/proc')):
     return fields[2] != fields[5]
 
 
-def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None):
+def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None, unique=False):
     if DARWIN:
         result = subprocess.run(['lsof', '-nP', '-a', '-u', str(uid), '-iTCP:%d' % local_port,
                                  '-sTCP:ESTABLISHED', '-F', 'pn'],
                                 capture_output=True, text=True, timeout=timeout)
         if addresses is not None and result.returncode:
             return None
-        return _parse_socket_owner(result.stdout, local_port, remote_port, addresses)
+        return _parse_socket_owner(result.stdout, local_port, remote_port, addresses, unique=unique)
     inode = tcp_socket_inode(local_port, remote_port, uid)
     return pid_with_socket(inode, uid) if inode is not None else None
 
