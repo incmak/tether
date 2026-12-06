@@ -3123,23 +3123,51 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
         return
 
 
-def clear_unsent(entry, message, run=subprocess.run):
-    """Remove only the review message left in the box by a failed submit."""
-    busy_ok = entry['agent'] == 'antigravity'
+AGY_PASTE_LINES = re.compile(r'\[Pasted text #\d+ \+(\d+) lines\]')
+AGY_PASTE_CHARS = re.compile(r'\[Pasted text #\d+ (\d+) chars\]')
+AGY_CAPPED_TOP = re.compile(r'↑ \d+ more lines')
+UNSENT_KEPT = 'The unsent text is still in the Antigravity input box. Clear it there, or tap Clear in the chat.'
+
+
+def _agy_paste_shown(draft, pasted):
+    """True when the Antigravity box shows exactly the paste of `pasted`, in one of agy 1.5.25's three shapes:
+    the text itself, a placeholder with its count (counts read live, B1038), or the tail of a capped composer."""
+    rows = [row.strip() for row in draft if row.strip()]
+    flat = lambda text: ''.join(text.split())
+    if not rows:
+        return False
+    if len(rows) == 1 and ((m := AGY_PASTE_LINES.fullmatch(rows[0])) and int(m[1]) == len(pasted.splitlines())
+                           or (m := AGY_PASTE_CHARS.fullmatch(rows[0])) and int(m[1]) == len(pasted)):
+        return True
+    if AGY_CAPPED_TOP.fullmatch(rows[0]):
+        tail = flat(''.join(rows[1:]))
+        return len(tail) >= 30 and flat(pasted).endswith(tail)
+    return flat(''.join(rows)) == flat(pasted)
+
+
+def clear_unsent(entry, message, run=subprocess.run, *, pasted=False):
+    """Remove only the review message left in the box by a failed submit.
+    pasted: submit proved that it pasted `message` (exception attribute `pasted`). Antigravity clears only then,
+    also while it works, and raises with UNSENT_KEPT when the box holds text it cannot match to the paste."""
+    agy = entry['agent'] == 'antigravity'
+    if agy and not pasted:
+        return
     try:
+        draft = prompt_draft(entry, run, busy_ok=agy)
+        if agy:
+            if not any(draft):
+                return
+            if not _agy_paste_shown(draft, message):
+                raise RuntimeError(UNSENT_KEPT)
+            try:
+                clear_draft(entry, run, expect=draft)
+            except DraftChanged:
+                raise RuntimeError(UNSENT_KEPT) from None
+            return
         prefix = ''.join(message.split())[:30]
-        draft = prompt_draft(entry, run, busy_ok=busy_ok)
         text = ''.join(''.join(draft).split())
         if prefix and text.startswith(prefix):
             clear_draft(entry, run)
-        elif busy_ok:
-            rows = [row.strip() for row in draft if row.strip()]
-            if len(rows) == 1:
-                lines = re.fullmatch(r'\[Pasted text #\d+ \+(\d+) lines\]', rows[0])
-                chars = re.fullmatch(r'\[Pasted text #\d+ (\d+) chars\]', rows[0])
-                if (lines and int(lines[1]) == len(message.splitlines())
-                        or chars and int(chars[1]) == len(message)):
-                    clear_draft(entry, run)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError('Could not clear the unsent review message.') from exc
 

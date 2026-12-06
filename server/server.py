@@ -65,7 +65,7 @@ import live as live_state
 from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
-from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
+from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft, UNSENT_KEPT
 from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
 import model_picker
 import prompt_actions
@@ -2922,13 +2922,17 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
             try:
                 result = send_text(config, delivery, state, held=locked or held)
             except Exception as exc:
+                pasted = getattr(exc, 'pasted', None) if config.get('agent') == 'antigravity' else None
                 try:
                     if 'reached the agent input' in str(exc):
                         terminal_clear_draft(config)
+                    elif pasted:
+                        clear_unsent(config, pasted, pasted=True)
                     else:
-                        clear_unsent(config, getattr(exc, 'pasted', None) or message)
+                        clear_unsent(config, message)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
-                    pass
+                    if pasted and len(exc.args) == 1 and isinstance(exc.args[0], str):
+                        exc.args = (f'{exc.args[0]} {UNSENT_KEPT}',)  # the user must know the text stayed (B1038)
                 if stashed:
                     try:
                         if not any(prompt_draft(config)):

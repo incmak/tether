@@ -215,22 +215,51 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
             terminal.clear_draft(self.entry, run)
         self.assert_keys(run, 'C-e', 'C-u')
 
-    def test_clear_unsent_requires_matching_busy_placeholder_or_prefix(self):
+    def test_clear_unsent_clears_only_a_proved_paste_of_this_text(self):
         lines = 'another line\n' * 19
+        capped = '\n'.join(' '.join(f'word{n}' for n in range(50)) for _ in range(8))  # the probe's paste
         for name, message, clears in (
             ('busy_paste_lines', lines + 'last line', True),
             ('busy_paste_lines', lines, False),
             ('busy_paste_lines_narrow50', lines + 'last line', True),
             ('busy_paste_chars', 'é' * 1489, True),
             ('busy_paste_chars', 'é' * 1488, False),
-            ('busy_draft', 'After that, reply with the single word cherry.', True),
+            ('busy_capped_draft', capped, True),
+            ('busy_capped_draft', capped + ' extra', False),
+            ('busy_draft', 'After that, reply with the single word banana.', True),
+            ('busy_draft', 'After that, reply with the single word banana. More.', False),
             ('busy_draft', 'Someone else typed this.', False),
         ):
             with self.subTest(frame=name, length=len(message), clears=clears):
                 draft = capture(name, BUSY_FIXTURES)
                 run = self.pane(draft, draft, capture('busy_after_clear', BUSY_FIXTURES))
-                terminal.clear_unsent(self.entry, message, run)
+                if clears:
+                    terminal.clear_unsent(self.entry, message, run, pasted=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'still in the Antigravity input box'):
+                        terminal.clear_unsent(self.entry, message, run, pasted=True)
                 self.assert_keys(run, *(('C-e', 'C-u') if clears else ()))
+
+    def test_clear_unsent_without_proof_of_paste_keeps_a_matching_draft(self):
+        # A send refused before its paste: the box holds someone's draft, even when its count matches.
+        for name, message in (('busy_paste_lines', 'another line\n' * 19 + 'last line'),
+                              ('busy_paste_chars', 'é' * 1489),
+                              ('busy_draft', 'After that, reply with the single word banana.')):
+            with self.subTest(frame=name):
+                run = self.pane()
+                terminal.clear_unsent(self.entry, message, run)
+                run.assert_not_called()
+
+    def test_clear_unsent_keeps_a_draft_that_changed_after_the_match(self):
+        run = self.pane(capture('busy_paste_lines', BUSY_FIXTURES), capture('busy_draft', BUSY_FIXTURES))
+        with self.assertRaisesRegex(RuntimeError, 'still in the Antigravity input box'):
+            terminal.clear_unsent(self.entry, 'another line\n' * 19 + 'last line', run, pasted=True)
+        self.assert_keys(run)
+
+    def test_clear_unsent_with_an_empty_box_sends_nothing(self):
+        run = self.pane(capture('busy_before_send', BUSY_FIXTURES))
+        terminal.clear_unsent(self.entry, 'Anything.', run, pasted=True)
+        self.assert_keys(run)
 
     def test_submit_error_after_paste_carries_full_message(self):
         message = 'Keep working.\n\n[Tether id example]'
