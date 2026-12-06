@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import re
+import subprocess
 import threading
 import unittest
 from contextlib import closing
@@ -53,13 +54,24 @@ class LoginContrastTests(unittest.TestCase):
 
 
 class AuthTests(unittest.TestCase):
-    tailscale_header = {'Tailscale-User-Login': 'owner@example.com'}
+    tailscale_header = {'Tailscale-User-Login': 'owner@example.com', 'X-Forwarded-For': '100.64.0.9',
+                       'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'phone.test'}
+    own_ipv4 = '100.64.0.10'
+    own_ipv6 = 'fd7a:115c:a1e0::10'
+
+    def status_response(self, *addresses):
+        return SimpleNamespace(stdout=json.dumps({'Self': {'UserID': 1, 'TailscaleIPs': addresses},
+                                                  'User': {'1': {'LoginName': 'owner@example.com'}}}))
 
     def setUp(self):
         self.folder = TemporaryDirectory()
+        self.tailscale_status = mock.Mock(return_value=self.status_response(self.own_ipv4, self.own_ipv6))
         self.patches = [mock.patch.object(auth, 'MODE', 'token'), mock.patch.object(auth, 'TOKEN_FILE', Path(self.folder.name) / 'token'),
                         mock.patch.dict(auth._failures, clear=True), mock.patch.object(auth, 'TAILSCALE', True),
-                        mock.patch.object(auth, 'tailscale_users', lambda: {'owner@example.com'}),
+                        mock.patch.object(auth, 'TAILSCALE_USERS_FILE', Path(self.folder.name) / 'tailscale-users'),
+                        mock.patch.object(auth, '_tailscale_status_cache', None),
+                        mock.patch.object(auth, 'subprocess', SimpleNamespace(run=self.tailscale_status,
+                                                                            SubprocessError=subprocess.SubprocessError)),
                         mock.patch.dict(os.environ, {'MOBILE_TMUX_TAILSCALE_UIDS': ''})]
         for patch in self.patches:
             patch.start()
@@ -105,17 +117,68 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.request('DELETE', '/mobile/api/session', '{}', {'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'})[0].status, 401)
 
     def test_your_tailscale_login_signs_in_without_the_token(self):
-        page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'Owner@example.com'})
-        self.assertNotEqual(page.getheader('Location'), '/mobile/login')
-        login, _ = self.request('GET', '/mobile/login', headers={'Tailscale-User-Login': 'owner@example.com'})
-        self.assertEqual((login.status, login.getheader('Location')), (302, '/chat/'))
+        for address in ('100.64.0.9', 'fd7a:115c:a1e0::9 '):
+            with self.subTest(address=address):
+                headers = {**self.tailscale_header, 'Tailscale-User-Login': 'Owner@example.com', 'X-Forwarded-For': address}
+                page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                self.assertEqual(page.status, 200)
+                login, _ = self.request('GET', '/mobile/login', headers=headers)
+                self.assertEqual((login.status, login.getheader('Location')), (302, '/chat/'))
+        self.tailscale_status.assert_called_once_with(['tailscale', 'status', '--json'], capture_output=True,
+                                                      text=True, timeout=5, check=True)
+
+    def test_tailscale_needs_token_for_local_or_invalid_forwarded_ip(self):
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0):
+            for address in (self.own_ipv4, self.own_ipv6, self.own_ipv6 + '%eth0', '::ffff:' + self.own_ipv4,
+                            None, '', '100.64.0.9, 100.64.0.8', 'garbage', '127.0.0.2', '::1', '::ffff:127.0.0.1'):
+                with self.subTest(address=address):
+                    headers = dict(self.tailscale_header)
+                    if address is None:
+                        del headers['X-Forwarded-For']
+                    else:
+                        headers['X-Forwarded-For'] = address
+                    page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                    self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+                    login, body = self.request('GET', '/mobile/login', headers=headers)
+                    self.assertEqual(login.status, 200)
+                    self.assertIn(b'Access token', body)
+            headers = {**self.tailscale_header, 'x-forwarded-for': self.own_ipv4}
+            page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+            self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+
+    def test_tailscale_retries_own_ip_lookup_with_a_users_file(self):
+        auth.TAILSCALE_USERS_FILE.write_text('friend@example.com\n')
+        headers = {**self.tailscale_header, 'Tailscale-User-Login': 'friend@example.com'}
+        self.tailscale_status.side_effect = [FileNotFoundError(), self.status_response(),
+                                            self.status_response(self.own_ipv4, self.own_ipv6)]
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0):
+            for calls in (1, 2):
+                page, _ = self.request('GET', '/mobile/chat/', headers=headers)
+                self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+                self.assertEqual(self.tailscale_status.call_count, calls)
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=headers)[0].status, 200)
+            self.assertEqual(self.tailscale_status.call_count, 3)
+
+    def test_tailscale_expires_own_ips_after_300_seconds(self):
+        self.tailscale_status.side_effect = [self.status_response(self.own_ipv4), self.status_response('100.64.0.9')]
+        with mock.patch.object(procinfo, 'tcp_peer_uid', return_value=0), \
+                mock.patch.object(auth.time, 'monotonic', return_value=1000) as clock:
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=self.tailscale_header)[0].status, 200)
+            clock.return_value = 1299.999
+            self.assertEqual(self.request('GET', '/mobile/chat/', headers=self.tailscale_header)[0].status, 200)
+            self.assertEqual(self.tailscale_status.call_count, 1)
+            clock.return_value = 1300
+            page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
+            self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
+            self.assertEqual(self.tailscale_status.call_count, 2)
 
     def test_other_tailscale_logins_and_the_off_switch_still_need_the_token(self):
-        page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'friend@example.com'})
+        headers = {**self.tailscale_header, 'Tailscale-User-Login': 'friend@example.com'}
+        page, _ = self.request('GET', '/mobile/chat/', headers=headers)
         self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
-        self.assertEqual(self.request('GET', '/mobile/login', headers={'Tailscale-User-Login': 'friend@example.com'})[0].status, 200)
+        self.assertEqual(self.request('GET', '/mobile/login', headers=headers)[0].status, 200)
         with mock.patch.object(auth, 'TAILSCALE', False):
-            page, _ = self.request('GET', '/mobile/chat/', headers={'Tailscale-User-Login': 'owner@example.com'})
+            page, _ = self.request('GET', '/mobile/chat/', headers=self.tailscale_header)
             self.assertEqual(page.getheader('Location'), '/mobile/login')
         handler = SimpleNamespace(headers=self.tailscale_header, client_address=('100.64.0.5', 12345),
                                   connection=mock.Mock())
@@ -183,6 +246,7 @@ class AuthTests(unittest.TestCase):
             page, _ = self.request('GET', '/mobile/chat/')
             self.assertEqual((page.status, page.getheader('Location')), (302, '/mobile/login'))
             lookup.assert_not_called()
+            self.tailscale_status.assert_not_called()
 
     def test_login_page_and_icons_are_public(self):
         response, page = self.request('GET', '/mobile/login')

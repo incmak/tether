@@ -197,6 +197,12 @@ class TcpPeerUidTests(unittest.TestCase):
         read = Mock(side_effect=[self.tables(self.match)['/proc/net/tcp'], PermissionError()])
         self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
 
+    def test_missing_tcp6_is_empty_but_missing_tcp_refuses(self):
+        read = Mock(side_effect=[self.tables(self.match)['/proc/net/tcp'], FileNotFoundError()])
+        self.assertEqual(procinfo.tcp_peer_uid(self.client, self.server, read=read), 1001)
+        read = Mock(side_effect=[FileNotFoundError(), self.tables(tcp6=self.row(self.mapped, self.mapped))['/proc/net/tcp6']])
+        self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
+
 
 class ProcessTableTests(unittest.TestCase):
     def test_recorded_unix_sock_diag_peers(self):

@@ -5,9 +5,11 @@ Anyone who reaches this server can type into your agents and run shell commands,
 - `proxy`: a reverse proxy in front already signs people in (nginx auth_request, Tailscale serve, Cloudflare Access, ...).
   The server then only accepts connections from this machine, so nothing can reach it around the proxy.
 In token mode, Tether accepts an allowed Tailscale-User-Login only from a loopback connection with a verified client
-socket owner. Linux trusts UID 0, Tether's UID and any UIDs in MOBILE_TMUX_TAILSCALE_UIDS. macOS can verify only
-Tether's own UID. UID 0 proves only that a root process on this machine owns the socket. A root reverse proxy can
-forge the header by forwarding a client's copy to loopback. Set MOBILE_TMUX_TAILSCALE=0 in that setup.
+socket owner and a single remote address in X-Forwarded-For. Serve sets X-Forwarded-For to this machine's Tailscale
+IP for requests that start here. Those requests need the token. Linux trusts UID 0, Tether's UID and any UIDs in
+MOBILE_TMUX_TAILSCALE_UIDS. macOS can verify only Tether's own UID. Tether gives the same trust to any proxy, tunnel
+or port forward that runs under a trusted UID and passes client headers to loopback. This includes ngrok,
+cloudflared or an ssh -L forward under such a UID. Set MOBILE_TMUX_TAILSCALE=0 in that setup.
 """
 import hashlib
 import hmac
@@ -31,7 +33,8 @@ MAX_AGE = 30 * 86400
 TOKEN_FILE = paths.CONFIG / 'token'
 TAILSCALE = os.environ.get('MOBILE_TMUX_TAILSCALE', '1') != '0'
 TAILSCALE_USERS_FILE = paths.CONFIG / 'tailscale-users'  # optional: one login per line; default is this machine's owner
-_owner = []
+_tailscale_status_cache = None
+_tailscale_status_lock = threading.Lock()
 LIMIT, WINDOW = 5, 300   # failed sign-ins allowed per client per window (seconds)
 TRUST_FORWARDED = os.environ.get('MOBILE_TMUX_TRUST_FORWARDED') == '1'  # off by default: a proxy that passes the client's own header through would let anyone dodge the limit
 _failures = {}
@@ -93,27 +96,51 @@ def token():
     return value
 
 
+def _tailscale_status():
+    """Share parsed status and normalized own IPs for 300 seconds after a successful lookup."""
+    global _tailscale_status_cache
+    with _tailscale_status_lock:
+        if _tailscale_status_cache is not None:
+            expires, result = _tailscale_status_cache
+            if time.monotonic() < expires:
+                return result
+        try:
+            command = subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True,
+                                     timeout=5, check=True)
+            status = json.loads(command.stdout)
+            addresses = status['Self']['TailscaleIPs']
+            if not isinstance(addresses, list) or not addresses or not all(isinstance(ip, str) for ip in addresses):
+                return None, frozenset()
+            # Compare address bytes so an IPv6 scope does not change the address's identity.
+            own_ips = frozenset(procinfo.unmapped_ip(ipaddress.ip_address(ip)).packed for ip in addresses)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return None, frozenset()  # try again on the next request
+        result = status, own_ips
+        _tailscale_status_cache = time.monotonic() + 300, result
+        return result
+
+
 def tailscale_users():
     """Tailscale logins that may sign in without the token: the tailscale-users file, else the login that owns this machine."""
     try:
         return {line.strip().lower() for line in TAILSCALE_USERS_FILE.read_text().splitlines() if line.strip() and not line.startswith('#')}
     except OSError:
         pass
-    if not _owner:
-        try:
-            status = json.loads(subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True, timeout=5).stdout)
-            _owner.append(status['User'][str(status['Self']['UserID'])]['LoginName'].lower())
-        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-            return set()  # try again on the next request
-    return set(_owner)
+    status, _ = _tailscale_status()
+    try:
+        owner = status['User'][str(status['Self']['UserID'])]['LoginName']
+    except (KeyError, TypeError):
+        return set()
+    return {owner.lower()} if isinstance(owner, str) else set()
 
 
 def tailscale_signed_in(handler):
-    """In token mode with Tailscale sign-in enabled, require an allowed login, loopback and a trusted socket UID.
+    """Require an allowed login, a trusted loopback socket UID and a single remote IP in X-Forwarded-For.
 
-    Linux trusts root, Tether's UID and configured UIDs. macOS requires proof of Tether's UID. UID 0 proves only
-    that a root process on this machine owns the socket. If a root proxy forwards client copies of the header,
-    set MOBILE_TMUX_TAILSCALE=0.
+    Serve sets X-Forwarded-For to this machine's Tailscale IP for requests that start here. Those requests need
+    the token. Linux trusts root, Tether's UID and configured UIDs. macOS requires proof of Tether's UID.
+    A proxy, tunnel or port forward under a trusted UID can pass client headers to loopback with the same trust.
+    This includes ngrok, cloudflared or an ssh -L forward under such a UID. Set MOBILE_TMUX_TAILSCALE=0 in that setup.
     """
     try:
         if MODE != 'token' or not TAILSCALE:
@@ -123,11 +150,20 @@ def tailscale_signed_in(handler):
             return False
         if not procinfo.unmapped_ip(ipaddress.ip_address(handler.client_address[0])).is_loopback:
             return False
+        forwarded = [value for name, value in handler.headers.items() if name.lower() == 'x-forwarded-for']
+        if len(forwarded) != 1 or ',' in forwarded[0]:
+            return False
+        client_ip = procinfo.unmapped_ip(ipaddress.ip_address(forwarded[0].strip()))
+        if client_ip.is_loopback:
+            return False
         if not hasattr(handler, '_tailscale_peer_uid'):
             handler._tailscale_peer_uid = None  # Cache lookup failures as well as verified UIDs.
             connection = handler.connection
             handler._tailscale_peer_uid = procinfo.tcp_peer_uid(connection.getpeername(), connection.getsockname())
-        return handler._tailscale_peer_uid in {0, os.getuid(), *_tailscale_extra_uids()}
+        if handler._tailscale_peer_uid not in {0, os.getuid(), *_tailscale_extra_uids()}:
+            return False
+        _, own_ips = _tailscale_status()
+        return bool(own_ips) and client_ip.packed not in own_ips
     except Exception:
         return False  # Failure to verify the header leaves the token sign-in available.
 

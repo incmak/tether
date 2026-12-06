@@ -139,7 +139,9 @@ On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the b
 
 In token mode, Tether accepts an allowed Tailscale login on loopback only after it verifies the client socket UID.
 On Linux, Tether trusts UID 0 and its own UID, and you can add UIDs with `MOBILE_TMUX_TAILSCALE_UIDS` as a comma-separated list.
-If a root reverse proxy forwards client headers to loopback, set `MOBILE_TMUX_TAILSCALE=0`.
+Requests that start on this machine need the token. Serve sets `X-Forwarded-For` to this machine's Tailscale IP for those requests.
+A proxy, tunnel or port forward that runs as root, as Tether's UID or as a listed UID gets the same trust if it passes client headers to loopback.
+Examples include ngrok, cloudflared and an `ssh -L` forward. Set `MOBILE_TMUX_TAILSCALE=0` in that setup.
 On macOS, Tether can verify only its own UID, so use the token once if you use the Standalone Tailscale app.
 
 ## Signing in and security

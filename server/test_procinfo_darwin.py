@@ -237,10 +237,16 @@ class DarwinTests(DarwinFixtures):
                 stdout='p21765\nn127.0.0.1:55001->127.0.0.1:29000\n', returncode=1)):
             self.assertIsNone(procinfo.socket_owner(55001, 29000, 501, addresses=('127.0.0.1', '127.0.0.1')))
 
+    def test_socket_owner_returns_first_match_with_explicit_addresses_by_default(self):
+        stdout = 'p21765\nn127.0.0.1:55001->127.0.0.1:29000\np21766\nn127.0.0.1:55001->127.0.0.1:29000\n'
+        with patch.object(procinfo.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout, returncode=0)):
+            self.assertEqual(procinfo.socket_owner(55001, 29000, 501, addresses=('127.0.0.1', '127.0.0.1')), 21765)
+
     def test_tcp_peer_uid_requires_a_unique_lsof_match_for_our_uid(self):
         match = 'p21765\nn127.0.0.1:55001->127.0.0.1:29000\n'
         other = 'p21765\nn127.0.0.2:55001->127.0.0.1:29000\n'
-        for stdout, expected in ((match, 501), (other, None), ('', None), (match * 2, None)):
+        reversed_end = 'p21765\nn127.0.0.1:29000->127.0.0.1:55001\n'
+        for stdout, expected in ((match, 501), (other, None), (reversed_end, None), ('', None), (match * 2, None)):
             with self.subTest(stdout=stdout), patch.object(procinfo.os, 'getuid', return_value=501), \
                     patch.object(procinfo.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout, returncode=0)) as run:
                 self.assertEqual(procinfo.tcp_peer_uid(('127.0.0.1', 55001), ('127.0.0.1', 29000)), expected)
