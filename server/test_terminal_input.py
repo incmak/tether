@@ -206,6 +206,17 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer'])
         self.assertFalse(self.enters)
 
+    def test_review_submit_reports_unknown_delivery_when_the_read_after_enter_fails(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.enters.clear()
+                entry = dict(self.entry, agent=agent, _review=True)
+                with patch.object(terminal, 'empty_prompt'), patch.object(terminal, 'wait_for_draft',
+                                  side_effect=[[self.message], terminal.PaneTooSmall('Pane too small.')]):
+                    with self.assertRaises(terminal.UnconfirmedDelivery):
+                        terminal.submit(entry, self.message, self.run_tmux)
+                self.assertEqual(len(self.enters), 1)
+
     def test_approval_appearing_after_paste_refuses_enter(self):
         def run(command, **kwargs):
             if command[1] == 'capture-pane' and self.pasted != float('inf'):

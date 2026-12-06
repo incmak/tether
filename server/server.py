@@ -40,6 +40,7 @@ import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import UnconfirmedDelivery
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -335,6 +336,62 @@ def review_turn_source(entry):
         result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
     return result
+
+
+def review_stall_notice(entry, saved_at, matches):
+    """Check all native worker prompts for one saved notice, including turns with no reply."""
+    agent = entry.get('agent')
+    if agent not in ('claude', 'codex', 'antigravity') or entry.get('ambiguous'):
+        return None
+    found, uncertain = False, False
+
+    def identify(record, text):
+        nonlocal found, uncertain
+        if matches(text):
+            stamp = (dict(timestamp=record.get('created_at')) if agent == 'antigravity' else record)
+            at = notification_priority._timestamp(stamp)
+            if at is not None and at >= saved_at:
+                found = True
+            else:
+                try:
+                    receipt = injected_prompts.bound_receipt(entry, record)
+                except injected_prompts.ReceiptsUnreadable:
+                    uncertain = True
+                else:
+                    found = (receipt is not None and receipt['metadata']['prompt'] == 'review'
+                             and receipt['at'] >= int(saved_at * 1000))
+                    uncertain |= at is None and not found
+        # In latest_user mode, the classifier keeps scanning past other prompts.
+        return 'user' if found else 'tether'
+
+    try:
+        path = entry['transcript']
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            end = 0
+            for offset, record, complete, length in history.records(stream, 0, before.st_size):
+                end = offset + length
+                if not complete or not isinstance(record, dict):
+                    uncertain = True
+                    continue
+                if agent == 'codex':
+                    record['_offset'] = offset  # Receipt binding uses the native line's byte position.
+                notification_priority.turn_source(agent, [record], identify=identify, latest_user=True)
+                if found:
+                    break
+            after = os.stat(path)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            return None
+        if found:
+            return True
+        if not uncertain and end == before.st_size:
+            return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
 
 
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
@@ -893,7 +950,8 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
                              folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
-                             turn_reply=review_worker_reply, turn_open=review_turn_open)
+                             turn_reply=review_worker_reply, turn_open=review_turn_open,
+                             read_stall_notice=review_stall_notice)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -2281,10 +2339,12 @@ def last_reply(entry):
     return ''
 
 
-def _end_review_turn(state, text=''):
+def _end_review_turn(state, text='', *, interrupted=False):
     current = state.pop('current', None)
     if current is not None:
         state['replies'][current] = text
+        if interrupted:
+            state['interrupted'] = [*state.get('interrupted', ()), current]
     state['draft'] = ''
 
 
@@ -2295,6 +2355,9 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
         if any(record.get(flag) for flag in ('isSidechain', 'isMeta', 'isCompactSummary', 'isAutoCompactSummary')):
             return
         kind = record.get('type')
+        if request_key is None and kind == 'user' and record.get('interruptedMessageId'):
+            _end_review_turn(state, interrupted=True)
+            return
         if kind == 'system' and record.get('subtype') == 'turn_duration':
             # A model's end_turn can still be followed by a blocking Stop hook.
             _end_review_turn(state, state['draft'])
@@ -2317,7 +2380,8 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 if kind == 'task_complete':
                     _end_review_turn(state, state['draft'])
                 elif kind in ('task_started', 'turn_aborted'):
-                    _end_review_turn(state)
+                    _end_review_turn(state, interrupted=(request_key is None and kind == 'turn_aborted'
+                                                         and payload.get('reason') == 'interrupted'))
             return
         if record.get('type') != 'response_item' or kind != 'message':
             return
@@ -2332,6 +2396,10 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
         text = message['text']
         if message['role'] == 'user':
             if request_key is None:
+                if agent == 'claude' and kind == 'user' and text.strip() in (
+                        '[Request interrupted by user]', '[Request interrupted by user for tool use]'):
+                    _end_review_turn(state, interrupted=True)
+                    continue
                 match = review_links.REQUEST_PATTERN.search(text)
                 request = match[1] if match else None
             else:
@@ -2349,16 +2417,18 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 replies[current] = review_links.REPLY_PENDING
                 if len(replies) > review_links.MAX_LINKS:
                     replies.pop(next(iter(replies)))
+                if 'interrupted' in state:
+                    state['interrupted'] = [key for key in state['interrupted'] if key != current and key in replies]
         elif 'current' in state and text.strip():
             state['draft'] = text
 
 
-REVIEW_PARSER_VERSION = 3  # Bump when the review parser state or transcript interpretation changes.
+REVIEW_PARSER_VERSION = 4  # Bump when the review parser state or transcript interpretation changes.
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
 def review_reply(entry, request_id):
-    """Return this request's completed verdict, or distinguish a pending turn from missing or empty history."""
+    """Return the request's verdict or distinguish pending and interrupted turns."""
     try:
         agent = entry.get('agent')
         if agent in ('claude', 'codex') and not entry.get('ambiguous'):
@@ -2368,6 +2438,8 @@ def review_reply(entry, request_id):
                 key = (agent, path, info.st_dev, info.st_ino)
                 state = REVIEW_PARSERS.advance(pane, key, info, lambda: {'replies': {}, 'draft': ''},
                                                partial(_review_record, agent=agent))
+                if request_id in state.get('interrupted', ()):
+                    return review_links.REPLY_INTERRUPTED
                 return state['replies'].get(request_id)
     except Exception:
         pass
@@ -2602,7 +2674,12 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
         TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
-        continuations.sent(config, marker)
+        try:
+            continuations.sent(config, marker)
+        except OSError as exc:
+            if config.get('_review'):
+                raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
+            raise
     return delivery
 
 
