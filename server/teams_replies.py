@@ -7,8 +7,8 @@ post token: only this machine reads its own answers), sends each one to the tab 
 the key belongs to, through the same guarded path as a broadcast, and tells Teams the result.
 
 The result goes on the answered card itself (chat-reply-status.py): BriskBot changes that card in place, so a
-delivered answer adds no message to the chat. A separate plain message goes out only when the answer was not
-delivered, or when the card could not show the result (an older BriskBot or tools folder).
+delivered answer adds no message to the chat. A question gets a new card with a reply box. A separate plain
+message goes out when a card cannot show the result or when the answer was not handled.
 
 State: paths.CACHE/teams-replies.json (mode 0600): the read cursor and the open keys.
 """
@@ -34,6 +34,7 @@ SLOW = 60                # seconds between reads after that, while a key is stil
 FAST = 3600
 IDLE = 300               # seconds between checks while no key is open (a new key wakes the watcher at once)
 MAX_KEYS = 200
+ANSWER_PREFIX = '[Answer from Teams] '
 _LOCK = threading.Lock()
 _WAKE = threading.Event()
 
@@ -91,7 +92,7 @@ def status_tool(config):
     return [argv[0], str(path)] if path.is_file() else None
 
 
-def open_key(pane, thread, *, clock=time.time):
+def open_key(pane, thread, *, ask_id=None, clock=time.time):
     """A new reply key for one ping to `pane` in conversation `thread`. The watcher starts reading at once.
     A ping without a known conversation gets no key: the answer could reach a later conversation in that pane."""
     if not thread:
@@ -102,6 +103,8 @@ def open_key(pane, thread, *, clock=time.time):
         now = clock()
         keys = _live(data['keys'], now)
         keys[key] = {'pane': pane, 'thread': thread, 'sent': now}
+        if ask_id:
+            keys[key]['ask_id'] = ask_id
         if len(keys) > MAX_KEYS:
             keys = dict(sorted(keys.items(), key=lambda item: item[1]['sent'])[-MAX_KEYS:])
         data['keys'] = keys
@@ -120,10 +123,10 @@ def _read(argv, after, runner):
     try:
         out = runner(argv + ['--after', str(after)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
-        print(f'Teams replies: read failed: {exc}', file=sys.stderr)
+        print(f'Teams replies: read failed ({type(exc).__name__})', file=sys.stderr)
         return None
     if out.returncode != 0:
-        print(f'Teams replies: read failed: {(out.stderr or "").strip()[-200:]}', file=sys.stderr)
+        print(f'Teams replies: read failed (exit {out.returncode})', file=sys.stderr)
         return None
     try:
         data = json.loads(out.stdout)
@@ -136,7 +139,12 @@ def _read(argv, after, runner):
 
 def _outcome(result):
     """What Teams hears about one delivery row from broadcast.deliver."""
+    if result.get('result') in CARD_REPLIES:
+        return result['reason']
     name = result.get('name') or result.get('pane')
+    if result.get('uncertain'):
+        return (f'Maybe sent to {name}. Tether pressed Enter but could not confirm it. '
+                'Check the tab in Tether before you answer again.')
     if result.get('result') == 'sent':
         return f'The tab {name} has your answer.'
     if result.get('result') == 'sent_busy':
@@ -145,6 +153,7 @@ def _outcome(result):
 
 
 DELIVERED = {'sent': 'delivered', 'sent_busy': 'queued'}
+CARD_REPLIES = ('command', 'question')
 
 
 def _report(config, sequence, result, runner):
@@ -152,15 +161,19 @@ def _report(config, sequence, result, runner):
     argv = status_tool(config)
     if argv is None:
         return False
-    state = DELIVERED.get(result.get('result'), 'failed')
+    kind = result.get('result')
+    if result.get('uncertain'):
+        state = 'uncertain'
+    else:
+        state = 'done' if kind in CARD_REPLIES else DELIVERED.get(kind, 'failed')
     # --name=value: a tab name or a reason that starts with "-" must not read as an option.
     argv += ['--sequence', str(sequence), '--state', state, '--tab=' + str(result.get('name') or result.get('pane') or '')[:120]]
-    if state == 'failed':
+    if state in ('failed', 'done'):
         argv.append('--reason=' + str(result.get('reason') or 'the tab did not take it.')[:300])
     try:
         out = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
-        print(f'Teams replies: status failed: {exc}', file=sys.stderr)
+        print(f'Teams replies: status failed ({type(exc).__name__})', file=sys.stderr)
         return False
     return out.returncode == 0
 
@@ -168,12 +181,28 @@ def _report(config, sequence, result, runner):
 def _confirm(config, pane, text, runner):
     """A plain dm message with the result. Uses the configured interpreter and post-update.py."""
     command = config.get('command') or []
-    argv = [command[0], command[1], 'Tether', text, '--space', 'dm', '--plain', '--force',
-            '--topic', f'tether-reply:{pane}', '--no-collab']
+    argv = [*command[:2], '--space', 'dm', '--plain', '--force', '--topic', f'tether-reply:{pane}',
+            '--no-collab', '--', 'Tether', text]
     try:
         runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
-        print(f'Teams replies: confirm failed: {exc}', file=sys.stderr)
+        print(f'Teams replies: confirm failed ({type(exc).__name__})', file=sys.stderr)
+
+
+def _post_question(config, item, text, clock, runner):
+    """Post a fresh reply box bound to the original tab, conversation and ask."""
+    pane = item['pane']
+    try:
+        key = open_key(pane, item['thread'], ask_id=item.get('ask_id'), clock=clock)
+        if key is None:
+            return False
+        argv = [*config['command'][:2], 'Tether', 'Tether asked a question', '--space', 'dm', '--force',
+                '--topic', f'tether-reply:{pane}', '--no-collab', '--reply-key', key, '--line=Question|' + text]
+        out = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        return out.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f'Teams replies: question card failed ({type(exc).__name__})', file=sys.stderr)
+        return False
 
 
 def _wait(keys, now):
@@ -219,14 +248,23 @@ def poll_once(config, deliver, *, clock=time.time, runner=subprocess.run):
             if not text:
                 continue
             pane = target['pane']
+            item = {'pane': pane, 'thread': target['thread']}
+            if target.get('ask_id'):
+                item['ask_id'] = target['ask_id']
             try:
-                result = deliver('[Answer from Teams] ' + text, {'pane': pane, 'thread': target['thread']})
+                result = deliver(ANSWER_PREFIX + text, item)
             except Exception as exc:  # report it in Teams and go on with the next answer
-                print(f'Teams replies: delivery failed: {exc}', file=sys.stderr)
+                print(f'Teams replies: delivery failed ({type(exc).__name__})', file=sys.stderr)
                 result = {'pane': pane, 'result': 'failed', 'reason': 'Tether could not send it.'}
+            kind = result.get('result')
+            if kind == 'question':
+                if not _post_question(config, item, result['reason'], clock, runner):
+                    _confirm(config, pane, result['reason'], runner)
+                status = dict(result, pane=pane, reason='Tether asked a question below.')
+                _report(config, reply['sequence'], status, runner)
+                continue
             shown = _report(config, reply['sequence'], result, runner)
-            # A delivered answer that its card shows needs no message. A failure needs you, so it always gets one.
-            if not shown or result.get('result') not in DELIVERED:
+            if not shown or (kind not in DELIVERED and kind not in CARD_REPLIES):
                 _confirm(config, pane, _outcome(result), runner)
         last = max(page['last'], after)
         keys = _advance(last, clock)
@@ -241,7 +279,7 @@ def watch(config_of, deliver, *, clock=time.time, runner=subprocess.run):
         try:
             wait = poll_once(config_of(), deliver, clock=clock, runner=runner)
         except Exception as exc:  # the watcher must outlive one bad read
-            print(f'Teams replies: {exc}', file=sys.stderr)
+            print(f'Teams replies: poll failed ({type(exc).__name__})', file=sys.stderr)
             wait = SLOW
         _WAKE.wait(IDLE if wait is None else wait)
         _WAKE.clear()

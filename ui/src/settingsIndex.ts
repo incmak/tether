@@ -7,7 +7,7 @@ export const SETTINGS_GROUPS = [
   { id: 'appearance', section: 'Tether', title: 'Appearance', description: 'Theme, colors, text size, layout and app icon', icon: Palette },
   { id: 'workspace', section: 'Tether', title: 'Sidebar & chat', description: 'Session order, tab bar, replies and attention', icon: PanelsTopLeft },
   { id: 'voice', section: 'Tether', title: 'Voice', description: 'Microphone, read aloud, the assistant and its history', icon: Mic },
-  { id: 'notifications', section: 'Tether', title: 'Notifications', description: 'Push alerts on your devices', icon: Bell },
+  { id: 'notifications', section: 'Tether', title: 'Notifications', description: 'Push alerts and urgent calls', icon: Bell },
   { id: 'agents', section: 'Agents', title: 'Autonomy', description: 'How far agents go alone, setup and done tasks', icon: Bot },
   { id: 'helpers', section: 'Agents', title: 'Models & helpers', description: 'Main model, advisors, reviewers and Codex', icon: Sparkles },
   { id: 'gates', section: 'Agents', title: 'Commit & merge', description: 'The commit gate and auto-merge', icon: GitMerge },

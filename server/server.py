@@ -41,7 +41,7 @@ import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
-from terminal_input import UnconfirmedDelivery
+from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -113,6 +113,7 @@ import previews
 import dev_previews
 import repo_panel
 import teams_replies
+import call_commands
 import urgent_ping
 import files
 import office_addon
@@ -150,6 +151,7 @@ import groups_api
 import undo
 import undo_api
 import upkeep_api
+import urgent_call_api
 import ops_agent
 import undo_store
 import codex_level
@@ -2715,12 +2717,14 @@ def friday_draft_runtime():
                                  lock=SEND_LOCK, invalidate=forget_sessions, run=subprocess.run)
 
 
-def submit(message, config=None, *, user=False, on_sent=None):
+def submit(message, config=None, *, user=False, on_sent=None, hold=None, expected_restore=None):
     config = config or settings()
     resume_check = _prepare_resume_message(message, preload=True)
+    options = {key: value for key, value in (
+        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore),
+    ) if value is not None}
     with SEND_LOCK:
-        return submit_locked(message, config, user=user, resume_check=resume_check,
-                             **({'on_sent': on_sent} if on_sent is not None else {}))
+        return submit_locked(message, config, user=user, resume_check=resume_check, **options)
 
 
 def _require_writable(config):
@@ -2789,7 +2793,8 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
             sleep_state.check_thread_owner(thread, entries, pane=in_process, run=subprocess.run)
 
 
-def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None, on_sent=None):
+def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
+                  on_sent=None, hold=None, expected_restore=None):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
     on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
     pane_transition.check(config['id'])
@@ -2810,6 +2815,10 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         _check_resume_message(resume_check, entries, in_process=in_process)
     pane = config['id']
     with ask_bridge.screen_reply(config):
+        if hold is not None:
+            # Refuse before staging continuation state or leaving scrollback.
+            with hold():
+                pass
         # A slash reply still settling on this pane would mix in this send's output.
         terminal_replies.note_send(config, keep=reply_watch)
         wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
@@ -2817,9 +2826,12 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             continuations.stage(config, wrapped, marker)
         started = time.time()
         proof = {} if on_sent is not None else None
+        terminal_options = {key: value for key, value in (
+            ('proof', proof), ('hold', hold), ('expected_restore', expected_restore),
+        ) if value is not None}
         with send_timing.phase('submit'), (nullcontext() if resume_check is None else sleep_state.reserve_resumes(
                 resume_check[0], pane, run=subprocess.run, pending=True)):
-            delivery = terminal_submit(config, wrapped, **({'proof': proof} if proof is not None else {}))
+            delivery = terminal_submit(config, wrapped, **terminal_options)
     thread = helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -2833,9 +2845,7 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         try:
             continuations.sent(config, marker)
         except OSError as exc:
-            if config.get('_review'):
-                raise UnconfirmedDelivery('Review message submitted, but the continuation could not be saved.') from exc
-            raise
+            raise DeliveryUncertain(DeliveryUncertain.HANDOFF_MESSAGE) from exc
     if proof is not None and proof.get('delivered'):
         on_sent()
     return delivery
@@ -2857,7 +2867,8 @@ def task_user_delivery(entry):
         pass  # The recorded user send still invalidates the mark.
 
 
-def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None, on_sent=None):
+def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None,
+              on_sent=None, hold=None, expected_restore=None):
     """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
@@ -2866,7 +2877,9 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
-    sent = {'on_sent': on_sent} if on_sent is not None else {}
+    options = {key: value for key, value in (
+        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore),
+    ) if value is not None}
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
@@ -2886,7 +2899,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
                 before = capture(config)
                 mark = codex_rollout_mark(config.get('transcript'))
                 delivery = submit_locked(message, config, user=user, reply_watch=watch, resume_check=resume_check,
-                                         **sent)
+                                         **options)
             except BaseException:
                 terminal_replies.unwatch(config, watch)
                 raise
@@ -2898,10 +2911,10 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
             terminal_replies.unwatch(config, watch)  # no recorder will release it
             raise
     elif not held and not exact and resume_check is None:
-        delivery = submit(message, config, user=user, **sent)
+        delivery = submit(message, config, user=user, **options)
     else:
         with nullcontext() if held else SEND_LOCK:
-            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check, **sent)
+            delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check, **options)
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
@@ -2909,51 +2922,225 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # The reservation refuses without waiting and covers the stash, delivery, cleanup and restore.
-    with ask_bridge.screen_reply(config):
-        with ExitStack() as stack:
-            # The CLI changes links under this lock. Check before saving a receipt.
-            locked = receipt or ready is not None
-            if locked and not held:
-                stack.enter_context(SEND_LOCK)
-            if ready is not None and not ready():
-                return None
-            delivery = stack.enter_context(injected_prompts.track_send(config, message, 'review')) if receipt else message
-            stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
-            try:
-                result = send_text(config, delivery, state, held=locked or held)
-            except Exception as exc:
+    # Reserve the screen across the stash, send, cleanup and restore.
+    with ask_bridge.screen_reply(config), (nullcontext() if held else SEND_LOCK):
+        if ready is not None and not ready():
+            return None
+        stashed = None
+        delivery = None
+        options = {'exact': True} if receipt else {}
+
+        def prepare_draft():
+            nonlocal stashed
+            if config.get('agent') == 'claude':
+                stashed = stash_quiet_draft(config)
+                if stashed is not None:
+                    options['expected_restore'] = stashed
+
+        try:
+            if receipt:
+                note = shell_log.folder_note(config['id'], agent_folder(config))
+                prompt = review_links.track_delivery(config, message, folder_note=note, prepare_draft=prepare_draft)
+            else:
+                prepare_draft()
+                prompt = nullcontext(message)
+            with prompt as delivery:
+                result = send_text(config, delivery, state, held=True, **options)
+        except (DraftUnverified, UnconfirmedDelivery):
+            raise
+        except Exception as exc:
+            if delivery is not None:
                 try:
-                    if 'reached the agent input' in str(exc):
-                        terminal_clear_draft(config)
-                    else:
-                        clear_unsent(config, message)
+                    clear_unsent(config, delivery)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
-                if stashed:
-                    try:
-                        if not any(prompt_draft(config)):
-                            verify(config)
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
-                                           check=True, capture_output=True, timeout=5)
-                    except (RuntimeError, OSError, subprocess.SubprocessError):
-                        pass
-                if isinstance(exc, (OSError, subprocess.SubprocessError)):
-                    raise RuntimeError('Could not deliver the review message.') from exc
-                raise
-        # After the lock and the receipt, as before; still inside the reservation.
+            if stashed:
+                try:
+                    if not any(prompt_draft(config)):
+                        verify(config)
+                        subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
+                                       check=True, capture_output=True, timeout=5)
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    pass
+            if (stashed or delivery is not None) and isinstance(exc, (OSError, subprocess.SubprocessError)):
+                raise RuntimeError('Could not deliver the review message.') from exc
+            raise
         if stashed:
             restore_check(config, stashed)
-    return result
+        return result
 
 
-def teams_answer(text, item):
-    """Deliver one Teams answer (B126) to its tab through the broadcast guards; returns the result row.
-    A delivered answer is your answer to that tab, like one typed in Tether: its ask clears."""
-    result = broadcast.deliver(text, [item], entries=current_sessions, status=live_status, send=partial(send_text, user=True))['results'][0]
-    if result.get('result') in ('sent', 'sent_busy'):
-        attention.STORE.clear(item['pane'], item.get('thread'))
-    return result
+@contextmanager
+def ask_hold(pane, thread, ask_id, reason, *, due=False):
+    """Hold the Attention lock while the ask is current, else raise RuntimeError(reason). A Teams answer makes its
+    first paste under this hold, so no ask writer can change the ask between the check and the paste (B555).
+    due: the ask must also be out of Later and not snoozed."""
+    with attention.STORE.holding(pane, thread, ask_id, due=due) as current:
+        if not current:
+            raise RuntimeError(reason)
+        yield
+
+
+def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time, zone=tether_zone.zone):
+    """Apply a card command or deliver the answer through the broadcast guards."""
+    ask_id = item.get('ask_id')
+    if not ask_id:
+        return {'result': 'failed', 'reason': 'This card is too old. Answer in Tether.'}
+    pane, thread = item['pane'], item.get('thread')
+    stale_reason = 'This card is for an older question. Answer in Tether.'
+    stale_result = {'pane': pane, 'result': 'failed', 'reason': stale_reason}
+
+    def current_ask():
+        with attention.STORE.holding(pane, thread, ask_id) as current:
+            return current
+
+    hold = partial(ask_hold, pane, thread, ask_id, stale_reason)
+
+    # Refuse an old card before the command model runs: an unsure or busy result would post a new reply box
+    # for the old ask. The checks under SEND_LOCK below still catch a newer ask that arrives meanwhile.
+    with SEND_LOCK:
+        if not current_ask():
+            return stale_result
+    prefix = teams_replies.ANSWER_PREFIX
+    if text.startswith(prefix):
+        try:
+            command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify)
+        except call_commands.BrainBusy:
+            with SEND_LOCK:
+                if not current_ask():
+                    return stale_result
+                return {'result': 'question', 'reason': "Tether is busy on a call. Reply again in a minute, "
+                                                       "or 'send: <text>' to send it to the tab."}
+        except call_commands.BrainDown:
+            print('commands: brain down', file=sys.stderr)
+        else:
+            with SEND_LOCK:
+                if not current_ask():
+                    return stale_result
+                if command.action != 'answer':
+                    planner = PLANNER
+                    settings = planner.settings() if planner is not None and command.action == 'stop_today' else {}
+                    return {'pane': pane, **call_commands.execute(
+                        command, item, planner=planner, attention=attention.STORE, settings=settings)}
+            if command.answer_text is not None:
+                if not command.answer_text:
+                    return {'pane': pane, 'result': 'failed', 'reason': 'Enter an answer after the prefix.'}
+                text = prefix + command.answer_text
+
+    def send(entry, message, state):
+        if not current_ask():
+            raise RuntimeError(stale_reason)
+        return send_text(entry, message, state, user=True, held=True, hold=hold)
+
+    with SEND_LOCK:
+        result = broadcast.deliver(text, [item], entries=current_sessions, status=live_status, send=send)['results'][0]
+        if result['result'] in ('sent', 'sent_busy'):
+            attention.STORE.clear(pane, thread, ask_id=ask_id)
+        return stale_result if result.get('reason') == stale_reason else result
+
+
+# Urgent Teams calls. The speech and intent models run in the loopback worker.
+import briskbot_calls
+import call_driver
+import call_pin
+import call_settings as CALL_SETTINGS
+import urgent_call
+
+
+def _call_log(event, **fields):
+    print('Urgent call ' + json.dumps(dict(event=event, **fields)), file=sys.stderr, flush=True)
+
+
+def _call_entry(pane, thread):
+    return next((entry for entry in fresh_sessions() if entry['id'] == pane and entry.get('thread') == thread), None)
+
+
+def _call_pane_state(pane, thread):
+    entry = _call_entry(pane, thread)
+    if entry is not None:
+        return dict(entry, **live_status(entry), name=broadcast.title(entry), last_reply=last_reply(entry))
+    return None
+
+
+def _call_reply(pane, thread, ask_id, text):
+    hold = partial(ask_hold, pane, thread, ask_id, 'The ask changed.', due=True)
+
+    def send(entry, message, state):
+        with hold():
+            pass
+        return send_text(entry, message, state, user=True, held=True, hold=hold)
+
+    with SEND_LOCK:
+        result = broadcast.deliver('[Answer from Teams call] ' + text, [{'pane': pane, 'thread': thread}],
+                                   entries=fresh_sessions, status=live_status, send=send)['results'][0]
+        if result['result'] in ('sent', 'sent_busy'):
+            attention.STORE.clear(pane, thread, ask_id=ask_id)
+        return result
+
+
+def _call_approve(pane, thread, approval_id, action):
+    with SEND_LOCK:
+        entry = _call_entry(pane, thread)
+        if (entry is None or not entry.get('writable') or entry.get('ambiguous')
+                or push.quick_approval(live_status(entry).get('approval')) != approval_id):
+            raise RuntimeError('The approval changed.')
+        tab = broadcast.title(entry)
+
+        def on_answer(answer):
+            caption = 'Approved' if answer == 'approve' else 'Denied'
+            audit.record('approval.' + answer, f'{caption} a permission prompt in {tab}',
+                         tab=tab, action=answer, via='call', pane=pane, thread=thread)
+
+        respond_approval(entry, approval_id, action, on_answer=on_answer)
+        attention.STORE.clear(pane, thread)
+
+
+def _call_summary(text):
+    command = urgent_ping._config().get('command')
+    if (not isinstance(command, list) or len(command) < 2
+            or not all(isinstance(part, str) and part and '\0' not in part for part in command[:2])
+            or Path(command[1]).name != 'post-update.py'):
+        return
+    argv = [*command[:2], 'Tether', text, '--space', 'dm', '--plain', '--force', '--topic', 'tether-call', '--no-collab']
+
+    def post():
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            if result.returncode:
+                _call_log('summary_failed', status=result.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _call_log('summary_failed', error=type(exc).__name__)
+
+    threading.Thread(target=post, daemon=True, name='urgent-call-summary').start()
+
+
+PINS = call_pin.PinStore(paths.CALL_PIN, alert=urgent_ping.alert)
+PLANNER = urgent_call.Planner(settings=CALL_SETTINGS.load, mark_opened=attention.STORE.mark_opened, log=_call_log)
+DRIVER = call_driver.Driver(briskbot_calls.BriskBot(), call_driver.WorkerClient(), PLANNER, attention.STORE, PINS,
+                            pane_state=_call_pane_state, send_reply=_call_reply, approve=_call_approve,
+                            summary=_call_summary, log=_call_log)
+PLANNER.place = DRIVER.place
+
+
+def _start_calls():
+    DRIVER.recover()
+    calls = briskbot_calls.available()
+    # Settings › Urgent calls shows calls as unavailable while BriskBot is not set up.
+    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER if calls else None,
+                              driver=DRIVER if calls else None, record=lambda kind, summary: audit.record(kind, summary))
+    if not calls:
+        return
+
+    def tick():
+        while True:
+            try:
+                now = time.time()
+                PLANNER.tick(attention.STORE.call_candidates(now), now=now)
+            except Exception as exc:
+                _call_log('tick_failed', error=type(exc).__name__)
+            time.sleep(15)
+
+    threading.Thread(target=tick, daemon=True, name='urgent-call-planner').start()
 
 
 def broadcast_message(body, *, user=False):
@@ -4044,6 +4231,8 @@ class Handler(BaseHTTPRequestHandler):
                 feedback.get(self)
             elif upkeep_api.handles(path):
                 upkeep_api.get(self)
+            elif urgent_call_api.handles(path):
+                urgent_call_api.get(self)
             elif autonomy.handles(path):
                 autonomy.get(self)
             elif approval.handles(path):
@@ -4180,7 +4369,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -4254,6 +4443,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if upkeep_api.handles(self.path):
             upkeep_api.post(self)
+            return
+        if urgent_call_api.handles(self.path):
+            urgent_call_api.post(self)
             return
         if autonomy.handles(self.path):
             autonomy.post(self)
@@ -5623,6 +5815,7 @@ if __name__ == '__main__':
     threading.Thread(target=window_size.watch, daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()
+    _start_calls()
     backgrounds.upgrade_soon()  # small copies for photos saved before they existed
     office_addon.start_listener()
     start_office_origin(host)

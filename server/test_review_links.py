@@ -12,6 +12,7 @@ import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import partial
 import re
 import signal
 import shlex
@@ -40,7 +41,7 @@ from own_time import own_time
 from test_commit_msg_hook import HOLD_COMMIT_HOOK, held_commit
 from test_notification_priority import ASSISTANT, BACKGROUND, COMPACT_BOUNDARY, COMPACT_SUMMARY, claude, codex
 from test_review_scope import GitEntryCalls, ReviewGateLayout, after_git_call, inject_git_entry_read, swap_git_object
-from terminal_input import DraftError
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified
 
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -2894,6 +2895,177 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(entries=[self.worker, self.reviewer, worker, reviewer])
         self.assertTrue(self.links()[0]['awaiting'])
 
+    def test_review_request_delivery_failure_waits_for_the_person(self):
+        for failure in (DraftUnverified(), DraftUnverified(too_long=True), DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                self.add()
+                self.send.reset_mock()
+                self.alert.reset_mock()
+                self.send.side_effect = [failure, None]
+                self.request_review()
+                self.observe()
+                self.request_review()
+                self.send.assert_called_once()
+                link, = self.links()
+                self.assertTrue(link['seen_working'])
+                self.assertFalse(link.get('awaiting'))
+                self.assertEqual(link['delivery_error'], {'pane': '%12', 'message': str(failure)})
+                self.alert.assert_called_once()
+                title, body, pane = self.alert.call_args.args
+                self.assertEqual((title, pane), ('Review needs you', '%12'))
+                self.assertIn(str(failure), body)
+
+    def test_claude_review_request_sends_private_pointer_and_keeps_its_review_id(self):
+        transcript = self.file.parent / 'reviewer.jsonl'
+        self.reviewer.update(agent_version='2.1.336', transcript=str(transcript))
+        self.send.side_effect = partial(server.review_send, receipt=True)
+        wire = None
+
+        def run(command, **kwargs):
+            nonlocal wire
+            if command[1] == 'load-buffer':
+                wire = kwargs['input'].decode()
+            return Mock(stdout='')
+
+        tmux = Mock(side_effect=run)
+
+        def read(*_, **_options):
+            return wire.splitlines() if tmux.call_args.args[0][1] == 'paste-buffer' else []
+
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=tmux)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(terminal_input, 'verify'), \
+                patch.object(terminal_input, 'prompt_draft', side_effect=read), \
+                own_time(terminal_input, sleep=Mock()):
+            self.request_review()
+        link, = self.links()
+        self.assertTrue(link.get('awaiting'), link.get('delivery_error'))
+        expected = self.send.call_args.args[1]
+        self.assertIn('\n\nI fixed it.\n\nTranscript:', expected)
+        self.assertTrue(injected_prompts.has_delivery_id(wire))
+        self.assertEqual(len(wire.splitlines()), 3)
+        self.assertIn('review request', wire)
+        self.assertIn('Read', wire)
+        files = [path for path in injected_prompts.paths.CACHE.rglob('*') if path.is_file() and path.read_text() == expected]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        self.assertIn(str(files[0]), wire)
+        self.assertEqual([call.args[0][-1] for call in tmux.call_args_list if call.args[0][1] == 'send-keys'], ['Enter'])
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text('\n'.join(map(json.dumps, [claude('user', wire), claude_final('Needs a test.'), CLAUDE_DONE])) + '\n')
+        self.assertEqual(server.review_reply(self.reviewer, link['request_id']), 'Needs a test.')
+
+    def test_review_relay_does_not_retry_approval_seen_after_enter(self):
+        self.send.side_effect = server.review_send
+        run = Mock()
+
+        def read(*_, **_options):
+            operation = run.call_args.args[0][1]
+            if operation == 'send-keys':
+                raise RuntimeError('Respond to the pending approval before sending a message.')
+            if operation == 'paste-buffer':
+                return run.call_args_list[0].kwargs['input'].decode().splitlines()
+            return []
+
+        with patch.object(server, 'stash_quiet_draft', return_value='Saved draft'), \
+                patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=run)), \
+                patch.object(server, 'clear_unsent') as clear, \
+                patch.object(server, 'restore_check') as restore, \
+                patch.object(server, 'prompt_draft', return_value=['Saved draft']), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(terminal_input, 'verify'), \
+                patch.object(terminal_input, 'prompt_draft', side_effect=read), \
+                own_time(terminal_input, sleep=Mock()):
+            self.request_review()
+            self.observe()
+        self.send.assert_called_once()
+        self.assertIn('unconfirmed', self.links()[0]['delivery_error']['message'])
+        clear.assert_not_called()
+        restore.assert_not_called()
+
+    def test_review_pointer_accounts_for_context_and_folder_note_before_the_receipt(self):
+        entry = dict(self.reviewer, agent_version='2.1.336', transcript=str(self.file.parent / 'worker.jsonl'))
+        text = 'Review this change.'
+        note = '[Working directory changed. Follow the task in this folder.] '
+        context = '<tether_handoff_context id="00000000000000000000000000000000">\n"Details"\n</tether_handoff_context>\n\n'
+
+        def prepare(_, message):
+            return context + message, 'handoff-id'
+
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server.shell_log, 'folder_note', return_value=note), \
+                patch.object(server.continuations, 'prepare', side_effect=prepare), \
+                patch.object(server.continuations, 'sent') as sent, \
+                patch.object(server, 'terminal_submit') as submit:
+            server.review_send(entry, text, 'Idle', receipt=True)
+
+        wire = submit.call_args.args[1]
+        self.assertEqual(len(wire.splitlines()), 3)
+        self.assertTrue(injected_prompts.has_delivery_id(wire))
+        files = [path for path in injected_prompts.paths.CACHE.rglob('*')
+                 if path.is_file() and path.read_text() == context + note + text]
+        self.assertEqual(len(files), 1)
+        self.assertIn(str(files[0]), wire)
+        sent.assert_called_once_with(dict(entry, _review=True), 'handoff-id')
+
+    def test_review_replies_keep_short_text_and_store_each_long_reply_in_its_own_file(self):
+        entry = dict(self.reviewer, agent_version='2.1.335')
+        short = 'a' * 800
+        long = '[Tether review] Feedback from the reviewer tab (%12):\n\n' + '😀' * 401 + '\n\nFix what it raises, then stop and wait.'
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(server, 'terminal_submit') as submit:
+            server.review_send(entry, short, 'Idle', receipt=True)
+            self.assertEqual(submit.call_args.args[1], short)
+            for _ in range(2):
+                server.review_send(entry, long, 'Idle', receipt=True)
+        wires = [call.args[1] for call in submit.call_args_list[1:]]
+        self.assertEqual(len(set(wires)), 2)
+        for wire in wires:
+            self.assertTrue(wire.startswith('[Tether review reply] Read the full text in '))
+            path, = shlex.split(wire.partition('Read the full text in ')[2])
+            self.assertEqual(Path(path).read_text(), long)
+            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(review_links.prompt_source(entry, {}, wire), 'review-feedback')
+
+    def test_review_request_retries_an_ordinary_runtime_error(self):
+        self.send.side_effect = [RuntimeError('Terminal unavailable.'), None]
+        self.request_review()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertTrue(self.links()[0]['awaiting'])
+        self.alert.assert_not_called()
+
+    def test_stall_notice_pointer_keeps_the_request_id_for_receipt_recovery(self):
+        request_id = 'abcdef12'
+        text = (f"{review_links.STALL_HEAD}%12 to review id {request_id}. "
+                f"{review_links.STALL_ACTION}{review_links.STALL_TAIL}")
+        entry = dict(self.worker, agent='claude', agent_version='2.1.336',
+                     transcript=str(self.file.parent / 'worker.jsonl'))
+        note = 'Long folder note ' * 40
+        with review_links.track_delivery(entry, text, folder_note=note) as wire:
+            shown = review_links._relay_text(wire)
+            self.assertEqual(review_links._stall_message(shown)['request_id'], request_id)
+            self.assertEqual(review_links._relay_source(wire), 'review-stall')
+            self.assertNotEqual(review_links._stall_message(shown.replace(request_id, '12345678'))['request_id'],
+                                request_id)
+
+    def test_overlapping_ticks_do_not_retry_an_unconfirmed_review_request(self):
+        failure = DeliveryUncertain()
+
+        def overlap(entry, text, state):
+            self.send.side_effect = None
+            self.observe()
+            raise failure
+
+        self.send.side_effect = overlap
+        self.request_review()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.links()[0]['delivery_error']['message'], str(failure))
+
     def finish_review(self, reply='Needs a regression test.'):
         self.reply.return_value = reply
         self.anchored_reply = reply
@@ -3550,6 +3722,24 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe()
         self.assertEqual(self.send.call_count, 8)
         self.alert.assert_not_called()
+
+    def test_unconfirmed_parent_notice_stays_pending_without_retry(self):
+        parent = self.add_parent()
+        self.states['%11'] = 'Working'
+        self.fail_to_limit()
+        self.send.reset_mock()
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe(**{'%11': 'Idle'})
+        for _ in range(review_links.LOSS_TICKS + 1):
+            self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], parent)
+        stage = self.links()[0]['parent_stage']
+        self.assertFalse(stage['sent'])
+        self.assertEqual(stage['delivery_error'], str(failure))
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
 
     def test_parent_notice_refused_by_the_terminal_goes_to_mak(self):
         for error in (RuntimeError('Pane too small.'), DraftError('Keep the draft.')):
@@ -4953,6 +5143,7 @@ class ReviewLinksTests(unittest.TestCase):
             ),
             'parent_missing': (1, 2), 'escalate': ('first escalation', 'second escalation'),
             'cap_reset': ('first reset', 'second reset'),
+            'grant_delivery_error': ('first grant error', 'second grant error'),
             'restart': (dict(paused=True, agent=True), dict(paused=False)),
             'review_prompts': ([['review-summary', now - 10]], [['review-notice', now - 5]]),
             'review_turn_at': (now - 8, now - 3), 'agent_prompt': (now - 11, now - 6),
@@ -6411,16 +6602,19 @@ class ReviewLinksTests(unittest.TestCase):
                             else:
                                 order.append('reset')
 
-                def folder_note(*_):
-                    order.append('claimed')
-                    claimed.set()
-                    return ''
+                class ObservedSendLock(type(server.SEND_LOCK)):
+                    def __enter__(self):
+                        if threading.current_thread() is threading.main_thread() and self.locked():
+                            order.append('claimed')
+                            claimed.set()
+                        return super().__enter__()
 
                 terminal = Mock(side_effect=lambda *_: order.append('sent'))
                 reader = threading.Thread(target=browser)
-                with (patch.object(server.agent_tabs, 'live_status', self.status),
+                with (patch.object(server, 'SEND_LOCK', ObservedSendLock()),
+                      patch.object(server.agent_tabs, 'live_status', self.status),
                       patch.object(server, 'agent_folder', return_value='/project'),
-                      patch.object(server.shell_log, 'folder_note', side_effect=folder_note),
+                      patch.object(server.shell_log, 'folder_note', return_value=''),
                       patch.object(server.continuations, 'prepare', side_effect=lambda _, msg: (msg, None)),
                       patch.object(server, 'terminal_submit', terminal)):
                     reader.start()
@@ -7639,6 +7833,36 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertFalse(self.links()[0]['awaiting'])
         self.assertEqual(self.links()[0]['rounds'], 1)
         self.assertNotIn('retries', self.links()[0])
+
+    def test_unverified_feedback_keeps_the_review_reply_pending_without_retry(self):
+        self.request_review()
+        self.send.reset_mock()
+        failure = DraftUnverified()
+        self.send.side_effect = [failure, None]
+        self.finish_review()
+        self.observe()
+        self.send.assert_called_once()
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertEqual(link.get('rounds', 0), 0)
+        self.assertEqual(link['delivery_error'], {'pane': '%13', 'message': str(failure)})
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
+
+    def test_unconfirmed_review_grant_stays_pending_without_retry(self):
+        self.capped_worker(limit=5, grant_rounds=3, paused=True)
+        token = review_links.grantable()['%13']['token']
+        review_links.grant('%13', WORKER_THREAD, token)
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        link, = self.links()
+        self.assertTrue(link['grant_pending'])
+        self.assertEqual(link['grant_delivery_error'], str(failure))
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
 
     def test_feedback_retries_1000_failures_then_delivers(self):
         for failure in (DraftError('draft'), RuntimeError('unavailable')):
@@ -10047,6 +10271,26 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 3)
         self.assertNotIn('stale_correction', self.links()[0])
         self.assertEqual(self.links()[0]['stale_rounds'], 1)
+
+    def test_unconfirmed_correction_stays_pending_without_retry(self):
+        self.bind()
+        self.request_review()
+        self.commit = Mock(side_effect=[self.HASH, None])
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.scope = lambda entry: None
+        correction = self.links()[0]['stale_correction']
+        self.send.reset_mock()
+        failure = DeliveryUncertain()
+        self.send.side_effect = [failure, None]
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertTrue(self.send.call_args.args[1].startswith('[Tether review] Correction:'))
+        link, = self.links()
+        self.assertEqual(link['stale_correction'], correction)
+        self.assertEqual(link['delivery_error'], {'pane': '%13', 'message': str(failure)})
+        self.alert.assert_called_once()
+        self.assertIn(str(failure), self.alert.call_args.args[1])
 
     def test_sanitizer_drops_malformed_stale_corrections(self):
         valid = dict(commit=self.HASH, now=self.NEXT, request='1234abcd', requested=False)

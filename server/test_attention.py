@@ -113,6 +113,64 @@ class AttentionTest(unittest.TestCase):
         self.assertNotIn('reply', ask)
         self.assertFalse(ask['urgent'])
 
+    def test_call_snooze_duration_and_default_snooze(self):
+        self.world.turn('%1', 'Next: Confirm the change.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask_id = self.store.ask('%1', 't1')['id']
+        for seconds in (60, 7200, None):
+            with self.subTest(seconds=seconds):
+                updated = self.store.act('%1', 't1', 'snooze', ask_id=ask_id, seconds=seconds)
+                self.assertEqual(updated['snoozed_until'], self.clock.now + (seconds or attention.SNOOZE))
+        for seconds in (False, 59, 86401, '60', float('nan')):
+            with self.subTest(seconds=seconds), self.assertRaises(ValueError):
+                self.store.act('%1', 't1', 'snooze', ask_id=ask_id, seconds=seconds)
+        self.assertEqual(self.store.ask('%1', 't1')['snoozed_until'], self.clock.now + attention.SNOOZE)
+
+    def test_clear_with_ask_id_preserves_the_replacement(self):
+        self.store.note_reply('%1', 't1', 'Needs you: yes', 'turn1')
+        first = self.store.ask('%1', 't1')['id']
+        self.store.note_reply('%1', 't1', 'Urgent: Confirm this.\nNeeds you: yes', 'turn2')
+        current = self.store.ask('%1', 't1')['id']
+        self.assertNotEqual(first, current)
+        self.assertFalse(self.store.clear('%1', 't1', ask_id=first))
+        self.assertEqual(self.store.ask('%1', 't1')['id'], current)
+        self.assertTrue(self.store.clear('%1', 't1', ask_id=current))
+        self.assertIsNone(self.store.ask('%1', 't1'))
+
+    def test_holding_checks_ask_identity_with_the_state_lock_held(self):
+        self.store.note_reply('%1', 't1', 'Pick a plan.\nNeeds you: yes', 'turn1')
+        ask_id = self.store.ask('%1', 't1')['id']
+        for action in (None, 'snooze', 'later'):
+            with self.subTest(action=action):
+                if action:
+                    self.store.act('%1', 't1', action, ask_id=ask_id)
+                with self.store.holding('%1', 't1', ask_id) as current:
+                    self.assertIs(current, True)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
+                # A due ask is out of Later and not snoozed.
+                with self.store.holding('%1', 't1', ask_id, due=True) as current:
+                    self.assertIs(current, action is None)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
+
+        for pane, thread, identity in (('%1', 't1', 'older'), ('%1', 't2', ask_id), ('%2', 't1', ask_id)):
+            with self.subTest(pane=pane, thread=thread, identity=identity):
+                with self.store.holding(pane, thread, identity) as current:
+                    self.assertIs(current, False)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
+
+    def test_holding_releases_lock_when_body_raises(self):
+        self.store.note_reply('%1', None, 'Pick a plan.\nNeeds you: yes', 'turn1')
+        ask_id = self.store.ask('%1')['id']
+        with self.assertRaisesRegex(RuntimeError, 'Paste failed'):
+            with self.store.holding('%1', '', ask_id) as current:
+                self.assertIs(current, True)
+                self.assertTrue(self.store.lock.locked())
+                raise RuntimeError('Paste failed')
+        self.assertFalse(self.store.lock.locked())
+
     def test_urgent_text_uses_last_matching_line_and_strips_markdown(self):
         for prefix in ('Urgent:', '**Urgent:**', '- **URGENT:**', '• Urgent:', '> **urgent:**', '`Urgent:`'):
             with self.subTest(prefix=prefix):
@@ -2138,19 +2196,21 @@ class AnswerEndpointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store = attention.Attention(Path(folder) / 'attention.json', Clock(), on_urgent=mock.Mock())
             item = {'pane': '%1', 'thread': 't1'}
+            classify = lambda *_: {'action': 'answer'}
             with mock.patch.object(self.server.attention, 'STORE', store), mock.patch.object(self.server.broadcast, 'deliver') as deliver:
                 for result, left in (('skipped', 1), ('failed', 1), ('sent', 0), ('sent_busy', 0)):
                     with self.subTest(result=result):
                         store.note_reply('%1', 't1', f'Pick a plan for {result}.\nNeeds you: yes', result)
                         self.assertEqual(len(store.waiting()), 1)
+                        item['ask_id'] = store.ask('%1', 't1')['id']
                         deliver.return_value = {'results': [{'pane': '%1', 'name': 'work', 'result': result}]}
-                        self.assertEqual(self.server.teams_answer('[Answer from Teams] B', item)['result'], result)
+                        self.assertEqual(self.server.teams_answer('[Answer from Teams] B', item, classify=classify)['result'], result)
                         self.assertEqual(len(store.waiting()), left)
                 # An answer for an earlier conversation of the pane leaves the new conversation's ask alone.
                 store.note_reply('%1', 't2', 'Another one.\nNeeds you: yes', 'another')
                 store.asks['%1']['thread'] = 't2'
                 deliver.return_value = {'results': [{'pane': '%1', 'name': 'work', 'result': 'sent'}]}
-                self.server.teams_answer('[Answer from Teams] B', item)
+                self.server.teams_answer('[Answer from Teams] B', item, classify=classify)
                 self.assertEqual(len(store.waiting()), 1)
 
     def test_stale_conversation_does_not_send_or_clear(self):

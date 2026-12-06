@@ -1,8 +1,8 @@
 """HTTP routes for the work board (/mobile/api/work/...). server.py checks sign-in, Origin and the X-Codex-Mobile
 header before it calls these. The store is work_items.py.
 
-An answer goes to the tab that asked, as a message, only while that pane still runs the same conversation; else it
-stays in the item's history and the reply says it was not sent."""
+An answer goes to the tab that asked only while that pane still runs the same conversation.
+The item's history records the answer and the delivery outcome."""
 import json
 import subprocess
 import threading
@@ -20,6 +20,7 @@ import work_fix
 import work_items
 import work_jira
 from projects import ProjectError
+from terminal_input import DeliveryUncertain
 
 PREFIX = '/mobile/api/work/'
 BODY_LIMIT = 65536
@@ -116,6 +117,7 @@ def post(handler, sessions=None, status=None, send=None, run=None, lock=None):
                                      choice=body.get('choice'), text=body.get('text'))
             said = body['choice'] if body.get('choice') is not None else body.get('text', '')
             sent, why = False, 'Delivery is off.'
+            uncertain = False
             tab_name = ''
             if sessions and status and send:
                 def send_answer(entry, message, state):
@@ -125,10 +127,20 @@ def post(handler, sessions=None, status=None, send=None, run=None, lock=None):
 
                 try:
                     sent, why = deliver(item, ask, said, sessions, status, send_answer)
+                except DeliveryUncertain as exc:
+                    uncertain, why = True, str(exc)
                 except (OSError, RuntimeError, ValueError) as exc:
                     sent, why = False, str(exc) or 'The message did not go through.'
-            item = work_items.record(item['id'], 'sent', f'Sent to tab {tab_name}' if sent else f'Not sent: {why}')
+            if sent:
+                outcome = f'Sent to tab {tab_name}'
+            elif uncertain:
+                outcome = f'Delivery unconfirmed: {why}'
+            else:
+                outcome = f'Not sent: {why}'
+            item = work_items.record(item['id'], 'sent', outcome)
             result = {'item': item, 'sent': sent, 'why': why}
+            if uncertain:
+                result['uncertain'] = True
             if item['stage'] == 'ready' and (body.get('choice') or '').casefold() == 'build':
                 if sessions and run:
                     result['item'], result['fix'] = work_fix.try_start(item, sessions(), run, lock, ask.get('q', ''))

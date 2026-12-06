@@ -18,9 +18,11 @@ from unittest.mock import Mock, patch
 from urllib.request import ProxyHandler, build_opener
 
 import broadcast
+from own_time import own_time
 import server
 import terminal_input
 from terminal_input import DraftError
+from test_terminal_input import Clock
 
 WORKER_THREAD = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
 OTHER_THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -60,6 +62,40 @@ class Fake:
 
 
 class BrokerTests(unittest.TestCase):
+    def test_changed_draft_after_enter_is_a_failed_broadcast_row(self):
+        clock = Clock()
+        target = pane('%1')
+        for replacement in ('A different draft.', '[Pasted text #2 +1 lines]'):
+            with self.subTest(replacement=replacement):
+                run = Mock()
+
+                def read(*_, **_options):
+                    operation = run.call_args.args[0][1]
+                    return {'paste-buffer': ['Reply OK'], 'send-keys': [replacement]}.get(operation, [])
+
+                with patch.object(terminal_input, 'verify'), \
+                        patch.object(terminal_input, 'prompt_draft', side_effect=read), \
+                        own_time(terminal_input, sleep=clock.sleep, monotonic=clock.monotonic):
+                    result = broadcast.deliver('Reply OK', ['%1'], entries=lambda: [target],
+                                               status=lambda _: {'state': 'Idle'},
+                                               send=lambda entry, text, _: terminal_input.submit(entry, text, run))
+                self.assertEqual(result['results'][0]['result'], 'failed')
+                self.assertIn('unconfirmed', result['results'][0]['reason'])
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'],
+                                 ['Enter'])
+
+    def test_unverified_and_uncertain_sends_fail_with_their_original_reason(self):
+        for error in (terminal_input.DraftUnverified(), terminal_input.DeliveryUncertain()):
+            with self.subTest(error=error):
+                fake = Fake({'%1': 'Working'}, fail={'%1': error})
+                result = fake.run('Send the reply.', ['%1'], [pane('%1')])['results'][0]
+                self.assertEqual((result['result'], result['reason']), ('failed', str(error)))
+                if isinstance(error, terminal_input.DeliveryUncertain):
+                    self.assertIs(result['uncertain'], True)
+                else:
+                    self.assertNotIn('uncertain', result)
+                self.assertEqual(fake.log, [('status', '%1'), ('send', '%1', 'Send the reply.')])
+
     def test_reports_each_pane_and_never_types_into_one_that_waits(self):
         entries = [pane('%1'), pane('%2', 'codex'), pane('%3'), pane('%4'), pane('%5', 'shell'), pane('%6', 'antigravity')]
         fake = Fake({'%1': 'Idle', '%2': 'Working', '%3': 'Approval', '%4': 'Input needed', '%6': 'Idle'},
@@ -145,6 +181,17 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse([step for step in fake.log if step[0] == 'send'])
         with self.assertRaises(ValueError):
             fake.run('x', ['%1'], [pane('%1'), pane('%2', 'codex')], via='claude', master='%2')  # not a Claude pane
+
+    def test_master_handoff_distinguishes_an_unconfirmed_send_from_no_send(self):
+        for error, reason in (
+                (terminal_input.DeliveryUncertain(), 'Delivery to the master is unconfirmed. Check the tab before you retry.'),
+                (terminal_input.DraftUnverified(), 'The master did not get the message.')):
+            with self.subTest(error=error):
+                fake = Fake({'%1': 'Idle', '%2': 'Idle'}, fail={'%1': error})
+                out = fake.run('x', ['%2'], [pane('%1'), pane('%2', 'codex')], via='claude', master='%1')
+                self.assertEqual(out['master']['result'], 'failed')
+                self.assertEqual(out['results'][0]['result'], 'skipped')
+                self.assertEqual(out['results'][0]['reason'], reason)
 
 
 class GuardedPathTests(unittest.TestCase):

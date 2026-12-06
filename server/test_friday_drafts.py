@@ -450,6 +450,24 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.kills, ['%12'])
         self.assertFalse(notes._open_chat(self.stored(topic)['draft']))
 
+    def test_draft_start_retains_the_chat_when_prompt_delivery_is_unconfirmed(self):
+        for error in (drafts.terminal_input.DeliveryUncertain(), drafts.terminal_input.DraftUnverified()):
+            with self.subTest(error=error):
+                topic = self.hold(title=type(error).__name__)
+                self.send.side_effect = error
+                drafts.start(topic, runtime=self.runtime)
+                self.job()
+                saved = self.stored(topic)['draft']
+                self.assertEqual(saved['state'], 'failed')
+                if isinstance(error, drafts.terminal_input.DeliveryUncertain):
+                    self.assertEqual(saved['error'], str(error))
+                    self.assertTrue(notes._open_chat(saved))
+                    self.assertEqual(self.kills, [])
+                else:
+                    self.assertEqual(saved['error'], 'The prompt did not reach the draft chat.')
+                    self.assertFalse(notes._open_chat(saved))
+                    self.assertEqual(self.kills, ['%12'])
+
     def test_failed_start_can_be_closed_over_http_with_empty_thread(self):
         self.sign_in()
         self.register = False

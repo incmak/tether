@@ -30,7 +30,7 @@ import paths
 import review_progress
 import review_scope
 import shell_log
-from terminal_input import DraftError, UnconfirmedDelivery
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
 
 FILE = paths.CACHE / 'review-links.json'
 USED_FILE = FILE.with_name(FILE.stem + '-used.json')
@@ -45,7 +45,7 @@ MAX_AUTO_ROUNDS = 11
 # Counts that pause a review at MAX_ROUNDS: failed reviews, reviews of turns that changed nothing, and approvals
 # that could not be verified for the current commit.
 COUNTS = ('rounds', 'empty_rounds', 'stale_rounds')
-LEGACY_CAP_DECISION = ('counts', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending', 'paused', 'unreadable',
+LEGACY_CAP_DECISION = ('counts', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending', 'grant_delivery_error', 'paused', 'unreadable',
                        'parent_stage', 'parent_missing', 'escalate', 'cap_reset', 'scope_recovery')
 CAP_DECISION = (*LEGACY_CAP_DECISION, 'stale_paused')
 AUTO_TASK_FIELDS = ('auto_started', 'auto_rounds', 'auto_findings')
@@ -191,7 +191,7 @@ def _sanitize(row):
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
           'source'),
          lambda value: type(value) is bool),
-        (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent'),
+        (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error'),
          lambda value: isinstance(value, str)),
         (('scope_retry_seen',), _is_time),
     ):
@@ -237,6 +237,10 @@ def _sanitize(row):
         if (not isinstance(row['stalled_preview'], str) or not isinstance(stalled, str)
                 or not re.fullmatch(r'[0-9a-f]{8}', stalled)):
             row.pop('stalled_preview')
+    error = row.pop('delivery_error', None)
+    if (_is_link(row) and isinstance(error, dict) and error.get('pane') in (row['worker'], row['reviewer'])
+            and isinstance(error.get('message'), str)):
+        row['delivery_error'] = error
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
     if ('auto_started' not in row or type(row.get('auto_rounds')) is not int
@@ -317,6 +321,8 @@ def _sanitize(row):
         stage = {**stage, 'thread': stage.get('thread'), 'sent': stage.get('sent') is True}
         if type(stage.get('failed')) is not int:
             stage.pop('failed', None)
+        if not isinstance(stage.get('delivery_error'), str):
+            stage.pop('delivery_error', None)
         row['parent_stage'] = stage
     restart = row.pop('restart', None)
     if isinstance(restart, dict):
@@ -586,7 +592,7 @@ def _grant_offered(cap):
 def _allow_more(cap, rounds, *, delivered=False):
     limit = rounds + EXTRA_ROUNDS
     cap.update(limit=limit, grant_rounds=rounds, mak_grants=cap.get('mak_grants', 0) + 1, grant_pending=True)
-    for field in ('paused', 'pause_alert_pending', 'parent_stage', 'parent_missing', 'escalate'):
+    for field in ('paused', 'pause_alert_pending', 'parent_stage', 'parent_missing', 'escalate', 'grant_delivery_error'):
         cap.pop(field, None)
     if delivered:
         cap.pop('grant_pending')
@@ -918,7 +924,7 @@ def _waits_on_mak(cap):
 
     A pause that the parent tab still decides (`parent_stage`) or a pause for an agent upgrade does not.
     """
-    if 'escalate' in cap:
+    if 'escalate' in cap or cap.get('grant_delivery_error') or (cap.get('parent_stage') or {}).get('delivery_error'):
         return True
     return ('parent_stage' not in cap and cap.get('paused') != UPGRADE_PAUSE
             and bool(cap.get('paused') or cap.get('unreadable') or _waiting_at_round_limit(cap)))
@@ -936,7 +942,7 @@ def unreviewed_work(worker, reviewer, scope):
         if link is None:
             return False
         cap = _cap_for(rows, _cap_key(link)) or {}
-    if link.get('deferred'):
+    if link.get('deferred') or link.get('delivery_error'):
         return True
     if cap.get('paused') or _waits_on_mak(cap):
         return False
@@ -1646,10 +1652,12 @@ DEFERRAL_RULE = ('If there is nothing for you to review, start your reply with D
                  'after the next change or commit. Put no new findings in a DEFERRED reply. ')
 
 
-# Match the request's tab line, fixed instructions and id. Allow a folder note and wrapped whitespace.
+REQUEST_POINTER = '[Tether review request]'
+# Match the inline request or its file pointer. Allow a folder note and wrapped whitespace.
 REQUEST_PATTERN = re.compile(
-    r'\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
-    + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r'\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
+    r'(?:' + re.escape(REQUEST_POINTER)
+    + r'|\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
+    + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r')\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
 
 
 def _follow_up_change(link, worker, scope):
@@ -1876,15 +1884,15 @@ def _stall_notice_waits(link):
 
 
 def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=None, resend=None, peer_links=None,
-            intent=None, prompt=None, feedback=None):
+            intent=None, prompt=None, feedback=None, request=False):
     """Check the link and decision again after the transcript reads and before terminal I/O."""
     with _lock:
         rows = _read()
         stored = _link_for(rows, link)
         key = _cap_key(link)
         cap = _cap_for(rows, key)
-        if (stored is None or _cap_key(stored) != key or cap is None
-                or _decision(cap) != _decision(snapshot) or key in _feedback_in_flight
+        if (stored is None or stored.get('delivery_error') or _cap_key(stored) != key or cap is None
+                or _decision(cap) != _decision(snapshot) or _feedback_in_flight.get(key) not in (None, delivery)
                 or _binding_pending(rows, key, entries)):
             return False
         if (delivery is None or resend is not None) and stored.get('held'):
@@ -1909,6 +1917,9 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                                                  or stored.get('stall_notice_sent')
                                                  or cap.get('feedback_turn') != snapshot.get('feedback_turn')):
                     return False
+            elif request:
+                if stored.get('awaiting') or stored.get('held') or stored.get('resend_from'):
+                    return False
             elif not stored.get('awaiting') or any(stored.get(field) != link.get(field)
                     for field in ('request_id', 'send_reply', 'reviewer_before')):
                 return False
@@ -1925,7 +1936,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
         return True
 
 
-def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_feedback=None):
+def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_feedback=None,
+                 keep_reservation=False):
     key = _cap_key(link)
     with _lock:
         try:
@@ -1954,7 +1966,8 @@ def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_fe
                 if cleared:
                     _write(rows)
         finally:
-            _release(key, delivery)
+            if not keep_reservation:
+                _release(key, delivery)
 
 
 def _release(key, delivery, *, writing=False):
@@ -2023,7 +2036,7 @@ def _drop_scope_recovery(cap):
 
 def _reset_cap(cap, start=None, *, replayed=False):
     _drop_scope_recovery(cap)
-    for field in ('agent_prompt', 'parent_stage', 'parent_missing', 'grant_pending', 'escalate'):
+    for field in ('agent_prompt', 'parent_stage', 'parent_missing', 'grant_pending', 'grant_delivery_error', 'escalate'):
         cap.pop(field, None)
     # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
     if not replayed or 'auto_until' not in cap:
@@ -2248,6 +2261,8 @@ def _send_message(entry, text, state, send, clear, *, accept_unknown=False):
     try:
         if send(entry, text, state) is False:
             return False
+    except (DraftUnverified, DeliveryUncertain):
+        raise
     except UnconfirmedDelivery:
         if not accept_unknown:
             return False
@@ -2267,6 +2282,8 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
                  *, kind=None, blocking=False, notice=None, peer_links=None, intent=None,
                  guarded_send=None, ready_state=None):
     prompt = feedback = None
+    # A later notice in this step must not release an earlier delivery's reservation.
+    already_reserved = _feedback_in_flight.get(_cap_key(link)) is delivery
 
     def ready():
         nonlocal prompt, feedback
@@ -2285,9 +2302,17 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
             return bool(guarded_send(entry, message, state, ready=ready))
     elif not ready():
         return False
-    if not _send_message(worker, text, state, send, clear, accept_unknown=intent is not None):
+    try:
+        sent = _send_message(worker, text, state, send, clear, accept_unknown=intent is not None)
+    except (DraftUnverified, DeliveryUncertain) as exc:
+        if isinstance(exc, DraftUnverified):
+            _cancel_send(link, delivery, intent, prompt=prompt, feedback=feedback,
+                         prior_feedback=snapshot.get('feedback_turn'), keep_reservation=True)
+        link['delivery_error'] = {'pane': worker['id'], 'message': str(exc)}
+        return False
+    if not sent:
         _cancel_send(link, delivery, intent, prompt=prompt, feedback=feedback,
-                     prior_feedback=snapshot.get('feedback_turn'))
+                     prior_feedback=snapshot.get('feedback_turn'), keep_reservation=already_reserved)
         return False
     _record_feedback(cap, prompt, feedback)
     if state == 'Working':
@@ -2331,7 +2356,7 @@ def _recover_stall_notice(link, cap, worker, status, read_notice):
     found = None
     if read_notice is not None and sent_at is not None:
         def matches(text):
-            match = STALL_PROMPT.fullmatch(_relay_text(text).rstrip())
+            match = _stall_message(_relay_text(text))
             return match is not None and match['request_id'] == notice
 
         found = read_notice(worker, sent_at, matches)
@@ -2536,11 +2561,39 @@ STALL_ACTION = ('The review is not approved: do not push, deploy or merge on it.
 STALL_TAIL = 'Tell Mak in one line that the review of this tab is stalled, then stop and wait.'
 STALL_PROMPT = re.compile(rf'{re.escape(STALL_HEAD)}%[0-9]+ to review id (?P<request_id>[0-9a-f]{{8}})'
                           rf'(?:{re.escape(STALL_RESENT)})?\. {re.escape(STALL_ACTION + STALL_TAIL)}')
+STALL_POINTER = '[Tether stalled review]'
+STALL_POINTER_PATTERN = re.compile(
+    rf'{re.escape(STALL_POINTER)} Review id: (?P<request_id>[0-9a-f]{{8}})\. Read the full text in .+')
 GRANT_HEAD = '[Tether review] Mak allowed 2 more review rounds'
 GRANT_ACTION = 'Fix the open findings from the last review, then stop and wait.'
 GRANT_PROMPT = re.compile(
     rf'{re.escape(GRANT_HEAD)} \(limit [1-9][0-9]*\)\. {re.escape(GRANT_ACTION)}'
     r'(?: No reviewer tab is linked: start one with python3 [^\r\n]+/agent_tab_cli\.py start --reviews-me\.)?')
+
+REVIEW_POINTERS = {
+    'review-feedback': '[Tether review reply]',
+    'review-summary': '[Tether review summary]',
+    'review-correction': '[Tether review correction]',
+    'review-notice': '[Tether review parent notice]',
+    'review-grant': '[Tether review grant]',
+}
+
+
+def _stall_message(text):
+    text = text.rstrip()
+    return STALL_PROMPT.fullmatch(text) or STALL_POINTER_PATTERN.fullmatch(text)
+
+
+def track_delivery(entry, text, *, folder_note, prepare_draft=None):
+    """Keep the request ID and prompt source when the review text moves to a file."""
+    request = REQUEST_PATTERN.match(text)
+    if request:
+        label = f'{REQUEST_POINTER} Review id: {request[1]}.'
+    elif stall := _stall_message(text):
+        label = f"{STALL_POINTER} Review id: {stall['request_id']}."
+    else:
+        label = REVIEW_POINTERS.get(_relay_source(text), '[Tether review]')
+    return tracked_tether_delivery(entry, folder_note + text, label, 'review', prepare_draft=prepare_draft)
 
 
 def prompt_source(entry, record, text):
@@ -2562,6 +2615,9 @@ def _relay_text(text):
 
 def _relay_source(text):
     text = _relay_text(text)
+    for source, label in REVIEW_POINTERS.items():
+        if text.startswith(f'{label} Read the full text in '):
+            return source
     if text.startswith(PARENT_SUMMARY) and text.rstrip().endswith(PARENT_SUMMARY_END):
         return 'review-summary'
     if GRANT_PROMPT.fullmatch(text.rstrip()):
@@ -2569,7 +2625,7 @@ def _relay_source(text):
     notice = PARENT_NOTICE.match(text)
     if notice and text.rstrip().endswith(_parent_options(notice[1])):
         return 'review-notice'
-    if STALL_PROMPT.fullmatch(text.rstrip()):
+    if _stall_message(text):
         return 'review-stall'
     if text.startswith(CORRECTION_HEAD) and any(text.rstrip().endswith(f'{CORRECTION_ACTION} {end}')
             for end in (CORRECTION_PAUSED, CORRECTION_REQUESTED, CORRECTION_WAIT)):
@@ -2610,7 +2666,7 @@ def _parent_stage(worker, entries, reply, parent):
 
 def _send_parent_notice(cap, entries, status, send, clear):
     stage = cap.get('parent_stage')
-    if stage is None or stage['sent']:
+    if stage is None or stage['sent'] or stage.get('delivery_error'):
         return
     entry = _parent_entry(stage, entries)
     if entry is None:
@@ -2632,13 +2688,21 @@ def _send_parent_notice(cap, entries, status, send, clear):
         _feedback_in_flight[key] = delivery
     try:
         sent_at = time.time()
-        sent = _send_message(entry, text, state, send, clear)
+        error = None
+        try:
+            sent = _send_message(entry, text, state, send, clear)
+        except (DraftUnverified, DeliveryUncertain) as exc:
+            error = str(exc)
+            sent = False
         with _lock:
             rows = _read()
             current = _cap_for(rows, key)
-            if current is not None and current.get('parent_stage') == stage:
+            pending = current is not None and current.get('parent_stage') == stage
+            if pending:
                 if sent:
                     current['parent_stage']['sent'] = True
+                elif error is not None:
+                    current['parent_stage']['delivery_error'] = error
                 else:
                     current['parent_stage']['failed'] = stage.get('failed', 0) + 1
             if sent:
@@ -2647,13 +2711,15 @@ def _send_parent_notice(cap, entries, status, send, clear):
                     parent['review_prompts'] = [*parent.get('review_prompts', ()), ['review-notice', sent_at]]
             _release(key, delivery, writing=True)
             _write(rows)
+        if pending and error is not None:
+            return entry['id'], error
     finally:
         with _lock:
             _release(key, delivery)
 
 
 def _send_grant(cap, entries, status, send, clear):
-    if not cap.get('grant_pending'):
+    if not cap.get('grant_pending') or cap.get('grant_delivery_error'):
         return
     key = _cap_key(cap)
     worker = entries.get(key[0])
@@ -2677,17 +2743,28 @@ def _send_grant(cap, entries, status, send, clear):
             cli = Path(__file__).resolve().with_name('agent_tab_cli.py')
             text += f' No reviewer tab is linked: start one with python3 {cli} start --reviews-me.'
         sent_at = time.time()
-        if not _send_message(worker, text, state, send, clear):
+        error = None
+        try:
+            sent = _send_message(worker, text, state, send, clear)
+        except (DraftUnverified, DeliveryUncertain) as exc:
+            error = str(exc)
+            sent = False
+        if not sent and error is None:
             return
         with _lock:
             rows = _read()
             current = _cap_for(rows, key)
             if current is not None:
-                current.pop('grant_pending', None)
-                current['review_prompts'] = [*current.get('review_prompts', ()), ['review-grant', sent_at]]
-                current['feedback_turn'] = {'sent_at': sent_at, 'phase': 'pending'}
+                if sent:
+                    current.pop('grant_pending', None)
+                    current['review_prompts'] = [*current.get('review_prompts', ()), ['review-grant', sent_at]]
+                    current['feedback_turn'] = {'sent_at': sent_at, 'phase': 'pending'}
+                else:
+                    current['grant_delivery_error'] = error
                 _release(key, delivery, writing=True)
                 _write(rows)
+        if current is not None and error is not None:
+            return worker['id'], error
     finally:
         with _lock:
             _release(key, delivery)
@@ -2700,6 +2777,8 @@ def _step_parent(cap, entries, status, send, clear):
     if worker is not None and key[1] is not None and helper_tabs._thread(worker) != key[1]:
         return None
     stage = cap.get('parent_stage')
+    if stage is not None and stage.get('delivery_error'):
+        return None
     if stage is None and 'escalate' not in cap:
         return None
     updated = dict(cap)
@@ -2728,9 +2807,11 @@ def _step_parent(cap, entries, status, send, clear):
             rows[rows.index(stored)] = updated
             _write(rows)
     if preview is not None:
-        return _cap_alert(updated, preview)
-    _send_parent_notice(updated, entries, status, send, clear)
-    return None
+        return key[0], _cap_alert(updated, preview)
+    failed = _send_parent_notice(updated, entries, status, send, clear)
+    if failed is not None:
+        pane, error = failed
+        return pane, _delivery_alert(updated, pane, error)
 
 
 def _turn_ended_on_limit(worker):
@@ -2794,6 +2875,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         return _lost(link, 'worker conversation changed')
     link.pop('lost_ticks', None)
     link.pop('lost_reason', None)
+    if link.get('delivery_error'):
+        return link
     state = status(worker)['state']
     on_hold = link.get('held', False)
     resumed_work = not on_hold and link.get('held_work', False)
@@ -3122,6 +3205,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             f'{next_step} the next step your instructions give for an approved review, then stop.')
                     before = _digest(last_reply(worker)) if worker.get('agent') in ('codex', 'antigravity') else None
                     forwarded = _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries, delivery)
+                    if 'delivery_error' in link:
+                        return link
                     if not forwarded:
                         pass  # not delivered: the same checks run again on the next tick
                     elif bound and (after_send := _call(commit, review_entry)) != bound:
@@ -3597,8 +3682,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         and commit_gate.live_git_dir_key(target['folder'])
                         != commit_gate.git_dir_key(target['git_dir'])):
                     return False
-                return _linked(link, snapshot, entries, delivery=delivery if resend else None, resend=resend,
-                               intent=intent)
+                return _linked(link, snapshot, entries, delivery=delivery, resend=resend,
+                               intent=intent, request=not resend)
 
             try:
                 if request_send is None:
@@ -3606,12 +3691,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         delivered = send(reviewer, text, reviewer_state) is not False
                 else:
                     delivered = bool(request_send(reviewer, text, reviewer_state, ready=ready))
+            except (DraftUnverified, DeliveryUncertain) as exc:
+                if isinstance(exc, DraftUnverified):
+                    _cancel_send(link, delivery, intent, keep_reservation=True)
+                link['delivery_error'] = {'pane': reviewer['id'], 'message': str(exc)}
             except UnconfirmedDelivery:
                 # A named retry restarts a review only on a confirmed send.
                 delivered = bool(resend) and not (named or link.get('named_paused'))
             except (DraftError, RuntimeError):
                 pass
-            if resend and not delivered:
+            if resend and not delivered and 'delivery_error' not in link:
                 _cancel_send(link, delivery, intent)
         if not delivered and recovery is not None and _scope_recovery_expired(cap):
             _drop_scope_recovery(cap)
@@ -3637,6 +3726,10 @@ def _record_request(link, request):
     if ('review_commit' in request and isinstance(correction := link.get('stale_correction'), dict)
             and correction.get('now') in (None, request['review_commit'])):
         link['stale_correction'] = {**correction, 'requested': True}
+
+
+def _delivery_alert(row, pane, message):
+    return 'Review needs you', f'“{row["name"]}” could not confirm review delivery to tab {pane}. {message}'
 
 
 def _cap_alert(cap, preview=None, limit=None, *, unreadable=False):
@@ -3765,9 +3858,9 @@ def _send_stall_alert(link, notify):
         _feedback_in_flight[key] = delivery
     try:
         preview = pending['preview']
-        if notify(key, ('Review stalled',
-                        f'“{current["name"]}”: Tether could not find the reviewer reply. '
-                        f'Ask the reviewer again, or send its latest reply. Latest reply: “{preview}”'),
+        if notify(key[0], ('Review stalled',
+                           f'“{current["name"]}”: Tether could not find the reviewer reply. '
+                           f'Ask the reviewer again, or send its latest reply. Latest reply: “{preview}”'),
                   review={'worker': key[0], 'reviewer': current['reviewer'], 'id': pending['id']}):
             with _lock:
                 rows = _read()
@@ -3817,15 +3910,16 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
         links = [row for row in rows if _is_link(row)]
         stall_alerts = {_link_id(link): link for link in links if link.get('stall_alert')}
         upgrade_paused = {_cap_key(row) for row in rows if _is_cap(row) and row.get('paused') == UPGRADE_PAUSE}
-        awaiting = {link['reviewer'] for link in links if link.get('awaiting') and _cap_key(link) not in upgrade_paused}
+        awaiting = {link['reviewer'] for link in links if link.get('awaiting')
+                    and not link.get('delivery_error') and _cap_key(link) not in upgrade_paused}
 
         def clear(pane):
             return pane not in awaiting and time.monotonic() - _last_sent.get(pane, float('-inf')) >= SEND_GAP
 
-        def notify(key, message, **kwargs):
+        def notify(pane, message, **kwargs):
             if alert is not None and message is not None:
                 try:
-                    return alert(*message, key[0], **kwargs) is not False
+                    return alert(*message, pane, **kwargs) is not False
                 except Exception:  # a failed notification must not lose other alerts
                     return False
             return False
@@ -3877,10 +3971,12 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                         updated['stall_notice_ticks'] = updated.get('stall_notice_ticks', 0) + 1
                 # Only send notices that were already stored and still apply after this step.
                 if (turn_reads.get(key, False) is not None and updated is not None
-                        and 'lost_reason' not in updated and 'verdict' not in reply_effect):
+                        and 'lost_reason' not in updated and 'delivery_error' not in updated
+                        and 'verdict' not in reply_effect):
                     if (correction := current.get('stale_correction')) and 'stale_correction' in updated:
                         _send_correction(updated, correction, cap, snapshot, by_pane, status, send, clear, delivery)
-                    if (notice := current.get('stall_notice')) and updated.get('stall_notice') == notice:
+                    if ('delivery_error' not in updated and (notice := current.get('stall_notice'))
+                            and updated.get('stall_notice') == notice):
                         _send_stall_notice(updated, notice, cap, snapshot, by_pane,
                                            fresh if fresh is not None else status, send, clear, delivery, request_send)
                 if updated is not None and updated != current:
@@ -3907,10 +4003,12 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 reason = link['lost_reason']
                 print(f"review link removed: worker={key[0]} reviewer={link['reviewer']} name={name} reason={reason}",
                       file=sys.stderr, flush=True)
-                notify(key, ('Review link lost', f'“{name}”: {reason}. Tether no longer reviews this tab.'))
+                notify(key[0], ('Review link lost', f'“{name}”: {reason}. Tether no longer reviews this tab.'))
+            elif (error := updated.get('delivery_error')) and not current.get('delivery_error'):
+                notify(error['pane'], _delivery_alert(updated, error['pane'], error['message']))
             elif (merged.get('paused') and not merged.get('pause_alert_pending')
                   and (not snapshot.get('paused') or 'alert' in reply_effect)):
-                notify(key, _cap_alert(merged, *reply_effect.get('alert', ()),
+                notify(key[0], _cap_alert(merged, *reply_effect.get('alert', ()),
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
                 retry = ('Then answer in that tab, or let the agent end a turn that names the full hash '
@@ -3927,7 +4025,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 else:
                     message = ('Tether cannot read the commit in the folder of that tab, so it cannot tie the review '
                                'to a commit.')
-                notify(key, ('Review needs you', f'“{name}”: {message} {retry}'))
+                notify(key[0], ('Review needs you', f'“{name}”: {message} {retry}'))
             if updated is not None and updated.get('stalled') and updated['stalled'] != current.get('stalled'):
                 reviewer = link['reviewer']
                 print(f"review stalled: worker={key[0]} reviewer={reviewer} name={name}", file=sys.stderr, flush=True)
@@ -3950,10 +4048,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 _write(rows)
         for cap in pause_alerts:
             if cap.get('paused') is True:
-                notify(_cap_key(cap), _cap_alert(cap))
+                notify(cap['worker'], _cap_alert(cap))
         for key, upgrade_at, message in upgrade_alerts:
             # Success means the callback returned. Push delivery runs in a daemon thread and is not tracked here.
-            if notify(key, message):
+            if notify(key[0], message):
                 with _lock:
                     stored_rows = _read()
                     stored = _cap_for(stored_rows, key)
@@ -3965,8 +4063,12 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             if _cap_key(cap) in unavailable:
                 continue
             try:
-                _send_grant(cap, by_pane, fresh if fresh is not None else status, send, clear)
-                notify(_cap_key(cap), _step_parent(cap, by_pane, status, send, clear))
+                failed = _send_grant(cap, by_pane, fresh if fresh is not None else status, send, clear)
+                if failed is not None:
+                    pane, error = failed
+                    notify(pane, _delivery_alert(cap, pane, error))
+                if (notice := _step_parent(cap, by_pane, status, send, clear)) is not None:
+                    notify(*notice)
             except Exception:
                 continue
     except Exception:  # disk and discovery errors must never stop the monitor

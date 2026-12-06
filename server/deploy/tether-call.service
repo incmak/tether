@@ -1,0 +1,17 @@
+[Unit]
+Description=Tether urgent call speech worker
+After=network.target tether-llm.service
+
+[Service]
+# Replace %h with the account's home and set User= and Group= when installing.
+Environment=TETHER_REPO=%h/apps/tether
+Environment=TETHER_CALL_WORKER_PORT=7688
+Environment=HF_HUB_OFFLINE=1
+EnvironmentFile=-%h/.config/tether/friday.env
+ExecStart=%h/.local/share/tether/friday-venv/bin/python ${TETHER_REPO}/server/call_worker.py
+Slice=voice.slice
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
