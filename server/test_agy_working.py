@@ -1,5 +1,7 @@
 import unittest_isolated  # noqa: F401
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +12,7 @@ from prompt_actions import plain
 FIXTURES = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.22_working'
 BUSY_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_busy')
 TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
+QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
 
 
 def capture(name, folder=FIXTURES):
@@ -202,9 +205,9 @@ class AntigravityLiveStatusTests(unittest.TestCase):
         self.enterContext(patch.object(terminal.prompt_actions, 'metadata',
                                        side_effect=AssertionError('status must not read pane metadata')))
 
-    def status(self, name, report=None):
+    def status(self, name, report=None, *, folder=FIXTURES):
         with patch.object(terminal, 'current_report', return_value=report or {}):
-            return terminal._live_status(self.entry, self.run, capture(name))
+            return terminal._live_status(self.entry, self.run, capture(name, folder))
 
     def test_without_hook(self):
         for name, state in (
@@ -225,3 +228,148 @@ class AntigravityLiveStatusTests(unittest.TestCase):
         result = self.status('working_tool', {'tool_confirmation_pending': True})
         self.assertEqual(result['state'], 'Approval')
         self.assertFalse(result['approval']['actionable'])
+
+    def test_clipped_queue_status_is_unknown_without_a_busy_hook(self):
+        for name in ('h20_queued16_w120', 'h20_queued18_w50'):
+            with self.subTest(frame=name):
+                self.assertEqual(self.status(name, folder=QUEUE_FIXTURES)['state'], 'Unknown')
+                report = {'agent_state': 'working'}
+                self.assertEqual(self.status(name, report, folder=QUEUE_FIXTURES)['state'], 'Working')
+
+
+class AntigravityQueue1525Tests(unittest.TestCase):
+    ENTRY = {'id': '%agy', 'agent': 'antigravity', 'owner_pid': 4242, 'thread': 'agy-thread',
+             'process_start': '1234', 'transcript': 'unused', 'writable': True}
+    MESSAGE = 'Queued message number 16: reply with the word ok16.'
+
+    def test_captured_queue_readings(self):
+        expected = {
+            'h20_queued14_w120': (True, True, (17, 18)),
+            'h20_queued14_w50': (True, True, (17, 18)),
+            'h20_queued15_w120': (True, True, (17, 18)),
+            'h20_queued15_w50': (True, True, (17, 18)),
+            'h20_queued16_w120': (None, None, (17, 18)),
+            'h20_queued16_w50': (None, None, (17, 18)),
+            'h20_queued17_w120': (None, None, (17, 18)),
+            'h20_queued17_w50': (None, None, (17, 18)),
+            'h20_queued18_w120': (None, None, (17, 18)),
+            'h20_queued18_w50': (None, None, (17, 18)),
+            'h20_queued24_w120': (None, None, (17, 18)),
+            'h40_queued14_w120': (True, True, (27, 28)),
+            'h40_queued14_w50': (True, True, (33, 34)),
+            'h40_queued10_no_hint_w120': (False, None, None),
+        }
+        self.assertCountEqual([path.stem for path in QUEUE_FIXTURES.glob('*.ansi')], expected)
+        for name, (working, stop, busy_box) in expected.items():
+            screen = plain(capture(name, QUEUE_FIXTURES))
+            with self.subTest(frame=name, reader='working'):
+                self.assertIs(terminal.antigravity_screen_working(screen), working)
+            with self.subTest(frame=name, reader='stop'):
+                self.assertIs(terminal.antigravity_stop_state(screen), stop)
+            with self.subTest(frame=name, reader='idle box'):
+                self.assertIsNone(terminal.antigravity_input_box(screen.splitlines()))
+            with self.subTest(frame=name, reader='busy box'):
+                self.assertEqual(terminal.antigravity_input_box(screen.splitlines(), busy_ok=True), busy_box)
+
+    def test_clipped_tip_and_unverified_footers_refuse_input(self):
+        screen = plain(capture('h40_queued14_w120', QUEUE_FIXTURES))
+        tip = next(i for i, row in enumerate(screen.splitlines()) if row.startswith('└ Tip: '))
+        rows = screen.splitlines()[tip:]
+        self.assertIsNone(terminal.antigravity_screen_working('\n'.join(rows)))
+        box = terminal.antigravity_input_box(rows, busy_ok=True)
+        self.assertEqual(box, (16, 17))
+        for footer in ('', '? for shortcuts', 'esc to cancel', '  Press up to edit queued messages disabled'):
+            with self.subTest(footer=footer):
+                self.assertIsNone(terminal.antigravity_input_box(rows[:18] + [footer], busy_ok=True))
+        slash = rows[:18] + ['> /model', '  ↑/↓ Navigate · enter Select', 'esc to cancel']
+        self.assertIsNone(terminal.antigravity_input_box(slash, busy_ok=True))
+        tip_only = [rows[0], *rows[15:18], '? for shortcuts']
+        self.assertIsNone(terminal.antigravity_screen_working('\n'.join(tip_only)))
+        self.assertIsNone(terminal.antigravity_input_box(tip_only, busy_ok=True))
+
+    def send(self, before, after, message, *, history_before=None, change_history=None):
+        with TemporaryDirectory() as directory:
+            history = Path(directory) / 'history.jsonl'
+            if history_before is not None:
+                history.write_bytes(history_before)
+            enters = []
+
+            def run(command, **_):
+                if command[1] == 'send-keys':
+                    enters.append(command[-1])
+                    if change_history:
+                        change_history(history)
+                    return Mock()
+                self.assertEqual(command[1], 'capture-pane')
+                return Mock(stdout=after if enters else plain(before))
+
+            with (patch.object(terminal, 'verify'),
+                  patch.object(terminal.time, 'sleep'),
+                  patch.object(terminal.paths, 'ANTIGRAVITY', history.parent),
+                  patch.object(terminal.antigravity, 'live_entry', return_value=self.ENTRY),
+                  patch.object(terminal.antigravity, 'delivery_log', return_value=(None, -1, False))):
+                try:
+                    return terminal.antigravity_submit(self.ENTRY, message, run)
+                finally:
+                    self.assertEqual(enters, ['Enter'])
+
+    def test_queue_receipt_at_and_past_the_clip(self):
+        for width in (120, 50):
+            for number in (15, 16, 17, 18):
+                with self.subTest(width=width, after=number):
+                    before = capture(f'h20_queued{number - 1}_w{width}', QUEUE_FIXTURES)
+                    after = capture(f'h20_queued{number}_w{width}', QUEUE_FIXTURES)
+                    message = f'Queued message number {number}: reply with the word ok{number}.'
+                    self.assertEqual(self.send(before, after, message), 'queued')
+
+    def test_queue_receipt_refuses_a_changed_middle_row(self):
+        for before_number in (14, 16):
+            with self.subTest(before=before_number):
+                before = capture(f'h20_queued{before_number}_w120', QUEUE_FIXTURES)
+                after = plain(capture(f'h20_queued{before_number + 1}_w120', QUEUE_FIXTURES))
+                after = after.replace('number 7: reply with the word ok7.\n', 'number 8: reply with the word ok8.\n')
+                message = f'Queued message number {before_number + 1}: reply with the word ok{before_number + 1}.'
+                with self.assertRaises(terminal.DeliveryUnknown):
+                    self.send(before, after, message)
+
+    def identical_queue(self):
+        screen = plain(capture('h20_queued16_w120', QUEUE_FIXTURES))
+        rows = screen.splitlines()
+        rows[:15] = [f'▸ {self.MESSAGE}'] * 15
+        return '\n'.join(rows)
+
+    def history_line(self, *, thread='agy-thread', text=MESSAGE):
+        return (json.dumps({'conversationId': thread, 'display': text}) + '\n').encode()
+
+    def test_identical_clipped_rows_require_fresh_history(self):
+        screen = self.identical_queue()
+        line = self.history_line()
+        baseline = self.history_line(thread='older-thread')
+
+        def append(data):
+            def write(path):
+                with path.open('ab') as stream:
+                    stream.write(data)
+            return write
+
+        def replace(path):
+            replacement = path.with_suffix('.new')
+            replacement.write_bytes(baseline + line)
+            replacement.replace(path)
+
+        self.assertEqual(self.send(screen, screen, self.MESSAGE, history_before=baseline,
+                                   change_history=append(b'null\n' + line)), 'queued')
+        for case, old, change in (
+            ('missing file', None, append(line)),
+            ('no new line', baseline, None),
+            ('wrong thread', baseline, append(self.history_line(thread='other'))),
+            ('wrong text', baseline, append(self.history_line(text='other'))),
+            ('old matching line', line, append(baseline)),
+            ('unterminated new line', baseline, append(line.rstrip(b'\n'))),
+            ('offset inside an old line', b'{"unfinished":', append(line)),
+            ('truncated file', baseline * 4, lambda path: path.write_bytes(line)),
+            ('replaced file', baseline, replace),
+            ('record beyond the read limit', baseline, append(b' ' * (1024 * 1024) + b'\n' + line)),
+        ):
+            with self.subTest(case=case), self.assertRaises(terminal.DeliveryUnknown):
+                self.send(screen, screen, self.MESSAGE, history_before=old, change_history=change)

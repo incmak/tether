@@ -49,6 +49,8 @@ def fingerprints():
                                                    'claude_2.1.337_modes',
                                                    # B738's agy 1.5.25 busy captures: test_agy_working checks them.
                                                    'antigravity_1.5.25_busy',
+                                                   # B1039's agy 1.5.25 queue captures: test_agy_working checks them.
+                                                   'antigravity_1.5.25_queue',
                                                    # B811's live captures: test_agent_notices and test_terminal_input check them.
                                                    'antigravity_1.5.25_trust',
                                                    # B811's live captures: test_terminal_input checks them.

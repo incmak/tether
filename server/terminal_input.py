@@ -2899,6 +2899,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                               detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
             return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     registry = {}
+    idle_state = 'Idle'
     if entry['agent'] == 'claude':
         registry = {} if screen_only else claude_registry(entry)
         working = parse_screen(claude_screen_working, screen) is True or registry.get('status') == 'busy'
@@ -2908,10 +2909,10 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         working = not screen_only and transcript_busy(entry.get('transcript'))
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
-        # The hook report and agy's own status row on the composer (B579). Reply text can quote the row, so the
-        # reader refuses unknown screens and only an unindented spinner row on the top rule counts.
-        working = (report.get('agent_state') in BUSY_STATES
-                   or parse_screen(antigravity_screen_working, screen) is True)
+        screen_working, has_composer = parse_screen(_antigravity_screen_activity, screen)
+        working = report.get('agent_state') in BUSY_STATES or screen_working is True
+        if screen_working is None and has_composer:
+            idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
             return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
     else:
@@ -2936,8 +2937,9 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
                                dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen,
                                read_only=read_only, screen_only=screen_only)
+    state = 'Working' if working else idle_state
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
-        return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': needed}
+        return {'state': state, 'approval': None, 'attention': needed}
     if needed:
         return {'state': 'Input needed', 'approval': None, 'attention': needed}
     if waiting_approval(registry) and (_attention_seen.get(entry['id']) or {}).get('reason') != 'menu':
@@ -2946,7 +2948,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                   'worker request': 'A worker agent is waiting for your permission.'}.get(registry['waitingFor'], registry['waitingFor'])
         text = reason + '\n\n' + '\n'.join(screen.rstrip().splitlines()[-20:])
         return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
-    status = {'state': 'Working' if working else 'Idle', 'approval': None}
+    status = {'state': state, 'approval': None}
     if (not read_only and entry['agent'] == 'claude' and not working
             and (reply := suggestion(entry, run, parse_screen=parse_screen))):
         status['suggestion'] = reply
@@ -3287,22 +3289,39 @@ def _antigravity_queue_rows(rows, start):
     return rows[index:end]
 
 
+def _antigravity_has_queue_row(rows, start):
+    return start >= 2 and AGY_QUEUED_LAST.fullmatch(rows[start - 2]) is not None
+
+
+def _antigravity_footer_hint(footer):
+    # AGY_FOOTER can also read a changed hint as right-column text.
+    hint = AGY_STOP_FOOTER.fullmatch(footer)
+    return hint[1] if hint else None
+
+
 def _antigravity_working_above(rows, start):
     # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
     index = start - 2
-    if index >= 0 and AGY_QUEUED_LAST.match(rows[index]):
+    if _antigravity_has_queue_row(rows, start):
         index -= len(_antigravity_queue_rows(rows, start))
     while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
         index -= 1
+    if index < 0 and start >= 2:
+        return None  # A queue or tip reached row zero and may hide the spinner.
     return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
 
 
-def antigravity_screen_working(plain_screen):
-    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
+def _antigravity_screen_activity(plain_screen):
     rows = [row.rstrip() for row in plain_screen.splitlines()]
     if box := _antigravity_composer(rows):
-        return _antigravity_working_above(rows, box[0])
-    return None
+        return _antigravity_working_above(rows, box[0]), True
+    return None, False
+
+
+def antigravity_screen_working(plain_screen):
+    """Read Antigravity's status row or return None if the spinner or composer is obscured."""
+    working, _ = _antigravity_screen_activity(plain_screen)
+    return working
 
 
 def antigravity_stop_state(plain_screen):
@@ -3312,11 +3331,9 @@ def antigravity_stop_state(plain_screen):
     if not (box := _antigravity_composer(rows)):
         return None
     start, _, footer = box
-    # AGY_FOOTER also reads a changed hint as right-column text, so take the hint only as its own whole field.
-    hint = AGY_STOP_FOOTER.fullmatch(footer)
-    hint = hint[1] if hint else None
+    hint = _antigravity_footer_hint(footer)
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
-    queued = start >= 2 and AGY_QUEUED_LAST.match(rows[start - 2]) is not None
+    queued = _antigravity_has_queue_row(rows, start)
     if queued != (hint == AGY_QUEUE_FOOTER):
         return None
     working = _antigravity_working_above(rows, start)
@@ -3331,10 +3348,15 @@ def antigravity_input_box(lines, *, busy_ok=False):
     if box := _antigravity_composer(rows):
         start, end, footer = box
         working = _antigravity_working_above(rows, start)
-        if working and not busy_ok:
+        if working is not False and not busy_ok:
+            return None
+        queue_footer = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
+        if queue_footer and not _antigravity_has_queue_row(rows, start):
+            return None
+        if working is None and not queue_footer:
             return None
         if footer.startswith(AGY_BUSY_HINT):
-            if not working:
+            if working is not True:
                 return None
             footer = footer.removeprefix(AGY_BUSY_HINT)
         if not INPUT_HINT.search(footer):
@@ -3349,7 +3371,7 @@ def antigravity_input_box(lines, *, busy_ok=False):
     if (below and below[0].startswith(('> /', '  /')) and below[-1].startswith(AGY_BUSY_HINT)
             and any(row.startswith('  ↑/↓ Navigate · enter Select') for row in below[1:-1])):
         if (box := _antigravity_composer(rows[:end + 1])) and box[1] == end:
-            if not _antigravity_working_above(rows, box[0]):
+            if _antigravity_working_above(rows, box[0]) is False:
                 return box[:2]
     return None
 
@@ -4058,6 +4080,61 @@ def _antigravity_queue_matches(row, message):
     return False
 
 
+def _antigravity_queue_advanced(before, after, clipped):
+    if clipped and before == after:
+        return False  # Identical visible rows cannot show whether the queue moved.
+    previous = before[1:] if clipped else before
+    if len(after) != len(previous) + 1 or after[:-2] != previous[:-1]:
+        return False
+    if not previous:
+        return True
+    # On narrow panes the old last row widens when the send hint moves to the new last row.
+    old_last = previous[-1].removesuffix(AGY_QUEUE_HINT)
+    widened = after[-2]
+    return (widened == old_last
+            or old_last.endswith('...') and widened.startswith(old_last[:-3]) and len(widened) > len(old_last) - 3)
+
+
+def _antigravity_history_mark(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode):
+                if info.st_size:
+                    stream.seek(info.st_size - 1)
+                at_line_start = not info.st_size or stream.read(1) == b'\n'
+                return info.st_dev, info.st_ino, info.st_size, at_line_start
+    except OSError:
+        pass
+    return None
+
+
+def _antigravity_history_matches(path, mark, thread, key):
+    from history import records
+
+    if mark is None or not thread:
+        return False
+    dev, inode, offset, at_line_start = mark
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, inode)
+                    or info.st_size <= offset):
+                return False
+            stream.seek(offset)
+            tail = BytesIO(stream.read(min(1024 * 1024, info.st_size - offset)))
+        if not at_line_start:
+            tail.readline()  # The first line started before Enter.
+        for _, record, complete, _ in records(tail, tail.tell()):
+            if (complete and isinstance(record, dict) and record.get('conversationId') == thread
+                    and isinstance(display := record.get('display'), str) and antigravity.attempt_key(display) == key):
+                current = path.stat()
+                return (current.st_dev, current.st_ino) == (dev, inode) and current.st_size >= offset + tail.tell()
+    except (OSError, RecursionError):
+        pass
+    return False
+
+
 def antigravity_submit(entry, message, run):
     """Send Enter once and look for a native user step or a matching new queue row."""
     time.sleep(.2)  # Let the bracketed paste finish before Enter.
@@ -4079,12 +4156,17 @@ def antigravity_submit(entry, message, run):
     box = antigravity_input_box(lines, busy_ok=True)
     if box is None:
         raise RuntimeError(AGY_UNVERIFIED_BOX)
-    was_working = antigravity_screen_working(screen) is True
-    queued_before = len(_antigravity_queue_rows(lines, box[0])) if was_working else 0
+    rows = [row.rstrip() for row in lines]
+    # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
+    check_queue = _antigravity_working_above(rows, box[0]) is not False
+    queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
+    clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1
+    history_path = paths.ANTIGRAVITY / 'history.jsonl'
+    history_mark = _antigravity_history_mark(history_path) if check_queue else None
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-        for _ in range(8 if after is not None or was_working else 0):
+        for _ in range(8 if after is not None or check_queue else 0):
             time.sleep(.5)
             live = antigravity.live_entry([pid])
             if live.get('process_start') != entry['process_start']:
@@ -4097,18 +4179,20 @@ def antigravity_submit(entry, message, run):
                     if confirmed:
                         verify({**entry, **live, 'pending_conversation': False}, run)
                         return 'submitted'
-            if not was_working:
+            if not check_queue:
                 continue
             styled = capture(entry, run, styled=True, join_wrapped=True)
             lines = ANSI_SGR.sub('', styled).splitlines()
             if approval(styled) or (box := antigravity_input_box(lines, busy_ok=True)) is None:
                 continue
-            queue = _antigravity_queue_rows(lines, box[0])
-            if len(queue) != queued_before + 1:
+            queue = _antigravity_queue_rows([row.rstrip() for row in lines], box[0])
+            if not queue:
                 continue
-            last = queue[-1].rstrip()
+            last = queue[-1]
             if (AGY_QUEUED_LAST.fullmatch(last) and _antigravity_queue_matches(last, message)
-                    and not any(_prompt_draft_rows(entry, styled, lines, *box))):
+                    and not any(_prompt_draft_rows(entry, styled, lines, *box))
+                    and (_antigravity_queue_advanced(queued_before, queue, clipped_before)
+                         or _antigravity_history_matches(history_path, history_mark, thread, evidence['key']))):
                 verify(entry, run)
                 return 'queued'
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
