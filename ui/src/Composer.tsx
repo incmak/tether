@@ -189,6 +189,12 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
     items[next].focus()
   }
+  // Focus that moves outside the open menu closes it (APG menu button), for example a typed letter that App sends to the message box (B745).
+  // No relatedTarget: the window lost focus or a tap hit no focusable element; the click handler above decides those.
+  function menuBlur(event: React.FocusEvent<HTMLDivElement>) {
+    const next = event.relatedTarget as Node | null
+    if (next && !event.currentTarget.contains(next)) setMenu(false)
+  }
   // Start a "/" or "@" suggestion from the menu: "/" only works at the start, "@" goes after the text.
   function insertTrigger(mark: '@' | '/') {
     setMenu(false)
@@ -487,7 +493,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
           event.preventDefault()
           setMenu(event.key === 'ArrowDown' ? 'first' : 'last')
         }}><Plus size={21} /></button>
-      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
+      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey} onBlur={menuBlur}>
         <span className="attach-grip" aria-hidden="true" />
         <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
         <div className="attach-tiles" role="group" aria-label="Photos and files">

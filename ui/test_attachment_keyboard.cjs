@@ -133,6 +133,29 @@ async function main() {
       await menu.waitFor({ state: 'detached' })
       check(`${width}px Tab closes the menu and continues past the trigger`, !(await hasFocus(add)) &&
         await page.evaluate(() => document.activeElement !== document.body))
+      // B745: a printable key goes to the message box (App type-to-focus). The menu must close with it, not stay behind the box.
+      const box = form.locator('textarea')
+      await box.fill('')
+      await add.focus()
+      await key('Enter')
+      await menu.waitFor()
+      await key('x')
+      await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+      check(`${width}px a printable key closes the menu and types into the message box`,
+        await menu.count() === 0 && await hasFocus(box) && await box.inputValue() === 'x',
+        JSON.stringify({ open: await menu.count(), focus: await hasFocus(box), draft: await box.inputValue() }))
+      await box.fill('')
+      if (width === 1280) {
+        // The same rule for a shortcut that moves focus elsewhere: Ctrl+K goes to the sidebar search.
+        await add.focus()
+        await key('Enter')
+        await menu.waitFor()
+        await key('Control+k')
+        await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+        check(`${width}px Ctrl+K closes the menu when it moves focus to the search`,
+          await menu.count() === 0 && await page.evaluate(() => document.activeElement?.tagName === 'INPUT'),
+          JSON.stringify({ open: await menu.count(), focus: await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80)) }))
+      }
     }
 
     // Check the activation separately so it also runs on builds with broken arrow navigation.
