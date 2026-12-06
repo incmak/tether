@@ -93,7 +93,11 @@ def rules():
         f'6. The user sets how much you report, in words. Then run `{own} events all|needs|off` '
         '(all: finished and waiting tabs; needs: tabs that wait on the user or failed; off: none) and follow it.\n'
         '7. Tell the user which tab took each task. Write tab names in backticks.\n'
-        f'8. `{own} release` ends the coordinator role.')
+        f'8. `{own} release` ends the coordinator role.\n'
+        "9. A tab whose agent crashed, a tab with no conversation stuck on Claude's folder-trust prompt or "
+        f"Codex's command center, or a finished idle tab: `{own} close --pane %N` "
+        "(Tether saves any unsent draft to the project notes first). Codex's app sign-in dialog: "
+        f'`{own} dismiss --pane %N` (chooses Back). Tether refuses other tabs and screens; tell the user what it said.')
 
 
 def _run(run, args):
@@ -303,9 +307,18 @@ def _send_state(target, status):
     return state
 
 
-def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline):
+def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
+        send_lock=None, watching=None, web_draft=None, screen_write=None):
     """One coordinator command from the tab `caller`. Returns (HTTP status, reply)."""
     action = body.get('action')
+    if action in ('close', 'dismiss'):
+        import tab_tidy  # undo imports coordinator for the tab's saved role
+
+        if caller is not None:
+            body = dict(body, session=caller['id'])
+        return 200, tab_tidy.act(body, via='coordinator', lock=send_lock if send_lock is not None else lock,
+                                 fresh=fresh, run=run, status=fresh_status, timeline=timeline, last_reply=last_reply,
+                                 watching=watching, web_draft=web_draft, screen_write=screen_write)
     if caller.get('agent') not in AGENTS:
         raise ValueError('Only a Claude or Codex tab can be the coordinator.')
     pane, session, chat = caller['id'], caller.get('tmux_session'), caller.get('transcript')
@@ -356,7 +369,8 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
     raise ValueError('Unknown action.')
 
 
-def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline):
+def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
+          send_lock=None, watching=None, web_draft=None, screen_write=None):
     credential = handler.headers.get('X-Tether-Hook', '')
     if (not auth.is_loopback(handler.client_address[0]) or not credential
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
@@ -367,12 +381,13 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
         return
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
-        entries = sessions()
+        entries = [] if body.get('action') in ('close', 'dismiss') else sessions()
         caller = next((entry for entry in entries if entry['id'] == claimed), None)
-        if caller is None:
+        if caller is None and body.get('action') not in ('close', 'dismiss'):
             raise ValueError('That session has ended. Select another tab.')
         handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
-                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
+                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline,
+                             send_lock=send_lock, watching=watching, web_draft=web_draft, screen_write=screen_write))
 
 
 def message(events, mode):

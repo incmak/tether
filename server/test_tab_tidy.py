@@ -1,0 +1,476 @@
+"""Fixture and mock coverage for tab tidy. No real tmux commands or agent processes."""
+import unittest_isolated  # noqa: F401
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+import subprocess
+from threading import Lock
+import unittest
+from unittest.mock import Mock, patch
+
+import audit
+import auto_resume
+import helper_tabs
+import pane_transition
+import prompt_actions
+import tab_tidy
+import terminal_input
+import undo
+
+CALLER_THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
+TARGET_THREAD = '3c4a9a50-2c1e-4c5f-9b67-8d1f0e2a7b11'
+FIXTURES = Path(__file__).parent / 'fixtures'
+
+
+def read(folder, name):
+    return (FIXTURES / folder / name).read_text()
+
+
+def trust():
+    return read('claude_2.1.337_trust', 'trust_80.ansi')
+
+
+def center():
+    return read('codex_0.172.0_command_center', 'no_thread_120.ansi')
+
+
+def signin(name='calling-bullet.ansi'):
+    return read('codex_0.172.0_app_signin', name)
+
+
+class StuckScreenTests(unittest.TestCase):
+    def test_known_screens(self):
+        fixtures = (
+            ('claude', 'claude-trust', 'claude_2.1.330_trust', ('narrow_50.txt', 'home_folder.txt')),
+            ('claude', 'claude-trust', 'claude_2.1.337_trust',
+             ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
+              'tether_tab_120.txt', 'tether_tab_120.ansi')),
+            ('codex', 'codex-command-center', 'codex_0.172.0_command_center',
+             ('all_120.ansi', 'narrow_44.ansi', 'narrow_60.ansi', 'no_thread_120.ansi')),
+            ('codex', 'codex-app-signin', 'codex_0.172.0_app_signin', ('calling-bullet.ansi', 'calling-circle.ansi')),
+        )
+        for agent, kind, folder, names in fixtures:
+            for name in names:
+                with self.subTest(name=name):
+                    frame = read(folder, name)
+                    self.assertEqual(tab_tidy.stuck_screen({'agent': agent, 'agent_version': '9.9.9'}, frame),
+                                     {'kind': kind, 'digest': helper_tabs.digest(prompt_actions.plain(frame))})
+
+    def test_rejects_nonmatching_screens(self):
+        normal_approval = ('──────────────────────────────────────\n Bash command\n\n ls -la\n\n'
+                           ' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n')
+        center_quote = '• ' + center().splitlines()[0] + '\n\n› Continue\n'
+        plain_trust = prompt_actions.plain(trust())
+        self.assertTrue(terminal_input.approval(normal_approval, claude=True)['actionable'])
+        for agent, frame in [
+                ('claude', normal_approval),
+                ('claude', plain_trust.replace('No, exit', 'No, keep going')),
+                ('claude', plain_trust.replace('Yes, I trust this folder', 'Yes, I trust this folder forever')),
+                ('claude', plain_trust.replace('Enter to confirm', 'Enter to continue')),
+                # A quoted card in a chat has the input box below it.
+                ('claude', '● The prompt says\n' + plain_trust + '\n' + '─' * 40 + '\n❯ \n' + '─' * 40 + '\n'),
+                ('claude', plain_trust.replace('Accessing workspace:', 'Workspace:')),
+                ('claude', ''),
+                ('codex', center_quote),
+                ('codex', read('codex_0.172.0_command_center', 'thread_locked_120.ansi')),
+                ('codex', signin().replace('2. Back', '2. Continue')),
+                ('codex', signin().replace('2. Back', '2. [ ] Back')),
+                ('codex', ''),
+                ('antigravity', trust())]:
+            with self.subTest(agent=agent, frame=frame[:30]):
+                self.assertIsNone(tab_tidy.stuck_screen({'agent': agent}, frame))
+
+
+class TidyTests(unittest.TestCase):
+    def setUp(self):
+        self.caller = dict(id='%1', agent='codex', tmux_session='$1', codex_binding='open',
+                           thread=CALLER_THREAD, pane_name='Coordinator', coordinator='all')
+        self.target = dict(id='%2', agent='claude', tmux_session='$1', pane_pid=22, owner_pid=24,
+                           registry='/fixture/registry.json', thread=TARGET_THREAD, pane_name='Worker',
+                           agent_version='2.1.337', writable=True)
+        self.record = dict(owner_pane='%1', owner_thread=CALLER_THREAD, helper_thread=TARGET_THREAD, sent_at=1)
+        self.entries = [self.caller, self.target]
+        self.lock = Lock()
+        self.events = []
+        self.fresh = Mock(return_value=self.entries)
+        self.status = Mock(return_value={'state': 'Idle'})
+        self.capture = Mock(return_value='ready')
+        self.web_draft = Mock(return_value='')
+        self.timeline = Mock(return_value={'finished': 10})
+        self.last_reply = Mock(return_value='Work finished.\nNeeds you: no')
+        self.watching = Mock(return_value=False)
+        self.draft = self.enterContext(patch.object(terminal_input, 'prompt_draft', return_value=[]))
+        self.project = self.enterContext(patch.object(tab_tidy.projects, 'session_project', return_value=('project', 'Test')))
+        self.load = self.enterContext(patch.object(helper_tabs, 'load', side_effect=lambda *_: (True, self.record)))
+        self.links = self.enterContext(patch.object(tab_tidy.review_links, 'reviewed_by', return_value={}))
+        self.enterContext(patch.object(tab_tidy.review_links, 'close'))
+        self.enterContext(patch.object(tab_tidy.review_links, 'linked_worker_threads', return_value=set()))
+        self.options = self.enterContext(patch.object(helper_tabs, 'read_panes', return_value={}))
+        self.audit = self.enterContext(patch.object(audit, 'record'))
+        self.enterContext(patch.object(auto_resume, 'forget_pane'))
+        self.pending = self.enterContext(patch.object(auto_resume, 'pending_for_pane', return_value=False))
+        self.enterContext(patch.object(tab_tidy.helper_close.groups, 'closing', return_value=nullcontext()))
+        self.processes = self.enterContext(patch.object(tab_tidy.procinfo, 'table', return_value={22: (1, 'zsh')}))
+        self.save_undo = self.enterContext(patch.object(undo, 'capture_safe', return_value={'name': 'Worker'}))
+        self.close = self.enterContext(patch.object(undo, 'close_tab', side_effect=lambda *_, close, **kw: close()))
+        self.choose = self.enterContext(patch.object(terminal_input, 'menu_choose'))
+        self.clear = self.enterContext(patch.object(tab_tidy.attention.STORE, 'clear'))
+
+    def run_tmux(self, args, **kwargs):
+        self.assertTrue(self.lock.locked())
+        verb, fmt = args[1], args[-1]
+        if verb == 'display-message' and fmt == '#{pid}:#{start_time}':
+            output = '17:30\n'
+        elif verb == 'display-message' and fmt == tab_tidy.helper_close.CLOSE_FORMAT:
+            output = f'17:30\t%2\t{self.target["tmux_session"]}\t22\n'
+        elif verb == 'display-message' and fmt == '#{pane_id}\t#{pane_pid}\t#{pane_current_command}':
+            output = '%2\t22\tzsh\n'
+        elif verb == 'kill-pane' and args[-2:] == ['-t', '%2']:
+            self.events.append('kill')
+            output = ''
+        else:
+            self.fail(f'Unexpected tmux command {args}')
+        return subprocess.CompletedProcess(args, 0, output, '')
+
+    def write_note(self, pid, name, text):
+        self.events.append(('note', pid, name, text))
+
+    @contextmanager
+    def screen_write(self, entry, body):
+        self.assertTrue(self.lock.locked())
+        self.assertIs(entry, self.target)
+        self.events.append('screen lock')
+        yield
+
+    def act(self, action='close', via='coordinator', pane='%2'):
+        return tab_tidy.act({'action': action, 'session': '%1', 'pane': pane}, via=via, lock=self.lock,
+                            fresh=self.fresh, run=self.run_tmux, status=self.status, capture=self.capture,
+                            timeline=self.timeline, last_reply=self.last_reply, watching=self.watching,
+                            web_draft=self.web_draft, write_note=self.write_note, clock=lambda: 0,
+                            screen_write=self.screen_write)
+
+    def record_detail(self, outcome):
+        rows = [row.kwargs for row in self.audit.call_args_list if row.args[0] == 'tab.tidy']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['outcome'], outcome)
+        self.assertEqual(rows[0]['caller'], '%1')
+        return rows[0]
+
+    def shell(self):
+        self.target.update(agent='shell', thread=None, agent_version=None, owner_pid=None)
+        self.status.return_value = {'state': 'Unavailable'}
+
+    def first_run(self, agent):
+        self.target.update(agent=agent, thread=None, pending_conversation=True,
+                           agent_version='2.1.337' if agent == 'claude' else '0.172.0')
+        self.record.update(helper_thread=None)
+        self.status.return_value = {'state': 'Approval' if agent == 'claude' else 'Input needed'}
+        self.capture.return_value = trust() if agent == 'claude' else center()
+
+    def app_signin(self):
+        self.target.update(agent='codex', agent_version='0.172.0', codex_binding='open')
+        self.status.return_value = {'state': 'Input needed'}
+        self.capture.return_value = signin()
+
+    def test_coordinator_closes_finished_idle_and_records_proof(self):
+        self.record = None  # This can be an ordinary agent tab.
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertEqual(self.events, ['kill'])
+        self.assertEqual(self.capture.call_count, 2)
+        self.assertEqual(self.draft.call_count, 2)
+        self.assertTrue(all(call.kwargs == {'read_only': True} for call in self.draft.call_args_list))
+        detail = self.record_detail('done')
+        self.assertEqual((detail['authority'], detail['case'], detail['agent'], detail['version'], detail['digest']),
+                         ('coordinator', 'idle', 'claude', '2.1.337', helper_tabs.digest('ready')))
+        self.audit.assert_any_call('tab.close', 'Closed tab Worker', pane='%2')
+
+    def test_coordinator_accepts_a_bound_done_mark(self):
+        self.timeline.return_value = {}
+        self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD)}
+        self.assertEqual(self.act(), {'closed': '%2'})
+
+    def test_coordinator_closes_crashed_helper(self):
+        self.shell()
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertEqual(self.events, ['kill'])
+        self.assertEqual(self.record_detail('done')['case'], 'crashed')
+        self.assertEqual(self.processes.call_count, 2)
+        self.assertTrue(all(call.kwargs['fresh'] for call in self.processes.call_args_list))
+        self.draft.assert_not_called()
+
+    def test_owner_saves_web_draft_from_crashed_helper(self):
+        self.shell()
+        self.web_draft.return_value = 'unsent web text'
+        self.assertEqual(self.act(via='owner'), {'closed': '%2'})
+        self.draft.assert_not_called()
+        self.assertIn('unsent web text', self.events[0][3])
+        self.assertEqual(self.events[1], 'kill')
+        self.assertEqual(self.record_detail('done')['case'], 'crashed')
+
+    def test_owner_and_coordinator_close_verified_first_run_on_both_agents(self):
+        for via in ('owner', 'coordinator'):
+            for agent in ('claude', 'codex'):
+                with self.subTest(via=via, agent=agent):
+                    self.events.clear()
+                    self.audit.reset_mock()
+                    self.first_run(agent)
+                    self.assertEqual(self.act(via=via), {'closed': '%2'})
+                    self.assertEqual(self.events, ['kill'])
+                    detail = self.record_detail('done')
+                    self.assertEqual((detail['case'], detail['authority']), ('first-run', via))
+                    self.assertIsNotNone(detail['screen'])
+                    self.assertIsNotNone(detail['digest'])
+        self.draft.assert_not_called()
+
+    def test_authority_refusals_include_audit(self):
+        for title, change, pane, error in [
+                ('no coordinator mark', lambda: self.caller.pop('coordinator'), '%2', 'not the coordinator'),
+                ('another session', lambda: self.target.update(tmux_session='$2'), '%2', 'not the coordinator'),
+                ('caller', lambda: None, '%1', 'That is this tab'),
+                ('target coordinator', lambda: self.target.update(coordinator='needs'), '%2', 'is a coordinator'),
+                ('crashed coordinator', lambda: self.target.update(agent='shell', coordinator='all'), '%2', 'is a coordinator'),
+                ('live reviewer', lambda: self.links.configure_mock(return_value={'%7': ['%2']}), '%2',
+                 'stop --worker %7 --reviewer %2'),
+                ('gone', lambda: None, '%9', 'has ended')]:
+            with self.subTest(title=title):
+                original = self.target.copy()
+                self.caller['coordinator'] = 'all'
+                self.audit.reset_mock()
+                change()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.act(pane=pane)
+                self.assertEqual(self.record_detail('refused')['target'], pane)
+                self.target.clear()
+                self.target.update(original)
+        self.close.assert_not_called()
+        self.capture.assert_not_called()
+
+    def test_shell_requires_a_start_record_no_child_and_no_pending_resume(self):
+        self.shell()
+        record = self.record
+        for placement in (None, dict(record, owner_pane='%2', moved_by='user')):
+            self.record = placement
+            with self.subTest(record=placement), self.assertRaisesRegex(RuntimeError, 'no Tether helper start record'):
+                self.act()
+        self.record = record
+        self.processes.return_value[42] = (22, 'dev-server')
+        with self.assertRaisesRegex(RuntimeError, 'only an idle shell'):
+            self.act()
+        del self.processes.return_value[42]
+        self.pending.return_value = True
+        with self.assertRaisesRegex(pane_transition.Conflict, 'pending resume'):
+            self.act()
+        lease = pane_transition.claim('%2', pane_transition.WAKING, 5)
+        try:
+            with self.assertRaisesRegex(pane_transition.Conflict, 'waking'):
+                self.act()
+        finally:
+            lease.release()
+        self.close.assert_not_called()
+
+    def test_close_refuses_first_run_with_a_conversation(self):
+        self.first_run('codex')
+        self.target.update(thread=TARGET_THREAD, pending_conversation=False)
+        with self.assertRaisesRegex(RuntimeError, 'already has a conversation'):
+            self.act()
+        self.close.assert_not_called()
+
+    def test_close_refuses_signin_with_dismiss_instruction(self):
+        self.app_signin()
+        with self.assertRaisesRegex(RuntimeError, 'dismiss --pane %2'):
+            self.act()
+        detail = self.record_detail('refused')
+        self.assertEqual((detail['screen'], detail['version']), ('codex-app-signin', '0.172.0'))
+        self.close.assert_not_called()
+
+    def test_close_refuses_idleness_without_finish_and_questions(self):
+        for finished, reply in ((None, 'Work finished.'), (10, 'Please choose.\nNeeds you: yes'), (10, '')):
+            with self.subTest(finished=finished, reply=reply):
+                self.timeline.return_value = {'finished': finished}
+                self.last_reply.return_value = reply
+                with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
+                    self.act()
+        self.close.assert_not_called()
+
+    def test_close_refuses_working_or_viewed_tab(self):
+        self.first_run('claude')
+        self.status.return_value = {'state': 'Working'}
+        with self.assertRaisesRegex(RuntimeError, 'That tab is working'):
+            self.act()
+        self.target.update(thread=TARGET_THREAD, pending_conversation=False)
+        self.status.return_value = {'state': 'Idle'}
+        self.capture.return_value = 'ready'
+        self.watching.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'views that tab'):
+            self.act()
+        # A coordinator also leaves a viewed first-run tab alone: the user may be about to answer it.
+        self.first_run('claude')
+        with self.assertRaisesRegex(RuntimeError, 'views that tab'):
+            self.act()
+        self.close.assert_not_called()
+
+    def test_close_refuses_unreadable_terminal_or_web_draft(self):
+        self.draft.side_effect = RuntimeError('no input box')
+        with self.assertRaisesRegex(RuntimeError, 'could not read the unsent drafts'):
+            self.act()
+        self.draft.side_effect = None
+        self.web_draft.side_effect = OSError('preferences malformed')
+        with self.assertRaisesRegex(RuntimeError, 'could not read the unsent drafts'):
+            self.act()
+        self.close.assert_not_called()
+
+    def test_writes_one_note_with_both_drafts_before_close(self):
+        self.draft.return_value = ['terminal draft', '```']
+        self.web_draft.return_value = 'web draft\n'
+        self.assertEqual(self.act(), {'closed': '%2'})
+        [(event, pid, note, text), kill] = self.events
+        self.assertEqual((event, pid, kill), ('note', 'project', 'kill'))
+        self.assertEqual(note, 'unsent-draft-2-19700101-000000.md')
+        self.assertTrue(text.startswith('# Unsent draft from tab Worker\n'))
+        self.assertIn('Coordinator (%1, coordinator)', text)
+        self.assertIn(TARGET_THREAD, text)
+        self.assertIn('````text\nterminal draft\n```\n````', text)
+        self.assertIn('```text\nweb draft\n\n```', text)
+        detail = self.record_detail('done')
+        self.assertEqual(detail['note'], note)
+        self.assertNotIn('draft\n', str(detail))
+        self.assertNotIn('terminal draft', str(detail))
+        self.assertNotIn('web draft', str(detail))
+
+    def test_refuses_missing_project_or_failed_note_write(self):
+        self.web_draft.return_value = 'unsent text'
+        self.project.return_value = (None, 'Test')
+        with self.assertRaisesRegex(RuntimeError, 'could not save the unsent drafts'):
+            self.act()
+        self.project.return_value = ('project', 'Test')
+        with patch.object(self, 'write_note', side_effect=OSError('read only')):
+            with self.assertRaisesRegex(RuntimeError, 'could not save the unsent drafts'):
+                self.act()
+        self.assertEqual(self.events, [])
+        self.close.assert_not_called()
+
+    def test_screen_changes_during_undo_prevent_the_kill(self):
+        self.first_run('claude')
+        self.capture.side_effect = (trust(), prompt_actions.plain(trust()).replace('No, exit', 'No, continue'))
+        with self.assertRaises(helper_tabs.Stale):
+            self.act()
+        self.assertEqual(self.events, [])
+        detail = self.record_detail('refused')
+        self.assertEqual(detail['case'], 'first-run')
+        self.assertEqual(detail['version'], '2.1.337')
+        self.assertIsNotNone(detail['digest'])
+
+    def test_new_web_draft_after_capture_prevents_the_kill(self):
+        self.web_draft.side_effect = ('', 'new text')
+        with self.assertRaisesRegex(helper_tabs.Stale, 'drafts changed'):
+            self.act()
+        self.assertEqual(self.events, [])
+
+    def test_revoked_authority_after_capture_prevents_the_kill(self):
+        self.links.side_effect = ({}, {'%7': ['%2']})
+        with self.assertRaisesRegex(helper_tabs.Stale, 'That tab is a reviewer'):
+            self.act()
+        self.assertEqual(self.events, [])
+
+    def test_changed_pane_identity_or_shell_children_prevent_the_kill(self):
+        self.shell()
+        self.fresh.side_effect = (self.entries, [self.caller, dict(self.target, pane_pid=42)])
+        with self.assertRaisesRegex(helper_tabs.Stale, 'The helpers changed'):
+            self.act()
+        self.fresh.side_effect = None
+        self.processes.side_effect = ({22: (1, 'zsh')}, {22: (1, 'zsh'), 77: (22, 'dev-server')})
+        with self.assertRaisesRegex(helper_tabs.Stale, 'only an idle shell'):
+            self.act()
+        self.assertEqual(self.events, [])
+
+    def test_dismiss_calls_only_verified_menu_back_and_clears_attention(self):
+        self.app_signin()
+        for via in ('coordinator', 'owner'):
+            with self.subTest(via=via):
+                self.audit.reset_mock()
+                self.choose.reset_mock()
+                self.clear.reset_mock()
+                self.assertEqual(self.act(action='dismiss', via=via), {'accepted': True})
+                menu = terminal_input.verified_numbered_menu(self.target, signin(), app_signin=True)
+                self.choose.assert_called_once_with(self.target, 2, label='Back', revision=terminal_input.menu_digest(menu),
+                                                   run=self.run_tmux, app_signin=True)
+                self.clear.assert_called_once_with('%2', TARGET_THREAD)
+                self.assertEqual(self.record_detail('done')['screen'], 'codex-app-signin')
+        self.assertEqual(self.events, ['screen lock', 'screen lock'])
+        self.close.assert_not_called()
+
+    def test_dismiss_refuses_other_screens(self):
+        for agent, frame, version in [('claude', trust(), '2.1.337'), ('codex', center(), '0.172.0'),
+                                       ('codex', signin().replace('2. Back', '2. Other'), '0.172.0')]:
+            with self.subTest(agent=agent, version=version, frame=frame[:30]):
+                self.target.update(agent=agent, agent_version=version)
+                self.capture.return_value = frame
+                self.audit.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, version.replace('.', r'\.')):
+                    self.act('dismiss')
+                self.assertEqual(self.record_detail('refused')['version'], version)
+        self.choose.assert_not_called()
+        self.clear.assert_not_called()
+
+
+class ResumeProofTests(unittest.TestCase):
+    def test_includes_claimed_shells_only_on_the_current_server(self):
+        with patch.object(auto_resume, '_read', return_value={
+                'server': '17:30', 'tabs': {
+                    TARGET_THREAD: {'pane': '%2', 'state': 'resuming', 'claimed': True},
+                    CALLER_THREAD: {'pane': '%1', 'state': 'open', 'claimed': False},
+                }}):
+            self.assertTrue(auto_resume.pending_for_pane('%2', '17:30'))
+            self.assertFalse(auto_resume.pending_for_pane('%2', '17:31'))
+            self.assertFalse(auto_resume.pending_for_pane('%1', '17:30'))
+
+
+class SigninMenuTests(unittest.TestCase):
+    def test_real_menu_flow_on_two_fixture_frames_with_mocked_keys(self):
+        entry = {'agent': 'codex', 'id': '%2'}
+        for name in ('calling-bullet.ansi', 'calling-circle.ansi'):
+            with self.subTest(name=name):
+                initial = signin(name)
+                selected = initial.replace('\x1b[1;7m› 1.', '\x1b[0m  1.').replace(
+                    '\x1b[0m  2. Back', '\x1b[1;7m› 2. Back')
+                frame, keys = initial, []
+
+                def run(args, **kwargs):
+                    nonlocal frame
+                    self.assertEqual(args[1:4], ['send-keys', '-t', '%2'])
+                    keys.append(args[4])
+                    if keys == ['Down']:
+                        frame = selected
+                    return subprocess.CompletedProcess(args, 0)
+
+                menu = terminal_input.verified_numbered_menu(entry, initial, app_signin=True)
+                self.assertIsNone(terminal_input.verified_numbered_menu(entry, initial))
+                with patch.object(terminal_input, 'verify'), \
+                        patch.object(terminal_input, 'capture', side_effect=lambda *a, **kw: frame):
+                    terminal_input.menu_choose(entry, 2, label='Back', revision=terminal_input.menu_digest(menu),
+                                               run=run, sleep=lambda _: None, app_signin=True)
+                self.assertEqual(keys, ['Down', 'Enter'])
+
+    def test_menu_redraw_before_cursor_move_refuses_without_keys(self):
+        entry = {'agent': 'codex', 'id': '%2'}
+        frame = signin()
+        menu = terminal_input.verified_numbered_menu(entry, frame, app_signin=True)
+        run = Mock()
+        with patch.object(terminal_input, 'verify'), patch.object(terminal_input, 'capture',
+                side_effect=(frame, frame.replace('2. Back', '2. Continue'))):
+            with self.assertRaises(terminal_input.MenuChanged):
+                terminal_input.menu_choose(entry, 2, label='Back', revision=terminal_input.menu_digest(menu),
+                                           run=run, app_signin=True)
+        run.assert_not_called()
+
+
+class VersionTests(unittest.TestCase):
+    def test_claude_version_from_the_running_binary_before_a_transcript(self):
+        """A trust-stuck Claude tab has no transcript; a refusal still names its version (AGENTS.md screen rule 5)."""
+        entry = {'agent': 'claude', 'owner_pid': 41}
+        for exe, version in (('/srv/user/.local/share/claude/versions/2.1.337', '2.1.337'),
+                             ('/usr/bin/claude', None), ('/srv/versions/not-a-version', None)):
+            with self.subTest(exe=exe), patch.object(terminal_input.os, 'readlink', return_value=exe):
+                self.assertEqual(terminal_input._agent_version(entry), version)
+        with patch.object(terminal_input.os, 'readlink', side_effect=FileNotFoundError):
+            self.assertIsNone(terminal_input._agent_version(entry))
+        self.assertEqual(terminal_input._agent_version(dict(entry, agent_version='2.1.330')), '2.1.330')

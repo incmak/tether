@@ -164,6 +164,14 @@ def saved_tab(pane):
         return next((dict(tab) for tab in _read()['tabs'].values() if tab['pane'] == pane and not tab.get('claimed')), None)
 
 
+def pending_for_pane(pane, server):
+    """Whether auto-resume may still start a command in this pane, including a claimed shell."""
+    with _lock:
+        saved = _read()
+        return saved['server'] == server and any(
+            tab['pane'] == pane and tab['state'] in ('pending', 'resuming') for tab in saved['tabs'].values())
+
+
 def sleeping_names():
     """The visible names saved before native names became unavailable with the process."""
     with _lock:

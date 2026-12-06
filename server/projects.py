@@ -65,8 +65,8 @@ def bundle(pid):
 
 # ---- the session option ----
 
-def session_project(session_id, run=subprocess.run):
-    """The @project id of a tmux session ($N). A session without one gets a new id."""
+def session_project(session_id, run=subprocess.run, *, create=True):
+    """The @project id of a tmux session ($N). Assign one when missing if create is true."""
     if not isinstance(session_id, str) or not re.fullmatch(r'\$[0-9]+', session_id):
         raise invalid('Choose a session.')
     shown = run([paths.TMUX, 'display-message', '-p', '-t', session_id + ':', '#{session_id}\t#{session_name}\t#{@project}'],
@@ -76,6 +76,8 @@ def session_project(session_id, run=subprocess.run):
         raise ProjectError(404, 'That session is gone. Refresh the list and try again.')
     pid = fields[2]
     if not ID.fullmatch(pid):
+        if not create:
+            return None, fields[1]
         pid = secrets.token_hex(6)
         set_ = run([paths.TMUX, 'set-option', '-t', session_id, '@project', pid], capture_output=True, text=True, timeout=5)
         if set_.returncode:
@@ -739,13 +741,13 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  'Start your review reply with APPROVED when nothing is wrong. '
                  '`send --pane %N "text"` (`-` = stdin) steers your helper. '
                  'Only Tether sends review requests to a reviewer tab. '
-                 '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
-                 'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-                 'Save work, outcomes and findings in notes/. Run `close --pane %N` when the tab is idle. '
-                 'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
-                 "When this tab's task is done and verified and your reply ends Needs you: no, run "
-                 '`done --self`: the tab moves to Done (a new user prompt reopens it). '
-                 'Helper and reviewer tabs skip this. '
+                 '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
+                 'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
+                 'Save work and findings in notes/. Use `close --pane %N` for idle, crashed or verified first-run tabs and '
+                 '`dismiss --pane %N` to choose Back in Codex app sign-in. '
+                 'When asked, run `close --self` (0 schedules close after your reply). '
+                 'After verified work, if your reply ends Needs you: no, run `done --self`. '
+                 'A new user prompt reopens the tab. Helpers and reviewers skip Done. '
                  f'Coordinate tabs: `{paths.agent_cli("agent_coordinator_cli.py")} claim`.\n')
     backlog = paths.agent_cli('agent_backlog_cli.py')
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '

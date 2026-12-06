@@ -41,6 +41,8 @@ TITLE_ROW = detection_rules.pattern('codex', 'CENTER_TITLE', groups=1)
 FILTER = detection_rules.pattern('codex', 'CENTER_FILTER', groups=2)
 HEADER = detection_rules.pattern('codex', 'CENTER_HEADER', groups=5)
 FOOTER = detection_rules.pattern('codex', 'CENTER_FOOTER', groups=1)
+# At 44 and 60 columns Codex 0.172.0 can clip the filter row and the rest of this footer.
+CLIPPED_FOOTER = re.compile(r'  \? help(  esc back)?  ↑/↓ move  enter open(?: …|  n new)')
 SECTION = detection_rules.pattern('codex', 'CENTER_SECTION', groups=3)
 TASK = detection_rules.pattern('codex', 'CENTER_TASK', groups=3)
 TASK_COLUMNS = detection_rules.pattern('codex', 'CENTER_TASK_COLUMNS', groups=2)
@@ -55,8 +57,11 @@ def _styled(text, styles, *flags):
     return all(all(style[flag] for flag in flags) for char, style in zip(text, styles) if char != ' ')
 
 
-def _filters(text, styles):
+def _filters(text, styles, *, allow_clipped=False):
     chips = list(re.finditer(r'\S(?:.*?\S)?(?= {2,}|$)', text))
+    clipped = allow_clipped and chips and chips[-1][0] == '›' and styles[chips[-1].start()]['dim']
+    if clipped:
+        chips.pop()
     if chips and chips[-1][0] == 'tab/shift+tab filter':
         chips.pop()
     found = []
@@ -69,7 +74,8 @@ def _filters(text, styles):
         if not selected and (not _styled(chip[0], attrs, 'dim') or any(attr['underline'] for attr in attrs)):
             return None
         found.append({'name': match[1], 'count': int(match[2]), 'selected': selected})
-    if tuple(chip['name'] for chip in found) == FILTER_NAMES and sum(chip['selected'] for chip in found) == 1:
+    names = FILTER_NAMES[:len(found)] if clipped and 0 < len(found) < len(FILTER_NAMES) else FILTER_NAMES
+    if tuple(chip['name'] for chip in found) == names and sum(chip['selected'] for chip in found) == 1:
         return found
     return None
 
@@ -325,7 +331,7 @@ def _blocked_card(rows):
     return bool(card) and _card_title(*card[0]) and _card_description(card[1:]) and _card_keys(keys)
 
 
-def _parse(styled_frame):
+def _parse(styled_frame, *, allow_clipped=False):
     """Return a parsed frame or a short refusal reason."""
     rows = choice_state._rows(styled_frame)
     while rows and not rows[-1][0]:
@@ -342,7 +348,7 @@ def _parse(styled_frame):
         return 'unrecognized blocked card'
     if len(rows) < 5 or (title := TITLE_ROW.fullmatch(rows[0][0])) is None:
         return 'no complete title row'
-    filters = _filters(*rows[1])
+    filters = _filters(*rows[1], allow_clipped=allow_clipped)
     if filters is None:
         return 'no complete filter row'
     if not re.fullmatch(r'  ─{3,}', rows[2][0]):
@@ -353,14 +359,16 @@ def _parse(styled_frame):
             return 'unrecognized Task shortcuts'
         return _frame('help', title[1], filters, back=True)
     footer = FOOTER.fullmatch(rows[-1][0])
+    if footer is None and allow_clipped and len(filters) < len(FILTER_NAMES):
+        footer = CLIPPED_FOOTER.fullmatch(rows[-1][0])
     if footer is None:
         return 'no complete footer row'
     return _list(rows, title[1], filters, footer)
 
 
-def parse(styled_frame):
-    """Return the structured command center, or None for an unrecognized frame."""
-    result = _parse(styled_frame)
+def parse(styled_frame, *, allow_clipped=False):
+    """Parse the command center. Closing may recognize known clipped chrome without using it to drive the screen."""
+    result = _parse(styled_frame, allow_clipped=allow_clipped)
     return result if isinstance(result, dict) else None
 
 

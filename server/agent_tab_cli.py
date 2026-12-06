@@ -65,10 +65,12 @@ def arguments(argv):
     send = actions.add_parser('send')
     send.add_argument('--pane', required=True)
     send.add_argument('text')
-    close = actions.add_parser('close')
+    close = actions.add_parser('close', help='close a finished, crashed, or verified first-run helper')
     which = close.add_mutually_exclusive_group(required=True)
     which.add_argument('--pane')
     which.add_argument('--self', action='store_true', help='close this tab after its reply ends; only when the user asks')
+    dismiss = actions.add_parser('dismiss', help="choose Back in a helper's Codex app sign-in dialog")
+    dismiss.add_argument('--pane', required=True)
     done = actions.add_parser('done')
     done.add_argument('--self', required=True, action='store_true', help='mark this tab Done when its task is finished and verified')
     wait = actions.add_parser('wait')
@@ -90,7 +92,7 @@ def arguments(argv):
         body['worker'] = args.worker
         if args.reviewer is not None:
             body['reviewer'] = args.reviewer
-    elif args.action == 'escalate':
+    elif args.action in ('escalate', 'dismiss'):
         body['pane'] = args.pane
     elif args.action == 'send':
         message = sys.stdin.read() if args.text == '-' else args.text

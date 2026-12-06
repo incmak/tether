@@ -1324,6 +1324,14 @@ def claude_model_key_picker(screen):
 
 def _agent_version(entry):
     version = entry.get('agent_version')
+    if entry['agent'] == 'claude' and not version and entry.get('owner_pid'):
+        # Before its first turn Claude has no transcript. The native install runs .../claude/versions/VERSION.
+        try:
+            exe = os.readlink(os.path.join(procinfo.ROOT, str(entry['owner_pid']), 'exe'))
+            if os.path.basename(os.path.dirname(exe)) == 'versions':
+                version = os.path.basename(exe)
+        except (OSError, TypeError, ValueError):
+            pass
     if entry['agent'] == 'codex' and not version:
         # The running binary drew the screen. Codex keeps the first version's session_meta on resume (review 19).
         version = _codex_package_version(entry)
@@ -1394,9 +1402,13 @@ def _open_claude_ask(entry):
         return None
 
 
-def verified_numbered_menu(entry, frame, *, parse_screen=None):
+def verified_numbered_menu(entry, frame, *, parse_screen=None, app_signin=False):
     """Keep numbered display parsing separate from the evidence required to write."""
     parse_screen = parse_screen or _parse_screen
+    if app_signin:
+        if entry['agent'] == 'codex':
+            return parse_screen(choice_state.numbered_prompt, frame, 'codex')
+        return None
     if entry['agent'] == 'codex':
         return parse_screen(choice_state.codex_numbered_menu, frame)
     if entry['agent'] != 'claude':
@@ -1459,25 +1471,30 @@ def menu_digest(menu):
 
 
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
-                current_prompt=None, revision=None):
+                current_prompt=None, revision=None, app_signin=False):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
     Claude's own-answer row, and then every later tap types more ("344"). So: read the cursor row, press Up or Down
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
     its old text is removed first. With a digest, verify the full prompt and preserve drafts."""
+    if app_signin and (choice != 2 or label != 'Back' or answer is not None or not revision):
+        raise ValueError('The app sign-in dialog can only be dismissed with Back.')
+
     def confirm_cursor(index, typed=None):
         if not look(typed, writing=True)[0][index]['selected']:
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
 
     def press(*keys, index, typed=None, check=False):
         with ask_bridge.screen_reply(entry):
-            if entry['agent'] == 'claude' or check:
+            if entry['agent'] == 'claude' or check or app_signin:
                 confirm_cursor(index, typed)
             run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
     def look(typed=None, *, writing=False):
         if writing:
             verify(entry, run)
-        menu = verified_numbered_menu(entry, capture(entry, run, styled=True))
+        frame = capture(entry, run, styled=True)
+        menu = (verified_numbered_menu(entry, frame, app_signin=True) if app_signin
+                else verified_numbered_menu(entry, frame))
         if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)

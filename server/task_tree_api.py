@@ -348,7 +348,7 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
                                                 bucket=buckets[member], server=server,
                                                 fresh=tree.fresh_entries or tree.entries.values,
                                                 status=close_status,
-                                                recheck=(lambda: recheck(killed)) if recheck else None)
+                                                recheck=(lambda *_: recheck(killed)) if recheck else None)
 
             def recover():
                 auto_resume.forget_pane(member, run=tree.run)

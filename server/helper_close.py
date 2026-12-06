@@ -66,11 +66,15 @@ def close_bucket(status):
 def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, recheck=None):
     """Read the conversation and its state after Undo is ready, immediately before the kill."""
     def guard():
-        current = next((entry for entry in fresh() if entry['id'] == pane), None)
-        if current is None or expected != close_identity(current) or bucket != close_bucket(status(current)):
+        entries = fresh()
+        current = next((entry for entry in entries if entry['id'] == pane), None)
+        if current is None or expected != close_identity(current):
+            raise helper_tabs.Stale(CLOSE_CHANGED)
+        info = status(current)
+        if bucket != close_bucket(info):
             raise helper_tabs.Stale(CLOSE_CHANGED)
         if recheck is not None:
-            recheck()
+            recheck(entries, current, info)
         result = run([paths.TMUX, 'display-message', '-p', '-t', pane, CLOSE_FORMAT],
                      capture_output=True, text=True, timeout=5)
         identity = result.stdout.rstrip('\n').split('\t')

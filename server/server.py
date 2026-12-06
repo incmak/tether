@@ -80,6 +80,7 @@ import codex_provider
 import delegate
 import worktrees
 import agent_tabs
+import tab_tidy
 import review_links
 import review_scope
 import foundry_spend
@@ -3988,7 +3989,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, reply)
                 return
             # A waking pane may already look like a new shell or agent during discovery.
-            _check_pane_write(body)
+            tidy = (self.path == agent_tabs.PATH and tab_tidy.handles(body)
+                    or self.path == coordinator.PATH and body.get('action') in ('close', 'dismiss'))
+            if not tidy:  # The tab tidy action checks its caller and target under SEND_LOCK and audits refusals.
+                _check_pane_write(body)
 
             @contextmanager
             def pane_write(*, bind=False):
@@ -4036,7 +4040,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
+                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline,
+                                 task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
+                                 screen_write=screen_write, web_draft=partial(_web_draft, bounded=True))
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -4078,7 +4084,8 @@ class Handler(BaseHTTPRequestHandler):
                 coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=pane_write(bind='thread' in body),
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(send_text, held=True, resume_check=resume_check),
-                                  last_reply=last_reply, timeline=timeline)
+                                  last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
+                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True))
                 return
             if self.path == '/mobile/api/preview':
                 try:
