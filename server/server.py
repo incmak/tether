@@ -5271,7 +5271,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ConversationChanged as exc:
                     if self.path != '/mobile/api/message':
                         raise
-                    self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc)})
+                    unsent = {'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {}
+                    self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc), **unsent})
                     return
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
@@ -5295,7 +5296,8 @@ class Handler(BaseHTTPRequestHandler):
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
             self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError) else with_unsent_note(
                                    'Could not confirm delivery. Check the terminal before retrying.', exc),
-                               'draft': isinstance(exc, DraftError)})
+                               'draft': isinstance(exc, DraftError),
+                               **({'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {})})
 
     def do_PUT(self):
         self.respond(404, {'error': 'Not found'})

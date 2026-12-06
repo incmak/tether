@@ -371,6 +371,7 @@ sys.stdin.readline()
                                                              'message': 'hello'}, '/mobile/api/message')
                     self.assertEqual(status, code)
                     self.assertTrue(body['error'].endswith(' ' + note), body)
+                    self.assertEqual(body.get('unsent'), note)
 
     @staticmethod
     def agy_prompt(step, text, at=1800000000):

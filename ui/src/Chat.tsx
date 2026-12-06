@@ -1180,10 +1180,15 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         await refresh()
-        if (shownDraft.current === draftMount) setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+        if (shownDraft.current === draftMount) {
+          setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+          // An Antigravity send that failed after its paste may have left text in its input box (B1038): keep the
+          // note in view and offer Clear.
+          if (error.unsent) { setSendError(error.unsent); setDraftBlocked(true) }
+        }
       } else {
         lastFailure.current = error
-        if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
+        if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && (error.draft || !!error.unsent)) }
       }
       return false
     }
@@ -1301,7 +1306,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const deliveryUnknown = activePane.agent !== 'antigravity' || !failure ? undefined
       : failure instanceof ApiError ? failure.deliveryUnknown : null
     // No answer from the server (offline, timeout, server down): keep the message as a "Not sent" bubble with Retry, and clear the box.
-    const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft))
+    // A failed Antigravity paste (unsent) keeps the message here with the error and Clear, like a terminal draft (B1038).
+    const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft && !failure.unsent))
     const keep = lost || deliveryUnknown !== undefined
     if (keep) setSendError('')
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {

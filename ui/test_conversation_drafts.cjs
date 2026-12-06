@@ -361,6 +361,18 @@ async function main() {
         await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: 'Conversation changed.' })
         await page.getByText(threadChanged, { exact: true }).waitFor()
         assert.equal(await box.inputValue(), message)
+        const unsent = 'There is text in the Antigravity input box after the failed send. It may be Tether\'s message. ' +
+          'Check it in the terminal before you send again.'
+        await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: 'Conversation changed. ' + unsent, unsent })
+        await page.getByText(threadChanged, { exact: true }).waitFor()
+        const error = page.locator('.composer-error')
+        await error.filter({ hasText: unsent }).getByRole('button', { name: 'Clear Claude’s input', exact: true }).waitFor()
+        await refuse(page, hold, 'message', () => box.press('Control+Enter'),
+          { error: 'An approval appeared during delivery. ' + unsent, unsent }, 503)
+        await error.filter({ hasText: 'An approval appeared during delivery. ' + unsent })
+          .getByRole('button', { name: 'Clear Claude’s input', exact: true }).waitFor()
+        assert.equal(await page.locator('.failed-message').count(), 0)
+        assert.equal(await box.inputValue(), message)
       })
       await run('Clear input shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
         const message = 'Keep this while clearing terminal input'

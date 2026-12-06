@@ -541,6 +541,7 @@ export class ApiError extends Error {
   readonly code?: string
   readonly hold: boolean  // the Claude pane reservation or its epoch refused a write
   deliveryUnknown?: AntigravityDelivery | null
+  unsent?: string  // an Antigravity send failed after its paste: text may still be in its input box (B1038)
   constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false) {
     super(message)
     this.status = status
@@ -593,9 +594,13 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     if (response.ok) announceApiSuccess()
   }
   if (init.method !== 'GET') announceUndo(response, data, path)
-  if (!response.ok) throw new ApiError(response.status, data?.error || failed,
-    data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
-    path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true)
+  if (!response.ok) {
+    const failure = new ApiError(response.status, data?.error || failed,
+      data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
+      path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true)
+    if (typeof data?.unsent === 'string' && data.unsent) failure.unsent = data.unsent
+    throw failure
+  }
   const endpoint = path.split('?', 1)[0]
   if (endpoint === 'chat' || endpoint === 'prompt-action') return normalizeBridge(data) as T
   if (endpoint === 'sessions') return normalizeSessionBridges(data) as T
