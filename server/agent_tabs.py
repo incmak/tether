@@ -273,6 +273,22 @@ def _before_helper_send(helper, run):
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
+def _working_tabs(caller, entries, status):
+    session = caller.get('tmux_session')
+    working, unknown = [], []
+    for entry in entries:
+        if (entry['id'] == caller['id'] or entry.get('tmux_session') != session or entry.get('sleeping')
+                or entry.get('agent') not in ('claude', 'codex', 'antigravity')):
+            continue
+        state = (status(entry) or {}).get('state')
+        if state in ('Idle', 'Approval', 'Input needed'):
+            continue
+        (working if state == 'Working' else unknown).append({
+            'pane': entry['id'], 'agent': entry['agent'],
+            'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''})
+    return {'session': session, 'working': working, 'unknown': unknown}
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
@@ -397,6 +413,10 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                 'reviewing': [row(worker, pane in held.get(worker, ()))
                               for worker, reviewers in links.items() if pane in reviewers],
                 'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])]}
-        else:
+        elif action != 'working':
             raise ValueError('Unknown action.')
+    if action == 'working':
+        # A miss in the shared status cache can wait on tmux. Do not hold the pane write lock for it.
+        handler.keep_sessions = True
+        result = 200, _working_tabs(caller, entries, status)
     handler.respond(*result)

@@ -150,11 +150,16 @@ class Rules(Base):
             self.assertNotIn('sensible defaults', autonomy.RULES[level])
             self.assertNotIn('assumptions', autonomy.RULES[level])
 
-    def test_full_auto_selects_the_oldest_eligible_backlog_item(self):
+    def test_full_auto_takes_priority_items_then_the_most_valuable_under_the_tab_limit(self):
         rule = autonomy.RULES[5]
         self.assertIn('skip items marked doing, items in the Inbox, and items that need a product, business or safety '
                       'decision from the user.', rule)
-        self.assertIn('Take the oldest item that is left. If none is left, stop.', rule)
+        self.assertIn('Take the items the user marked as priority first. If none is open and under 5 other agent '
+                      'tabs are working in this tmux session, take the open item you judge most valuable, not just '
+                      'the oldest; else start no new backlog tab.', rule)
+        self.assertIn(f'`{paths.agent_cli("agent_backlog_cli.py")} next` checks this', rule)
+        self.assertIn('If none is left, stop.', rule)
+        self.assertNotIn('oldest item that is left', rule)
         self.assertIn('hand the next open backlog item of this project to a new tab (see Backlog)', rule)
 
     def test_full_auto_uses_a_supported_reversible_choice_and_keeps_user_authority(self):
@@ -285,6 +290,10 @@ class Reviewers(Base):
         self.assertIn('with the strongest model and high effort.', default)
         self.assertIn('with its default model and medium effort.', default)
         self.assertIn('Do not start a reviewer tab. Review the change yourself.', default)
+        self.assertIn('\nReviewer effort: high at most, never xhigh or max.', default)
+        self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for small side jobs.', default)
+        self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
+                      'deploy); later findings to the backlog.', default)
         self.assertIn(f'`/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '
                       '--agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
         self.assertNotIn('The user set', default)
