@@ -203,6 +203,17 @@ class ReviewDraftTests(unittest.TestCase):
             clear.assert_not_called()
             clear_unsent.assert_called_once_with(dict(self.entry, _review=True), self.message)
 
+    def test_review_send_failure_cleans_up_the_text_that_was_pasted(self):
+        entry = dict(self.entry, agent='antigravity')
+        failure = RuntimeError('An approval appeared during delivery.')
+        failure.pasted = 'Folder note\n\n' + self.message + '\n\n[Tether id example]'
+        with patch.object(server, 'send_text', side_effect=failure), \
+                patch.object(server, 'clear_unsent') as clear:
+            with self.assertRaises(RuntimeError) as caught:
+                server.review_send(entry, self.message, 'Working')
+        self.assertIs(caught.exception, failure)
+        clear.assert_called_once_with(dict(entry, _review=True), failure.pasted)
+
     def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
         for review, expected_enters in ((True, 1), (False, 2)):
             with self.subTest(review=review):

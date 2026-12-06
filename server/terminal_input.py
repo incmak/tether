@@ -3125,11 +3125,21 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
 
 def clear_unsent(entry, message, run=subprocess.run):
     """Remove only the review message left in the box by a failed submit."""
+    busy_ok = entry['agent'] == 'antigravity'
     try:
         prefix = ''.join(message.split())[:30]
-        text = ''.join(''.join(prompt_draft(entry, run)).split())
+        draft = prompt_draft(entry, run, busy_ok=busy_ok)
+        text = ''.join(''.join(draft).split())
         if prefix and text.startswith(prefix):
             clear_draft(entry, run)
+        elif busy_ok:
+            rows = [row.strip() for row in draft if row.strip()]
+            if len(rows) == 1:
+                lines = re.fullmatch(r'\[Pasted text #\d+ \+(\d+) lines\]', rows[0])
+                chars = re.fullmatch(r'\[Pasted text #\d+ (\d+) chars\]', rows[0])
+                if (lines and int(lines[1]) == len(message.splitlines())
+                        or chars and int(chars[1]) == len(message)):
+                    clear_draft(entry, run)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError('Could not clear the unsent review message.') from exc
 
@@ -3947,8 +3957,10 @@ class DraftChanged(DraftError):
 def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None):
     """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
+    # Live probes verified the clear keys in Antigravity's busy composer.
+    busy_ok = entry['agent'] == 'antigravity'
     try:
-        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex)
+        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex, busy_ok=busy_ok)
     except RuntimeError as exc:
         if expect is None:
             raise
@@ -3965,10 +3977,10 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     for _ in range(40):
         keys('C-u')
         time.sleep(.05)
-        if not any(prompt_draft(entry, run)):
+        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
             return
         keys('BSpace')
-        if not any(prompt_draft(entry, run)):
+        if not any(prompt_draft(entry, run, busy_ok=busy_ok)):
             return
     raise DraftError('Could not clear the draft. Clear it in Termius.')
 
@@ -4156,6 +4168,13 @@ ENTER_SETTLE = {'codex': 0}
 ENTER_POLL = ('claude', 'codex')
 
 
+def _mark_pasted(exc, pasted, message):
+    """Tell the caller which text a failed send left in the input, so its cleanup can match it."""
+    if pasted and not hasattr(exc, 'pasted'):
+        exc.pasted = message
+    return exc
+
+
 def submit(entry, message, run=subprocess.run, *, proof=None):
     """proof: a dict that gets delivered=True only on positive evidence that the agent took the message: Claude and
     Codex showed the paste in the input box and Enter cleared it; Antigravity showed its receipt. A clean return without
@@ -4176,6 +4195,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
     enter_attempted = False
+    pasted = False  # a failure after this leaves our text in the input; review_send clears it (B1038)
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -4187,6 +4207,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
             buffer_pending = False
+            pasted = True
         verify(entry, run)
         if agy_prompt:
             delivery = antigravity_submit(entry, message, run)
@@ -4239,11 +4260,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None):
                 if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
                     raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
-    except (DraftError, UnconfirmedDelivery):
+    except (DraftError, UnconfirmedDelivery) as exc:
+        _mark_pasted(exc, pasted, message)
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         if enter_attempted and entry.get('_review'):
-            raise UnconfirmedDelivery('Could not confirm review message delivery.') from exc
+            raise _mark_pasted(UnconfirmedDelivery('Could not confirm review message delivery.'), pasted, message) from exc
+        _mark_pasted(exc, pasted, message)
         raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.

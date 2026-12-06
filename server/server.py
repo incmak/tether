@@ -2926,7 +2926,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                     if 'reached the agent input' in str(exc):
                         terminal_clear_draft(config)
                     else:
-                        clear_unsent(config, message)
+                        clear_unsent(config, getattr(exc, 'pasted', None) or message)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
                 if stashed:
