@@ -82,6 +82,7 @@ import delegate
 import worktrees
 import agent_tabs
 import self_close
+import tab_tidy
 import review_links
 import review_scope
 import foundry_spend
@@ -121,6 +122,7 @@ import sys
 import socket
 import paths
 import side_shells
+import host_actions
 import host_stats
 import tmux_merge
 import restart_tab
@@ -1250,24 +1252,27 @@ TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_ta
                '/mobile/api/side-shell/end', '/mobile/api/start', '/mobile/api/merge', '/mobile/api/auto-resume', '/mobile/api/review-stalled', undo_api.PATH} | groups_api.WRITES | task_tree_api.WRITES
 
 
-def _web_draft(pane, *, bounded=False):
-    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait."""
+def _web_draft(pane, *, bounded=False, scope=None):
+    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait.
+    scope: read only the newest draft among these chat keys ([pane, thread] or [pane, None, agent], chatDrafts.ts)."""
     prefs = prefs_sync.load(bounded=True) if bounded else prefs_sync.load()
     drafts = prefs['prefs'].get('drafts') or {}
     latest_text, latest_at = '', 0
     for key, draft in drafts.items():
         if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
             continue
-        if key != pane:
+        if key != pane or scope is not None:
             if not key.startswith('['):
                 continue
             try:
-                scope = json.loads(key)
+                found = json.loads(key)
             except (ValueError, RecursionError):
                 continue
-            if not (isinstance(scope, list) and scope and scope[0] == pane and
-                    (len(scope) == 2 and isinstance(scope[1], str) or
-                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+            if not (isinstance(found, list) and found and found[0] == pane and
+                    (len(found) == 2 and isinstance(found[1], str) or
+                     len(found) == 3 and found[1] is None and isinstance(found[2], str))):
+                continue
+            if scope is not None and found not in scope:
                 continue
         at = draft.get('at')
         at = at if isinstance(at, (int, float)) else 0
@@ -1819,7 +1824,8 @@ def codex_consume(state, index, entry, *, offset=None):
                         started, ended = state.get('turn_since'), transcript_time(entry.get('timestamp'))
                         if started is not None and ended is not None and ended >= started:
                             duration = round((ended - started) * 1000)
-                    activity.mark_worked(messages, duration, state.get('turn_start', 0))
+                    activity.mark_worked(messages, duration, state.get('turn_start', 0),
+                                         turn_error=payload.get('error') is not None)
                 state.pop('turn_id', None)
                 state.pop('turn_since', None)
                 state['turn_start'] = index + 1
@@ -2358,6 +2364,32 @@ def last_reply(entry):
             text = message.get('text')
             if (message.get('role') == 'assistant' and not message.get('kind')
                     and message.get('phase') != 'commentary' and isinstance(text, str) and text.strip()):
+                return text
+    except Exception:
+        pass
+    return ''
+
+
+def last_turn(entry):
+    """Return final prose only when the agent marked its turn complete and it follows a user message in the current
+    conversation."""
+    try:
+        thread = helper_tabs.verified_thread(entry)
+        if not thread:
+            return ''
+        data = snapshot(entry)
+        if data.get('thread') != thread:
+            return ''
+        # worked_ms comes from the agent's own end record (Claude turn_duration, Codex task_complete). An interrupted
+        # or aborted turn has none, and its notice or interrupt message comes after the prose.
+        messages = (message for message in reversed(data['messages']) if message.get('phase') != 'commentary')
+        final = next((message for message in messages if not (
+            message.get('kind') == 'notice' and message.get('title') in agents.SYSTEM_NOTICES.values())), {})
+        text = final.get('text')
+        if (final.get('role') == 'assistant' and not final.get('kind')
+                and 'worked_ms' in final and not final.get('turn_error')
+                and isinstance(text, str) and text.strip()):
+            if any(message.get('role') == 'user' for message in messages):
                 return text
     except Exception:
         pass
@@ -3215,7 +3247,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   '/mobile/api/message', friday_notes.TARGET_PATH)):
             self.respond(403, {'error': 'Friday access refused.'})
             return True
-        if auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0]):
+        if auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self):
             return False
         if self.command == 'GET' and not self.path.startswith('/mobile/api/'):
             self.send_response(302)
@@ -3517,7 +3549,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.proxy_terminal()
             return
         if path == '/mobile/login':
-            if auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0]):
+            if auth.tailscale_signed_in(self):
                 self.send_response(302)  # already signed in by Tailscale: skip the token page
                 self.send_header('Location', '/chat/')
                 self.send_header('Content-Length', '0')
@@ -3596,6 +3628,15 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/host-stats':
                 result = host_stats.payload()
                 self.respond(200, result) if result is not None else self.respond(404, {'error': 'Host resources are disabled.'})
+            elif path == host_stats.GROUP_PATH:
+                if not host_stats.enabled():
+                    self.respond(404, {'error': 'Host resources are disabled.'})
+                else:
+                    group_id = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
+                    try:
+                        self.respond(200, host_stats.group_detail(group_id))
+                    except host_stats.UnknownGroup as exc:
+                        self.respond(404, {'error': str(exc)})
             elif path == '/mobile/api/foundry-spend':
                 self.respond(200, foundry_spend.report(codex_provider.status()['model']))
             elif path in ('/mobile/api/catalog', '/mobile/api/files'):
@@ -4019,7 +4060,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
-        if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
+        if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
                          '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
@@ -4030,6 +4071,9 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         if not auth.same_origin(origin, host) or self.headers.get('X-Codex-Mobile') != '1':
             self.respond(403, {'error': 'Reload the page and try again.'})
+            return
+        if self.path == host_actions.PATH:
+            host_actions.post(self, host_stats.SAMPLER)
             return
         if self.path == factory_history.PATH:
             factory_history.post(self)
@@ -4151,7 +4195,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, reply)
                 return
             # A waking pane may already look like a new shell or agent during discovery.
-            _check_pane_write(body)
+            tidy = (self.path == agent_tabs.PATH and tab_tidy.handles(body)
+                    or self.path == coordinator.PATH and body.get('action') in ('close', 'dismiss'))
+            if not tidy:  # The tab tidy action checks its caller and target under SEND_LOCK and audits refusals.
+                _check_pane_write(body)
 
             @contextmanager
             def pane_write(*, bind=False):
@@ -4200,7 +4247,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
+                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline,
+                                 task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
+                                 screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                 user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -4242,7 +4292,9 @@ class Handler(BaseHTTPRequestHandler):
                 coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=pane_write(bind='thread' in body),
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(send_text, held=True, resume_check=resume_check),
-                                  last_reply=last_reply, timeline=timeline)
+                                  last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
+                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/preview':
                 try:
@@ -4325,6 +4377,7 @@ class Handler(BaseHTTPRequestHandler):
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
                             if isinstance(body.get('changes'), dict) and key in body['changes']:
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))
+                    tab_tidy.late_drafts(read=partial(_web_draft, bounded=True), run=subprocess.run)
                     if before.get('task_auto_close', False) != saved['prefs'].get('task_auto_close', False):
                         TASK_CLOSER.reset()
                     saved['prefs'].setdefault('task_auto_close', False)
@@ -5290,8 +5343,7 @@ def checked_actor(handler):
     actor = audit.actor_from_request(headers)
     if 'pane' not in actor:
         return actor
-    if not (auth.signed_in(headers.get('Cookie'))
-            or auth.tailscale_signed_in(headers.get('Tailscale-User-Login'), handler.client_address[0])):
+    if not (auth.signed_in(headers.get('Cookie')) or auth.tailscale_signed_in(handler)):
         return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
     return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
 
@@ -5300,8 +5352,7 @@ class OfficeOriginHandler(Handler):
     """Only proxy the editor; never serve Tether pages or APIs on this origin."""
 
     def do_GET(self):
-        if not (auth.signed_in(self.headers.get('Cookie'))
-                or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0])):
+        if not (auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self)):
             self.respond(401, {'error': 'Sign in required.'})
             return
         self.proxy_office()
@@ -5322,8 +5373,7 @@ class BrowserLiveOriginHandler(Handler):
         if not self.path.startswith(browser_container.LIVE_PREFIX):
             self.respond(404, {'error': 'Not found'})
             return
-        if not (auth.signed_in(self.headers.get('Cookie'))
-                or auth.tailscale_signed_in(self.headers.get('Tailscale-User-Login'), self.client_address[0])):
+        if not (auth.signed_in(self.headers.get('Cookie')) or auth.tailscale_signed_in(self)):
             self.respond(401, {'error': 'Sign in required.'})
             return
         self.proxy_browser_live(self.panel_browser.container)

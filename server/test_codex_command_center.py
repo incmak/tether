@@ -113,6 +113,17 @@ class ParseTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(center.parse(frame(name)))
 
+    def test_clipped_frame_opt_in_checks_all_visible_rows(self):
+        for name in ('narrow_44', 'narrow_60'):
+            with self.subTest(name=name):
+                styled = frame(name)
+                parsed = center.parse(styled, allow_clipped=True)
+                self.assertEqual(parsed['state'], 'list')
+                self.assertEqual([item['name'] for item in parsed['filters'] if item['selected']], ['All'])
+                self.assertIsNone(center.parse(styled.replace('Tasks', 'Jobs', 1), allow_clipped=True))
+                self.assertIsNone(center.parse(styled.replace(' open', ' close'), allow_clipped=True))
+                self.assertIsNone(center.parse(styled.replace('Working 0', 'Paused 0'), allow_clipped=True))
+
     def test_columns_duplicates_and_fields(self):
         title = 'Build  Ready  task'
         with_status_in_title = frame('all_120').replace('Build iPad tab row', title, 1)

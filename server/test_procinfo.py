@@ -144,6 +144,66 @@ class ProcinfoTests(unittest.TestCase):
             self.assertFalse(procinfo.has_child(44))
 
 
+class TcpPeerUidTests(unittest.TestCase):
+    client = ('127.0.0.1', 0x1234)
+    server = ('127.0.0.1', 0x5678)
+    if sys.byteorder == 'little':
+        loopback, other = '0100007F', '0200007F'
+        ipv6 = '00000000000000000000000001000000'
+        mapped = '0000000000000000FFFF00000100007F'
+    else:
+        loopback, other = '7F000001', '7F000002'
+        ipv6 = '00000000000000000000000000000001'
+        mapped = '00000000000000000000FFFF7F000001'
+
+    def setUp(self):
+        self.enterContext(patch.object(procinfo, 'DARWIN', False))
+        self.enterContext(patch.object(procinfo, 'sys', SimpleNamespace(platform='linux', byteorder=sys.byteorder)))
+        self.match = self.row(self.loopback, self.loopback, uid=1001)
+
+    def row(self, local, remote, *, state='01', uid=0):
+        return f'0: {local}:1234 {remote}:5678 {state} 0 0 0 {uid} 0 987\n'
+
+    def tables(self, tcp='', tcp6=''):
+        return {'/proc/net/tcp': 'header\n' + tcp, '/proc/net/tcp6': 'header\n' + tcp6}
+
+    def test_matches_full_tuple_and_skips_unrelated_and_malformed_rows(self):
+        decoys = (self.row(self.other, self.loopback) + self.row(self.loopback, self.other)
+                  + self.row(self.loopback, self.loopback, state='0A') + self.row('invalid', self.loopback)
+                  + '0: short row\n' + f'0: {self.loopback}:5678 {self.loopback}:1234 01 0 0 0 0 0 987\n')
+        for rows, expected in ((decoys, None), (decoys + self.match, 1001)):
+            with self.subTest(expected=expected):
+                self.assertEqual(procinfo.tcp_peer_uid(self.client, self.server,
+                                                       read=self.tables(rows).__getitem__), expected)
+
+    def test_reads_ipv6_and_ipv4_mapped_rows(self):
+        for address, host in ((self.ipv6, '::1'), (self.mapped, '127.0.0.1'), (self.mapped, '::ffff:127.0.0.1')):
+            with self.subTest(host=host):
+                read = self.tables(tcp6=self.row(address, address, uid=1001)).__getitem__
+                self.assertEqual(procinfo.tcp_peer_uid((host, 0x1234, 0, 0), (host, 0x5678, 0, 0), read=read), 1001)
+
+    def test_refuses_duplicate_matches_within_and_across_tables(self):
+        for tables in (self.tables(self.match * 2), self.tables(self.match, self.row(self.mapped, self.mapped))):
+            with self.subTest(tables=tables):
+                self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=tables.__getitem__))
+
+    def test_refuses_a_matching_row_with_an_invalid_uid(self):
+        for uid in ('invalid', '-1'):
+            with self.subTest(uid=uid):
+                read = self.tables(self.row(self.loopback, self.loopback, uid=uid)).__getitem__
+                self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
+
+    def test_refuses_when_one_table_is_unreadable_even_with_a_match(self):
+        read = Mock(side_effect=[self.tables(self.match)['/proc/net/tcp'], PermissionError()])
+        self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
+
+    def test_missing_tcp6_is_empty_but_missing_tcp_refuses(self):
+        read = Mock(side_effect=[self.tables(self.match)['/proc/net/tcp'], FileNotFoundError()])
+        self.assertEqual(procinfo.tcp_peer_uid(self.client, self.server, read=read), 1001)
+        read = Mock(side_effect=[FileNotFoundError(), self.tables(tcp6=self.row(self.mapped, self.mapped))['/proc/net/tcp6']])
+        self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
+
+
 class ProcessTableTests(unittest.TestCase):
     def test_recorded_unix_sock_diag_peers(self):
         fixture = Path(__file__).with_name('fixtures') / 'idle_tabs' / 'unix_peer.hex'

@@ -28,6 +28,7 @@ import history
 import injected_prompts
 from own_time import own_time
 import paths
+import pane_transition
 import review_links
 import terminal_input as terminal
 
@@ -1958,7 +1959,7 @@ class HookRouteTests(unittest.TestCase):
                        (server.subprocess, 'run'), (server.worktrees, 'from_body'),
                        (server.audit, 'acting'), (server.audit, 'record'), (server.undo_store, 'step')]
             mocks = [stack.enter_context(patch.object(module, name)) for module, name in effects]
-            for action in ('claim', 'release', 'events', 'tabs', 'reply', 'send'):
+            for action in ('claim', 'release', 'events', 'tabs', 'reply', 'send', 'close', 'dismiss'):
                 for claimed in ('%1', '%3'):
                     for error, status, message in (
                             (caller_pane.Mismatch, 403, caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)),
@@ -1987,6 +1988,55 @@ class HookRouteTests(unittest.TestCase):
             status, body = self.request('tabs')
         self.assertEqual(status, 200, body)
         self.assertEqual({entry['pane'] for entry in body['tabs']}, {'%2', '%3'})
+
+    def test_tidy_routes_audit_transition_refusals_under_the_send_lock(self):
+        server = self.server
+        lease = pane_transition.claim('%2', pane_transition.WAKING, 10)
+        self.addCleanup(lease.release)
+
+        def fresh():
+            self.assertTrue(server.SEND_LOCK.locked())
+            return self.world.fresh()
+
+        with patch.object(server, 'fresh_sessions', fresh), \
+                patch.object(helper_tabs, 'load', return_value=(True, None)), patch.object(audit, 'record') as record:
+            for action in ('close', 'dismiss'):
+                with self.subTest(action=action):
+                    self.assertEqual(self.request(action), (409, {'error': pane_transition.WAKING}))
+                    self.assertEqual(record.call_args.args[0], 'tab.tidy')
+                    self.assertEqual(record.call_args.kwargs['action'], action)
+                    self.assertEqual(record.call_args.kwargs['outcome'], 'refused')
+                    self.assertEqual(record.call_args.kwargs['authority'], 'coordinator')
+                    self.assertFalse(server.SEND_LOCK.locked())
+            self.assertEqual(record.call_count, 2)
+
+    def test_tidy_routes_pass_current_turn_proof_lookups(self):
+        for action, reply in (('close', {'closed': '%2'}), ('dismiss', {'accepted': True})):
+            with self.subTest(action=action), patch.object(self.server.tab_tidy, 'act', return_value=reply) as act:
+                self.assertEqual(self.request(action), (200, reply))
+                self.assertIs(act.call_args.kwargs['user_prompt_at'], self.server.task_user_prompt_at)
+                self.assertIs(act.call_args.kwargs['last_turn'], self.server.last_turn)
+
+    def test_coordinator_dismisses_the_verified_dialog_through_the_hook(self):
+        server = self.server
+        self.world.entries[1].update(agent='codex', agent_version='0.172.0')
+        frame = (Path(__file__).parent / 'fixtures/codex_0.172.0_app_signin/calling-circle.ansi').read_text()
+
+        def choose(target, choice, **details):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertEqual((target['id'], choice, details['label']), ('%2', 2, 'Back'))
+            menu = terminal.verified_numbered_menu(target, frame, app_signin=True)
+            self.assertEqual(details['revision'], terminal.menu_digest(menu))
+
+        with patch.object(server, 'fresh_sessions', self.world.fresh), \
+                patch.object(server.auto_resume, 'server_id', return_value=('up', '17:30')), \
+                patch.object(helper_tabs, 'load', return_value=(True, None)), \
+                patch.object(audit, 'record'), \
+                patch.object(terminal, 'capture', return_value=frame), \
+                patch.object(terminal, 'menu_choose', side_effect=choose) as menu_choose:
+            self.assertEqual(self.request('dismiss'), (200, {'accepted': True}))
+        menu_choose.assert_called_once()
+        self.assertFalse(server.SEND_LOCK.locked())
 
     def test_send_records_the_verified_actor(self):
         def send(entry, message, state, *, held, resume_check=None):  # B577: a resume command checks Sleep first.
@@ -2072,6 +2122,14 @@ class BrowserRoleRoute(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    def test_tidy_commands_only_take_a_pane(self):
+        for action in ('close', 'dismiss'):
+            with self.subTest(action=action):
+                self.assertEqual(cli.arguments([action, '--pane', '%2']), {'action': action, 'pane': '%2'})
+                for args in ([], ['--pane', '%2', '2'], ['--pane', '%2', '--choice', '2']):
+                    with self.assertRaises(ValueError):
+                        cli.arguments([action, *args])
+
     def test_arguments(self):
         self.assertEqual(cli.arguments(['claim']), {'action': 'claim'})
         self.assertEqual(cli.arguments(['claim', '--events', 'needs', '--take']),

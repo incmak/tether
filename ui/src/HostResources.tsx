@@ -6,19 +6,39 @@ import type { Api } from './api'
 import { errorText } from './api'
 import { usePolling } from './hooks'
 import { LiveTerminal } from './Terminal'
+import { ChevronRight, TriangleAlert } from 'lucide-react'
+import type { Actions, Duplicate, Pressure } from './ResourceDetail'
+import { ResourceDetail } from './ResourceDetail'
+import { bytes } from './resourceFormat'
 
 // 80 columns at the smallest terminal font (9 px) need about this many pixels.
 const COMPACT_BELOW = 480
 
+// The fields after pids come from the B1059 server; an older server leaves them out.
 interface Group {
   kind: string; name: string; cpu_pct: number | null; cpu_limit: number | null
   mem_bytes: number | null; mem_limit: number | null; io_read: number; io_write: number; pids: number | null
+  id?: string; category?: Category; oom_kills?: number | null; pressure?: Pressure | null; duplicates?: Duplicate[]; actions?: Actions
+}
+type Category = 'guests' | 'me' | 'users' | 'docker' | 'system'
+const CATEGORIES: [Category, string][] = [['guests', 'Guests'], ['me', 'You'], ['users', 'Other users'], ['docker', 'Docker'], ['system', 'System']]
+const categoryOf = (group: Group): Category => group.category ?? (group.kind === 'lxc' ? 'guests' : group.kind === 'docker' ? 'docker' : group.kind === 'user' ? 'users' : 'system')
+const idOf = (group: Group) => group.id ?? `${group.kind}:${group.name}`
+const sum = (values: (number | null)[]) => values.some(value => value != null) ? values.reduce<number>((total, value) => total + (value ?? 0), 0) : null
+/** What needs a look: near a memory limit, kills for lack of memory, and the same command many times. */
+function warnings(groups: Group[]) {
+  return groups.flatMap(group => {
+    const parts: string[] = []
+    if (group.mem_limit && group.mem_bytes != null && group.mem_bytes / group.mem_limit > 0.9) parts.push(`uses ${Math.round(group.mem_bytes / group.mem_limit * 100)}% of its ${bytes(group.mem_limit)} memory limit`)
+    if (group.oom_kills) parts.push(`${group.oom_kills === 1 ? 'one process was' : `${group.oom_kills} processes were`} killed for lack of memory since ${group.kind === 'lxc' ? 'the guest started' : 'it started'}`)
+    for (const item of group.duplicates ?? []) parts.push(`${item.count} copies of one command use ${bytes(item.rss_bytes)}`)
+    return parts.length ? [{ id: idOf(group), name: group.name, parts }] : []
+  })
 }
 interface Stats {
   host: { cpu_pct: number | null; cpus: number; mem_bytes: number | null; mem_total: number | null; disk_bytes: number | null; disk_total: number | null; load: number[]; uptime: number | null }
-  groups: Group[]; btop: boolean; glances?: boolean; processes?: { pid: number; name: string; cpu_pct: number }[]
+  groups: Group[]; btop: boolean; glances?: boolean; actions?: boolean; processes?: { pid: number; name: string; cpu_pct: number }[]
 }
-const bytes = (value: number | null) => value == null ? '—' : value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(1)} GB` : `${Math.round(value / 1024 ** 2)} MB`
 const percent = (value: number | null) => value == null ? '—' : `${value.toFixed(1)}%`
 const cpuUsage = (value: number | null, cores: number) => value == null ? '—' : `${(value / 100).toFixed(1)} cores · ${Math.round(value / cores)}%`
 function Memory({ used, total, hostTotal }: { used: number | null; total: number | null; hostTotal: number | null }) {
@@ -27,7 +47,9 @@ function Memory({ used, total, hostTotal }: { used: number | null; total: number
 }
 export function HostResources({ api, terminal }: { api: Api; terminal: boolean }) {
   const fetcher = useCallback((signal: AbortSignal) => api<Stats>('host-stats', undefined, signal), [api])
-  const { data, error } = usePolling(fetcher, 5000)
+  const { data, error, refresh } = usePolling(fetcher, 5000)
+  const [openId, setOpenId] = useState<string | null>(null)
+  const reveal = (id: string) => { setOpenId(id); requestAnimationFrame(() => document.getElementById(`resource-row-${id}`)?.focus()) }
   const groups = rememberedCount('resources.groups', 4, 12)
   useEffect(() => { if (data) rememberCount('resources.groups', data.groups.length) }, [data])
   const [shell, setShell] = useState<string | null>(null)
@@ -64,13 +86,27 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
     {showTerminal && shell ? <div className="resources-terminal"><LiveTerminal paneId={shell} onChat={() => setShowTerminal(false)} shell fixed /></div> : data ? <>
       <dl className="resource-summary"><div><dt>CPU</dt><dd>{data.host.cpu_pct == null ? '—' : `${Math.round(data.host.cpu_pct)}% of ${data.host.cpus} cores`}</dd></div><div><dt>Memory</dt><dd>{bytes(data.host.mem_bytes)}<small> / {bytes(data.host.mem_total)}</small></dd></div><div><dt>Disk</dt><dd>{bytes(data.host.disk_bytes)}<small> / {bytes(data.host.disk_total)}</small></dd></div></dl>
       <p className="setting-note">Load {data.host.load.map(n => n.toFixed(2)).join(' · ') || '—'} · Uptime {data.host.uptime == null ? '—' : `${Math.floor(data.host.uptime / 3600)}h`}</p>
-      <table className="resource-table"><caption className="sr-only">Host groups sorted by CPU. CPU shows cores used and the share of the CPU limit or host cores. Memory excludes file cache the kernel can free.</caption><thead><tr><th scope="col">Group</th><th scope="col">CPU</th><th scope="col" title="Excludes file cache the kernel can free">Memory</th></tr></thead><tbody>
-        {[...data.groups].sort((a, b) => (b.cpu_pct ?? -1) - (a.cpu_pct ?? -1) || a.name.localeCompare(b.name)).map(group => <tr key={`${group.kind}:${group.name}`}>
-          <th scope="row"><span className="resource-kind">{group.kind}</span><span className="resource-name" title={group.name}>{group.name}</span></th>
-          <td className="resource-cpu" title={`${group.cpu_limit ?? data.host.cpus} CPU cores allowed`}>{cpuUsage(group.cpu_pct, group.cpu_limit ?? data.host.cpus)}</td>
-          <td className="resource-memory"><Memory used={group.mem_bytes} total={group.mem_limit} hostTotal={data.host.mem_total} /></td>
-        </tr>)}
-      </tbody></table>
+      {(() => { const list = warnings(data.groups); return list.length > 0 && <ul className="resource-warnings" aria-label="Warnings">{list.map(item => <li key={item.id}>
+        <button type="button" className="resource-warning" onClick={() => reveal(item.id)}><TriangleAlert size={14} aria-hidden="true" />
+          <span><strong>{item.name}</strong> {item.parts.join('; ')}.</span><ChevronRight size={14} aria-hidden="true" /></button></li>)}</ul> })()}
+      <table className="resource-table"><caption className="sr-only">Host groups by kind, largest memory first. Open a group to see its processes. CPU shows cores used and the share of the CPU limit or host cores. Memory excludes file cache the kernel can free.</caption><thead><tr><th scope="col">Group</th><th scope="col">CPU</th><th scope="col" title="Excludes file cache the kernel can free">Memory</th></tr></thead>
+        {CATEGORIES.map(([category, title]) => {
+          const rows = data.groups.filter(group => categoryOf(group) === category).sort((a, b) => (b.mem_bytes ?? -1) - (a.mem_bytes ?? -1) || a.name.localeCompare(b.name))
+          if (!rows.length) return null
+          const cpu = sum(rows.map(group => group.cpu_pct)), memory = sum(rows.map(group => group.mem_bytes))
+          return <tbody key={category}>
+            <tr className="resource-category"><th scope="rowgroup" colSpan={3}><div><span>{title}</span><small>{rows.length > 1 && `${rows.length} · `}{cpu == null ? '—' : `${(cpu / 100).toFixed(1)} cores`} · {bytes(memory)}</small></div></th></tr>
+            {rows.flatMap(group => { const id = idOf(group), expanded = openId === id, detail = `resource-detail-${id.replace(/[^\w-]/g, '_')}`
+              return [<tr key={id} className={expanded ? 'open' : undefined}>
+                <th scope="row"><button type="button" id={`resource-row-${id}`} className="resource-open" aria-expanded={expanded} aria-controls={expanded ? detail : undefined} onClick={() => setOpenId(expanded ? null : id)}>
+                  <ChevronRight size={14} aria-hidden="true" className="resource-chevron" /><span className="resource-name" title={group.name}>{group.name}</span></button></th>
+                <td className="resource-cpu" title={`${group.cpu_limit ?? data.host.cpus} CPU cores allowed`}>{cpuUsage(group.cpu_pct, group.cpu_limit ?? data.host.cpus)}</td>
+                <td className="resource-memory"><Memory used={group.mem_bytes} total={group.mem_limit} hostTotal={data.host.mem_total} /></td>
+              </tr>, expanded && <tr key={`${id}:detail`} className="resource-detail"><td colSpan={3} id={detail}>
+                <ResourceDetail api={api} id={id} name={group.name} actionsOn={!!data.actions} onChanged={() => void refresh()} /></td></tr>] })}
+          </tbody>
+        })}
+      </table>
       {!data.groups.length && <p className="setting-note">No cgroup v2 groups found.</p>}
       {data.glances && <div className="glances-extras"><h3>Glances detected</h3>{data.processes?.length ? <ul>{data.processes.map(process => <li key={process.pid}><span>{process.name}</span><span>{percent(process.cpu_pct)}</span></li>)}</ul> : <p className="setting-note">No process samples available.</p>}</div>}
     </> : !error && <Skeleton label="Loading resources…"><div aria-hidden="true"><dl className="resource-summary">{['CPU', 'Memory', 'Disk'].map(name => <div key={name}><dt>{name}</dt><dd><Bone w="70%" /><small><Bone w="45%" /></small></dd></div>)}</dl><NoteBone lines={1} phone={0} />

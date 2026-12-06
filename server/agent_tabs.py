@@ -5,21 +5,18 @@ import os
 import re
 import subprocess
 
-import agents
 import audit
 import auth
 import auto_resume
-import backlog_release
 import auto_stacks
 import caller_pane
 import delegate
 import groups
-import helper_close
 import helper_tabs
 import paths
-import procinfo
 import review_links
 import self_close
+import tab_tidy
 import task_tree
 import task_tree_api
 import undo
@@ -160,67 +157,20 @@ def link_pair(body, entries, last_reply, *, reset=False):
     return {'linked': True}
 
 
-SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
-
-
-def _agent_exited(target, run):
-    """Two sources agree that no agent runs in the pane: discovery found no agent process, and tmux shows a shell
-    as the foreground command. Then no conversation is left to confirm."""
-    if target is None or target.get('agent') != 'shell' or target.get('sleeping'):
-        return False
-    try:
-        result = run([paths.TMUX, 'display-message', '-p', '-t', target['id'], '#{pane_pid}\t#{pane_current_command}'],
-                     capture_output=True, text=True, timeout=5)
-        pane_pid, command = result.stdout.strip().split('\t')
-        if result.returncode or not pane_pid.isdigit() or command not in SHELLS:
-            return False
-        # Discovery may be up to a second old: read the process tree again before a close.
-        processes = procinfo.table(fresh=True)
-        tree = agents.descendants(int(pane_pid), processes)
-        registered = agents._pane_registries(agents.claude_registries(processes), target['id'], tree)
-        return int(pane_pid) in processes and agents._pane_agent(int(pane_pid), processes, tree, registered)[0] is None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-
-
 def self_close_fresh_status(entry):
     """Skip the status cache for the last check before a self close."""
     return auto_resume.overlay(entry, live_status(entry))
 
 
-@backlog_release.budget()
-def close_tab(body, caller, entries, run, status, sessions=None, lock=None):
-    # lock: a Lock that self_close.watch takes later, from its own thread (server.SEND_LOCK).
-    """Close a tab this tab started or reviews, after its work is done. A working tab stays open."""
-    if body.get('self') is True:
-        return self_close.schedule(caller, run, status, sessions=sessions, lock=lock,
-                                   fresh=self_close_fresh_status)
-    pane = helper_tabs._pane(body)
-    if pane == caller['id']:
-        raise ValueError('To close this tab when the user asks, run `close --self`.')
-    exists, record = helper_tabs.load(pane, run)
-    if not exists:
-        raise ValueError('That session has ended. Select another tab.')
-    target = next((entry for entry in entries if entry['id'] == pane), None)
-    owner = record is not None and record['owner_pane'] == caller['id']
-    linked = set() if owner else review_links.linked_worker_threads(  # empty: no link
-        pane, caller['id'], helper_tabs.verified_thread(caller))
-    if not owner and not linked:
-        raise ValueError('That tab is not a helper of this tab, and this tab does not review it.')
-    exited = _agent_exited(target, run)
-    if not exited and helper_tabs.verified_thread(target) is None:  # closing is final: only a confirmed conversation
-        raise RuntimeError("Tether cannot confirm that helper's conversation right now. Try again in a moment.")
-    if owner:
-        helper_tabs.check(caller['id'], caller, target, record, run, pane=pane)
-    elif not exited and linked - {None, helper_tabs.verified_thread(target)}:
-        raise helper_tabs.Stale('That tab changed conversations since your review started.')
-    if target is not None and status(target)['state'] in ('Working', 'Approval', 'Input needed'):
-        raise RuntimeError('That tab is working or waits on a prompt. Close it after its work is done.')
-    closed = undo.capture_safe(pane, run, entries)
-    name = (closed or {}).get('name') or delegate.source_title(target or {}, fallback=pane)
-    undo.close_tab(pane, run, closed, name)
-    audit.record('tab.close', f'Closed tab {name}', pane=pane)
-    return {'closed': pane}
+def close_tab(body, *, sessions, fresh, run, status, send_lock, **tidy):
+    """Schedule a self-close or prove that another tab can close now."""
+    if tab_tidy.handles(body):
+        return tab_tidy.act(body, via='owner', lock=send_lock, fresh=fresh, run=run, status=status, **tidy)
+    caller = next((entry for entry in fresh() if entry['id'] == body.get('session')), None)
+    if caller is None:
+        raise ValueError(tab_tidy.ENDED)
+    return self_close.schedule(caller, run, status, sessions=sessions, lock=send_lock,
+                               fresh=self_close_fresh_status)
 
 
 def _start_home(body, caller, entries):
@@ -322,7 +272,7 @@ def serve(handler, body, *, task_tree=None, **kwargs):
     actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
         caller = next((entry for entry in kwargs['sessions']() if entry['id'] == claimed), None) \
-            if body.get('action') in ('start', 'close') else None
+            if body.get('action') in ('start', 'close') and not tab_tidy.handles(body) else None
         if caller is None:
             return _serve(handler, body, task_tree=task_tree, **kwargs)
         name = caller.get('pane_name') or caller.get('agent_name') or caller.get('label') or ''
@@ -380,11 +330,21 @@ def _working_tabs(caller, entries, status):
 
 
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
-           task_tree=None, send_lock=None):
+           task_tree=None, send_lock=None, fresh_status=None,
+           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     send_lock = lock if send_lock is None else send_lock
-    if body.get('action') in ('send', 'wait'):
+    action = body.get('action')
+    if tab_tidy.handles(body):
+        tidy = dict(fresh=fresh or sessions, run=run, status=fresh_status or status, timeline=timeline,
+                    last_turn=last_turn, user_prompt_at=user_prompt_at, web_draft=web_draft,
+                    watching=watching, screen_write=screen_write)
+        result = (close_tab(body, sessions=sessions, send_lock=send_lock, **tidy) if action == 'close'
+                  else tab_tidy.act(body, via='owner', lock=send_lock, **tidy))
+        handler.respond(200, result)
+        return
+    if action in ('send', 'wait'):
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
         try:
@@ -498,7 +458,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                   worker_thread=helper_tabs._thread(worker) or '')
             result = 200, {'escalated': True}
         elif action == 'close':
-            result = 200, close_tab(body, caller, entries, run, status, sessions, send_lock)
+            result = 200, close_tab(body, sessions=sessions, fresh=lambda: entries, run=run, status=status,
+                                    send_lock=send_lock)
         elif action == 'list':
             links = review_links.reviewed_by()
             held = review_links.held()

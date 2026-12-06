@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_tabs
+import auto_resume
 import backlog
 import backlog_release
 import helper_close
@@ -92,6 +94,12 @@ class FakeTmux:
             return subprocess.CompletedProcess(command, 0 if row else 1, stdout=identity)
         if command[1:] == ['display-message', '-p', '#{pid}:#{start_time}']:
             return subprocess.CompletedProcess(command, 0, stdout='10:20\n')
+        if command[1:4] == ['if-shell', '-F', '#{==:#{pid}:#{start_time},10:20}']:
+            kill, sep, mark = command[4].partition(' ; ')
+            assert sep and mark == 'display-message -p ' + auto_resume._DONE, command
+            assert command[5] == 'display-message -p ' + auto_resume._OTHER, command
+            self([command[0], *shlex.split(kill)])
+            return subprocess.CompletedProcess(command, 0, stdout=auto_resume._DONE + '\n')
         self.writes.append(command[1:])
         if command[1] == 'set-option':
             for part in ' '.join(command[1:]).split(' ; '):
@@ -216,7 +224,8 @@ class Routes(unittest.TestCase):
                            'X-Codex-Mobile': '1', **(headers or {})}
         handler.deny = Mock(return_value=deny)
         handler.respond = Mock()
-        with patch.object(server, 'live_task_tree', side_effect=self.tree):
+        with (patch.object(server, 'live_task_tree', side_effect=self.tree),
+              patch.object(server, 'current_sessions', side_effect=lambda: self.entries)):
             handler.do_POST()
         return handler.respond.call_args.args if handler.respond.called else None
 
@@ -546,6 +555,32 @@ class Routes(unittest.TestCase):
     def test_partial_manual_close_journals_the_first_kill_and_detached_helper(self):
         self.states['%3'] = 'Working'
         self.close_with_first_kill_timeout(automatic=False)
+
+    def test_one_tab_task_close_reports_unknown_and_keeps_pending_undo(self):
+        self.entries = [self.root]
+        self.run = FakeTmux(self.entries)
+        current_server = '10:20'
+
+        def lose_server(_):
+            nonlocal current_server
+            current_server = '11:21'
+            raise auto_resume.ServerChanged('The tmux server stopped.', may_have_run=True)
+
+        self.run.on_kill = lose_server
+        with (patch.object(auto_resume, 'server_id', side_effect=lambda **_: ('up', current_server)),
+              patch.object(undo_store, '_ENABLED', True),
+              patch.object(undo_store, '_path', return_value=self.folder / 'undo.json')):
+            status, body = self.request('close', self.close_request())
+            step, = undo_store.entries()
+        self.assertEqual(status, 503)
+        self.assertEqual(body['error'], 'Tether could not confirm that the tabs closed. Reload the task tree.')
+        self.assertEqual(body['closed'], [])
+        self.assertEqual(body['unknown'], ['B446 Task'])
+        self.assertEqual(body['undo'], step['id'])
+        self.assertEqual(step['close_checkpoint'], 'unknown')
+        member, = step['actions'][0]['closed']
+        self.assertEqual(member['tab']['pane'], '%1')
+        self.assertIs(member['pending'], True)
 
     def test_partial_auto_close_journals_the_first_kill(self):
         self.close_with_first_kill_timeout(automatic=True)
