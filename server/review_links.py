@@ -2082,8 +2082,8 @@ def _named_scope(link, worker, scope, turn_reply, finished_at):
     if len(folders) != 1:
         return None
     folder, = folders
-    if not PLAIN_PATH.fullmatch(folder):
-        return None
+    if not PLAIN_PATH.fullmatch(folder) or _request_text(folder) != folder:
+        return None  # The request must name the folder exactly as Git lists it.
     selected = commit_gate.git_dir_key(records.get(folder))
     if selected is None:
         return None
@@ -3587,6 +3587,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         and commit_gate.live_git_dir_key(target['folder'])
                         != commit_gate.git_dir_key(target['git_dir'])):
                     return False
+                if ((named or link.get('named_paused')) and target is not None
+                        and review_scope.repo_identity(target['folder']) != target.get('repo')):
+                    return False  # A named target must still be in the verified repository when it is sent.
                 return _linked(link, snapshot, entries, delivery=delivery if resend else None, resend=resend,
                                intent=intent)
 
@@ -3597,7 +3600,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else:
                     delivered = bool(request_send(reviewer, text, reviewer_state, ready=ready))
             except UnconfirmedDelivery:
-                delivered = bool(resend)
+                # A named retry restarts a review only on a confirmed send.
+                delivered = bool(resend) and not (named or link.get('named_paused'))
             except (DraftError, RuntimeError):
                 pass
             if resend and not delivered:

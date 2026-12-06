@@ -11068,6 +11068,25 @@ class ReviewLinksTests(unittest.TestCase):
                 else:
                     self.assert_named_request_waiting()
 
+    def test_named_retry_refuses_path_changed_by_request_formatter(self):
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                folder = '/work/Its last reply: tree'
+                self.named_sibling(unreadable=unreadable, sibling=folder)
+                self.worktrees = [(folder, self.NEXT)]
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                self.assertNotIn('review_commit', self.links()[0])
+                if unreadable:
+                    self.assert_named_retry_paused()
+                else:
+                    self.assert_named_request_waiting()
+
     def test_worktree_fallback_refuses_when_the_second_listing_changes_selection(self):
         rows = self.file.read_bytes()
         for case in ('another worktree', 'another HEAD'):
@@ -11385,6 +11404,51 @@ class ReviewLinksTests(unittest.TestCase):
         self.assert_named_retry_paused()
         self.observe()
         self.send.assert_not_called()
+        self.assert_named_retry_paused()
+
+    def test_named_retry_refuses_repository_change_at_send_guard(self):
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=unreadable)
+
+                def send_after_repository_change(reviewer, prompt, state, *, ready):
+                    self.repos[live['folder']] = dict(self.REPO, ino=self.REPO['ino'] + 1)
+                    if not ready():
+                        return False
+                    self.send(reviewer, prompt, state)
+                    return True
+
+                self.request_send = Mock(side_effect=send_after_repository_change)
+                self.request_review()
+
+                self.request_send.assert_called_once()
+                self.assertNotIn('review_commit', self.links()[0])
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+
+    def test_paused_named_retry_does_not_record_unconfirmed_resend(self):
+        self.named_sibling(unreadable=True)
+        request_id = 'a1b2c3d4'
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12')['resend_from'] = request_id
+        self.file.write_text(json.dumps(rows))
+
+        def unconfirmed_resend(reviewer, prompt, state, *, ready):
+            self.assertIn(f'could not read your reply to review id {request_id}', prompt)
+            self.assertTrue(ready())
+            raise terminal_input.UnconfirmedDelivery('Read after Enter failed.')
+
+        self.request_send = Mock(side_effect=unconfirmed_resend)
+        self.request_review()
+
+        self.request_send.assert_called_once()
+        link, = self.links()
+        self.assertNotIn('request_id', link)
+        self.assertNotIn('review_commit', link)
         self.assert_named_retry_paused()
 
     def observe_legacy_scope_recovery(self):
