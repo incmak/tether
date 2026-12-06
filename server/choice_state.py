@@ -504,7 +504,8 @@ def numbered_prompt(frame, agent):
             or [(item['id'], item['text']) for item in choice['items']] != [(1, 'Open sign-in URL'), (2, 'Back')]):
         return None
     question = ' '.join(text.strip() for text, _ in header)
-    if '…' in question or '...' in question or any(item.get('detail') for item in choice['items']):
+    if '…' in question or '...' in question or any(
+            item.get('detail') or 'checked' in item for item in choice['items']):
         return None
     return {'question': question, 'options': choice['items']}
 

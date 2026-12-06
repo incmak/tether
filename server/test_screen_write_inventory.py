@@ -25,6 +25,7 @@ WRITES = {
                                   'server.resume_in_new_window and terminal_input.resume_session (a saved conversation '
                                   'from a shell), undo._reopen (the recorded agent in a new shell).'),
     'side_question:copy_answer': ('B', 'Automatic copy, bound to the observed overlay under the reservation.'),
+    'tab_tidy:dismiss.menu_run': ('A', 'dismiss through agent-tab and coordinator, under screen_write; keys bound to the tmux server.'),
     'terminal_input:antigravity_submit': ('C', 'Antigravity only.'),
     'terminal_input:answer_program': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:clear_draft': ('A', '/clear-draft, /unqueue and Stop. Review cleanup inherits its B reservation.'),
@@ -42,6 +43,7 @@ WRITES = {
     'terminal_input:shell_submit': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:stash_quiet_draft': ('B', 'review_send before delivery'),
     'terminal_input:start_agent': ('C', 'Requires a shell entry and checks it before launch.'),
+    'terminal_input:stop_antigravity': ('A', '/key with stop on Antigravity, under SEND_LOCK and screen_write.'),
     'terminal_input:stop_turn': ('A', '/key with stop'),
     'terminal_input:submit': ('B', 'submit_locked. The rename routes use an A reservation around the same primitive.'),
     'terminal_input:type_text': ('A', '/type'),

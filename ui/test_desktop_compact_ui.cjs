@@ -1385,7 +1385,7 @@ test('desktop Sessions mouse actions drag tabs, sessions and past chats, reorder
   await options.getByRole('button', { name: 'Save', exact: true }).click()
   await hidden(options)
   await visible(stack('Build').getByRole('button', { name: /^Confirm the release,/ }))
-  assert.deepEqual(actions.at(-1), { endpoint: 'pane-name', pane: '%3', name: 'Confirm the release' })
+  assert.deepEqual(actions.at(-1), { endpoint: 'pane-name', pane: '%3', name: 'Confirm the release', thread: 'fixture-3' })  // the rename binds to the tab's chat (52415f30)
 
   const bar = page.getByRole('toolbar', { name: 'Selected tabs' })
   await row('%1').click({ modifiers: ['ControlOrMeta'] })

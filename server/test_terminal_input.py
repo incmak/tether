@@ -4,8 +4,9 @@ import io
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
+import antigravity
 from own_time import own_time
 import paths
 import server
@@ -17,6 +18,104 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
+
+
+class AntigravityStopTests(unittest.TestCase):
+    # The same shape as a live Antigravity entry: no agent_version field (B911 review 1).
+    ENTRY = {'id': '%45', 'agent': 'antigravity', 'thread': 'agy-thread', 'owner_pid': 4242, 'writable': True}
+    BUSY = FIXTURES / 'antigravity_1.5.25_busy'
+    WORKING = FIXTURES / 'antigravity_1.5.22_working'
+    STOP = FIXTURES / 'antigravity_1.5.25_stop'
+    IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
+    UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.')
+
+    def setUp(self):
+        self.tmux = Mock()
+        self.enterContext(patch.object(terminal, 'verify', self.tmux.verify))
+        self.enterContext(patch.object(terminal, 'capture', self.tmux.capture))
+
+    def screen(self, path):
+        self.tmux.reset_mock()
+        self.tmux.capture.return_value = terminal.ANSI_SGR.sub('', path.read_text())
+
+    def reads(self, entry):
+        return [call.verify(entry, self.tmux.run), call.capture(entry, self.tmux.run, join_wrapped=True)]
+
+    def refuses(self, entry, message):
+        with self.assertRaises(terminal.ScreenPromptChanged) as caught:
+            terminal.stop_antigravity(entry, self.tmux.run)
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(self.tmux.mock_calls, self.reads(entry))
+
+    def test_stop_sends_escape_only_after_reading_working_screen(self):
+        working = [self.BUSY / name for name in ('busy_before_send.ansi', 'busy_narrow50.ansi', 'queued.ansi')]
+        working += [self.WORKING / 'working_tool.ansi', *sorted(self.STOP.glob('working_*.ansi'))]
+        for path in working:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.assertEqual(terminal.stop_antigravity(self.ENTRY, self.tmux.run), {})
+                self.assertEqual(self.tmux.mock_calls, self.reads(self.ENTRY) + [
+                    call.run([paths.TMUX, 'send-keys', '-t', '%45', 'Escape'],
+                             check=True, capture_output=True, timeout=5)])
+
+    def test_stop_refuses_idle_screens(self):
+        idle = [self.WORKING / name for name in ('idle_after_escape.ansi', 'idle_narrow50.ansi',
+                                                'idle_reply_quotes_status.ansi', 'idle_after_escape_draft.ansi')]
+        idle += sorted(self.STOP.glob('idle_*.ansi'))
+        for path in idle:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_refuses_hidden_composer_with_version_hint(self):
+        for name in ('approval_command.ansi', 'overlay_tasks.ansi'):
+            with self.subTest(fixture=name):
+                self.screen(self.WORKING / name)
+                self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stop_refuses_when_spinner_and_footer_disagree(self):
+        # Review 1: one signal alone must not send Escape, and must not claim the turn finished either.
+        for path in sorted(self.STOP.glob('working_*.ansi')):
+            text = terminal.ANSI_SGR.sub('', path.read_text())
+            rows = text.splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith('esc to cancel'))
+            idle_footer = rows[:footer] + ['? for shortcuts' + rows[footer][len('esc to cancel'):]] + rows[footer + 1:]
+            spinner = next(i for i, row in enumerate(rows) if terminal.AGY_STATUS_ROW.match(row.rstrip()))
+            no_spinner = rows[:spinner] + rows[spinner + 1:]
+            for label, changed in (('idle footer', idle_footer), ('no spinner', no_spinner)):
+                with self.subTest(fixture=path.name, change=label):
+                    self.assertIs(terminal.antigravity_screen_working('\n'.join(changed)), label == 'idle footer')
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stop_refuses_unverified_queue_footer(self):
+        # Review 2: the queue hint counts only whole, and only above a queue row. AGY_FOOTER alone reads a changed hint
+        # as right-column text.
+        hint = '  Press up to edit queued messages'
+        for name in ('queued.ansi', 'queued_narrow50.ansi'):
+            rows = terminal.ANSI_SGR.sub('', (self.BUSY / name).read_text()).splitlines()
+            footer = next(i for i in reversed(range(len(rows))) if rows[i].startswith(hint))
+            queue = next(i for i, row in enumerate(rows) if terminal.AGY_QUEUED_LAST.match(row.rstrip()))
+            changes = {'no queue row': rows[:queue] + rows[queue + 1:],
+                       'changed hint': rows[:footer] + [hint + ' disabled'] + rows[footer + 1:],
+                       'busy hint over a queue row': rows[:footer] + ['esc to cancel'] + rows[footer + 1:]}
+            for label, changed in changes.items():
+                with self.subTest(fixture=name, change=label):
+                    self.tmux.reset_mock()
+                    self.tmux.capture.return_value = '\n'.join(changed)
+                    self.refuses(self.ENTRY, self.UNKNOWN)
+
+    def test_stale_busy_hook_does_not_override_idle_screen(self):
+        self.screen(self.WORKING / 'idle_after_escape_draft.ansi')
+        with patch.object(antigravity, 'current_report', return_value={'agent_state': 'working'}):
+            self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_rejects_other_agents_before_reading(self):
+        with self.assertRaises(ValueError):
+            terminal.stop_antigravity(dict(self.ENTRY, agent='codex'), self.tmux.run)
+        self.assertEqual(self.tmux.mock_calls, [])
 
 
 class Clock:
@@ -192,6 +291,28 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [0])
         self.assertAlmostEqual(self.clock.now, .45)
 
+    def submit_proof(self):
+        proof = {}
+        terminal.submit(self.entry, self.message, self.run_tmux, proof=proof)
+        return proof
+
+    def test_proof_needs_the_paste_seen_then_cleared(self):
+        # B1071: a review restart follows only this proof. An accepted send without it stays accepted.
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.enters.clear()
+        self.paste_delay = self.enter_delay = .44
+        self.assertEqual(self.submit_proof(), {'delivered': True})  # seen late, cleared in the retry window
+
+    def test_paste_that_never_shows_is_accepted_without_proof(self):
+        self.paste_delay = 100  # the box reads empty before and after Enter
+        self.assertEqual(self.submit_proof(), {})
+        self.assertEqual(len(self.enters), 1)
+
+    def test_unseen_paste_proves_delivery_once_a_retry_clears_it(self):
+        self.paste_delay, self.swallow = .3, 1
+        self.assertEqual(self.submit_proof(), {'delivered': True})
+        self.assertEqual(len(self.enters), 2)
+
     def test_swallowed_enters_keep_the_four_attempt_limit_and_budget(self):
         self.swallow = 4
         with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
@@ -205,6 +326,17 @@ class SubmitTimingTests(unittest.TestCase):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer'])
         self.assertFalse(self.enters)
+
+    def test_review_submit_reports_unknown_delivery_when_the_read_after_enter_fails(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.enters.clear()
+                entry = dict(self.entry, agent=agent, _review=True)
+                with patch.object(terminal, 'empty_prompt'), patch.object(terminal, 'wait_for_draft',
+                                  side_effect=[[self.message], terminal.PaneTooSmall('Pane too small.')]):
+                    with self.assertRaises(terminal.UnconfirmedDelivery):
+                        terminal.submit(entry, self.message, self.run_tmux)
+                self.assertEqual(len(self.enters), 1)
 
     def test_approval_appearing_after_paste_refuses_enter(self):
         def run(command, **kwargs):

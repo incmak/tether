@@ -14,7 +14,7 @@ import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
 import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability } from './backNav'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
-import { usePrefs } from './prefs'
+import { recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
 import { chatDraftKey, editDraft, restoreDraft } from './chatDrafts'
 import type { DraftEdit } from './chatDrafts'
@@ -34,7 +34,7 @@ import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
 import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
-import { BacklogSheet } from './Backlog'
+import { BacklogSheet, type BacklogHold } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
@@ -185,10 +185,20 @@ const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].fil
 
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
+  const [backlogHolds, setBacklogHolds] = useState(false)
+  // Typed backlog text does not re-render App, so the check reads it when a 401 arrives.
+  const backlogCheck = useRef<() => boolean>(() => false)
+  const holdBacklog = useCallback<BacklogHold>((held, check) => { backlogCheck.current = check; setBacklogHolds(held) }, [])
+  // eslint-disable-next-line react-hooks/refs -- read at render on purpose: typed text lives in refs
+  const showSignIn = unauthorized && !backlogHolds && !backlogCheck.current()
   useKeyboardState()
-  useWindowControls(!unauthorized)
-  const api: Api = useCallback(async (path, body, signal, method, timeout, priority, op) => {
-    try { return await request(path, body, signal, method, timeout, priority, op) } catch (error) {
+  useWindowControls(!showSignIn)
+  const api: Api = useCallback(async <T,>(...[path, body, signal, method, timeout, priority, op]: Parameters<Api>) => {
+    try {
+      const data = await request<T>(path, body, signal, method, timeout, priority, op)
+      setUnauthorized(false)
+      return data
+    } catch (error) {
       // The outbox reports a rejection only after it applies the first-send outcome.
       if (!op && error instanceof ApiError && error.status === 401) setUnauthorized(true)
       throw error
@@ -208,9 +218,14 @@ function App() {
     if (early) {
       const data = normalizeSessionBridges(early.data as SessionsData)
       lastSessions.current = { tag: early.tag ?? undefined, data }
+      setUnauthorized(false)
       return data
     }
-    try { return await requestIfChanged<SessionsData>('sessions', lastSessions.current, signal) } catch (error) {
+    try {
+      const data = await requestIfChanged<SessionsData>('sessions', lastSessions.current, signal)
+      setUnauthorized(false)
+      return data
+    } catch (error) {
       if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
       throw error
     }
@@ -1303,7 +1318,7 @@ function App() {
         swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
         onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
-          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} onHold={onHold} /> : undefined }}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} onHold={onHold} /> : undefined }}
       pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} colors={prefs.colors} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
@@ -1386,7 +1401,7 @@ function App() {
     'data-surface': deviceLook.surface === 'glass' ? 'glass' : undefined, 'data-backdrop': glass ? backdrop : undefined,
     'data-tint': tint ? '' : undefined, 'data-fill': fill !== undefined ? '' : undefined,
   }
-  if (unauthorized) return <main className="signin"><Terminal size={32} strokeWidth={1.4} /><h1>Sign in</h1><p>Sign in to access your terminal sessions.</p><a className="primary" href="/mobile/login?next=/chat/">Sign in</a></main>
+  if (showSignIn) return <main className="signin"><Terminal size={32} strokeWidth={1.4} /><h1>Sign in</h1><p>Sign in to access your terminal sessions.</p><a className="primary" href="/mobile/login?next=/chat/">Sign in</a></main>
   const stackOwner = stackMenu ? sessions.find(item => item.id === stackMenu.session) : undefined
   const stackHooks = groupHooksFor(stackOwner)
   const stackPlaces = stackOwner ? placesOf(stackOwner.panes, stackOwner.groups) : []
@@ -1484,7 +1499,7 @@ function App() {
     {reviewing && <LessonsReview api={api} onClose={() => { setReviewing(false); void refreshReview() }} />}
     {cleanup && <CleanUp api={api} onClose={() => setCleanup(false)} />}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
-    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} attention={{ asks: waiting, count: waitingCount, done: groups.done.map(card => card.pane.id) }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount, done: groups.done.map(card => card.pane.id) }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
     {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={sessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}
@@ -1493,7 +1508,7 @@ function App() {
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
     {view && picking !== null && picking < view.slots.length && <SlotPicker index={picking} sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} slots={view.slots} onPane={id => { showInSlot(id, picking); setPicking(null) }} onSession={target => { showSession(target); setPicking(null) }} onClose={() => setPicking(null)} />}
     {project && sessions.some(item => item.id === project.session && (!project.group || item.groups?.some(group => group.id === project.group))) && <ProjectSheet key={`${project.session}/${project.group ?? ''}`} api={api} session={sessions.find(item => item.id === project.session)!} group={project.group ? sessions.find(item => item.id === project.session)!.groups?.find(item => item.id === project.group) : undefined} mark={marks[project.session]} pin={project.pin} onChanged={loadMarks} onClose={() => setProject(null)} />}
-    {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query}
+    {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
       onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} />}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
       onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => setRemindersOpen(false)} />}

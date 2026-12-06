@@ -1,18 +1,21 @@
 """footer.parse reads one styled capture of Claude's bottom area; no tmux needed."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import footer
+import terminal_input
 import server
 
 DIM, UNDIM = '\x1b[2m', '\x1b[22m'
+MODE_SCREENS = Path(__file__).parent / 'fixtures' / 'claude_2.1.337_modes'
 
 
 def screen(prompt, above='', below=''):
@@ -512,18 +515,324 @@ class ModeTests(unittest.TestCase):
         def press():
             state['presses'] += 1
             state['at'] = (state['at'] + 1) % len(cycle)
-        read = lambda: {'mode': cycle[state['at']]}
+        read = lambda: cycle[state['at']]
         return footer.set_mode(read, press, target, sleep=lambda _: None), state['presses']
 
     def test_reaches_target(self):
-        cycle = [None, '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on']
+        cycle = [{'mode': mode, 'mode_row': mode}
+                 for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on', '⏵⏵ auto mode on')]
         self.assertEqual(self.run_cycle(cycle, 3, 'plan'), ({'mode': 'plan'}, 3))
         self.assertEqual(self.run_cycle(cycle, 0, 'default'), ({'mode': 'default'}, 0))
 
     def test_missing_mode_stops_after_one_round(self):
-        cycle = [None, '⏵⏵ accept edits on', '⏸ plan mode on']
+        cycle = [{'mode': mode, 'mode_row': mode} for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏸ plan mode on')]
         with self.assertRaisesRegex(RuntimeError, 'not offered'):
             self.run_cycle(cycle, 0, 'auto')
+
+    def test_claude_337_mode_screens(self):
+        for name, mode in (('manual', 'default'), ('accept_edits', 'accept'), ('plan', 'plan'), ('auto', 'auto')):
+            for width in (120, 60):
+                for ext in ('ansi', 'txt'):
+                    file = MODE_SCREENS / f'idle_{name}_{width}col.{ext}'
+                    with self.subTest(file=file.name):
+                        result = footer.mode_screen(file.read_text())
+                        self.assertIs(result['observed'], True)
+                        self.assertEqual(footer.mode_key(result['mode']), mode)
+                        self.assertTrue(result['mode_row'].startswith(result['mode']))
+                        self.assertNotIn('mode_problem', result)
+
+    def test_manual_mode_label_is_exact_after_parsing(self):
+        for suffix in (' · esc to interrupt', ' · ← for agents'):
+            with self.subTest(suffix=suffix):
+                parsed = footer.parse(screen('❯', below='  ⏸ manual mode on' + suffix))
+                self.assertEqual(footer.mode_key(parsed['mode']), 'default')
+        for label in ('⏸ manual mode o…', '⏸ manual mode off', 'manual mode on ⏸',
+                      '⏸ manualmode on', '⏸ Manual mode on'):
+            with self.subTest(label=label):
+                self.assertIsNone(footer.mode_key(footer.parse(screen('❯', below='  ' + label))['mode']))
+
+    def test_claude_337_mode_cycle(self):
+        cycle = [footer.mode_screen((MODE_SCREENS / f'idle_{name}_120col.ansi').read_text())
+                 for name in ('auto', 'manual', 'accept_edits', 'plan')]
+        for start, target, presses in ((0, 'default', 1), (1, 'plan', 2), (3, 'default', 2)):
+            with self.subTest(start=start, target=target):
+                self.assertEqual(self.run_cycle(cycle, start, target), ({'mode': target}, presses))
+
+    def test_set_mode_explains_why_the_footer_cannot_be_used(self):
+        cases = (
+            (screen('❯', below='  ⏸ foo mode on'), None,
+             "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
+             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
+             "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
+             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.337',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.337. "
+             'Use the terminal view.'),
+            ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
+             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+            ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
+             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+        )
+        for frame, version, message in cases:
+            with self.subTest(frame=frame, version=version):
+                press = Mock()
+                with self.assertRaises(RuntimeError) as raised:
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'auto', version=version)
+                self.assertEqual(str(raised.exception), message)
+                press.assert_not_called()
+
+    def test_set_mode_needs_the_row_that_mode_screen_verified(self):
+        # parse() alone does not check the whole row, so its result never leads to a key.
+        frame = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        press = Mock()
+        with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+            footer.set_mode(lambda: footer.parse(frame), press, 'auto')
+        press.assert_not_called()
+
+    def test_set_mode_never_presses_on_a_near_miss_of_a_known_label(self):
+        # Review of b9ebaf0c: the cycle hint inside the label, or a known word in an unknown label, must not pass.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        auto = (MODE_SCREENS / 'idle_auto_120col.txt').read_text()
+        frames = (
+            manual.replace('⏸ manual mode on', '⏸ manual mode (shift+tab to cycle) on'),
+            manual.replace('⏸ manual mode on', '⏸ auto mode off'),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on (shift+tab to cycle) on'),
+            auto.replace('⏵⏵ auto mode on (shift+tab to cycle)', '⏵⏵ auto mode (shift+tab to cycle) on'),
+            auto.replace('⏵⏵ auto mode on', '⏵⏵ auto mode on now'),
+            auto.replace('⏵⏵ auto mode on', '⏸ auto mode on'),
+        )
+        for frame in frames:
+            self.assertNotIn(frame, (manual, auto))
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(frame=frame.splitlines()[-1], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, '^Unknown permission mode'):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None)
+                    press.assert_not_called()
+
+    def test_set_mode_never_presses_without_a_verified_mode_line(self):
+        # Review of 119d25c4: no mode line (a notice in its place) and unknown text after the label refuse.
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        frames = (
+            manual.replace('⏸ manual mode on', 'Manual mode off'),
+            manual.replace('  ⏸ manual mode on', ''),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on · confirming selection'),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on · esc to interrupt · confirming selection'),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on · confirming…'),
+            manual.replace('⏸ manual mode on', '⏸ manual mode on · 2 shells · enter to view tasks extra'),
+        )
+        for frame in frames:
+            self.assertNotEqual(frame, manual)
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(frame=frame.splitlines()[-1], target=target):
+                    press = Mock()
+                    with self.assertRaises(RuntimeError):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
+                                        version='2.1.337')
+                    press.assert_not_called()
+        frame = manual.replace('⏸ manual mode on', '⏸ manual mode on · confirming selection')
+        with self.assertRaisesRegex(RuntimeError, "^Unknown text after the permission mode: 'confirming selection'"):
+            footer.set_mode(lambda: footer.mode_screen(frame), Mock(), 'auto', version='2.1.337')
+
+    def test_set_mode_checks_the_mode_row_as_shown(self):
+        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label
+        # (no screen capture), and a draft that quotes mode rows.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        refused = (
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on · esc (shift+tab to cycle) to interrupt'),
+             "^Unknown text after the permission mode: 'esc \\(shift\\+tab to cycle\\) to interrupt'"),
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on · e…'),
+             "^Unknown text after the permission mode: 'e…'"),
+            (manual.replace('⏸ manual mode on', '⏵⏵ bypass permissions on (shift+tab to cycle)'),
+             "^Unknown permission mode '⏵⏵ bypass permissions on'"),
+            (manual.replace('⏸ manual mode on', '⏸ manual mode on (shift+tab to cycle) · esc to interrupt x'),
+             "^Unknown text after the permission mode: 'esc to interrupt x'"),
+        )
+        for frame, message in refused:
+            self.assertNotEqual(frame, manual)
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(frame=frame.splitlines()[-1], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
+                                        version='2.1.337')
+                    press.assert_not_called()
+        # Hook state still names bypass; only the switch refuses it.
+        self.assertEqual(footer.mode_key('⏵⏵ bypass permissions on'), 'bypass')
+        draft = manual.replace('\n❯\xa0\n', '\n❯\xa0⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt\n  ⏸ plan mode on\n')
+        self.assertNotEqual(draft, manual)
+        result = footer.mode_screen(draft)
+        self.assertEqual((result['mode'], result['mode_row'], result.get('mode_problem')),
+                         ('⏸ manual mode on', '⏸ manual mode on', None))
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(draft), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
+
+    def test_set_mode_checks_the_borders_and_targets(self):
+        # Review of e1dede8f: a draft row that starts with '─', an unknown row with a skipped notice's words, a bypass
+        # target from a verified screen, and a changed mode row must not press keys; the refusal names the version.
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        rule = '─' * 120
+        refused = (
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n─── not a border\n'),
+             '^Tether cannot verify the Claude input box. Claude Code 2.1.340 may have changed it'),
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n' + rule + '\n'),
+             '^Tether cannot verify the Claude input box.'),
+            (manual.replace(rule + '\n  Haiku', '─' * 100 + '\n  Haiku'),
+             '^Tether cannot verify the Claude input box.'),
+            (manual.replace('  ⏸ manual mode on', '  ⏸ manual mode on\n  Pasted text · paste again to expand'),
+             "^Unknown row under the permission mode: 'Pasted text · paste again to expand'"),
+            # Review of a10bf32d: a top border that is text starting with '─', and a menu hint under the box.
+            (manual.replace(rule + '\n❯', '─' * 10 + 'x' * 110 + '\n❯'),
+             '^Tether cannot verify the Claude input box. Claude Code 2.1.340 may have changed it'),
+            (manual.replace('  ⏸ manual mode on', '  Enter to select · Esc to cancel\n  ⏸ manual mode on'),
+             '^Tether cannot verify the Claude input box.'),
+            # Review of 3a4cf20d: an unindented row inside the box, alone or after a wrapped draft row.
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\nunindented row\n'),
+             '^Tether cannot verify the Claude input box.'),
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0a draft that wraps\n  onto a second row\nunindented row\n'),
+             '^Tether cannot verify the Claude input box.'),
+            # A draft row that quotes the bottom border (draft rows are indented).
+            (manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n  ' + '─' * 118 + '\n'),
+             '^Tether cannot verify the Claude input box.'),
+            (manual.replace('⏸ manual mode on', 'Manual permissions active'),
+             '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
+             '2.1.337.'),
+        )
+        for frame, message in refused:
+            self.assertNotEqual(frame, manual)
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(frame=frame.splitlines()[-3:], target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None,
+                                        version='2.1.340')
+                    press.assert_not_called()
+        # A wrapped draft (indented rows) is accepted; the footer under the box decides.
+        wrapped = manual.replace('\n❯\xa0\n', '\n❯\xa0a draft that wraps\n  onto a second row\n\n  and a third\n')
+        self.assertNotEqual(wrapped, manual)
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(wrapped), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
+        # The input row itself may quote a border: it is the draft, and the footer under the box still decides.
+        quoted = manual.replace('\n❯\xa0\n', '\n❯\xa0' + '─' * 50 + '\n')
+        self.assertNotEqual(quoted, manual)
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(quoted), press, 'default'), {'mode': 'default'})
+        press.assert_not_called()
+        for target in ('bypass', 'dontAsk', ''):
+            with self.subTest(target=target):
+                press = Mock()
+                with self.assertRaisesRegex(ValueError, '^Unknown mode.'):
+                    footer.set_mode(lambda: footer.mode_screen(manual), press, target)
+                press.assert_not_called()
+
+    def test_unindented_row_in_the_box_never_presses(self):
+        # Review of 3a4cf20d, at both captured widths: the box holds only draft rows (empty or indented two spaces).
+        for width in (60, 120):
+            manual = (MODE_SCREENS / f'idle_manual_{width}col.txt').read_text()
+            for inside in ('unindented row', 'a draft\n  wrapped row\nunindented row', ' one space'):
+                frame = manual.replace('\n❯\xa0\n', '\n❯\xa0draft\n' + inside + '\n')
+                self.assertNotEqual(frame, manual)
+                for target in ('default', 'accept', 'plan', 'auto'):
+                    with self.subTest(width=width, inside=inside, target=target):
+                        press = Mock()
+                        with self.assertRaisesRegex(RuntimeError, '^Tether cannot verify the Claude input box.'):
+                            footer.set_mode(lambda: footer.mode_screen(frame), press, target, sleep=lambda _: None)
+                        press.assert_not_called()
+
+    def test_set_mode_accepts_every_captured_suffix(self):
+        # The forms seen after a mode label in server/fixtures (counts with real numbers).
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
+        for suffix in ('esc to interrupt', '← for agents', '1 shell', '2 shells, 1 monitor', '1 shell, 2 monitors',
+                       '↓ to manage', '↓ to resume subagent', 'enter to view tasks', '3 local agents',
+                       '1 shell · 1 monitor', 'esc to interrupt · ← for agents'):
+            frame = manual.replace('⏸ manual mode on', '⏸ manual mode on · ' + suffix)
+            with self.subTest(suffix=suffix):
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(frame), press, 'default'),
+                                 {'mode': 'default'})
+                press.assert_not_called()
+
+    def test_cut_last_part_only_at_the_pane_edge(self):
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for cut in ('← for …', '↓ to r…', 'enter to view tas…', 'esc to interrupt …', '1 shell, 1 mon…',
+                    'esc to interrupt · ← for …'):
+            row = '  ⏸ manual mode on · ' + cut
+            width = footer.terminal_columns(row)
+            for pane, accepted in ((width, True), (width + 1, True), (width + 2, True), (width + 3, False),
+                                   (width + 20, False)):
+                frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+                with self.subTest(cut=cut, pane=pane):
+                    press = Mock()
+                    if accepted:
+                        self.assertEqual(footer.set_mode(lambda: footer.mode_screen(frame), press, 'default'),
+                                         {'mode': 'default'})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '^Unknown text after the permission mode'):
+                            footer.set_mode(lambda: footer.mode_screen(frame), press, 'default')
+                    press.assert_not_called()
+        for part in ('…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
+            with self.subTest(part=part):
+                self.assertFalse(footer.known_mode_suffix(part, True))
+        self.assertFalse(footer.known_mode_suffix('← for …', False))
+
+    def test_mode_screen_accepts_every_captured_footer(self):
+        fixtures = Path(__file__).parent / 'fixtures'
+        checked = 0
+        for file in sorted(fixtures.rglob('*')):
+            if file.suffix not in ('.ansi', '.txt') or not file.parent.name.startswith('claude'):
+                continue
+            text = file.read_text(errors='replace')
+            result = footer.mode_screen(text)
+            if result['observed'] and result['mode']:
+                plain = [terminal_input.ANSI_SGR.sub('', line).rstrip() for line in text.splitlines()]
+                box = terminal_input.claude_input_box_bottom(plain, footer.input_anchor(plain), draft_layout=True) is not None
+                checked += box
+                # The mode switch trusts the shared input box check: a box it refuses (such as 2.1.325's usage limit
+                # countdown with 'Esc to cancel' under the box) is refused here too.
+                with self.subTest(file=file.relative_to(fixtures)):
+                    self.assertEqual('mode_problem' in result, not box)
+        self.assertGreaterEqual(checked, 60)
+
+    def test_mode_screen_rows_around_the_mode_row(self):
+        manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text().rstrip('\n')
+        status = '  Haiku 5.5 | ctx 14% (54k/1000k) | 7d 21% | probe-repo | master'
+        refused = (
+            (manual.replace('  ⏸ manual mode on', '  ⏸ foo mode on\n  ⏸ manual mode on'),
+             'The footer shows more than one permission mode row.'),
+            (manual.replace('  ⏸ manual mode on', '  ⏸ manual mode on\n  ⏵⏵ auto mode on'),
+             'The footer shows more than one permission mode row.'),
+            (manual + '\n  Manual mode off', "Unknown row under the permission mode: 'Manual mode off'."),
+            (manual + '\n  something new', "Unknown row under the permission mode: 'something new'."),
+        )
+        for frame, problem in refused:
+            self.assertNotEqual(frame, manual)
+            with self.subTest(frame=frame.splitlines()[-2:]):
+                self.assertEqual(footer.mode_screen(frame)['mode_problem'], problem)
+                press = Mock()
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(problem)):
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'auto', version='2.1.337')
+                press.assert_not_called()
+        accepted = (
+            manual.replace(status, status + '\n  second status row\n  third status row'),
+            manual.replace(status + '\n', ''),
+            manual.replace('  ⏸ manual mode on', '  ⏸ manual mode on · 1 monitor\n  ● main\n  ◯ helper  Check build  2m'),
+        )
+        for frame in accepted:
+            self.assertNotEqual(frame, manual)
+            with self.subTest(frame=frame.splitlines()[-3:]):
+                self.assertNotIn('mode_problem', footer.mode_screen(frame))
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(frame), press, 'default'),
+                                 {'mode': 'default'})
+                press.assert_not_called()
+
+    def test_hint_is_still_dropped_from_tasks(self):
+        parsed = footer.parse(screen('❯', below='  ⏵⏵ auto mode on (shift+tab to cycle) · 2 shells'))
+        self.assertEqual((parsed['mode'], parsed['tasks']), ('⏵⏵ auto mode on', ['2 shells']))
+
 
 class PermissionDialogTests(unittest.TestCase):
     def test_a_permission_dialog_is_not_read_as_the_footer(self):

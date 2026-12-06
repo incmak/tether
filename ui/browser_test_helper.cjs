@@ -146,6 +146,26 @@ function pageCdp(page) {
   return page._connection.toImpl(page).delegate._mainFrameSession._client
 }
 
+// Click a control whose click handler closes its own page, such as the pop-out's window.close().
+// Chromium can close the page before it acknowledges the mouse event: then the click rejects although it ran (B725).
+// Accept only that rejection, after the click action ran. The caller still waits for the page's close event and checks the effect.
+async function clickClosingPage(locator, options) {
+  try {
+    await locator.click(options)
+  } catch (error) {
+    const message = String(error?.message)
+    if (!message.startsWith('locator.click: Target page, context or browser has been closed') ||
+        !message.includes('performing click action')) throw error
+  }
+}
+
+// Closing an overlay (Escape, Close, a tap outside) steps back off its history entry (ui/src/backNav.ts). The step is
+// async, and a same-document step that lands while page.goto waits for its response aborts that navigation with
+// net::ERR_ABORTED (B730). Before a goto or reload, wait until the current entry is not an overlay's entry.
+async function overlaysClosed(page) {
+  await page.waitForFunction(() => !(history.state?.layer > 0))
+}
+
 // Mirror the stored copy returned by the prefs API. Create one store for each page or case.
 function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   const get = () => ({ prefs, version, zone: prefs.timeZone ?? zone })
@@ -164,4 +184,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures, pageCdp }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }

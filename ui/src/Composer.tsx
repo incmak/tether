@@ -153,12 +153,15 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   useEffect(() => {
     if (!menu) return
     // The click that opened the menu can end on this composer's old +, which the move took out of the page (attachFirst).
-    const dismiss = (event: MouseEvent) => {
+    // Focus that lands outside the menu and its + closes it too (APG menu button), for example a typed letter that App sends
+    // to the message box, also after a shortcut such as Alt+1 left focus on the page (B745).
+    const dismiss = (event: Event) => {
       const target = event.target as Node
       if (!menuRef.current?.contains(target) && !movedAttach.current?.contains(target)) setMenu(false)
     }
     document.addEventListener('click', dismiss)
-    return () => document.removeEventListener('click', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => { document.removeEventListener('click', dismiss); document.removeEventListener('focusin', dismiss) }
   }, [menu])
   // The sheet sits in the top layer, above every chat overlay on every layout (attachLayer.ts).
   const layer = useRef<HTMLDivElement>(null)

@@ -107,6 +107,7 @@ export interface Pane {
   reviewers_paused?: string[]  // the panes that review each finished turn of this one (server/review_links.py)
   reviewers_held?: string[]  // linked reviewers whose new review requests wait for resume (B591)
   review_grant?: { rounds: number; limit: number; token: string; thread: string | null }
+  review_stalls?: ReviewStall[]  // reviews of this tab that Tether could not read; the card survives a lost push (B1051)
   parent?: string  // the tab that started this one, from @tether_helper (server/helper_tabs.py)
   opened_by?: { pane: string; name: string | null; live: boolean }  // the tab that ran `start` for this one (B400)
   owner?: string  // the live tab that owns this tab's work; the tab nests under it (B400)
@@ -513,6 +514,8 @@ export interface FoundrySpend {
   bill: { state: 'ok'; usd: number; currency: string; checked: number } | { state: 'not-set-up' } | { state: 'error'; hint: string }
 }
 export interface CodexProvider { provider: 'plan' | 'foundry'; profile: string; model: string | null; ready: boolean; hint: string | null; everywhere?: boolean }
+/** A stalled review (server/review_links.py stalled()): the reviewer pane, the review id and its latest reply's preview. */
+export interface ReviewStall { reviewer: string; id: string; preview: string }
 export interface AntigravityProvider { provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null }
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }

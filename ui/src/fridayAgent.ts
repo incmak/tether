@@ -71,6 +71,8 @@ export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
   } catch { return { ok: false } }
 }
 
+export class FridayRefused extends Error {}
+
 export class FridayAgent {
   turn: AgentTurn = 'listening'
   private client: PipecatClient | null = null
@@ -155,6 +157,8 @@ export class FridayAgent {
     }) as InstanceType<typeof SmallWebRTCTransport> & PeerChannel
     this.transport = transport
     this.approvalConnection = null
+    let opened = false
+    let onStartDrop: (() => void) | undefined
     const client = new PipecatClient({
       transport,
       enableMic: !this.isMuted,
@@ -222,8 +226,14 @@ export class FridayAgent {
           // The server heard no words (noise, echo, or a short overlap): no reply comes, so stop showing thinking.
           else if (message?.t === 'idle') { if (this.turn === 'thinking') this.setTurn('listening') }
         },
-        onDisconnected: () => { this.approvalConnection = null; void this.stopStats(); if (!this.closed) this.events.onClosed('Friday hung up.') },
-        onError: message => { if (!this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
+        onDisconnected: () => {
+          this.approvalConnection = null
+          void this.stopStats()
+          if (this.closed) return
+          if (opened) this.events.onClosed('Friday hung up.')
+          else onStartDrop?.()
+        },
+        onError: message => { if (opened && !this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
       },
     })
     this.client = client
@@ -247,9 +257,18 @@ export class FridayAgent {
           peers.add(this)
         }
       }
+      let dropTimer: ReturnType<typeof setTimeout> | undefined
+      const dropped = new Promise<never>((_, reject) => {
+        onStartDrop = () => {
+          // Give the transport's connect rejection a chance to carry the real reason.
+          dropTimer ??= setTimeout(() => reject(new Error('Friday hung up.')), 0)
+        }
+      })
       try {
-        await withTimeout(client.connect(), 20000, 'Friday did not answer.')
+        await withTimeout(Promise.race([client.connect(), dropped]), 20000, 'Friday did not answer.')
       } finally {
+        onStartDrop = undefined
+        clearTimeout(dropTimer)
         window.RTCPeerConnection = OriginalPeerConnection
       }
     } catch (failure) {
@@ -258,9 +277,20 @@ export class FridayAgent {
         for (const track of Object.values(client.tracks().local)) track?.stop()
       } catch { /* Tracks may be unavailable before device initialization finishes. */ }
       try { void client.disconnect().catch(() => {}) } catch { /* Preserve the startup failure. */ }
+      const cause = failure && typeof failure === 'object' && 'cause' in failure ? failure.cause : undefined
+      if (cause && cause instanceof Response && cause.status >= 400 && cause.status < 500) {
+        const fallback = `Friday refused the call (status ${cause.status}).`
+        let message = fallback
+        try {
+          const body = await withTimeout(cause.json(), 2000, fallback) as { error?: unknown } | null
+          if (typeof body?.error === 'string') message = body.error.trim() || fallback
+        } catch { /* The response may not contain readable JSON. */ }
+        throw new FridayRefused(message)
+      }
       throw failure
     }
     if (!this.closed && !this.statsStop) this.statsTimer = setInterval(() => { void this.reportStats() }, 5000)
+    opened = true
   }
 
   private reportStats() {

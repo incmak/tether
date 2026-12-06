@@ -440,7 +440,7 @@ class PaneGuardTests(unittest.TestCase):
                 self.register()
             return ''
 
-        def set_mode(read, write, _):
+        def set_mode(read, write, _, **kwargs):
             read()
             write()
             return {'mode': 'default'}

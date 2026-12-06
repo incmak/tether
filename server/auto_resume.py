@@ -65,6 +65,10 @@ _OTHER = 'tether-auto-resume-other-server'
 class ServerChanged(Exception):
     """The tmux server is not the one that a launch or verify read its pane and session ids from."""
 
+    def __init__(self, message='', *, may_have_run=False):
+        super().__init__(message)
+        self.may_have_run = may_have_run
+
 
 def _path():
     return paths.CACHE / 'open-tabs.json'
@@ -164,6 +168,14 @@ def saved_tab(pane):
         return next((dict(tab) for tab in _read()['tabs'].values() if tab['pane'] == pane and not tab.get('claimed')), None)
 
 
+def pending_for_pane(pane, server):
+    """Whether auto-resume may still start a command in this pane, including a claimed shell."""
+    with _lock:
+        saved = _read()
+        return saved['server'] == server and any(
+            tab['pane'] == pane and tab['state'] in ('pending', 'resuming') for tab in saved['tabs'].values())
+
+
 def sleeping_names():
     """The visible names saved before native names became unavailable with the process."""
     with _lock:
@@ -242,7 +254,7 @@ def _bound(run, server):
                 return subprocess.CompletedProcess(argv, 0, output[:-len(done)], result.stderr)
             result = subprocess.CompletedProcess(argv, 1, output, 'tmux did not confirm the command.')
         elif _no_server(result, gone=True):
-            raise ServerChanged('The tmux server stopped.')
+            raise ServerChanged('The tmux server stopped.', may_have_run=not _no_server(result))
         if check:
             raise subprocess.CalledProcessError(result.returncode, argv, output, result.stderr)
         return subprocess.CompletedProcess(argv, result.returncode, output, result.stderr)

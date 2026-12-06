@@ -12,6 +12,8 @@ import { canFormat, pickZone, setTetherZone } from './zone'
 export type WaitOrder = 'oldest' | 'newest'
 export type TabFit = 'squeeze' | 'scroll'
 export type RecentMode = 'dropdown' | 'strip'
+/** Choosing a mode acts at once: Strip shows the strip, Dropdown hides it (B1099). */
+export const recentModeChoice = (recentMode: RecentMode) => ({ recentMode, recentStrip: recentMode === 'strip' })
 export interface Prefs {
   autoResume: boolean
   activity: boolean  // keep activity time on this server (ActivityTime.tsx, server/activity_time.py); off until turned on

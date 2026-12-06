@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 from threading import Lock
@@ -63,6 +64,13 @@ WAKE_UNKNOWN = 'Tether could not confirm whether Wake finished. Check the tab be
 WAKE_UNVERIFIED = 'Tether could not verify the Wake shell. Check the terminal. If it is an idle shell, exit it and try Wake again.'
 # Measured MCP launch chains started within 2.3 seconds of their head.
 HELPER_LAUNCH_SECONDS = 30
+# The kernel records which launcher started a child: Claude and Codex start stdio MCP servers in the agent's
+# session, and every tool command in a new session (setsid). A process can never rejoin a session it left, so a
+# tool-launched lookalike of a configured MCP command fails the session check. On these versions both sides were
+# verified (Claude live, 2026-12-05; Codex 0.172.0 source: rmcp-client stdio_server_launcher ProcessMode::NewGroup,
+# core spawn and utils/pty NewSession), so an identified MCP launch may start any time after the agent, for example
+# after a startup dialog or an MCP reconnect. Other versions keep the startup window.
+LATE_MCP_VERSIONS = {'claude': ('2.1.332', '2.1.333', '2.1.336', '2.1.337'), 'codex': ('0.172.0',)}
 ONLY_AGENTS = 'Only Claude and Codex tabs can sleep.'
 CLOSED = 'That tab has closed.'
 PROCESS_BLIND = "Tether cannot see this tab's background processes on this system, so it does not put it to sleep."
@@ -107,6 +115,8 @@ BLOCKERS = {
     'history': ('FINAL', 'Tether cannot find this chat’s history file.'),
     'subagents': ('FINAL', 'Wait for the subagents to finish.'),
     'background': ('FINAL', 'Stop the Monitor or background shells first.'),
+    'mcp_call': ('FINAL', 'An MCP tool call still runs in the background. Wait for it to finish, stop it, '
+                          'or restart the agent.'),
     'goal': ('FINAL', 'Pause or finish the active goal first.'),
     'review': ('FINAL', 'This tab participates in a review or a review decision.'),
     'coordinator': ('FINAL', 'This tab is marked as a coordinator.'),
@@ -139,6 +149,47 @@ def _transcript(entry):
     with closing(agents.codex_database()) if entry['agent'] == 'codex' else nullcontext() as db:
         transcript = agents.sleeping_transcript(entry, db)
     return transcript if transcript and Path(transcript).resolve() == Path(entry['transcript']).resolve() else ''
+
+
+def _exe_is(pid, path, proc):
+    """True when the running program is still the file at `path` (an update replaces the file)."""
+    running, current = os.stat(proc / str(pid) / 'exe'), os.stat(path)
+    return (running.st_dev, running.st_ino) == (current.st_dev, current.st_ino)
+
+
+def _running_version(entry, proc):
+    """The version of the agent program that runs now, or None.
+
+    Claude: the live session registry of the running process. Codex: its executable. The rollout's session_meta names
+    the version that created the chat, which a resume on another version keeps."""
+    if entry['agent'] == 'claude':
+        return terminal_input._agent_version(entry)
+    try:
+        link = procinfo.exe(entry['owner_pid'], proc)
+        path = Path(link)
+        if link.endswith(' (deleted)') or not path.is_absolute() or not _exe_is(entry['owner_pid'], path, proc):
+            return None
+        # Only a release version counts: a prerelease such as 0.172.0-alpha.5 is not the verified 0.172.0.
+        triple = r'(?:x86_64|aarch64)-(?:unknown-linux-(?:musl|gnu)|apple-darwin)'
+        if len(path.parts) >= 5 and path.parts[-4] == 'releases' and path.parts[-2:] == ('bin', 'codex'):
+            # ~/.codex/packages/.../releases/0.174.0-x86_64-unknown-linux-musl/bin/codex
+            found = re.fullmatch(rf'(\d+\.\d+\.\d+)-{triple}', path.parts[-3])
+        elif (len(path.parts) >= 6 and path.parts[-2:] == ('bin', 'codex') and path.parts[-4] == 'vendor'
+                and re.fullmatch(triple, path.parts[-3]) and path.parts[-5].startswith('codex-')
+                and path.parts[-6] == '@openai'):
+            # npm: .../@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex, version in package.json:
+            # "0.172.0-linux-x64" (the platform package) or "0.172.0".
+            package = path.parents[3] / 'package.json'
+            if package.stat().st_size > 65536:
+                return None
+            text = json.loads(package.read_text()).get('version')
+            platform = re.escape(path.parts[-5][len('codex-'):])
+            found = re.fullmatch(rf'(\d+\.\d+\.\d+)(?:-{platform})?', text) if isinstance(text, str) else None
+        else:
+            return None
+        return found[1] if found else None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _background_process(entry, entries, launches, *, check_time=lambda: None):
@@ -176,7 +227,7 @@ def _background_process(entry, entries, launches, *, check_time=lambda: None):
         stdio[pid] = targets
     parents = {pid: parent for pid, (parent, _) in processes.items()}
     heads = [pid for pid in stdio if parents[pid] == owner]
-    allowed = set()
+    allowed, late = set(), set()
     if heads:
         held = set()
         for fd in procinfo.fd_names(owner, proc):
@@ -200,8 +251,15 @@ def _background_process(entry, entries, launches, *, check_time=lambda: None):
         only_child = {parent: pid for pid, parent in parents.items() if child_count[parent] == 1}
         launch_ticks = HELPER_LAUNCH_SECONDS * os.sysconf('SC_CLK_TCK')
 
-        def early(pid):
-            return 0 <= int(processes[pid][1]) - int(entry['process_start']) <= launch_ticks
+        session = int(procinfo.stat_fields(owner, proc)[3])
+        version = _running_version(entry, proc)
+        late_ok = version in LATE_MCP_VERSIONS.get(entry['agent'], ())
+
+        def after(pid, start):
+            return int(processes[pid][1]) - int(start)
+
+        def in_session(pid):
+            return int(procinfo.stat_fields(pid, proc)[3]) == session
 
         def process(pid):
             argv = sleep_state.process_argv(pid)
@@ -210,9 +268,12 @@ def _background_process(entry, entries, launches, *, check_time=lambda: None):
 
         for head in heads:
             check_time()
-            if not early(head) or not all(map(connected, stdio[head])):
+            age = after(head, entry['process_start'])
+            if age < 0 or not all(map(connected, stdio[head])):
                 continue
             try:
+                if not in_session(head):
+                    continue
                 chain = sleep_mcp.launch_chain(process(head), launches)
             except GONE:
                 if not _process_alive(head, proc):
@@ -220,15 +281,19 @@ def _background_process(entry, entries, launches, *, check_time=lambda: None):
                 continue
             if chain is None:
                 continue
+            if age > launch_ticks and not late_ok:
+                late.add(head)
+                continue
             allowed.add(head)
             parent = head
             depth = 0
             while chain and (pid := only_child.get(parent)) in stdio and pid not in allowed:
                 check_time()
-                if stdio[pid] != stdio[head] or not early(pid):
+                if (stdio[pid] != stdio[head] or not 0 <= after(pid, processes[head][1]) <= launch_ticks
+                        or not (late_ok or after(pid, entry['process_start']) <= launch_ticks)):
                     break
                 try:
-                    matches = sleep_mcp.chain_member(process(pid), chain, depth)
+                    matches = in_session(pid) and sleep_mcp.chain_member(process(pid), chain, depth)
                 except GONE:
                     if not _process_alive(pid, proc):
                         stdio.pop(pid)
@@ -258,7 +323,18 @@ def _background_process(entry, entries, launches, *, check_time=lambda: None):
                 if not _process_alive(pid, proc):
                     continue
                 raise
-        return ''.join(c for c in name if c.isprintable())[:40] or 'unknown'
+        name = ''.join(c for c in name if c.isprintable())[:40] or 'unknown'
+        branch, seen = pid, set()
+        while branch not in late and branch in parents and branch not in seen:
+            seen.add(branch)
+            branch = parents[branch]
+        if branch in late:
+            agent = {'claude': 'Claude Code', 'codex': 'Codex'}[entry['agent']]
+            return (f'An MCP server in this tab ({name}) started more than {HELPER_LAUNCH_SECONDS} s after the agent. '
+                    f'Tether verified late MCP launches only for {agent} {", ".join(LATE_MCP_VERSIONS[entry["agent"]])}, '
+                    f'and {agent} {version or "of an unknown version"} may launch them differently. '
+                    'Restart the agent in this tab to let it sleep.')
+        return f'A process still runs in this tab ({name}). Stop it first.'
     return None
 
 
@@ -290,6 +366,12 @@ def _activity_blockers(entry, probe, watch):
                 elif probe(lambda: task_process.running(entry['owner_pid'], task, task['started'], strict=True),
                            'Tether could not check the Monitor process.'):
                     background = True
+        since = probe(lambda: subagents.owner_since(entry, strict=True), 'Tether could not check when the agent started.')
+        calls = probe(lambda: live.mcp_calls(entry['transcript'], since), 'Tether could not read the MCP call records.')
+        running = [call for call in calls or () if call['state'] == 'running']
+        # A background MCP call ends with the Claude process that started it; one from before a restart is gone.
+        if any(call['started'] is None or since is None or call['started'] >= since - 5 for call in running):
+            yield 'mcp_call'
     else:
         goal = probe(lambda: live.codex_goal(entry, strict=True), 'Tether could not read the Codex goal.')
     if background:
@@ -428,7 +510,7 @@ def eligibility(entry, thread, *, entries, web_draft, browser_grant, run=subproc
     if launches is not None:
         background = probe(lambda: _background_process(entry, entries, launches, check_time=check_time), _reason('process'))
         if background:
-            veto(f'A process still runs in this tab ({background}). Stop it first.')
+            veto(background)
     if verified:
         try:
             _idle_prompt(entry, run)
@@ -565,7 +647,7 @@ def _final_sleep_check(entry, entries, run, check_time, *, files, mcp, web_draft
     current_roots += entries
     background = probe(lambda: _background_process(entry, current_roots, mcp.launches, check_time=check_time), PROCESS_BLIND)
     if background:
-        raise Refused(f'A process still runs in this tab ({background}). Stop it first.')
+        raise Refused(background)
     if reason := next(_other_reasons(entry, web_draft, browser_grant, run, probe, final=True, check_time=check_time), None):
         raise Refused(reason)
 

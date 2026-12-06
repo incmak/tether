@@ -447,8 +447,15 @@ class CapturedScreenTests(unittest.TestCase):
             if kind not in ('empty', 'typed', 'typed_hint', 'wrapped_hint', 'wrapped_draft'):
                 continue
             with self.subTest(agent=fixture['agent'], width=fixture['width'], kind=kind, source=fixture['source']):
-                run = Screen(fixture['screen'], fixture['width'])
+                screen = fixture['screen']
+                if fixture['agent'] == 'antigravity' and kind in ('wrapped_hint', 'wrapped_draft'):
+                    # These renderer replays have one logical input row. tmux -J joins its physical wraps.
+                    top, *rows, end = screen.splitlines()
+                    screen = '\n'.join((top, ''.join(rows), end))
+                run = Screen(screen, fixture['width'])
                 draft = terminal.prompt_draft({'id': '%test', 'agent': fixture['agent']}, run)
+                if fixture['agent'] == 'antigravity':
+                    self.assertIn('-J', run.commands[0])
                 self.assertEqual(any(draft), kind in ('typed', 'typed_hint', 'wrapped_draft'))
                 if kind == 'typed':
                     self.assertEqual(draft, ['keep this draft'])

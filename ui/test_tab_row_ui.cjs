@@ -1,7 +1,7 @@
 // The real app, with fixture-only sessions and writes.
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, overlaysClosed } = require('./browser_test_helper.cjs')
 const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const viewport = { width: 1366, height: 800 }
@@ -304,6 +304,7 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   await choice('Scroll sideways').click()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   assert.ok(await row.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await overlaysClosed(page)
   await page.reload()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   const add = row.locator('.tab-add')
@@ -342,6 +343,7 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   assert.ok(await squeeze.isChecked())
   await fit.getByRole('radio', { name: 'Scroll' }).check()
   await settings.getByRole('button', { name: 'Close settings' }).click()
+  await overlaysClosed(page)
   await page.reload()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   assert.deepEqual(errors, [])
@@ -393,7 +395,7 @@ test('Recent dropdown stays pinned, searches across sessions, and returns focus 
   assert.deepEqual(errors, [])
 })
 
-test('Recent strip shares the tab sizing and remembers its mode, with keyboard, touch and rail controls', async t => {
+test('Recent strip shows at once when Strip is picked, shares the tab sizing and remembers its mode, with keyboard, touch and rail controls', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
   const { page, context, errors } = await fixture(browser, {
@@ -406,9 +408,8 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   const mode = label => modeMenu.getByRole('menuitemradio', { name: label, exact: true })
   await toggle.click({ button: 'right' })
   assert.equal(await mode('Dropdown').getAttribute('aria-checked'), 'true')
+  // B1099: picking Strip shows the strip at once, with no second click on the toggle.
   await mode('Strip').click()
-  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
-  await toggle.click()
   const shell = page.locator('.desktop-top-tabs > .recent-tabs-row')
   const strip = shell.getByRole('toolbar', { name: 'Recent tabs', exact: true })
   const active = strip.locator('.workspace-tab-cell[data-current]')
@@ -428,6 +429,7 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   await row.locator('.tab-add').click({ button: 'right' })
   await page.getByRole('menuitemradio', { name: 'Scroll sideways' }).click()
   assert.ok(await strip.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await overlaysClosed(page)
   await page.reload()
   await strip.waitFor()
   assert.equal(await strip.getAttribute('data-tab-fit'), 'scroll')
@@ -437,9 +439,17 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   await shell.waitFor({ state: 'hidden' })
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   assert.ok(await toggle.evaluate(el => document.activeElement === el))
+  // The strip's own hide leaves Strip checked. Picking Strip again shows the strip (the state Mak reported in B1099).
   await toggle.press('Shift+F10')
   assert.equal(await mode('Strip').getAttribute('aria-checked'), 'true')
+  await mode('Strip').click()
+  await active.waitFor()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  // Picking Dropdown hides the strip at once.
+  await toggle.press('Shift+F10')
   await mode('Dropdown').click()
+  await shell.waitFor({ state: 'hidden' })
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   await toggle.click()
   await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()
   await page.keyboard.press('Escape')
@@ -464,8 +474,15 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   await settings.getByRole('button', { name: 'Sidebar & chat' }).first().click()
   const setting = settings.getByRole('group', { name: 'Recent tabs', exact: true })
   assert.ok(await setting.getByRole('radio', { name: 'Strip' }).isChecked())
+  // The Settings choice acts the same way as the menu.
   await setting.getByRole('radio', { name: 'Dropdown' }).check()
+  await shell.waitFor({ state: 'hidden' })
+  await setting.getByRole('radio', { name: 'Strip' }).check()
+  await shell.waitFor()
+  await setting.getByRole('radio', { name: 'Dropdown' }).check()
+  await shell.waitFor({ state: 'hidden' })
   await settings.getByRole('button', { name: 'Close settings' }).click()
+  await overlaysClosed(page)
   await page.reload()
   await toggle.click()
   await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()

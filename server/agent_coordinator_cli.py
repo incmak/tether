@@ -30,6 +30,9 @@ def arguments(argv):
     send = actions.add_parser('send', help='send a message to a tab of this session')
     send.add_argument('--pane', required=True)
     send.add_argument('text')
+    for action, help_text in (('close', 'close a finished, crashed, or verified first-run tab'),
+                              ('dismiss', "choose Back in a tab's Codex app sign-in dialog")):
+        actions.add_parser(action, help=help_text).add_argument('--pane', required=True)
     args = parser.parse_args(argv)
     body = {'action': args.action}
     if args.action == 'claim':
@@ -39,7 +42,7 @@ def arguments(argv):
             body['take'] = True
     elif args.action == 'events':
         body['events'] = args.mode
-    elif args.action == 'reply':
+    elif args.action in ('reply', 'close', 'dismiss'):
         body['pane'] = args.pane
     elif args.action == 'send':
         message = sys.stdin.read() if args.text == '-' else args.text

@@ -68,6 +68,12 @@ class AutoGrantTests(unittest.TestCase):
     def commit(self, entry):
         return review_scope.head(entry.get('review_folder') or self.folder)
 
+    def location(self, entry):
+        # B524: production's review_location gives the folder with its Git directory identity.
+        folder = entry.get('review_folder') or str(self.folder)
+        key = server.commit_gate.live_git_dir_key(folder)
+        return folder, dict(zip(('path', 'dev', 'ino'), key)) if key is not None else None
+
     def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None, fresh=None, timed=True,
                 finish_only=False):
         self.now += 10
@@ -83,7 +89,7 @@ class AutoGrantTests(unittest.TestCase):
             self.entries, lambda entry: {'state': state if entry is self.worker else 'Idle'},
             self.send, lambda entry: self.finished or '', alert=self.alert,
             review_reply=review_reply,
-            work_mark=self.commit, commit=self.commit,
+            work_mark=self.commit, commit=self.commit, folder=self.location,
             scope=self.scope if scope is None else scope,
             turn_source=lambda entry: (source, None if finish_only else started_at,
                                        self.now - 2 if timed else None),

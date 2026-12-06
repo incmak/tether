@@ -8,6 +8,7 @@ import re
 import time
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +69,80 @@ class BacklogTests(unittest.TestCase):
         self.assertFalse(backlog.folder().exists())
         saved = backlog.save('- [ ] First\n', empty['version'])
         self.assertEqual(backlog.read(), saved)
+        self.assertFalse((backlog.folder() / 'saves.json').exists())
+
+    def test_a_save_key_replays_the_current_state_without_writing(self):
+        version = backlog.read()['version']
+        text = '- [ ] First\n'
+        key = str(uuid.uuid4())
+        with self.assertNoLogs(backlog.LOG, 'WARNING'):  # no saves.json yet is the normal start
+            saved = backlog.save(text, version, key=key)
+        self.assertEqual(saved['text'], '- [ ] First #B1\n')
+
+        with mock.patch.object(backlog, '_replace') as replace, mock.patch.object(backlog.op_log, 'save') as save:
+            self.assertEqual(backlog.save(text, version, key=key), dict(saved, replayed=True))
+            replace.assert_not_called()
+            save.assert_not_called()
+
+        backlog.add('From an agent')
+        replay = backlog.save(text, version, key=key)
+        self.assertEqual(replay, dict(backlog.read(), replayed=True))
+        self.assertEqual(replay['text'], '- [ ] First #B1\n- [ ] From an agent #B2\n')
+        with self.assertRaises(projects.ProjectError) as caught:
+            backlog.save(text, version, key=str(uuid.uuid4()))
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_expired_save_key_checks_the_version_again(self):
+        before = backlog.read()
+        key = str(uuid.uuid4())
+        text = '- [ ] First\n'
+        now = time.time()
+        with mock.patch.object(backlog.time, 'time', return_value=now):
+            backlog.save(text, before['version'], key=key)
+        with mock.patch.object(backlog.time, 'time', return_value=now + backlog.SAVE_KEY_AGE):
+            with self.assertRaises(projects.ProjectError) as caught:
+                backlog.save(text, before['version'], key=key)
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_invalid_save_keys_are_refused(self):
+        for key in (42, '', 'not-a-uuid', str(uuid.uuid4()) + '\n'):
+            with self.subTest(key=key), self.assertRaises(projects.ProjectError) as caught:
+                backlog.save('First\n', backlog.read()['version'], key=key)
+            self.assertEqual(caught.exception.status, 400)
+
+    def test_corrupt_save_receipts_are_treated_as_empty(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        for contents in ('{', '{"saves":[]}', '{"saves":{"bad-key":true}}'):
+            with self.subTest(contents=contents):
+                path.write_text(contents)
+                key = str(uuid.uuid4())
+                with self.assertLogs(backlog.LOG, 'WARNING') as logs:
+                    saved = backlog.save('First\n', backlog.read()['version'], key=key)
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(saved['text'], 'First\n')
+                self.assertEqual(set(json.loads(path.read_text())['saves']), {key})
+
+    def test_save_receipts_keep_only_the_newest_live_keys(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        now = time.time()
+        expired, oldest, newest = (str(uuid.uuid4()) for _ in range(3))
+        kept = {str(uuid.uuid4()): now - 1 for _ in range(backlog.SAVE_KEYS - 1)}
+        path.write_text(json.dumps({'saves': {oldest: now - 2, expired: now - backlog.SAVE_KEY_AGE, **kept}}))
+        with mock.patch.object(backlog.time, 'time', return_value=now):
+            backlog.save('First\n', backlog.read()['version'], key=newest)
+        self.assertEqual(json.loads(path.read_text()), {'saves': {**kept, newest: now}})
+
+    def test_receipt_write_failure_does_not_fail_the_backlog_save(self):
+        backlog.folder().mkdir()
+        path = backlog.folder() / 'saves.json'
+        path.mkdir()  # a directory cannot be replaced with the receipt file
+        with self.assertLogs(backlog.LOG, 'WARNING') as logs:
+            saved = backlog.save('First\n', backlog.read()['version'], key=str(uuid.uuid4()))
+        self.assertEqual(saved['text'], 'First\n')
+        self.assertEqual(self.text(), saved['text'])
+        self.assertIn('saves.json', logs.output[-1])
 
     def test_a_stale_save_changes_nothing(self):
         seen = backlog.save('- [ ] First\n', backlog.read()['version'])
@@ -202,6 +277,25 @@ class BacklogTests(unittest.TestCase):
             self.assertLessEqual(len(body), projects_api.BACKLOG_BODY_LIMIT)
         self.assertGreater(backlog.LIMIT, 60000)  # the list held 60,000 characters on 15 Nov 2026
 
+    def test_a_list_past_the_old_limit_still_takes_new_items(self):
+        # 7 Dec 2026: 480 open items filled the old 400,000-character limit, and every add failed.
+        filler = 'w' * 800
+        text = ''.join(f'- [ ] Open {n} {filler} #B{n}\n' for n in range(1, 521))
+        self.assertGreater(len(text), 410000)
+        backlog.save(text, backlog.read()['version'])
+        self.assertEqual(backlog.add('One more'), '- [ ] One more #B521')
+        self.assertIn('- [ ] One more #B521\n', self.text())
+
+    def test_a_list_near_the_limit_saves_through_the_api(self):
+        path = '/mobile/api/projects/backlog'
+        text = ''.join(f'- [ ] Item {n} ' + 'v' * 750 + '\n' for n in range(1, 1025))
+        self.assertGreater(len(text), 780000)  # with item IDs, just under LIMIT
+        self.assertLess(len(text), backlog.LIMIT)
+        saved = Handler(path, {'text': text, 'version': backlog.read()['version']})
+        projects_api.post(saved)
+        self.assertEqual(saved.status, 200)
+        self.assertEqual(self.text().count(' #B'), 1024)
+
     def test_links_are_refused(self):
         backlog.folder().mkdir(parents=True)
         target = Path(self.home) / 'outside.md'
@@ -254,6 +348,61 @@ class BacklogTests(unittest.TestCase):
     def test_list_with_nothing_open(self):
         self.assertEqual(backlog.list_brief('tether'), 'No open items.')
         self.assertEqual(backlog.list_open('tether'), 'No open items.')
+
+    def test_priority_change_uses_the_open_item_and_exact_mark(self):
+        detail = '  - Priority: high because it blocks other work'
+        original = f'## tether\n- [ ] Fix login #B1\n{detail}\n- [x] Old #B2\n'
+        version = backlog.save(original, backlog.read()['version'])['version']
+        self.assertEqual(backlog.set_priority('fix login', True, 'tether'), '- [ ] Fix login #B1')
+        marked = original.replace(detail, f'  - Priority: yes\n{detail}')
+        self.assertEqual(self.text(), marked)
+        self.assertNotEqual(backlog.read()['version'], version)
+        backlog.set_priority('B1', True)
+        self.assertEqual(self.text(), marked)
+        self.assertIn('  - Priority: yes\n', backlog.show('B1'))
+        duplicate = marked.replace(detail, f'{detail}\n\n  - Priority: yes   \n   - Priority: yes')
+        backlog.save(duplicate, backlog.read()['version'])
+        backlog.set_priority('B1', False)
+        self.assertEqual(self.text(), original.replace(detail, f'{detail}\n\n   - Priority: yes'))
+        for item, error in (('B2', 'B2 is already done'), ('B3', 'No item B3')):
+            with self.subTest(item=item), self.assertRaisesRegex(projects.ProjectError, error):
+                backlog.set_priority(item, True)
+
+    def test_priority_brief_orders_each_section_and_summary_orders_before_the_cut(self):
+        backlog.save('- [ ] Inbox first\n- [ ] Inbox marked\n\n  - Priority: yes   \n'
+                     '## tether\n- [ ] First\n  - Priority: high because it blocks work\n'
+                     '- [ ] Second\n- [ ] Third\n- [ ] Fourth\n'
+                     '- [ ] Marked\n  - Doing: codex\n  - Priority: yes\n- [ ] Also marked\n  - Priority: yes\n',
+                     backlog.read()['version'])
+        self.assertEqual(backlog.list_brief('tether'),
+                         'Inbox:\n- B2 Inbox marked [priority]\n- B1 Inbox first\n\n'
+                         'tether:\n- B7 Marked [priority] [doing: codex]\n- B8 Also marked [priority]\n'
+                         '- B3 First [1 detail line]\n- B4 Second\n- B5 Third\n- B6 Fourth\n\n'
+                         'The detail lines of an item: show B12.')
+        self.assertEqual(backlog.summary('tether'), ([
+            'B2 Inbox marked [priority]', 'B7 Marked [priority] [doing: codex]', 'B8 Also marked [priority]',
+            'B1 Inbox first', 'B3 First'], 8))
+
+    def test_next_items_gives_ids_to_items_typed_without_one(self):
+        backlog.folder().mkdir(parents=True, exist_ok=True)
+        backlog._path().write_text('## tether\n- [ ] Typed by hand\n- [ ] Also typed\n  - Priority: yes\n')
+        priority, candidates = backlog.next_items('tether')
+        self.assertRegex(priority[0], r'^B[0-9]+ Also typed$')
+        self.assertRegex(candidates[0], r'^B[0-9]+ Typed by hand$')
+        self.assertIn(f' #{candidates[0].split()[0]}\n', backlog._path().read_text())  # hand finds it by this ID
+
+    def test_next_items_only_returns_open_unclaimed_items_in_the_project(self):
+        state = backlog.save('- [ ] Inbox\n  - Priority: yes\n'
+                             '## tether\n- [ ] Claimed priority\n  - Priority: yes\n\n  - Doing: codex\n'
+                             '- [ ] Claimed regular\n  - Doing:\n- [x] Finished\n  - Priority: yes\n'
+                             '- [ ] Candidate\n  - Priority: high because it blocks work\n'
+                             '- [ ] Marked\n\n  - Priority: yes  \n- [ ] Second candidate\n'
+                             '## other\n- [ ] Outside project\n  - Priority: yes\n', backlog.read()['version'])
+        self.assertEqual(backlog.next_items('tether'), (['B6 Marked'], ['B5 Candidate', 'B7 Second candidate']))
+        self.assertEqual(backlog.next_items('other'), (['B8 Outside project'], []))
+        self.assertEqual(backlog.next_items(''), ([], []))
+        self.assertEqual(backlog.next_items('absent'), ([], []))
+        self.assertEqual(backlog.read(), state)
 
     def test_detail_and_done_find_one_item_in_scope(self):
         backlog.save('- [ ] Fix login (codex · chat a)\n  - first\n- [ ] Fix upload\n\n## other\n- [ ] Fix secret\n', backlog.read()['version'])
@@ -322,6 +471,15 @@ class BacklogTests(unittest.TestCase):
         bad = Handler('/mobile/api/projects/backlog', {'text': 5, 'version': got.body['version']})
         projects_api.post(bad)
         self.assertEqual(bad.status, 400)
+
+    def test_save_route_replays_a_known_save_key(self):
+        payload = {'text': '- [ ] A\n', 'version': backlog.read()['version'], 'save': str(uuid.uuid4())}
+        saved = Handler('/mobile/api/projects/backlog', payload)
+        projects_api.post(saved)
+        self.assertEqual(saved.status, 200)
+        retry = Handler('/mobile/api/projects/backlog', payload)
+        projects_api.post(retry)
+        self.assertEqual((retry.status, retry.body), (200, dict(saved.body, replayed=True)))
 
     def test_long_runs_of_spaces_save_fast(self):
         """A full list of spaces once held the backlog lock for minutes: the patterns ran in quadratic time."""

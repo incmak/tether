@@ -848,7 +848,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(calls[0][5], '@chat_name')
             if record is not None:
                 self.assertEqual(calls[2][5], helpers.OPTION)
-                self.assertEqual(json.loads(calls[2][6]), owner)
+                self.assertEqual(json.loads(calls[2][6]), dict(owner, agent='claude'))
                 self.assertEqual(calls[3][1], 'send-keys')
             else:
                 self.assertEqual(calls[1][1], 'send-keys')

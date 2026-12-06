@@ -163,7 +163,7 @@ export function Message({ id, role, kind, title, text, source, legacy, tabs, cou
   if (role === 'user' && !kind && (source === 'tether' || legacy)) {
     const review = parseReview(text)
     if (review && (source === 'tether' || review.kind === 'request' || review.kind === 'feedback')) {
-      return <ReviewCard id={id} review={review} action={review.kind === 'stopped' ? reviewAction : undefined} />
+      return <ReviewCard id={id} review={review} action={review.kind === 'stopped' || review.kind === 'stalled' ? reviewAction : undefined} />
     }
   }
   if (role === 'user' && !kind && source === 'tether') {
@@ -203,6 +203,7 @@ function reviewHead(review: Review): { title: string; meta: React.ReactNode; ope
     case 'summary': return { title: `Review blocked after ${rounds}`, open: true, meta: 'The reviewer still finds blocking problems. The parent tab decides the next step.' }
     case 'notice': return { title: `Review blocked · ${review.name}`, open: true, meta: `This helper tab still has blocking findings after ${rounds}. Send it the next step, or hand it to Mak.` }
     case 'correction': return { title: 'Review correction', open: true, meta: 'Do not act on the approval above.' }
+    case 'stalled': return { title: 'Review stalled', open: true, meta: `Tether could not read the reply of reviewer ${review.tab}${review.resent ? ' after one automatic resend' : ''}. Mak can ask the reviewer again or send its latest reply.` }
     case 'feedback': return { title: `Review from ${review.tab}`, open: true, meta: 'Tether sent the reviewer tab’s reply here. This tab fixes what it raises.' }
     default: return { title: `Review request · ${review.name || review.tab}`, open: false, meta: review.commit
       ? <>The {review.agent} tab {review.tab} finished a turn. Reply <code>APPROVED {review.commit}</code> (the full hash), or list what is wrong. Tether sends your reply to that tab.</>

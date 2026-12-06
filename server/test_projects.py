@@ -104,6 +104,8 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## Naming tabs'))
+        self.assertIn('Write a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, not '
+                      'from memory, a title or a pane id. If none prints, describe the tab.', text)
         self.assertLess(text.index('## Naming tabs'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Notes'), text.index('## Tab icon'))
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
@@ -116,7 +118,8 @@ class ProjectTests(unittest.TestCase):
                        '`escalate --pane %N` sends a helper tab\'s paused review to Mak.',
                        '`link --worker %N --reviewer %N` makes one open tab review another.', 'Start your review reply with APPROVED when nothing is wrong.',
                        'send --pane %N "text"', 'wait --pane %N [--timeout SECONDS]',
-                       'max 600', '3 timeout (still working)', '4 gone', '5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost).'):
+                       'max 600', '3 timeout (working)', '4 gone', '5 needs_input (with prompt)',
+                       '6 no_turn (60 s, delivery uncertain).'):
             self.assertIn(option, text)
         self.assertIn(
             'instead of tmux. '
@@ -127,13 +130,12 @@ class ProjectTests(unittest.TestCase):
             'Start your review reply with APPROVED when nothing is wrong. '
             '`send --pane %N "text"` (`-` = stdin) steers your helper. '
             'Only Tether sends review requests to a reviewer tab. '
-            '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
-            'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-            'Save work, outcomes and findings in notes/. Run `close --pane %N` when the tab is idle.', text)
-        self.assertIn('Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
-                      "When this tab's task is done and verified and your reply ends Needs you: no, run "
-                      '`done --self`: the tab moves to Done (a new user prompt reopens it). '
-                      'Helper and reviewer tabs skip this.', text)
+            '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
+            'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
+            'Save work and findings in notes/.', text)
+        self.assertIn('When asked, run `close --self` (0 schedules close after your reply). '
+                      'After verified work, if your reply ends Needs you: no, run `done --self`. '
+                      'A new user prompt reopens the tab. Helpers and reviewers skip Done.', text)
         self.assertFalse(projects.has_context(PID, self.home))
         state = projects.state(PID, self.home)
         self.assertEqual((state['chars'], state['fixed_chars'], state['revision']), (0, len(text), 0))
@@ -175,6 +177,8 @@ class ProjectTests(unittest.TestCase):
                 # The user's allow rule: `/usr/bin/python3 <server>/agent_tab_cli.py start *`, not python3.12.
                 self.assertRegex(handoff, '`' + re.escape(f'/usr/bin/python3 {server}/agent_tab_cli.py start ') + '[^`]*`')
                 self.assertIn(f'`{tab_cli} start ...` instead of tmux.', tabs)
+                self.assertIn('`close --pane %N` closes idle, crashed or verified first-run tabs; '
+                              '`dismiss --pane %N` picks Back in Codex app sign-in.', tabs)
                 self.assertIn(f'Coordinate tabs: `{coordinator_cli} claim`.', tabs)
                 # No backticked command may start with a bare script name.
                 self.assertEqual(re.findall(r'`agent_[a-z_]+_cli\.py', text), [])

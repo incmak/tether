@@ -995,6 +995,33 @@ def _load_exclusive_rename():
 
 
 _rename_exclusive, _RENAME_EXCLUSIVE = _load_exclusive_rename()
+UNSUPPORTED_RENAME_MESSAGE = (
+    'This disk cannot rename items without a risk of replacing another item, so Tether changed nothing. '
+    'Some network and FUSE disks, such as sshfs, work this way.'
+)
+
+
+def _noreplace_unsupported(dir_fd) -> bool:
+    probe = '.tether-rn-' + secrets.token_hex(6)
+    probe2 = probe + '-dst'
+    try:
+        fd = os.open(probe, NEW_FILE_FLAGS, 0o600, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+        if _rename_exclusive(dir_fd, os.fsencode(probe), dir_fd, os.fsencode(probe2), _RENAME_EXCLUSIVE) == 0:
+            probe = probe2
+            return False
+        return ctypes.get_errno() == errno.EINVAL
+    except OSError:
+        return False
+    finally:
+        # Remove the file at its current name. A failed rename may leave someone else's file at probe2.
+        try:
+            os.unlink(probe, dir_fd=dir_fd)
+        except OSError:
+            pass
 
 
 def rename_noreplace(source, target, *, src_dir_fd, dst_dir_fd):
@@ -1005,8 +1032,10 @@ def rename_noreplace(source, target, *, src_dir_fd, dst_dir_fd):
         return
     else:
         error = ctypes.get_errno()
-    if error in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-        raise FilesError(500, 'failed', 'Tether could not rename safely on this filesystem.')
+    if error in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP) or (
+        error == errno.EINVAL and _noreplace_unsupported(dst_dir_fd)
+    ):
+        raise FilesError(500, 'failed', UNSUPPORTED_RENAME_MESSAGE)
     raise OSError(error, os.strerror(error))
 
 
@@ -1105,6 +1134,23 @@ def discard_copy(target, stage, identity):
     shutil.rmtree(stage, dir_fd=target)
 
 
+def reclaim_unrecorded_stage(target, stage):
+    """Remove an empty stage and report whether its lease can be removed."""
+    try:
+        entry = os.stat(stage, dir_fd=target, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    if entry.st_uid != os.geteuid():
+        return False
+    if stat.S_ISDIR(entry.st_mode):
+        os.rmdir(stage, dir_fd=target)
+    elif stat.S_ISREG(entry.st_mode) and entry.st_size == 0:
+        os.unlink(stage, dir_fd=target)
+    else:
+        return False
+    return True
+
+
 def recover_copy_stages(root, real, leases):
     """Reclaim abandoned staging entries when their destination folder is opened."""
     try:
@@ -1122,11 +1168,19 @@ def recover_copy_stages(root, real, leases):
                         continue
                     # Every writer holds this lease before writing the record or filling the stage.
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    marker = COPY_LEASE.fullmatch(os.read(fd, 128))
-                    if not marker or not os.path.samestat(st, os.stat(lease, dir_fd=target, follow_symlinks=False)):
+                    if not os.path.samestat(st, os.stat(lease, dir_fd=target, follow_symlinks=False)):
                         continue
-                    identity = (int(marker[1]), int(marker[2]))
-                    discard_copy(target, lease.removesuffix(COPY_LEASE_SUFFIX), identity)
+                    record = os.read(fd, 128)
+                    stage = lease.removesuffix(COPY_LEASE_SUFFIX)
+                    if record == b'':
+                        if not reclaim_unrecorded_stage(target, stage):
+                            continue
+                    else:
+                        marker = COPY_LEASE.fullmatch(record)
+                        if not marker:
+                            continue
+                        identity = (int(marker[1]), int(marker[2]))
+                        discard_copy(target, stage, identity)
                     os.unlink(lease, dir_fd=target)
                 finally:
                     os.close(fd)
@@ -1134,6 +1188,13 @@ def recover_copy_stages(root, real, leases):
                 continue  # a live lease or a filesystem that refuses cleanup leaves the stage private
     finally:
         os.close(target)
+
+
+def copy_lease_matches(target, lease, fd):
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(lease, dir_fd=target, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
 
 
 def copy_item(item, target, root):
@@ -1148,7 +1209,12 @@ def copy_item(item, target, root):
             # Never wait: a reader of this folder (a sandboxed agent) can lock the new lease before us (B605).
             fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise FilesError(409, 'busy', 'Another program held the copy. Try again.') from None
+            owns_lease = False
+        else:
+            # A listing can recover the empty lease before the writer locks it.
+            owns_lease = copy_lease_matches(target, lease, lease_fd)
+        if not owns_lease:
+            raise FilesError(409, 'busy', 'Another program held the copy. Try again.')
         staging = open_copy_destination(target, stage, item.st)
         try:
             staged = os.fstat(staging)
@@ -1173,7 +1239,8 @@ def copy_item(item, target, root):
         try:
             if identity is not None:
                 discard_copy(target, stage, identity)
-            os.unlink(lease, dir_fd=target)
+            if copy_lease_matches(target, lease, lease_fd):
+                os.unlink(lease, dir_fd=target)
         except (OSError, NotImplementedError, ValueError):
             pass  # keep the recovery record if the filesystem refuses cleanup
         finally:
