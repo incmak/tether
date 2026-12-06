@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 from uuid import uuid4
 
 import agent_tabs
@@ -143,7 +143,14 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos = {}
         self.enterContext(patch.object(review_links.review_scope, 'repo_identity',
                                        side_effect=lambda folder: deepcopy(self.repos.get(folder))))
+        self.worktrees = []
+        self.list_worktrees = self.enterContext(patch.object(review_links.review_scope, 'worktrees',
+                                                              side_effect=lambda git_dir: self.worktrees))
         self.git_dirs = {}
+        self.worktree_records = self.enterContext(patch.object(
+            review_links.review_scope, 'worktree_git_dirs', side_effect=lambda git_dir: {
+                folder: dict(self.git_dirs[folder]) for folder, _ in self.worktrees or () if folder in self.git_dirs
+            }))
         live_git_dir_key = commit_gate.live_git_dir_key
         self.enterContext(patch.object(commit_gate, 'live_git_dir_key', side_effect=lambda folder:
                                        commit_gate.git_dir_key(self.git_dirs[folder]) if folder in self.git_dirs
@@ -10713,6 +10720,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.reply.return_value = f'Committed {self.NEXT}.'
         self.turn_reply = Mock(side_effect=self.reply)
         self.scope = Mock(return_value=dict(commit=self.NEXT, dirty=False, folder=self.worker['cwd'], git_dir=git_dir))
+        self.worktrees = [(self.worker['cwd'], self.NEXT)]
         rows = self.rows()
         next(row for row in rows if row.get('cap'))['unreadable'] = True
         self.file.write_text(json.dumps(rows))
@@ -10725,6 +10733,527 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
         self.alert.assert_not_called()
+
+    def named_sibling(self, *, unreadable=False, sibling='/work/sibling'):
+        if unreadable:
+            self.unreadable_review()
+        else:
+            created = max(link['created'] for link in self.links())
+            self.turn_source = lambda entry: ('user', created + 1, created + 2)
+            self.worker['cwd'] = '/work/main'
+            self.repos[self.worker['cwd']] = self.REPO
+            self.reply.return_value = f'Committed {self.NEXT}.'
+            self.turn_reply = Mock(side_effect=self.reply)
+            self.scope = Mock()
+        self.repos[sibling] = self.REPO
+        git_dir = self.git_dirs[sibling] = dict(path='/work/main/.git/worktrees/sibling', dev=1, ino=3)
+        live = dict(commit=self.NEXT, dirty=False, folder=sibling, git_dir=git_dir)
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row', folder=sibling, git_dir=git_dir)
+        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == sibling else self.scope.return_value
+        self.worktrees = [(self.worker['cwd'], self.HASH), (sibling, self.NEXT)]
+        return live
+
+    def assert_named_sibling_requested(self, live, *, reviewers=('%12',)):
+        self.assertEqual([call.args[0]['id'] for call in self.send.call_args_list], list(reviewers))
+        for call in self.send.call_args_list:
+            folder = shlex.quote(live['folder'])
+            self.assertIn(f"Commit under review: {live['commit']} in {folder}", call.args[1])
+        for link in self.links():
+            self.assertEqual(link['review_commit'], live['commit'])
+            self.assertEqual(link['review_folder'], live['folder'])
+            self.assertEqual(link['review_git_dir'], live['git_dir'])
+            self.assertEqual(link['review_repo'], self.REPO)
+            for field in ('scope_since', 'unreadable', 'paused', 'named_paused'):
+                self.assertNotIn(field, link)
+        self.assert_no_named_recovery()
+        self.alert.assert_not_called()
+
+    def assert_no_named_recovery(self):
+        cap = next(row for row in self.rows() if row.get('cap'))
+        self.assertNotIn('scope_recovery', cap)
+
+    def assert_named_retry_paused(self):
+        link, = self.links()
+        self.assertTrue(link['unreadable'])
+        self.assertFalse(link['seen_working'])
+        self.assertFalse(link.get('awaiting'))
+        for field in ('scope_since', 'scope_retry_at', 'named_paused'):
+            self.assertNotIn(field, link)
+        self.assert_no_named_recovery()
+        self.alert.assert_not_called()
+
+    def test_user_turn_names_sibling_when_gate_cannot_confirm(self):
+        live = self.named_sibling()
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        scoped = dict(self.worker, review_folder=live['folder'], review_git_dir=live['git_dir'])
+        self.assertEqual(self.scope.call_args_list, [call(self.worker), call(scoped)])
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def test_user_turn_does_not_retarget_after_refused_send_and_listing_change(self):
+        live = self.named_sibling()
+        self.send.side_effect = [False, True]
+        other = '/work/other'
+        self.repos[other] = self.REPO
+        self.git_dirs[other] = self.git_directory(other)
+        self.scope.side_effect = lambda entry: {
+            live['folder']: live,
+            other: dict(live, folder=other, git_dir=self.git_dirs[other]),
+        }.get(entry.get('review_folder'), self.scope.return_value)
+
+        with own_time(review_links, time=Mock(return_value=self.turn_source(self.worker)[2] + 1)) as clock:
+            self.request_review()
+            self.send.assert_called_once()
+            self.assertIn(f"Commit under review: {live['commit']} in {live['folder']}", self.send.call_args.args[1])
+            self.assertFalse(self.links()[0].get('awaiting'))
+            self.assert_no_named_recovery()
+            self.send.reset_mock()
+            self.list_worktrees.reset_mock()
+
+            self.worktrees = [(other, live['commit'])]
+            clock.return_value += 1
+            self.observe()
+
+            self.assert_named_request_waiting()
+            self.assertEqual(self.links()[0]['scope_since'], clock.return_value)
+            self.list_worktrees.assert_not_called()
+            self.alert.assert_not_called()
+
+            clock.return_value += review_links.SCOPE_WAIT
+            self.observe(elapsed=review_links.SCOPE_WAIT)
+
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['unreadable'])
+        self.assertFalse(self.links()[0]['seen_working'])
+        self.assert_no_named_recovery()
+        self.alert.assert_called_once()
+        self.assertIn('could not verify the latest Git commit attempt', self.alert.call_args.args[1])
+
+    def test_named_request_send_failure_keeps_an_existing_scope_wait(self):
+        self.named_sibling()
+        _, started_at, finished_at = self.turn_source(self.worker)
+        self.reply.return_value = 'The fix is ready.'
+        self.send.return_value = False
+        with own_time(review_links, time=Mock(return_value=finished_at + 1)) as clock:
+            self.request_review()
+            since = self.links()[0]['scope_since']
+            self.reply.return_value = f'Committed {self.NEXT}.'
+            self.turn_source = lambda entry: ('background', started_at + 2, finished_at + 2)
+            clock.return_value = self.links()[0]['scope_retry_at']
+
+            self.request_review()
+
+            self.send.assert_called_once()
+            self.assertEqual(self.links()[0]['scope_since'], since)
+            self.assert_no_named_recovery()
+            clock.return_value = since + review_links.SCOPE_WAIT
+            self.observe(elapsed=review_links.SCOPE_WAIT)
+
+        self.send.assert_called_once()
+        self.assertTrue(self.links()[0]['unreadable'])
+        self.alert.assert_called_once()
+
+    def test_named_retry_refuses_ambiguous_hashes_and_listings(self):
+        rows = self.file.read_bytes()
+        for unreadable, case in product((False, True), ('two hashes', 'two folders', 'zero folders')):
+            with self.subTest(unreadable=unreadable, case=case):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=unreadable)
+                if case == 'two hashes':
+                    self.reply.return_value += f" Previous HEAD: {self.HASH}."
+                elif case == 'two folders':
+                    self.worktrees.append(('/work/other', live['commit']))
+                else:
+                    self.worktrees.pop()
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+                else:
+                    self.assert_named_request_waiting()
+
+    def test_user_turn_waits_when_named_sibling_changes_git_directory_before_send(self):
+        live = self.named_sibling()
+        folder = live['folder']
+        key = commit_gate.git_dir_key(live['git_dir'])
+        replacement = (key[0], key[1], key[2] + 1)
+        with patch.object(commit_gate, 'live_git_dir_key', side_effect=[key, replacement]) as live_key:
+            self.request_review()
+
+        self.assert_named_request_waiting()
+        self.assertEqual(self.links()[0]['scope_attempt'], 'gate row')
+        self.assertEqual(live_key.call_args_list, [call(folder), call(folder)])
+
+    def test_user_turn_waits_when_named_sibling_changes_repository_before_send(self):
+        live = self.named_sibling()
+        folder = live['folder']
+        repositories = iter([self.REPO, {**self.REPO, 'ino': self.REPO['ino'] + 1}])
+        with patch.object(review_scope, 'repo_identity', side_effect=lambda path:
+                          next(repositories) if path == folder else self.repos.get(path)) as repo_identity:
+            self.request_review()
+
+        self.assert_named_request_waiting()
+        self.assertEqual(repo_identity.call_args_list.count(call(folder)), 2)
+        self.assertNotIn('review_repo', self.links()[0])
+        self.assert_no_named_recovery()
+
+    def test_between_ticks_user_turn_names_sibling_when_gate_cannot_confirm(self):
+        self.bind()
+        self.request_review()
+        self.send.reset_mock()
+        for _ in range(30):
+            self.observe()
+        self.assertFalse(self.links()[0]['seen_working'])
+        self.assertIn('resend_from', self.links()[0])
+        live = self.named_sibling()
+        now = review_links.time.time()
+        self.turn_source = lambda entry: ('user', now + 1, now + 2)
+
+        self.observe()
+
+        self.assert_named_sibling_requested(live)
+
+    def test_background_turn_names_gate_sibling_while_unreadable(self):
+        live = self.named_sibling(unreadable=True)
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def test_unreadable_review_finds_named_sibling_from_another_head(self):
+        live = self.named_sibling(unreadable=True)
+        self.scope.return_value = dict(commit=self.HASH, dirty=False, folder=self.worker['cwd'])
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def test_user_turn_finds_named_sibling_when_gate_has_no_folder(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+        scoped = dict(self.worker, review_folder=live['folder'], review_git_dir=live['git_dir'])
+        self.assertEqual(self.scope.call_args_list, [call(self.worker), call(scoped)])
+
+    def test_worktree_fallback_counts_distinct_folders(self):
+        live = self.named_sibling()
+        self.worktrees = [(self.worker['cwd'], self.HASH), (live['folder'], self.NEXT), (live['folder'], self.NEXT)]
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+
+        self.request_review()
+
+        self.assert_named_sibling_requested(live)
+
+    def test_worktree_fallback_refuses_when_the_failed_first_folder_also_lists_the_named_head(self):
+        # Two worktrees hold the named HEAD. The gate's folder failed its read, so picking the other one is a guess.
+        for first_scope in (None, 'other commit'):
+            with self.subTest(first_scope=first_scope):
+                live = self.named_sibling()
+                first = self.worker['cwd']
+                pending = review_links.ScopeUnconfirmed('gate row', folder=first)
+                other = dict(commit=self.HASH, dirty=False, folder=first) if first_scope else None
+                self.scope.side_effect = lambda entry: {None: pending, first: other, live['folder']: live}[
+                    entry.get('review_folder')]
+                self.worktrees = [(first, self.NEXT), (live['folder'], self.NEXT)]
+                self.send.reset_mock()
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                self.assertFalse(any(read.args[0].get('review_folder') == live['folder']
+                                     for read in self.scope.call_args_list))
+                self.assertIn('scope_since', self.links()[0])
+
+    def test_unreadable_review_finds_named_sibling_for_both_reviewers(self):
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.add(reviewer='%21', reset=False)
+        live = self.named_sibling(unreadable=True)
+        self.scope.return_value = dict(commit=self.HASH, dirty=False, folder=self.worker['cwd'])
+        self.request_review()
+        self.assert_named_sibling_requested(live, reviewers=('%12', '%21'))
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 4)
+
+    def assert_named_request_waiting(self):
+        self.send.assert_not_called()
+        link, = self.links()
+        self.assertIn('scope_since', link)
+        self.assertNotIn('review_commit', link)
+        self.assertFalse(link.get('awaiting'))
+
+    def test_worktree_fallback_refuses_a_scope_at_another_named_head(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        other_head = 'a2f1' * 10
+        live['commit'] = other_head
+
+        self.request_review()
+
+        self.assert_named_request_waiting()
+
+    def test_worktree_fallback_refuses_a_scope_from_another_git_directory(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        folder = live['folder']
+        replacement = {**live['git_dir'], 'ino': 4}
+
+        def scope(entry):
+            if entry.get('review_folder') != folder:
+                return self.scope.return_value
+            self.git_dirs[folder] = replacement
+            return dict(live, git_dir=replacement)
+
+        self.scope.side_effect = scope
+        self.request_review()
+
+        self.assert_named_request_waiting()
+
+    def test_worktree_fallback_refuses_replacement_during_listing(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row')
+        folder, recorded = live['folder'], live['git_dir']
+
+        def list_worktrees(git_dir):
+            replacement = {**recorded, 'ino': recorded['ino'] + 1}
+            self.git_dirs[folder] = live['git_dir'] = replacement
+            return self.worktrees
+
+        self.list_worktrees.side_effect = list_worktrees
+        self.request_review()
+
+        self.assert_named_request_waiting()
+        self.assertEqual(self.scope.call_args_list, [
+            call(self.worker), call(dict(self.worker, review_folder=folder, review_git_dir=recorded)),
+        ])
+
+    def test_worktree_fallback_refuses_when_the_second_records_read_changes_identity(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row')
+        folder, recorded = live['folder'], live['git_dir']
+        self.worktree_records.side_effect = [{folder: recorded}, {folder: {**recorded, 'ino': recorded['ino'] + 1}}]
+
+        self.request_review()
+
+        self.assert_named_request_waiting()
+        self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+        self.assertEqual(self.worktree_records.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def test_worktree_fallback_refuses_without_a_record_for_the_listed_folder(self):
+        self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row')
+        self.worktree_records.side_effect = None
+        self.worktree_records.return_value = {}
+
+        self.request_review()
+
+        self.assert_named_request_waiting()
+        self.scope.assert_called_once_with(self.worker)
+
+    def test_named_retry_refuses_non_printable_ascii_paths(self):
+        rows = self.file.read_bytes()
+        for unreadable, suffix in product((False, True), ('\u200b', 'é', '\udcff', '\t')):
+            with self.subTest(unreadable=unreadable, suffix=suffix):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.named_sibling(unreadable=unreadable, sibling=f'/work/path-{suffix}')
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+                else:
+                    self.assert_named_request_waiting()
+
+    def test_named_retry_refuses_path_changed_by_request_formatter(self):
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                folder = '/work/Its last reply: tree'
+                self.named_sibling(unreadable=unreadable, sibling=folder)
+                self.worktrees = [(folder, self.NEXT)]
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                self.assertNotIn('review_commit', self.links()[0])
+                if unreadable:
+                    self.assert_named_retry_paused()
+                else:
+                    self.assert_named_request_waiting()
+
+    def test_worktree_fallback_refuses_when_the_second_listing_changes_selection(self):
+        rows = self.file.read_bytes()
+        for case in ('another worktree', 'another HEAD'):
+            with self.subTest(case=case):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.list_worktrees.reset_mock()
+                live = self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                if case == 'another worktree':
+                    again = [*self.worktrees, ('/work/other', self.NEXT)]
+                else:
+                    again = [(self.worker['cwd'], self.HASH), (live['folder'], self.HASH)]
+                self.list_worktrees.side_effect = [self.worktrees, again]
+
+                self.request_review()
+
+                self.assert_named_request_waiting()
+                self.assertEqual(self.list_worktrees.call_args_list, [call(self.REPO['path'])] * 2)
+
+    def test_paused_named_retry_refuses_failed_worktree_verification(self):
+        rows = self.file.read_bytes()
+        for case in ('dirty', 'wrong commit', 'scope key', 'missing record', 'live key', 'repository',
+                     'second listing', 'second record'):
+            with self.subTest(case=case):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=True)
+                folder, git_dir = live['folder'], live['git_dir']
+                changed = dict(git_dir, ino=git_dir['ino'] + 1)
+                records = {folder: git_dir}
+                again = self.worktrees
+                live_key = git_dir
+                if case == 'dirty':
+                    live['dirty'] = True
+                elif case == 'wrong commit':
+                    live['commit'] = self.HASH
+                elif case == 'scope key':
+                    live['git_dir'] = changed
+                elif case == 'missing record':
+                    records = {}
+                elif case == 'live key':
+                    live_key = changed
+                elif case == 'repository':
+                    self.repos[folder] = dict(self.REPO, ino=self.REPO['ino'] + 1)
+                elif case == 'second listing':
+                    again = [(folder, self.HASH)]
+                second_records = {folder: changed} if case == 'second record' else records
+                with (patch.object(review_scope, 'worktree_git_dirs', side_effect=[records, second_records]),
+                      patch.object(review_scope, 'worktrees', side_effect=[self.worktrees, again]),
+                      patch.object(commit_gate, 'live_git_dir_key', return_value=commit_gate.git_dir_key(live_key))):
+                    self.request_review()
+
+                self.send.assert_not_called()
+                self.assert_named_retry_paused()
+
+    def test_named_retry_only_allows_a_deferral_for_another_commit(self):
+        rows = self.file.read_bytes()
+        for unreadable, same_hash in product((False, True), (False, True)):
+            with self.subTest(unreadable=unreadable, same_hash=same_hash):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                review_links._last_sent.clear()
+                live = self.named_sibling(unreadable=unreadable)
+                deferred = dict(commit=self.NEXT if same_hash else self.HASH, dirty=False,
+                                mark='previous', folder=self.worker['cwd'], wait='commit')
+                rows_with_deferral = self.rows()
+                next(row for row in rows_with_deferral if row.get('reviewer') == '%12')['deferred'] = deferred
+                self.file.write_text(json.dumps(rows_with_deferral))
+
+                self.request_review()
+
+                if not same_hash:
+                    self.assert_named_sibling_requested(live)
+                elif unreadable:
+                    self.send.assert_not_called()
+                    self.assert_named_retry_paused()
+                else:
+                    self.assert_named_request_waiting()
+
+    def assert_named_scope_waits_then_pauses(self):
+        _, _, finished = self.turn_source(self.worker)
+        with own_time(review_links, time=Mock(return_value=finished + 1)) as clock:
+            self.request_review()
+            link, = self.links()
+            self.assertEqual(link['scope_since'], clock.return_value)
+            self.assertNotIn('unreadable', link)
+            self.alert.assert_not_called()
+            self.send.assert_not_called()
+
+            clock.return_value += review_links.SCOPE_WAIT
+            self.observe(elapsed=review_links.SCOPE_WAIT)
+
+        self.assertTrue(self.links()[0]['unreadable'])
+        self.alert.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_user_turn_without_named_head_keeps_scope_wait(self):
+        self.named_sibling()
+        self.reply.return_value = 'Committed the fix.'
+        self.assert_named_scope_waits_then_pauses()
+        self.list_worktrees.assert_not_called()
+
+    def test_listed_named_sibling_must_have_a_verified_clean_head(self):
+        rows = self.file.read_bytes()
+        for case in ('dirty', 'moved HEAD', 'different Git directory', 'different repository'):
+            with self.subTest(case=case):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.list_worktrees.reset_mock()
+                live = self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                if case == 'dirty':
+                    live['dirty'] = True
+                elif case == 'moved HEAD':
+                    live['commit'] = self.HASH
+                elif case == 'different Git directory':
+                    self.git_dirs[live['folder']] = {**live['git_dir'], 'ino': 4}
+                else:
+                    self.repos[live['folder']] = {**self.REPO, 'ino': 78}
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+                self.assertIn(call(dict(self.worker, review_folder=live['folder'],
+                                        review_git_dir=self.git_dirs[live['folder']])), self.scope.call_args_list)
+
+    def test_listed_named_sibling_must_be_unique(self):
+        self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        self.worktrees.append(('/work/other', self.NEXT))
+
+        self.assert_named_scope_waits_then_pauses()
+
+        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+        self.assertTrue(all('review_folder' not in read.args[0] for read in self.scope.call_args_list))
+
+    def test_worktree_listing_unavailable_keeps_scope_wait(self):
+        rows = self.file.read_bytes()
+        for error in (None, OSError('cannot list')):
+            with self.subTest(error=error):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.list_worktrees.reset_mock()
+                self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                self.worktrees = None
+                self.list_worktrees.side_effect = error or (lambda git_dir: self.worktrees)
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+
+    def test_duplicate_listing_refuses_even_when_gate_folder_is_at_the_named_head(self):
+        live = self.named_sibling()
+        live['dirty'] = True
+        self.worktrees.append(('/work/other', self.NEXT))
+        self.assert_named_scope_waits_then_pauses()
+        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+        self.assertTrue(all('review_folder' not in read.args[0] for read in self.scope.call_args_list))
+
+    def test_short_long_and_adjacent_hashes_do_not_list_worktrees(self):
+        rows = self.file.read_bytes()
+        for reply in (self.NEXT[:12], 'a2f1' * 16, f'x{self.NEXT}'):
+            with self.subTest(reply=reply):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.named_sibling()
+                self.reply.return_value = f'Committed {reply}.'
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_not_called()
 
     def test_agent_retry_needs_a_finished_time_even_when_the_reply_names_clean_head(self):
         self.unreadable_review()
@@ -10741,8 +11270,11 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
 
     def test_agent_scope_recovery_checks_the_saved_repository_before_the_pane_folder(self):
+        initial_rows = self.file.read_bytes()
         for field in ('review_repo', 'approved_repo'):
             with self.subTest(field=field):
+                self.file.write_bytes(initial_rows)
+                review_links._last_sent.clear()
                 self.unreadable_review()
                 self.worker['cwd'] = '/other'
                 self.repos['/other'] = {**self.REPO, 'ino': self.REPO['ino'] + 1}
@@ -10766,10 +11298,11 @@ class ReviewLinksTests(unittest.TestCase):
         self.unreadable_review()
         candidate = '/work/sibling'
         self.repos[candidate] = self.REPO
-        oid = 'a2f1' * 16
-        self.reply.return_value = f'Old: {self.HASH}. Clean HEAD: `{oid.upper()}`.'
+        oid = 'a2f1' * 10
+        self.reply.return_value = f'Clean HEAD: `{oid.upper()}`.'
         git_dir = self.git_dirs[candidate] = dict(path='/work/sibling/.git', dev=1, ino=3)
         live = dict(commit=oid, dirty=False, folder=candidate, git_dir=git_dir)
+        self.worktrees.append((candidate, oid))
         pending = review_links.ScopeUnconfirmed('gate row', folder=candidate, git_dir=git_dir)
         self.scope.side_effect = lambda entry: live if entry.get('review_folder') == candidate else pending
         rows = self.rows()
@@ -10785,7 +11318,7 @@ class ReviewLinksTests(unittest.TestCase):
             self.assertNotIn('unreadable', link)
             self.assertEqual(link['review_commit'], oid)
             self.assertEqual(link['review_folder'], candidate)
-            self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+        self.assert_no_named_recovery()
         for link in (row for row in self.rows() if review_links._is_link(row)):
             self.assertTrue(set(review_links.SCOPE_RETRY_FIELDS).isdisjoint(link))
         self.alert.assert_not_called()
@@ -10801,10 +11334,12 @@ class ReviewLinksTests(unittest.TestCase):
             approved_repo=other_repo,
             deferred=dict(commit=self.HASH, dirty=False, mark='previous', folder='/other', wait='commit'))
         self.file.write_text(json.dumps(rows))
-        self.folder = Mock(return_value=self.worker['cwd'])
-        self.commit = Mock(return_value=self.NEXT)
+        # The ordinary deferral probe still observes the unchanged work in the peer's repository.
+        self.folder = Mock(return_value='/other')
+        self.commit = Mock(return_value=self.HASH)
 
         self.request_review()
+        self.folder.assert_not_called()
         self.observe()
 
         self.send.assert_called_once()
@@ -10813,7 +11348,8 @@ class ReviewLinksTests(unittest.TestCase):
         peer = next(link for link in self.links() if link['reviewer'] == '%21')
         self.assertEqual(peer['approved_repo'], other_repo)
         self.assertNotIn('review_commit', peer)
-        self.folder.assert_not_called()
+        self.folder.assert_called_once_with(self.worker)
+        self.assert_no_named_recovery()
         self.alert.assert_not_called()
 
     def test_agent_scope_recovery_checks_the_pane_repository_for_an_unbound_peer(self):
@@ -10837,25 +11373,132 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('review_commit', peer)
         self.alert.assert_not_called()
 
-    def test_named_scope_recovery_waits_for_the_reviewer(self):
-        self.unreadable_review()
-        live = self.scope.return_value
-        candidate = live['folder']
-        pending = review_links.ScopeUnconfirmed('gate row', folder=candidate)
-        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == candidate else pending
+    def test_paused_named_retry_requires_idle_reviewer_in_the_verifying_tick(self):
+        live = self.named_sibling(unreadable=True)
         self.states['%12'] = 'Working'
+
         self.request_review()
+
         self.send.assert_not_called()
-        self.assertNotIn('unreadable', self.links()[0])
+        self.assert_named_retry_paused()
+        self.scope.assert_called_once_with(dict(self.worker, review_folder=live['folder'],
+                                                review_git_dir=live['git_dir']))
         self.scope.reset_mock()
 
         self.observe(**{'%12': 'Idle'})
-        self.observe()
 
-        self.send.assert_called_once()
-        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.send.call_args.args[1])
-        self.scope.assert_called_once_with(dict(self.worker, review_folder=candidate, review_git_dir=live['git_dir']))
-        self.alert.assert_not_called()
+        self.scope.assert_not_called()
+        self.send.assert_not_called()
+        self.assert_named_retry_paused()
+
+    def test_paused_named_retry_repauses_on_failed_git_directory_recheck(self):
+        live = self.named_sibling(unreadable=True)
+        folder = live['folder']
+        key = commit_gate.git_dir_key(live['git_dir'])
+        with patch.object(commit_gate, 'live_git_dir_key',
+                          side_effect=[key, (key[0], key[1], key[2] + 1)]) as live_key:
+            self.request_review()
+
+        self.assertEqual(live_key.call_args_list, [call(folder), call(folder)])
+        self.send.assert_not_called()
+        self.assert_named_retry_paused()
+        self.observe()
+        self.send.assert_not_called()
+        self.assert_named_retry_paused()
+
+    def test_named_retry_refuses_repository_change_at_send_guard(self):
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=unreadable)
+
+                def send_after_repository_change(reviewer, prompt, state, *, ready):
+                    self.repos[live['folder']] = dict(self.REPO, ino=self.REPO['ino'] + 1)
+                    if not ready():
+                        return False
+                    self.send(reviewer, prompt, state)
+                    return True
+
+                self.request_send = Mock(side_effect=send_after_repository_change)
+                self.request_review()
+
+                self.request_send.assert_called_once()
+                self.assertNotIn('review_commit', self.links()[0])
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+
+    def test_named_retry_refuses_worktree_replaced_during_send_guard_repository_read(self):
+        # Review confirm round: a replacement with the same commit and repository but another Git directory took the
+        # folder while the guard read the repository identity. The Git directory check must run after that read.
+        rows = self.file.read_bytes()
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                live = self.named_sibling(unreadable=unreadable)
+                folder = live['folder']
+                read_repo = review_links.review_scope.repo_identity
+
+                def replace_during_read(path):
+                    found = read_repo(path)
+                    if path == folder:
+                        self.git_dirs[folder] = dict(live['git_dir'], ino=live['git_dir']['ino'] + 100)
+                    return found
+
+                def send_after_guard(reviewer, prompt, state, *, ready):
+                    with patch.object(review_links.review_scope, 'repo_identity', side_effect=replace_during_read):
+                        if not ready():
+                            return False
+                    self.send(reviewer, prompt, state)
+                    return True
+
+                self.request_send = Mock(side_effect=send_after_guard)
+                self.request_review()
+
+                self.request_send.assert_called_once()
+                self.assertNotIn('review_commit', self.links()[0])
+                self.send.assert_not_called()
+                if unreadable:
+                    self.assert_named_retry_paused()
+
+    def test_paused_named_retry_does_not_record_unconfirmed_resend(self):
+        self.named_sibling(unreadable=True)
+        request_id = 'a1b2c3d4'
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12')['resend_from'] = request_id
+        self.file.write_text(json.dumps(rows))
+
+        def unconfirmed_resend(reviewer, prompt, state, *, ready):
+            self.assertIn(f'could not read your reply to review id {request_id}', prompt)
+            self.assertTrue(ready())
+            raise terminal_input.UnconfirmedDelivery('Read after Enter failed.')
+
+        self.request_send = Mock(side_effect=unconfirmed_resend)
+        self.request_review()
+
+        self.request_send.assert_called_once()
+        link, = self.links()
+        self.assertNotIn('request_id', link)
+        self.assertNotIn('review_commit', link)
+        self.assert_named_retry_paused()
+
+    def observe_legacy_scope_recovery(self):
+        """Load a recovery saved by an earlier watcher, then process the first Idle tick."""
+        self.observe(**{'%13': 'Working'})
+        target = self.scope.return_value
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        cap.pop('restart', None)
+        cap.pop('unreadable', None)
+        cap['scope_reset'] = 'legacy reset'
+        cap['scope_recovery'] = dict(token='legacy', commit=target['commit'], folder=target['folder'],
+                                     repo=self.REPO, git_dir=target['git_dir'], turn=self.turn_source(self.worker)[2],
+                                     created=review_links.time.time())
+        self.file.write_text(json.dumps(rows))
+        self.observe(**{'%13': 'Idle'})
 
     def test_busy_reviewer_uses_normal_scope_when_ready_after_recovery_deadline(self):
         self.unreadable_review()
@@ -10865,7 +11508,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.states['%12'] = 'Waiting'
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             self.scope.side_effect = lambda entry: recovered if entry.get('review_folder') else current
             clock.return_value = 1059
             self.observe()
@@ -10881,26 +11524,25 @@ class ReviewLinksTests(unittest.TestCase):
         self.scope.assert_called_once_with(self.worker)
         self.assertNotIn('scope_recovery', self.links()[0])
 
-    def test_named_scope_recovery_retries_failed_delivery(self):
-        self.unreadable_review()
-        live = self.scope.return_value
-        pending = review_links.ScopeUnconfirmed('gate row', folder=live['folder'])
-        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == live['folder'] else pending
-        self.request_send = Mock(side_effect=[False, True])
+    def test_paused_named_retry_repauses_and_does_not_retry_failed_delivery(self):
+        rows = self.file.read_bytes()
+        for request_send in (False, True):
+            with self.subTest(request_send=request_send):
+                self.file.write_bytes(rows)
+                self.send.reset_mock(side_effect=True)
+                live = self.named_sibling(unreadable=True)
+                self.request_send = Mock() if request_send else None
+                delivery = self.request_send if request_send else self.send
+                delivery.side_effect = [False, True]
 
-        self.request_review()
-        self.assertEqual(self.request_send.call_count, 1)
-        link, = self.links()
-        self.assertNotIn('scope_recovery_sent', link)
-        self.assertFalse(link.get('awaiting'))
+                self.request_review()
 
-        self.observe()
-        self.observe()
-        self.assertEqual(self.request_send.call_count, 2)
-        self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.request_send.call_args.args[1])
-        link, = self.links()
-        self.assertTrue(link['awaiting'])
-        self.assertEqual(link['scope_recovery_sent'], link['scope_recovery']['token'])
+                delivery.assert_called_once()
+                self.assertIn(f"Commit under review: {live['commit']} in {live['folder']}", delivery.call_args.args[1])
+                self.assert_named_retry_paused()
+                self.observe()
+                delivery.assert_called_once()
+                self.assert_named_retry_paused()
 
     def test_refused_recovery_send_uses_normal_scope_when_delivery_resumes_after_deadline(self):
         self.unreadable_review()
@@ -10910,7 +11552,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_send = Mock(return_value=False)
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             self.request_send.assert_called_once()
             self.assertIn(f"Commit under review: {self.NEXT} in '/work/my tree'", self.request_send.call_args.args[1])
             self.assertIn('scope_recovery', self.links()[0])
@@ -10935,7 +11577,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_send = Mock(side_effect=[False, False, True])
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             self.assertIn('scope_recovery', self.links()[0])
             self.scope.side_effect = lambda entry: recovered if entry.get('review_folder') else current
             clock.return_value = 1061
@@ -10962,7 +11604,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.request_send = Mock(side_effect=error('Could not deliver'))
 
                 with own_time(review_links, time=Mock(return_value=1000)) as clock:
-                    self.request_review()
+                    self.observe_legacy_scope_recovery()
                     self.request_send.assert_called_once()
                     recovery = self.links()[0]['scope_recovery']
                     clock.return_value = 1059
@@ -10987,7 +11629,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos[candidate] = self.REPO
         self.scope.return_value = live
         self.states['%12'] = 'Waiting'
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         token = self.links()[0]['scope_recovery']['token']
         self.scope.reset_mock()
 
@@ -11034,7 +11676,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.states['%12'] = 'Waiting'
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             self.scope.side_effect = lambda entry: recheck() if entry.get('review_folder') else current
             clock.return_value = 1001  # The first failed recheck cannot start a new recovery deadline.
             self.observe(**{'%12': 'Idle'})
@@ -11063,7 +11705,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.states['%12'] = 'Waiting'
 
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             unconfirmed = review_links.ScopeUnconfirmed('normal attempt', folder='/work/next')
             self.scope.side_effect = lambda entry: None if entry.get('review_folder') else unconfirmed
             self.observe(**{'%12': 'Idle'})
@@ -11086,7 +11728,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_named_scope_recovery_drops_a_target_that_changes_before_delivery(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         self.scope.return_value = dict(self.scope.return_value, commit=self.HASH)
         self.scope.reset_mock()
 
@@ -11104,7 +11746,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_new_working_turn_replaces_pending_scope_recovery(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         old = self.scope.return_value
         new = dict(commit=self.HASH, dirty=False, folder='/work/next')
         self.repos[new['folder']] = self.REPO
@@ -11126,7 +11768,7 @@ class ReviewLinksTests(unittest.TestCase):
         rows = self.rows()
         self.set_counts(next(row for row in rows if row.get('cap')), '%12', rounds=3)
         self.file.write_text(json.dumps(rows))
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         link, = self.links()
         self.assertIn('scope_recovery', link)
         self.assertNotIn('unreadable', link)
@@ -11155,7 +11797,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.scope.side_effect = lambda entry: None if entry.get('review_folder') else recovered
 
         with own_time(review_links, time=Mock(return_value=1000)):
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             link, = self.links()
             self.assertIn('scope_recovery', link)
             self.assertEqual(link['scope_since'], 1000)
@@ -11181,7 +11823,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_user_turn_between_ticks_replaces_pending_scope_recovery(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         old = self.scope.return_value
         new = dict(commit=self.HASH, dirty=False, folder='/work/next')
         self.repos[new['folder']] = self.REPO
@@ -11206,7 +11848,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
         self.turn_source = Mock(return_value=('background', 100, 101))
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         self.send.assert_not_called()
         link, = self.links()
         self.assertIn('scope_recovery', link)
@@ -11244,7 +11886,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.unreadable_review()
                 self.states['%12'] = 'Waiting'
                 self.turn_source = Mock(return_value=('background', 100, 101))
-                self.request_review()
+                self.observe_legacy_scope_recovery()
                 recovery = self.links()[0]['scope_recovery']
                 self.scope.reset_mock()
 
@@ -11253,7 +11895,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(self.links()[0]['scope_recovery'], recovery)
                 self.scope.assert_not_called()
                 self.send.assert_not_called()
-                self.turn_reply.assert_called_once_with(self.worker)
+                self.turn_reply.assert_not_called()
 
                 self.turn_source.return_value = ('background', 100, 101)
                 self.observe(**{'%12': 'Idle'})
@@ -11269,7 +11911,7 @@ class ReviewLinksTests(unittest.TestCase):
         new = dict(commit=self.HASH, dirty=False, folder='/work/next')
         self.repos[new['folder']] = self.REPO
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             self.assertEqual(self.links()[0]['scope_recovery']['created'], 1000)
             self.turn_source.return_value = ('background', 100, None)
             self.scope.side_effect = lambda entry: old if entry.get('review_folder') == old['folder'] else new
@@ -11294,7 +11936,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             clock.return_value += review_links.SCOPE_WAIT
             self.observe()
         self.assertNotIn('scope_recovery', self.links()[0])
@@ -11312,7 +11954,7 @@ class ReviewLinksTests(unittest.TestCase):
         read = Mock(return_value=('background', 100, 101))
         self.turn_source = read
         with own_time(review_links, time=Mock(return_value=1000)) as clock:
-            self.request_review()
+            self.observe_legacy_scope_recovery()
             read.side_effect = injected_prompts.ReceiptsUnreadable('unavailable')
             clock.return_value += review_links.SCOPE_WAIT - 1
             self.observe(**{'%12': 'Idle'})
@@ -11332,7 +11974,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
         self.turn_source = Mock(return_value=('background', 100, 101))
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         recovery = self.links()[0]['scope_recovery']
         rows = self.rows()
         next(row for row in rows if row.get('reviewer') == '%12')['deferred'] = dict(
@@ -11354,7 +11996,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_reviewer_linked_after_scope_recovery_does_not_inherit_it(self):
         self.unreadable_review()
         self.states['%12'] = 'Waiting'
-        self.request_review()
+        self.observe_legacy_scope_recovery()
         token = self.links()[0]['scope_recovery']['token']
         for pane, worker_thread in (('%21', WORKER_THREAD), ('%22', None)):
             late = dict(self.reviewer, id=pane, thread=str(uuid4()))
@@ -11496,8 +12138,10 @@ class ReviewLinksTests(unittest.TestCase):
                 self.scope.assert_not_called()
 
     def test_agent_clears_unreadable_scope_but_keeps_round_and_stale_limits(self):
+        initial_rows = self.file.read_bytes()
         for count, paused in product(('rounds', 'stale_rounds'), (False, True)):
             with self.subTest(count=count, paused=paused):
+                self.file.write_bytes(initial_rows)
                 self.alert.reset_mock()
                 self.unreadable_review()
                 rows = self.rows()
@@ -11540,6 +12184,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['review_commit'], self.NEXT)
         self.send.assert_called_once()
         self.assertNotIn('review_after', self.scope.call_args.args[0])
+        self.assert_no_named_recovery()
 
     def test_store_change_during_a_step_keeps_the_approval_state_and_sends_once(self):
         # Review round 1, finding 5: agent_prompt() ran during the commit read; the step's result was dropped and
@@ -12970,9 +13615,23 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.turn_reply = lambda _: f"Committed {head}."
         return head
 
-    def test_recovery_holds_a_replacement_with_the_same_commit_and_common_directory(self):
+    def store_legacy_named_recovery(self):
         head = self.pause_for_named_recovery()
-        self.worker_turn_with_busy_reviewer()
+        self.observe("Working")
+        rows = review_links._read()
+        cap = next(row for row in rows if review_links._is_cap(row))
+        cap.pop("restart", None)
+        cap.pop("unreadable")
+        cap["scope_recovery"] = dict(
+            token="legacy", commit=head, folder=str(self.reviewed), repo=review_scope.repo_identity(str(self.reviewed)),
+            git_dir=self.gate_fields(self.reviewed)["git_dir"], turn=self.now + 9, created=self.now + 10,
+        )
+        review_links._write(rows)
+        self.observe(reviewer_state="Waiting")
+        return head
+
+    def test_recovery_holds_a_replacement_with_the_same_commit_and_common_directory(self):
+        head = self.store_legacy_named_recovery()
         self.send.assert_not_called()
         cap = next(row for row in review_links._read() if review_links._is_cap(row))
         recovery = cap["scope_recovery"]
@@ -12993,8 +13652,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.observe(reviewer_state="Waiting")
 
     def test_old_recovery_row_loads_and_waits_for_a_fresh_scope(self):
-        head = self.pause_for_named_recovery()
-        self.worker_turn_with_busy_reviewer()
+        head = self.store_legacy_named_recovery()
         caps = review_links._read()
         cap = next(row for row in caps if review_links._is_cap(row))
         recovery = cap["scope_recovery"]
@@ -13013,8 +13671,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertEqual(self.saved_link()["review_git_dir"], self.gate_fields(self.reviewed)["git_dir"])
 
     def test_old_recovery_row_does_not_bind_a_replacement_worktree(self):
-        self.pause_for_named_recovery()
-        self.worker_turn_with_busy_reviewer()
+        self.store_legacy_named_recovery()
         rows = review_links._read()
         cap = next(row for row in rows if review_links._is_cap(row))
         cap["scope_recovery"].pop("git_dir", None)
@@ -13024,30 +13681,42 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.send.assert_not_called()
         self.assertNotIn("review_commit", self.saved_link())
 
-    def test_named_retry_carries_identity_from_its_unconfirmed_gate_row(self):
-        self.record_gate_check(**self.gate_fields(self.reviewed), at=self.now + 1)
+    def test_named_retry_refuses_worktree_replaced_during_listing(self):
         self.pause_for_named_recovery()
-        actual_scope = self.scope
+        list_worktrees = review_scope.worktrees
 
-        def scope_then_replace(entry):
-            found = actual_scope(entry)
-            if isinstance(found, review_links.ScopeUnconfirmed):
-                self.assertEqual(found.folder, str(self.reviewed))
-                self.replace_reviewed_worktree(same_commit=True)
-            return found
+        # The old worktree keeps its HEAD after the move. Give the moved worktree another HEAD so that the
+        # replacement is the only listed one at the named commit. The first Git record still names the old key.
+        def once(git_dir):
+            listing.side_effect = None
+            self.replace_reviewed_worktree(same_commit=True)
+            self.git("reset", "--keep", "main", cwd=self.root / "moved")
+            return list_worktrees(git_dir)
 
-        with patch.object(self, "scope", side_effect=scope_then_replace):
+        with patch.object(review_scope, "worktrees", wraps=list_worktrees, side_effect=once) as listing:
             self.worker_turn()
         self.send.assert_not_called()
         self.assertNotIn("review_commit", self.saved_link())
+        cap = next(row for row in review_links._read() if review_links._is_cap(row))
+        self.assertTrue(cap.get("unreadable"))
+        self.assertNotIn("scope_recovery", cap)
 
-    def test_named_retry_keeps_an_identity_already_carried_by_its_entry(self):
-        self.pause_for_named_recovery()
-        self.worker.update(review_folder=str(self.reviewed), review_git_dir=self.gate_fields(self.reviewed)["git_dir"])
+    def test_named_retry_uses_git_record_instead_of_identity_already_carried_by_its_entry(self):
+        head = self.pause_for_named_recovery()
+        old_key = self.gate_fields(self.reviewed)["git_dir"]
+        self.worker.update(review_folder=str(self.reviewed), review_git_dir=old_key)
         self.replace_reviewed_worktree(same_commit=True)
+        self.git("reset", "--keep", "main", cwd=self.root / "moved")
+
         self.worker_turn()
-        self.send.assert_not_called()
-        self.assertNotIn("review_commit", self.saved_link())
+
+        new_key = self.gate_fields(self.reviewed)["git_dir"]
+        self.assertNotEqual(old_key, new_key)
+        self.send.assert_called_once()
+        self.assertEqual(self.saved_link()["review_commit"], head)
+        self.assertEqual(self.saved_link()["review_git_dir"], new_key)
+        cap = next(row for row in review_links._read() if review_links._is_cap(row))
+        self.assertNotIn("scope_recovery", cap)
 
     def test_named_retry_rechecks_identity_after_the_repository_read(self):
         self.pause_for_named_recovery()
@@ -13127,8 +13796,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertEqual(link["request_scope"]["git_dir"], git_dir)
 
     def test_identity_refusal_expires_a_recovery_during_the_send(self):
-        self.pause_for_named_recovery()
-        self.worker_turn_with_busy_reviewer()
+        self.store_legacy_named_recovery()
         ready_results = []
 
         def replace_before_send(*args, ready):
@@ -14379,15 +15047,13 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.worker['transcript'] = str(transcript)
         self.turn_reply = server.review_worker_reply
         self.next_turn_source = 'background'
-        self.reviewer_state = 'Waiting'
         self.worker_turn()
-        self.send.assert_not_called()
-
-        self.reviewer_state = 'Idle'
-        self.observe()
-        self.observe()
         self.send.assert_called_once()
         self.alert.assert_called_once()
+        cap = next(row for row in review_links._read() if review_links._is_cap(row))
+        self.assertNotIn('scope_recovery', cap)
+        self.assertEqual(self.saved_link()['review_git_dir'], self.gate_fields(self.reviewed)['git_dir'])
+        self.assertEqual(self.saved_link()['review_repo'], review_scope.repo_identity(str(self.reviewed)))
         self.assertIn(f'Commit under review: {head} in {shlex.quote(str(self.reviewed))}.',
                       self.send.call_args.args[1])
         self.assertFalse(any(row.get('unreadable') for row in json.loads(self.store.read_text())))

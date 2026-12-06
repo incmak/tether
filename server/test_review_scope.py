@@ -291,6 +291,107 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             with self.subTest(folder=folder):
                 self.assertIsNone(review_scope.repo_identity(folder))
 
+    def test_worktrees_lists_only_the_given_repository_from_its_common_git_directory(self):
+        work_head = self.git('rev-parse', 'HEAD', cwd=self.work)
+        detached = self.root / 'detached'
+        prunable = self.root / 'prunable'
+        self.git('worktree', 'add', '-q', '--detach', str(detached), work_head)
+        self.git('worktree', 'add', '-q', '--detach', str(prunable), self.start_head)
+        shutil.rmtree(prunable)
+        clone = self.root / 'clone'
+        clone_work = self.root / 'clone worktree'
+        self.git('clone', '-q', str(self.start), str(clone))
+        self.git('worktree', 'add', '-q', '--detach', str(clone_work), self.start_head, cwd=clone)
+        bare = self.root / 'bare.git'
+        bare_work = self.root / 'bare worktree'
+        self.git('clone', '-q', '--bare', str(self.start), str(bare))
+        self.git('worktree', 'add', '-q', '--detach', str(bare_work), work_head, cwd=bare)
+
+        common = review_scope.repo_identity(str(self.work))['path']
+        self.assertCountEqual(review_scope.worktrees(common), [
+            (str(self.start), self.start_head), (str(self.work), work_head),
+            (str(detached), work_head), (str(prunable), self.start_head),
+        ])
+        self.assertEqual(review_scope.worktrees(str(bare)), [(str(bare_work), work_head)])
+
+    def test_worktree_git_dirs_matches_live_git_directories_before_and_after_move(self):
+        detached = self.root / 'detached'
+        self.git('worktree', 'add', '-q', '--detach', str(detached), self.start_head)
+        common = str(self.start / '.git')
+        expected = {
+            str(folder): dict(zip(('path', 'dev', 'ino'), server.commit_gate.live_git_dir_key(str(folder))))
+            for folder in (self.start, self.work, detached)
+        }
+        self.assertEqual(review_scope.worktree_git_dirs(common), expected)
+
+        moved = self.root / 'moved worktree'
+        self.git('worktree', 'move', str(self.work), str(moved))
+
+        expected[str(moved)] = expected.pop(str(self.work))
+        self.assertEqual(review_scope.worktree_git_dirs(common), expected)
+        self.assertIsNone(review_scope.worktree_git_dirs(str(self.root / 'missing' / '.git')))
+
+    def test_worktree_git_dirs_skips_a_fifo_without_blocking(self):
+        common = self.start / '.git'
+        fifo = common / 'worktrees' / 'fifo' / 'gitdir'
+        fifo.parent.mkdir()
+        os.mkfifo(fifo)
+
+        result = subprocess.run(
+            [sys.executable, '-c',
+             'import json, sys, review_scope; print(json.dumps(review_scope.worktree_git_dirs(sys.argv[1])))',
+             str(common)],
+            cwd=Path(__file__).resolve().parent, capture_output=True, check=True, text=True, timeout=5,
+        )
+
+        self.assertEqual(set(json.loads(result.stdout)), {str(self.start), str(self.work)})
+
+    def test_worktree_git_dirs_skips_an_oversized_record_and_a_symlink(self):
+        common = self.start / '.git'
+        expected = {str(self.start), str(self.work)}
+        for name in ('oversized', 'symlink'):
+            (common / 'worktrees' / name).mkdir()
+        target = os.fsencode(self.root / 'unregistered' / '.git')
+        (common / 'worktrees' / 'oversized' / 'gitdir').write_bytes(target + b'\n' * 4096)
+        elsewhere = self.root / 'not-a-gitdir-record'
+        elsewhere.write_bytes(target + b'\n')
+        (common / 'worktrees' / 'symlink' / 'gitdir').symlink_to(elsewhere)
+
+        self.assertEqual(set(review_scope.worktree_git_dirs(str(common))), expected)
+
+    def test_worktrees_preserves_non_utf8_path_bytes(self):
+        invalid = os.path.join(os.fsencode(self.root), b'wt-\xff')
+        replacement = self.root / 'wt-\N{REPLACEMENT CHARACTER}'
+        try:
+            os.mkdir(invalid)
+        except OSError as error:
+            self.skipTest(f'Filesystem refused the byte path: {error}')
+
+        self.git('worktree', 'add', '-q', '--detach', invalid, self.start_head)
+        self.git('worktree', 'add', '-q', '--detach', str(replacement), self.start_head)
+
+        common = review_scope.repo_identity(str(self.work))['path']
+        found = review_scope.worktrees(common)
+        self.assertCountEqual(
+            [os.fsencode(folder) for folder, head in found if head == self.start_head],
+            [os.fsencode(self.start), invalid, os.fsencode(replacement)],
+        )
+
+    def test_worktrees_refuses_failed_or_incomplete_git_output(self):
+        args = ('worktree', 'list', '--porcelain', '-z')
+        complete = f'worktree /work/main\0HEAD {self.start_head}\0\0'.encode()
+        duplicate_head = f'worktree /work/main\0HEAD {self.start_head}\0HEAD {self.start_head}\0\0'.encode()
+        incomplete = (b'', complete[:-2], complete[:-1], complete + b'worktree /work/sibling\0',
+                      complete + b'\0', complete + b'HEAD bad\0\0', duplicate_head)
+        results = [None, subprocess.CompletedProcess(args, 1, complete, b''),
+                   subprocess.CompletedProcess(args, 0, complete, b'warning')]
+        results.extend(subprocess.CompletedProcess(args, 0, output, b'') for output in incomplete)
+        for result in results:
+            with self.subTest(result=result):
+                with patch.object(review_scope, 'git_result', return_value=result) as git_result:
+                    self.assertIsNone(review_scope.worktrees('/work/main/.git'))
+                    git_result.assert_called_once_with('/work/main/.git', *args)
+
     def line(self, **fields):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
