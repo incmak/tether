@@ -638,7 +638,32 @@ function postBody(sent: Entries, browser?: string) {
   return { changes, stamps, browser }
 }
 
-function draftBatch(sent: Entries, browser?: string) {
+// The server answers 413 above 262144 bytes and refuses everything in that request.
+const BODY_BUDGET = 240 * 1024
+
+// Grouping must never push a request over the limit. Each key, and each draft, goes in only when the
+// whole body still fits; what stays out remains queued for the next flush. Only an item that is over
+// the budget by itself goes alone, so a 413 refuses that item and nothing else.
+function fitBudget(sent: Entries, browser?: string): Entries {
+  const encoder = new TextEncoder()
+  const fits = (batch: Entries) => encoder.encode(JSON.stringify(postBody(batch, browser))).length <= BODY_BUDGET
+  if (fits(sent)) return sent
+  const entry = sent.drafts
+  const drafts = entry ? Object.entries(draftValues(entry.value)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0) : []
+  const items: ((batch: Entries) => Entries)[] = [
+    ...prefKeys(sent).filter(key => key !== 'drafts').map(key => (batch: Entries) => ({ ...batch, [key]: sent[key] })),
+    ...drafts.map(([id, draft]) => (batch: Entries) =>
+      ({ ...batch, drafts: { ...entry!, value: { ...draftValues(batch.drafts?.value ?? {}), [id]: draft } } })),
+  ]
+  let batch: Entries = {}
+  for (const add of items) {
+    const next = add(batch)
+    if (fits(next)) batch = next
+  }
+  return prefKeys(batch).length ? batch : items[0]({})
+}
+
+function draftBatch(sent: Entries) {
   const entry = sent.drafts
   if (!entry) return
   const sendable: [string, Draft][] = []
@@ -648,22 +673,7 @@ function draftBatch(sent: Entries, browser?: string) {
     else invalid.push(item)
   }
   delete sent.drafts
-  if (sendable.length) {
-    const encoder = new TextEncoder()
-    const budget = 240 * 1024
-    const fits = () => encoder.encode(JSON.stringify(postBody(sent, browser))).length <= budget
-    sent.drafts = { ...entry, value: Object.fromEntries(sendable) }
-    if (!fits()) {
-      sendable.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      const included = [sendable[0]]
-      for (const item of sendable.slice(1)) {
-        sent.drafts = { ...entry, value: Object.fromEntries([...included, item]) }
-        if (!fits()) break
-        included.push(item)
-      }
-      sent.drafts = { ...entry, value: Object.fromEntries(included) }
-    }
-  }
+  if (sendable.length) sent.drafts = { ...entry, value: Object.fromEntries(sendable) }
   if (invalid.length) return { ...entry, value: Object.fromEntries(invalid) }
 }
 
@@ -1072,14 +1082,15 @@ function createPrefsSync(
       let picked = await read()
       if (!active || sealed) return false
       let sent = queuedEntries(picked, unqueued())
-      const invalid = draftBatch(sent, picked.meta.browser)
+      const invalid = draftBatch(sent)
       if (invalid) {
         await settle({ drafts: invalid }, picked.meta.version, undefined, new ApiError(400, 'Invalid preference: drafts.'))
         picked = await read()
         sent = queuedEntries(picked, unqueued())
-        draftBatch(sent, picked.meta.browser)
+        draftBatch(sent)
       }
       if (!active || sealed || !prefKeys(sent).length) return false
+      sent = fitBudget(sent, picked.meta.browser)
       const before = picked.meta.version
       window.clearTimeout(timer)
       timer = 0

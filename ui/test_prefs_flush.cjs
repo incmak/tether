@@ -5146,6 +5146,114 @@ test('r11 F2: four valid 20000-emoji drafts split by the UTF-8 size of the entir
   assert.equal((await page.rejectedEntries()).drafts, undefined)
 })
 
+// Review round 11: grouping never pushes a request over the body limit. A key or a draft joins a request only
+// when the whole body still fits, so a 413 never refuses items that each fit alone.
+function sizedPost(server) {
+  const requests = []
+  const post = (changes, context) => {
+    const size = Buffer.byteLength(JSON.stringify({ changes, ...context }))
+    requests.push({ size, keys: Object.keys(changes).sort().map(key =>
+      key === 'drafts' ? 'drafts:' + Object.keys(changes.drafts).sort().join(',') : key) })
+    if (size > 262_144) throw new api.ApiError(413, 'Request is too large.')
+    return server.post(changes, context)
+  }
+  return { requests, post }
+}
+
+const archivedTabsOf = count => {
+  const dir = '/srv/demos/' + ('folder/' + 'p'.repeat(215) + '/').repeat(4)
+  return Object.fromEntries(Array.from({ length: count }, (_, i) =>
+    ['%' + (i + 1), { thread: '12345678-1234-1234-1234-123456789abc', dir }]))
+}
+
+for (const archivedCount of [190, 200]) {
+  test(`r11 review: settings with ${archivedCount} archived tabs go first and the draft that does not fit beside them waits`, async () => {
+    const server = sharedPrefs({ archivedTabs: {}, drafts: {}, theme: 'light' })
+    const { requests, post } = sizedPost(server)
+    const page = prefsHarness(undefined, server.get, post)
+    const [, update] = await page.pull()
+    const archivedTabs = archivedTabsOf(archivedCount)
+    const draft = { text: '😀'.repeat(20_000), at: 42 }
+    update(() => ({ archivedTabs, drafts: { chat: draft }, theme: 'dark' }))
+    await page.flush()
+    // The page schedules the draft's own request; nobody has to edit again.
+    assert.equal(page.retryDelay(), 2000)
+    await page.flush()
+    assert.deepEqual(requests.map(request => request.keys), [['archivedTabs', 'theme'], ['drafts:chat']])
+    assert.ok(requests.every(request => request.size <= 240 * 1024), JSON.stringify(requests))
+    const stored = server.get().prefs
+    assert.deepEqual(draftContents(stored.drafts), { chat: draft })
+    assert.equal(Object.keys(stored.archivedTabs).length, archivedCount)
+    assert.equal(stored.theme, 'dark')
+    assert.deepEqual(await page.rejectedEntries(), {})
+  })
+}
+
+test('r11 review: a large pinned list goes with the draft that fits; the large draft goes next', async () => {
+  const server = sharedPrefs({ drafts: {}, pinned: [] })
+  const { requests, post } = sizedPost(server)
+  const page = prefsHarness(undefined, server.get, post)
+  const [, update] = await page.pull()
+  const drafts = { a: { text: '😀'.repeat(20_000), at: 42 }, b: { text: 'short', at: 43 } }
+  // The pinned list fits alone. With draft a (80 KB) the body is over the server limit.
+  update(() => ({ drafts, pinned: ['p'.repeat(200_000)] }))
+  await page.flush()
+  await page.flush()
+  assert.deepEqual(requests.map(request => request.keys), [['drafts:b', 'pinned'], ['drafts:a']])
+  assert.ok(requests.every(request => request.size <= 240 * 1024), JSON.stringify(requests))
+  assert.deepEqual(draftContents(server.get().prefs.drafts), drafts)
+  assert.equal(server.get().prefs.pinned[0].length, 200_000)
+  assert.deepEqual(await page.rejectedEntries(), {})
+})
+
+test('r11 review: two settings that each fit alone go in separate requests', async () => {
+  const server = sharedPrefs({ archivedTabs: {}, pinned: [] })
+  const { requests, post } = sizedPost(server)
+  const page = prefsHarness(undefined, server.get, post)
+  const [, update] = await page.pull()
+  const archivedTabs = archivedTabsOf(150)
+  const pinned = ['p'.repeat(150_000)]
+  update(() => ({ archivedTabs, pinned }))
+  await page.flush()
+  assert.equal(page.retryDelay(), 2000)
+  await page.flush()
+  assert.deepEqual(requests.map(request => request.keys), [['pinned'], ['archivedTabs']])
+  assert.ok(requests.every(request => request.size <= 240 * 1024), JSON.stringify(requests))
+  assert.deepEqual(server.get().prefs.pinned, pinned)
+  assert.equal(Object.keys(server.get().prefs.archivedTabs).length, 150)
+  assert.deepEqual(await page.rejectedEntries(), {})
+})
+
+test('r11 review: a setting over the limit by itself goes alone; its 413 refuses only that setting', async () => {
+  const server = sharedPrefs({ drafts: {}, pinned: [], theme: 'light' })
+  const { requests, post } = sizedPost(server)
+  const page = prefsHarness(undefined, server.get, post)
+  const [, update] = await page.pull()
+  const draft = { text: 'keep me', at: 42 }
+  update(() => ({ drafts: { chat: draft }, pinned: ['p'.repeat(300_000)], theme: 'dark' }))
+  await page.flush()
+  await page.flush()
+  assert.deepEqual(requests.map(request => request.keys), [['drafts:chat', 'theme'], ['pinned']])
+  assert.ok(requests[0].size <= 240 * 1024 && requests[1].size > 262_144, JSON.stringify(requests))
+  assert.equal(server.get().prefs.theme, 'dark')
+  assert.deepEqual(draftContents(server.get().prefs.drafts), { chat: draft })
+  assert.deepEqual(Object.keys(await page.rejectedEntries()), ['pinned'])
+  assert.deepEqual(server.get().prefs.pinned, [])
+})
+
+test('r11 review guard: a lone draft at the size limit goes in one request', async () => {
+  const server = sharedPrefs({ drafts: {} })
+  const { requests, post } = sizedPost(server)
+  const page = prefsHarness(undefined, server.get, post)
+  const [, update] = await page.pull()
+  // Control characters are JSON-escaped to six bytes each: the largest valid draft body.
+  const drafts = { chat: { text: '\u0001'.repeat(20_000), at: 42 } }
+  update(() => ({ drafts }))
+  await page.flush()
+  assert.deepEqual(requests.map(request => request.keys), [['drafts:chat']])
+  assert.deepEqual(draftContents(server.get().prefs.drafts), drafts)
+})
+
 test('r11 F2: the HTTP error carries only a valid map of string arrays', async () => {
   let invalid
   const client = load('api', { './zone': zone }, {
