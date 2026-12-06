@@ -1,5 +1,5 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime
@@ -1351,30 +1351,76 @@ def build_listing():
 
 
 LISTING_CACHE = {'at': 0.0, 'generation': None, 'body': b'', 'tag': ''}
-LISTING_LOCK = threading.Lock()
+LISTING_WAIT = 3.0
+LISTING_FIRST_WAIT = 9.0  # no earlier list to serve: answer before the phone's 10 s fetch timeout
+LISTING_STALE_LIMIT = 60.0
+LISTING_BUILD = {'future': None, 'generation': None}  # guarded by SESSIONS_LOCK
 
 
-def sessions_listing():
-    """Share the JSON list and ETag, including while a rebuild runs if the previous list is recent."""
-    if not LISTING_LOCK.acquire(blocking=False):
-        with SESSIONS_LOCK:
-            # The active builder may be inside sessions(). Pass through its stale-read behavior to the route.
-            if (LISTING_CACHE['generation'] == SESSIONS_GENERATION[0]
-                    and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_MAX_AGE):
-                return LISTING_CACHE['body'], LISTING_CACHE['tag']
-        LISTING_LOCK.acquire()
+def _rebuild_listing(generation, future):
+    started = time.perf_counter()
     try:
-        generation = SESSIONS_GENERATION[0]
-        if LISTING_CACHE['generation'] == generation and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_TTL:
-            return LISTING_CACHE['body'], LISTING_CACHE['tag']
         body = json.dumps(build_listing()).encode()
+        if (took := time.perf_counter() - started) > LISTING_WAIT:
+            print('Slow session list build: %.1f s (B854).' % took, flush=True)
         tag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:20]
         with SESSIONS_LOCK:
             if SESSIONS_GENERATION[0] == generation:
                 LISTING_CACHE.update(at=time.monotonic(), generation=generation, body=body, tag=tag)
-        return body, tag
-    finally:
-        LISTING_LOCK.release()
+    except BaseException as exc:
+        future.set_exception(exc)
+    else:
+        future.set_result((body, tag))
+
+
+class ListingLate(Exception):
+    """No new session list within LISTING_FIRST_WAIT and no earlier list to serve (B854)."""
+
+
+def _late(earlier):
+    if earlier is None:
+        raise ListingLate()
+    return earlier
+
+
+def sessions_listing():
+    """Wait at most 3 s with a usable earlier list so slow panes or tmux writes don't hit the phone's 10 s timeout (B854).
+    Without one, wait at most LISTING_FIRST_WAIT, then raise ListingLate."""
+    started = time.perf_counter()
+    earlier, deadline = None, started + LISTING_FIRST_WAIT
+    while True:
+        with SESSIONS_LOCK:
+            generation = SESSIONS_GENERATION[0]
+            future = LISTING_BUILD['future']
+            running = future is not None and not future.done()
+            if LISTING_CACHE.get('body'):
+                cached = LISTING_CACHE['body'], LISTING_CACHE['tag']
+                age = time.monotonic() - LISTING_CACHE['at']
+                if LISTING_CACHE['generation'] == generation:
+                    if age <= SESSIONS_TTL or (running and age <= SESSIONS_MAX_AGE):
+                        return cached
+                if earlier is None and age <= LISTING_STALE_LIMIT:
+                    earlier = cached
+                    deadline = min(deadline, started + LISTING_WAIT)
+            if not running:
+                future = Future()
+                threading.Thread(target=_rebuild_listing, args=(generation, future),
+                                 name='sessions-listing', daemon=True).start()
+                LISTING_BUILD.update(future=future, generation=generation)
+            build_generation = LISTING_BUILD['generation']
+
+        timeout = max(0.0, deadline - time.perf_counter())
+        if build_generation != generation:
+            # A post-write reader needs a new build, even if the obsolete build fails. Not after its deadline.
+            if not wait((future,), timeout=timeout).done or time.perf_counter() >= deadline:
+                return _late(earlier)
+            continue
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeout:
+            if future.done():
+                return future.result()  # The build can itself raise TimeoutError.
+            return _late(earlier)
 
 
 def etag_matches(header, tag):
@@ -3836,7 +3882,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.stream_chat(query.get('session', [None])[0], query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'], have=query.get('have', [''])[0][:64],
                                  deltas=query.get('delta') == ['1'])
             elif path == '/mobile/api/sessions':
-                body, tag = sessions_listing()
+                try:
+                    body, tag = sessions_listing()
+                except ListingLate:
+                    self.respond(503, {'error': 'The session list is slow to build. Tether tries again in a few seconds.'}, cache='no-store')
+                    return
                 headers = {'ETag': tag, 'Vary': 'Accept-Encoding, Sec-Fetch-Site'}
                 if etag_matches(self.headers.get('If-None-Match'), tag):
                     self.respond(304, b'', cache='no-cache', headers=headers)
@@ -5285,6 +5335,7 @@ if __name__ == '__main__':
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()
+    subagents.enable_store(paths.SUBAGENTS_INDEX)
     injected_prompts.initialize()
     audit.prune()
     import share_api
