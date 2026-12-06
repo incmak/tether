@@ -2728,6 +2728,9 @@ class FridayRulesTests(unittest.TestCase):
         tool = next(tool['function'] for tool in friday.tool_schemas() if tool['function']['name'] == 'think_start')
         self.assertIn('first', tool['parameters']['required'])
         self.assertEqual(tool['parameters']['properties']['first']['maxLength'], friday.friday_think.TEXT_LIMIT)
+        self.assertEqual(tool['parameters']['properties']['chat'].get('description'),
+                         'Only when the user names an existing chat whose folder Claude should read. '
+                         'Claude, Friday and thinking are not chat names.')
         args = {'topic': 'Office'}
         invalid = {
             'missing': args,
@@ -4582,33 +4585,88 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_thinking_start_ticket_binds_proposal_words_and_named_context(self):
         result = {'ok': True, 'id': 'T1', 'state': 'starting', 'chat': 'Think Office'}
         words = 'For the office, keep  the north window!'
-        offer = dict(topic='Office', first=words, chat='Layout', ticket='model-offer')
-        yes = dict(offer, ticket='model-yes')
+        offer = dict(topic='Office', first=words, chat='Docs Site', ticket='model-offer')
+        chat = 'docs-site'
+        dest = dict(name=chat, agent='codex', **SEND_BINDING)
         opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-start"}'))
-        with patch.object(friday, 'friday_loopback_opener', return_value=opener), patch.object(
-                friday.command_history, 'friday_token', return_value='test-friday'):
+        with patch.object(friday, 'resolve_friday_target', return_value=dest) as resolve, patch.object(
+                friday, 'friday_loopback_opener', return_value=opener):
             session, frames = await self.tool_flow('Can we open a thinking chat about the office?',
                                                    [('', 1, [('think_start', offer, result)])])
             proposal = session.pending_proposal
             opener.assert_not_called()
             self.assertNotIn(('dispatch', 'think_start'), frames)
-            readback = friday.send_readback(proposal)
-            self.assertEqual(readback, 'Open a thinking chat with Claude Opus about Office? '
-                                       'It can read files from the folder for Layout. '
-                                       'It can edit files in its own scratch folder. '
-                                       f'I will send: {words} Yes or no?')
+            readback = ('Open a thinking chat with Claude Opus about Office? '
+                        f'It can read files from the folder for {chat}. '
+                        'It can edit files in its own scratch folder. '
+                        f'I will send: {words} Yes or no?')
             self.assertIn(readback, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
             history = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Yes.'}]
-            session, frames = await self.tool_flow(history, [('', 1, [('think_start', yes, result)])],
-                                                   replace(proposal, heard=True, turn=0))
-        opener.assert_called_once()
-        request = opener.call_args.args[0]
-        self.assertEqual((request.get_method(), request.full_url),
-                         ('POST', friday.friday_server_url() + '/mobile/api/friday-think/friday-ticket'))
-        self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
-        self.assertEqual(json.loads(request.data), dict(action='start', title='Office', first=words, chat='Layout'))
-        self.assertIn(('dispatch', 'think_start'), frames)
-        self.assertEqual(session.last_dispatch, dict(topic='Office', first=words, chat='Layout', ticket='server-start'))
+            for repeated in (offer['chat'], chat, '  DOCS\t Site  ', None):
+                with self.subTest(repeated=repeated):
+                    opener.reset_mock()
+                    yes = dict(topic=offer['topic'], first=words, ticket='model-yes')
+                    if repeated is not None:
+                        yes['chat'] = repeated
+                    session, frames = await self.tool_flow(history, [('', 1, [('think_start', yes, result)])],
+                                                           replace(proposal, heard=True, turn=0))
+                    opener.assert_called_once()
+                    request = opener.call_args.args[0]
+                    self.assertEqual((request.get_method(), request.full_url),
+                                     ('POST', friday.friday_server_url() + '/mobile/api/friday-think/friday-ticket'))
+                    self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
+                    self.assertEqual(json.loads(request.data), dict(action='start', title='Office', first=words, chat=chat))
+                    self.assertIn(('dispatch', 'think_start'), frames)
+                    expected = dict(topic='Office', first=words, chat=chat, ticket='server-start')
+                    self.assertEqual(session.last_dispatch, expected)
+        resolve.assert_called_once_with('Docs Site')
+
+    async def test_thinking_start_drops_unknown_context_and_accepts_repeated_name_on_yes(self):
+        words = "Let's think through the weekly review."
+        readback = ('Open a thinking chat with Claude Opus about weekly review? '
+                    f'It can edit files in its own scratch folder. I will send: {words} Yes or no?')
+        expected = dict(topic='weekly review', first=words)
+        for chat in ('claude', 'thinking'):
+            with self.subTest(chat=chat), redirect_stderr(io.StringIO()) as log, patch.object(
+                    friday, 'resolve_friday_target',
+                    side_effect=friday.friday_notes.NotesError(f'No chat called {chat}.', 404)) as resolve, patch.object(
+                    friday, 'mint_think_ticket', return_value='test-ticket') as mint:
+                action = ('think_start', dict(expected, chat=chat), {'ok': True, 'id': 'T1'})
+                session, frames = await self.tool_flow(words, [('', 1, [action])])
+                self.assertNotIn(('dispatch', 'think_start'), frames)
+                self.assertIn(readback, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+                mint.assert_not_called()
+
+                history = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Yes.'}]
+                pending = replace(session.pending_proposal, heard=True, turn=0)
+                session, frames = await self.tool_flow(history, [('', 1, [action])], pending)
+                self.assertEqual(frames.count(('dispatch', 'think_start')), 1)
+                self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+                mint.assert_called_once_with('start', expected)
+                resolve.assert_called_once_with(chat)
+                self.assertEqual([line for line in log.getvalue().splitlines()
+                                  if line.startswith('Friday dropped an unknown think chat ')],
+                                 [f'Friday dropped an unknown think chat {chat}'])
+
+    async def test_thinking_start_asks_which_chat_before_readback_for_ambiguous_context(self):
+        refusal = 'Several chats are called Docs Site: docs-site, Docs Site. Which one?'
+        action = ('think_start', dict(topic='Office', first='Keep the window.', chat='Docs Site'), {})
+        with patch.object(friday, 'resolve_friday_target', side_effect=friday.friday_notes.NotesError(refusal, 409)):
+            session, frames = await self.tool_flow("Use the Docs Site chat for context.", [('', 1, [action])])
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [refusal])
+        self.assertIsNone(session.pending_proposal)
+        self.assertNotIn(('dispatch', 'think_start'), frames)
+
+    async def test_thinking_start_preserves_context_when_lookup_is_unavailable(self):
+        action = ('think_start', dict(topic='Office', first='Keep the window.', chat='Layout'), {})
+        with patch.object(friday, 'resolve_friday_target',
+                          side_effect=friday.friday_notes.NotesError('The destination chat could not be checked.', 503)):
+            _, frames = await self.tool_flow('Use the Layout chat for context.', [('', 1, [action])])
+        self.assertIn('Open a thinking chat with Claude Opus about Office? '
+                      'It can read files from the folder for Layout. It can edit files in its own scratch folder. '
+                      'I will send: Keep the window. Yes or no?',
+                      [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+        self.assertNotIn(('dispatch', 'think_start'), frames)
 
     async def test_thinking_start_leaves_earlier_speech_out_of_the_readback_and_ticket(self):
         words = "Let's think about pricing."

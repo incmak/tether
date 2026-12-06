@@ -699,7 +699,8 @@ class SendProposal:
             return cls(name, args.get('name') or '', args['prompt'], turn,
                        target=(args['agent'], args.get('project') or ''))
         if name == 'think_start':
-            return cls(name, friday_notes._title(args['topic']), args['first'], turn, target=(args.get('chat'),))
+            return cls(name, friday_notes._title(args['topic']), args['first'], turn,
+                       target=(args.get('chat'),), requested_chat=requested_chat)
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
@@ -925,13 +926,22 @@ def prompt_readback_proposal(args, turn, topics, resolve):
                         requested_chat=requested_chat)
 
 
-def prompt_proposal_matches(args, pending):
-    def normalized(value):
-        return ' '.join(value.casefold().split()) if isinstance(value, str) else ''
+def proposal_chat_matches(chat, resolved, requested):
+    names = ('', friday_notes._title(resolved).casefold(), friday_notes._title(requested).casefold())
+    return friday_notes._title(chat).casefold() in names
 
-    return (normalized(args.get('topic')) in (normalized(pending.topic), normalized(pending.requested_topic))
-            and normalized(args.get('chat')) in ('', normalized(pending.chat), normalized(pending.requested_chat))
+
+def prompt_proposal_matches(args, pending):
+    topics = (friday_notes._title(pending.topic).casefold(), friday_notes._title(pending.requested_topic).casefold())
+    return (friday_notes._title(args.get('topic')).casefold() in topics
+            and proposal_chat_matches(args.get('chat'), pending.chat, pending.requested_chat)
             and args.get('read_all', False) is pending.target[4])
+
+
+def think_start_proposal_matches(args, pending):
+    return (friday_notes._title(args['topic']).casefold() == pending.chat.strip().casefold()
+            and args['first'] == pending.payload
+            and proposal_chat_matches(args.get('chat'), pending.target[0], pending.requested_chat))
 
 
 def draft_bypass(prompt, topics=None):
@@ -1956,7 +1966,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         if live and pending.name == name and pending.follows(previous_assistant) and declines(pending, last_user_text):
             return 'The user declined the thinking chat.'
         if (live and pending.name == name and pending.follows(previous_assistant) and pending.heard
-                and confirms(pending, last_user_text) and SendProposal.from_args(name, args, user_turn).key == pending.key):
+                and confirms(pending, last_user_text) and think_start_proposal_matches(args, pending)):
             return None
         if (plain_yes(last_user_text) and ((live and pending.name != name)
                 or previous_assistant.strip().startswith((SEND_READBACK_START, DROP_READBACK_START, CLOSE_READBACK_START,
@@ -2301,7 +2311,9 @@ def tool_schemas():
         ('think_start', 'Offer to open a thinking chat with the topic and the exact first message. '
          'On yes, repeat the same offer. If the user corrects it, offer again with the corrected words. '
          'If the answer is unclear, offer again with the same words.',
-         {'topic': string, 'chat': string,
+         {'topic': string, 'chat': {'type': 'string', 'description':
+          'Only when the user names an existing chat whose folder Claude should read. '
+          'Claude, Friday and thinking are not chat names.'},
           'first': {'type': 'string', 'minLength': 1, 'maxLength': friday_think.TEXT_LIMIT,
                     'description': "The first message for Claude, in the user's words."}}, ['topic', 'first']),
         ('think_resume', 'Offer to pick up the open thinking chat in this call. On yes, call again.',
@@ -4602,6 +4614,30 @@ def runtime_types():
                                 return
                         elif name == 'send_prompt':
                             proposal = draft_readback
+                        elif name == 'think_start' and 'chat' in params.arguments:
+                            chat = params.arguments['chat']
+                            try:
+                                dest = await asyncio.to_thread(resolve_friday_target, chat)
+                                context_chat = dest['name']
+                            except friday_notes.NotesError as exc:
+                                context_chat = None if exc.status == 404 else chat
+                                if exc.status == 409:
+                                    failure = str(exc)
+                            if (run is not self.tool_run or run.readback_spoken
+                                    or (response and response.turn != self.session.turn)
+                                    or getattr(self.session, 'close_task', None) is not None):
+                                await answer({'error': READBACK_REQUIRED}, properties=properties)
+                                return
+                            if failure:
+                                run.failed_reason = failure
+                                await answer({'error': failure, 'status': 409},
+                                             properties=FridaySpokenToolResult(run_llm=False, text=failure))
+                                return
+                            if context_chat is None:
+                                print(f"Friday dropped an unknown think chat {' '.join(chat.splitlines())}",
+                                      file=sys.stderr, flush=True)
+                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=context_chat),
+                                                              run.user_turn, requested_chat=chat)
                         elif name == 'think_resume':
                             try:
                                 chat = await asyncio.to_thread(friday_think.latest)
