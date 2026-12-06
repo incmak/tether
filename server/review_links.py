@@ -2055,7 +2055,7 @@ def _expected_repository(link, worker):
     return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
 
 
-def _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at):
+def _named_scope(link, worker, scope, turn_reply, finished_at, target=None):
     """A completed turn can establish a review target by naming its repository's clean HEAD."""
     if not _is_time(finished_at) or link.get('scope_retry_seen') == finished_at:
         return None
@@ -2064,14 +2064,36 @@ def _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at):
     named = set(FULL_IN_REPLY.findall(reply.lower())) if isinstance(reply, str) else set()
     if not named:
         return None
-    target = _call(scope, worker)
-    if isinstance(target, ScopeUnconfirmed) and target.folder:
-        target = _call(scope, _review_entry(worker, target.folder, target.git_dir))
-    if (not isinstance(target, dict) or not isinstance(target.get('commit'), str) or target['commit'] not in named
-            or target.get('dirty') is not False or not isinstance(target.get('folder'), str)):
+    def names_head(candidate):
+        return (isinstance(candidate, dict) and isinstance(candidate.get('commit'), str)
+                and candidate['commit'] in named)
+
+    if target is None:
+        target = _call(scope, worker)
+    first_folder = None
+    if isinstance(target, ScopeUnconfirmed):
+        first_folder = target.folder
+        if first_folder:
+            target = _call(scope, _review_entry(worker, first_folder, target.git_dir))
+    elif isinstance(target, dict):
+        first_folder = target.get('folder')
+    expected = _expected_repository(link, worker)
+    if expected is None:
+        return None
+    # A first candidate at the named HEAD must pass verification in its own folder.
+    if not names_head(target):
+        listed = _call(review_scope.worktrees, expected['path'])
+        if listed is None:
+            return None
+        # Exactly one listed worktree may hold a named HEAD. When it is the first folder, that folder already failed.
+        folders = {folder for folder, oid in listed if oid in named}
+        if len(folders) != 1 or first_folder in folders:
+            return None
+        folder, = folders
+        target = _call(scope, _review_entry(worker, folder))
+    if (not names_head(target) or target.get('dirty') is not False or not isinstance(target.get('folder'), str)):
         return None
     repo = review_scope.repo_identity(target['folder'])
-    expected = _expected_repository(link, worker)
     git_dir = commit_gate.git_dir_key(target.get('git_dir'))
     if (repo is not None and repo == expected and git_dir is not None
             and commit_gate.live_git_dir_key(target['folder']) == git_dir):
@@ -3300,7 +3322,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         retry_named_scope = turn_trigger and not probe_only and cap.get('unreadable') and _is_time(finished_at)
 
         def read_follow_up():
-            found = _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at)
+            found = _named_scope(link, worker, scope, turn_reply, finished_at)
             return (True, found) if found is not None else (None, SCOPE_UNREADABLE)
 
         if follow_up and recovery is None:
@@ -3331,7 +3353,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link['seen_working'] = False  # turn_trigger means that the turn was readable
                 return link
             if retry_named_scope and not follow_up:
-                target = _retry_unreadable_scope(link, worker, scope, turn_reply, finished_at)
+                target = _named_scope(link, worker, scope, turn_reply, finished_at)
         if cap.get('unreadable'):
             if target is None:
                 if turn_trigger and not turn_unavailable:
@@ -3392,6 +3414,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else:
                     entry = _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir'))
                 target = _call(scope, entry)
+            if (isinstance(target, ScopeUnconfirmed) and recovery is None and turn_trigger and not probe_only
+                    and _is_time(finished_at) and probe_folder is None):
+                target = _named_scope(link, worker, scope, turn_reply, finished_at, target=target) or target
             if isinstance(target, ScopeUnconfirmed):
                 if 'resend_ticks' in link:
                     return link

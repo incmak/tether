@@ -119,6 +119,29 @@ def repo_identity(folder):
     return {'path': str(real), 'dev': info.st_dev, 'ino': info.st_ino}
 
 
+def worktrees(git_dir):
+    """List the worktrees and their full HEAD hashes from the common Git directory."""
+    output = git(git_dir, 'worktree', 'list', '--porcelain', '-z', complete=True)
+    if output is None or not output.endswith('\0\0'):
+        return None
+    found = []
+    for record in output[:-2].split('\0\0'):
+        first, *fields = record.split('\0')
+        label, _, folder = first.partition(' ')
+        if label != 'worktree' or not folder:
+            return None
+        attrs = {'worktree': folder}
+        for field in fields:
+            label, _, value = field.partition(' ')
+            if not label or label in attrs:
+                return None
+            attrs[label] = value
+        oid = attrs.get('HEAD', '')
+        if 'bare' not in attrs and HASH.fullmatch(oid):
+            found.append((folder, oid))
+    return found
+
+
 def checklist(folder, *, head=None):
     """Run the checker with a deadline for regular expressions from the repository."""
     empty = {'rows': [], 'paths': []}

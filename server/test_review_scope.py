@@ -291,6 +291,40 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
             with self.subTest(folder=folder):
                 self.assertIsNone(review_scope.repo_identity(folder))
 
+    def test_worktrees_lists_only_the_given_repository_from_its_common_git_directory(self):
+        work_head = self.git('rev-parse', 'HEAD', cwd=self.work)
+        detached = self.root / 'detached'
+        prunable = self.root / 'prunable'
+        self.git('worktree', 'add', '-q', '--detach', str(detached), work_head)
+        self.git('worktree', 'add', '-q', '--detach', str(prunable), self.start_head)
+        shutil.rmtree(prunable)
+        clone = self.root / 'clone'
+        clone_work = self.root / 'clone worktree'
+        self.git('clone', '-q', str(self.start), str(clone))
+        self.git('worktree', 'add', '-q', '--detach', str(clone_work), self.start_head, cwd=clone)
+        bare = self.root / 'bare.git'
+        bare_work = self.root / 'bare worktree'
+        self.git('clone', '-q', '--bare', str(self.start), str(bare))
+        self.git('worktree', 'add', '-q', '--detach', str(bare_work), work_head, cwd=bare)
+
+        common = review_scope.repo_identity(str(self.work))['path']
+        self.assertCountEqual(review_scope.worktrees(common), [
+            (str(self.start), self.start_head), (str(self.work), work_head),
+            (str(detached), work_head), (str(prunable), self.start_head),
+        ])
+        self.assertEqual(review_scope.worktrees(str(bare)), [(str(bare_work), work_head)])
+
+    def test_worktrees_refuses_failed_or_incomplete_git_output(self):
+        complete = f'worktree /work/main\0HEAD {self.start_head}\0\0'
+        for output in (None, '', complete[:-2], complete[:-1], complete + 'worktree /work/sibling\0',
+                       complete + '\0', complete + 'HEAD bad\0\0',
+                       f'worktree /work/main\0HEAD {self.start_head}\0HEAD {self.start_head}\0\0'):
+            with self.subTest(output=output):
+                with patch.object(review_scope, 'git', return_value=output) as git:
+                    self.assertIsNone(review_scope.worktrees('/work/main/.git'))
+                    git.assert_called_once_with('/work/main/.git', 'worktree', 'list', '--porcelain', '-z',
+                                                complete=True)
+
     def line(self, **fields):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()

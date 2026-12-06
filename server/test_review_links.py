@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 from uuid import uuid4
 
 import agent_tabs
@@ -143,6 +143,9 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos = {}
         self.enterContext(patch.object(review_links.review_scope, 'repo_identity',
                                        side_effect=lambda folder: deepcopy(self.repos.get(folder))))
+        self.worktrees = []
+        self.list_worktrees = self.enterContext(patch.object(review_links.review_scope, 'worktrees',
+                                                              side_effect=lambda git_dir: self.worktrees))
         self.git_dirs = {}
         live_git_dir_key = commit_gate.live_git_dir_key
         self.enterContext(patch.object(commit_gate, 'live_git_dir_key', side_effect=lambda folder:
@@ -10725,6 +10728,216 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
         self.alert.assert_not_called()
+
+    def named_sibling(self, *, unreadable=False):
+        if unreadable:
+            self.unreadable_review()
+        else:
+            created = max(link['created'] for link in self.links())
+            self.turn_source = lambda entry: ('user', created + 1, created + 2)
+            self.worker['cwd'] = '/work/main'
+            self.repos[self.worker['cwd']] = self.REPO
+            self.reply.return_value = f'Committed {self.NEXT}.'
+            self.turn_reply = Mock(side_effect=self.reply)
+            self.scope = Mock()
+        sibling = '/work/sibling'
+        self.repos[sibling] = self.REPO
+        git_dir = self.git_dirs[sibling] = dict(path='/work/main/.git/worktrees/sibling', dev=1, ino=3)
+        live = dict(commit=self.NEXT, dirty=False, folder=sibling, git_dir=git_dir)
+        self.scope.return_value = review_links.ScopeUnconfirmed('gate row', folder=sibling, git_dir=git_dir)
+        self.scope.side_effect = lambda entry: live if entry.get('review_folder') == sibling else self.scope.return_value
+        self.worktrees = [(self.worker['cwd'], self.HASH), (sibling, self.NEXT)]
+        return live
+
+    def assert_named_sibling_requested(self, live, *, reviewers=('%12',)):
+        self.assertEqual([call.args[0]['id'] for call in self.send.call_args_list], list(reviewers))
+        for call in self.send.call_args_list:
+            self.assertIn(f"Commit under review: {live['commit']} in {live['folder']}", call.args[1])
+        for link in self.links():
+            self.assertEqual(link['review_commit'], live['commit'])
+            self.assertEqual(link['review_folder'], live['folder'])
+            self.assertNotIn('scope_since', link)
+            self.assertNotIn('unreadable', link)
+            self.assertNotIn('paused', link)
+        self.alert.assert_not_called()
+
+    def test_user_turn_names_sibling_when_gate_cannot_confirm(self):
+        live = self.named_sibling()
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.assertEqual(self.scope.call_args_list, [
+            call(self.worker),
+            call(dict(self.worker, review_folder=live['folder'], review_git_dir=live['git_dir'])),
+        ])
+        self.list_worktrees.assert_not_called()
+
+    def test_between_ticks_user_turn_names_sibling_when_gate_cannot_confirm(self):
+        self.bind()
+        self.request_review()
+        self.send.reset_mock()
+        for _ in range(30):
+            self.observe()
+        self.assertFalse(self.links()[0]['seen_working'])
+        self.assertIn('resend_from', self.links()[0])
+        live = self.named_sibling()
+        now = review_links.time.time()
+        self.turn_source = lambda entry: ('user', now + 1, now + 2)
+
+        self.observe()
+
+        self.assert_named_sibling_requested(live)
+
+    def test_background_turn_names_gate_sibling_while_unreadable(self):
+        live = self.named_sibling(unreadable=True)
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.list_worktrees.assert_not_called()
+
+    def test_unreadable_review_finds_named_sibling_from_another_head(self):
+        live = self.named_sibling(unreadable=True)
+        self.scope.return_value = dict(commit=self.HASH, dirty=False, folder=self.worker['cwd'])
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+
+    def test_user_turn_finds_named_sibling_when_gate_has_no_folder(self):
+        live = self.named_sibling()
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        self.request_review()
+        self.assert_named_sibling_requested(live)
+        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+
+    def test_worktree_fallback_counts_distinct_folders(self):
+        live = self.named_sibling()
+        self.worktrees = [(self.worker['cwd'], self.HASH), (live['folder'], self.NEXT), (live['folder'], self.NEXT)]
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+
+        self.request_review()
+
+        self.assert_named_sibling_requested(live)
+
+    def test_worktree_fallback_refuses_when_the_failed_first_folder_also_lists_the_named_head(self):
+        # Two worktrees hold the named HEAD. The gate's folder failed its read, so picking the other one is a guess.
+        for first_scope in (None, 'other commit'):
+            with self.subTest(first_scope=first_scope):
+                live = self.named_sibling()
+                first = self.worker['cwd']
+                pending = review_links.ScopeUnconfirmed('gate row', folder=first)
+                other = dict(commit=self.HASH, dirty=False, folder=first) if first_scope else None
+                self.scope.side_effect = lambda entry: {None: pending, first: other, live['folder']: live}[
+                    entry.get('review_folder')]
+                self.worktrees = [(first, self.NEXT), (live['folder'], self.NEXT)]
+                self.send.reset_mock()
+
+                self.request_review()
+
+                self.send.assert_not_called()
+                self.assertNotIn(call(dict(self.worker, review_folder=live['folder'])), self.scope.call_args_list)
+                self.assertIn('scope_since', self.links()[0])
+
+    def test_unreadable_review_finds_named_sibling_for_both_reviewers(self):
+        self.entries.append(dict(self.reviewer, id='%21'))
+        self.states['%21'] = 'Idle'
+        self.add(reviewer='%21', reset=False)
+        live = self.named_sibling(unreadable=True)
+        self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+        self.request_review()
+        self.assert_named_sibling_requested(live, reviewers=('%12', '%21'))
+        self.list_worktrees.assert_called_once_with(self.REPO['path'])
+
+    def assert_named_scope_waits_then_pauses(self):
+        _, _, finished = self.turn_source(self.worker)
+        with own_time(review_links, time=Mock(return_value=finished + 1)) as clock:
+            self.request_review()
+            link, = self.links()
+            self.assertEqual(link['scope_since'], clock.return_value)
+            self.assertNotIn('unreadable', link)
+            self.alert.assert_not_called()
+            self.send.assert_not_called()
+
+            clock.return_value += review_links.SCOPE_WAIT
+            self.observe(elapsed=review_links.SCOPE_WAIT)
+
+        self.assertTrue(self.links()[0]['unreadable'])
+        self.alert.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_user_turn_without_named_head_keeps_scope_wait(self):
+        self.named_sibling()
+        self.reply.return_value = 'Committed the fix.'
+        self.assert_named_scope_waits_then_pauses()
+        self.list_worktrees.assert_not_called()
+
+    def test_listed_named_sibling_must_have_a_verified_clean_head(self):
+        rows = self.file.read_bytes()
+        for case in ('dirty', 'moved HEAD', 'different Git directory', 'different repository'):
+            with self.subTest(case=case):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.list_worktrees.reset_mock()
+                live = self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                if case == 'dirty':
+                    live['dirty'] = True
+                elif case == 'moved HEAD':
+                    live['commit'] = self.HASH
+                elif case == 'different Git directory':
+                    self.git_dirs[live['folder']] = {**live['git_dir'], 'ino': 4}
+                else:
+                    self.repos[live['folder']] = {**self.REPO, 'ino': 78}
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+                self.assertIn(call(dict(self.worker, review_folder=live['folder'])),
+                              self.scope.call_args_list)
+
+    def test_listed_named_sibling_must_be_unique(self):
+        rows = self.file.read_bytes()
+        for other_head in (self.NEXT, 'a2f1' * 16):
+            with self.subTest(other_head=other_head):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.list_worktrees.reset_mock()
+                self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                self.reply.return_value = f'HEAD {self.NEXT}. Also {other_head}.'
+                self.worktrees.append(('/work/other', other_head))
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+                self.assertTrue(all('review_folder' not in call.args[0] for call in self.scope.call_args_list))
+
+    def test_worktree_listing_unavailable_keeps_scope_wait(self):
+        rows = self.file.read_bytes()
+        for error in (None, OSError('cannot list')):
+            with self.subTest(error=error):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.list_worktrees.reset_mock()
+                self.named_sibling()
+                self.scope.return_value = review_links.ScopeUnconfirmed(reason='log')
+                self.worktrees = None
+                self.list_worktrees.side_effect = error or (lambda git_dir: self.worktrees)
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_called_once_with(self.REPO['path'])
+
+    def test_dirty_first_candidate_at_named_head_prevents_worktree_listing(self):
+        live = self.named_sibling()
+        live['dirty'] = True
+        self.worktrees.append(('/work/other', self.NEXT))
+        self.assert_named_scope_waits_then_pauses()
+        self.list_worktrees.assert_not_called()
+        self.assertIn(call(dict(self.worker, review_folder=live['folder'], review_git_dir=live['git_dir'])),
+                      self.scope.call_args_list)
+
+    def test_short_hash_and_adjacent_word_do_not_list_worktrees(self):
+        rows = self.file.read_bytes()
+        for reply in (self.NEXT[:12], f'x{self.NEXT}'):
+            with self.subTest(reply=reply):
+                self.file.write_bytes(rows)
+                self.alert.reset_mock()
+                self.named_sibling()
+                self.reply.return_value = f'Committed {reply}.'
+                self.assert_named_scope_waits_then_pauses()
+                self.list_worktrees.assert_not_called()
 
     def test_agent_retry_needs_a_finished_time_even_when_the_reply_names_clean_head(self):
         self.unreadable_review()
