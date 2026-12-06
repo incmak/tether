@@ -28,6 +28,8 @@ import commit_gate
 import delegate
 import helper_close
 import injected_prompts
+import parser_store
+import paths
 import review_links
 import review_scope
 import server
@@ -191,6 +193,45 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertNotIn('Unrelated reply', self.send.call_args.args[1])
         self.assertFalse(self.links()[0]['awaiting'])
         self.assertNotIn('request_id', self.links()[0])
+
+    def test_unkeyed_queued_message_keeps_approval_forwardable_once_after_watcher_restart(self):
+        self.bind()
+        self.repos['/work/my tree'] = self.REPO
+        path, request = self.review_transcript()
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertEqual(link['review_commit'], self.HASH)
+        self.enterContext(patch.object(paths, 'PARSERS', self.file.parent / 'parsers'))
+        store = parser_store.ParserStore('review', server.REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
+        write_records(path, [claude('user', request)])
+        with patch.object(server, 'REVIEW_PARSERS', store):
+            self.assertIs(server.review_reply(self.reviewer, link['request_id']), review_links.REPLY_PENDING)
+        store.save()
+
+        # A queued Claude message without a review id belongs to the running request.
+        queued = {'type': 'attachment', 'isSidechain': False, 'renderedRole': 'system', 'version': '2.1.335',
+                  'attachment': {'type': 'queued_command', 'prompt': 'Continue the existing review.',
+                                 'commandMode': 'prompt', 'origin': {'kind': 'human'}, 'humanTurn': True}}
+        write_records(path, [queued, claude_final(f'APPROVED {self.HASH}'), CLAUDE_DONE], mode='a')
+        self.send.assert_not_called()
+
+        restart = parser_store.ParserStore(store.name, store.version, pending=store.pending)
+        self.assertIn(self.reviewer['id'], restart.records)
+        with patch.object(server, 'REVIEW_PARSERS', restart), \
+                patch.object(review_links, '_feedback_in_flight', {}), \
+                patch.object(review_links, '_last_sent', {}), \
+                patch.object(review_links, '_last_defer_probe', {}):
+            self.observe()
+            self.send.assert_called_once_with(self.worker, ANY, 'Idle')
+            self.assertTrue(self.send.call_args.args[1].startswith(f'[Tether review] Approved by the reviewer tab '
+                                                                  f'(%12) for commit {self.HASH}:'))
+            for _ in range(3):
+                self.observe()
+            self.send.assert_called_once()
+
+        link, = self.links()
+        self.assertEqual(link['approved_commit'], self.HASH)
+        self.assertFalse(link['awaiting'])
 
     def test_busy_review_forwards_queued_request_reply_on_first_idle(self):
         self.observe(**{'%12': 'Working'})
