@@ -15,7 +15,6 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 import attention
-from approval_labels import one_time_index, reject_index
 import injected_prompts
 import paths
 from notification_priority import classify
@@ -353,16 +352,18 @@ RISKY = re.compile(r'\brm\b|\brmdir\b|\bdelete\b|\bdrop\b|\btruncate\b|--force\b
                    r'\bdeploy|\bkill\b|\bsudo\b|\bdd\b|\bmkfs|\bchmod\b|\bchown\b|terraform\s+(?:apply|destroy)|kubectl\s+(?:delete|apply)|gcloud\b.*\b(?:delete|deploy)', re.I)
 
 
-def quick_approval(approval, agent=None):
-    """The approval id when a notification may offer Approve and Deny: a live plain prompt whose one-time Yes and No rows
-    are the ones respond_approval answers with (approval_labels). Plan menus and folder-trust prompts need the full view,
-    so they get no buttons."""
+def quick_approval(approval):
+    """The approval id when a notification may offer Approve and Deny: a live plain prompt where the screen parser found
+    the one-time Yes and the No rows that respond_approval answers with (its `answers`). Plan menus and folder-trust
+    prompts need the full view, so they get no buttons."""
     if not isinstance(approval, dict) or not approval.get('actionable') or not approval.get('id'):
         return None
-    texts = [str(option.get('text', '')) for option in approval.get('options') or [] if isinstance(option, dict)]
-    once = one_time_index(texts, agent) is not None
-    reject = reject_index(texts)
-    deny = reject is not None and re.match(r'No\b', texts[reject], re.I) is not None  # Deny never picks Cancel or Exit.
+    options = [option for option in approval.get('options') or [] if isinstance(option, dict)]
+    texts = [str(option.get('text', '')) for option in options]
+    answers = approval.get('answers') if isinstance(approval.get('answers'), dict) else {}
+    label = {option.get('id'): str(option.get('text', '')) for option in options}
+    once = answers.get('approve') in label
+    deny = re.match(r'No\b', label.get(answers.get('reject'), ''), re.I) is not None  # Deny never picks Cancel or Exit.
     special = any(re.search(r'keep planning|trust|auto mode|manually approve', text, re.I) for text in texts)
     summary = ' '.join(re.sub(r'[\u2500-\u257f]', ' ', str(approval.get('text') or '')).split())
     # Risky or long requests are approved in the app, where the whole request is on screen.
@@ -476,7 +477,7 @@ class Notifier:
                        else reply_summary(ask.get('question') or ask.get('text')) or reply_summary(preview))
             if summary:
                 payload['body'] += ': ' + summary
-        quick = quick_approval(pending, entry.get('agent'))
+        quick = quick_approval(pending)
         if quick:
             # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))

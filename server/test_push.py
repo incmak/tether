@@ -348,35 +348,34 @@ class PushTests(unittest.TestCase):
     def test_approval_push_offers_approve_and_deny_only_for_a_plain_yes_no_prompt(self):
         options = lambda *texts: [{'id': i + 1, 'text': t} for i, t in enumerate(texts)]
         command = {'id': 'abc', 'actionable': True, 'text': '╭──╮\n│ Bash command │\n│   git push -q example-user HEAD │\n│ Push the branch │',
-                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)')}
+                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)'),
+                   'answers': {'approve': 1, 'reject': 3}}
+        # The screen parser decides which rows answer "approve" and "reject" (terminal_input.approval `answers`, B967);
+        # the notification offers buttons only when both are set and Deny lands on a "No" row.
         cases = [(command, True),
                  (dict(command, actionable=False), False),
                  (dict(command, id=None), False),
+                 ({k: v for k, v in command.items() if k != 'answers'}, False),
+                 (dict(command, answers={'approve': None, 'reject': 3}), False),
+                 (dict(command, answers={'approve': 1, 'reject': None}), False),
+                 (dict(command, answers={'approve': 4, 'reject': 3}), False),
+                 (dict(command, options=options('Yes', 'Cancel', 'No'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes', 'Exit'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes, run command', 'Yes, and always allow in this conversation', 'No, cancel'),
+                       answers={'approve': 1, 'reject': 3}), True),
                  (dict(command, options=options('Yes, auto mode', 'Yes, manually approve edits', 'No, keep planning')), False),
                  (dict(command, options=options('Yes, I trust this folder', 'No, exit')), False),
-                 (dict(command, options=options("Yes, and don't ask again", 'No')), False),
                  (dict(command, text='Bash command\n  rm -rf build/'), False),
                  (dict(command, text='Bash command\n  git push --force origin main'), False),
                  (dict(command, text='Bash command\n  git push -qf origin main'), False),
                  (dict(command, text='Bash command\n  gcloud run deploy api'), False),
                  (dict(command, text='Bash command\n  echo ' + 'x' * 200), False)]
-        cases = [(approval, offered, agent) for approval, offered in cases for agent in (None, 'claude', 'codex', 'antigravity')]
-        # B967: Antigravity's one-time row counts only on an Antigravity pane; its other labels are unknown, so no buttons.
-        agy = dict(command, options=options('Yes, run command', 'Yes, and always allow in this conversation',
-                                            'Yes, and always allow for commands that start with echo', 'No, cancel'))
-        cases += [(agy, True, 'antigravity'), (agy, False, 'claude'), (agy, False, 'codex'), (agy, False, None)]
-        cases += [(dict(command, options=options(label, 'No, cancel')), False, 'antigravity') for label in (
-            'Yes, allow access', 'Yes, run command again to rewind', 'Yes, elevate', 'Yes, allow tool call',
-            'Yes, and always allow access', 'Yes, grant permission for X', 'Yes, run command (y)', 'Yes, run command.')]
-        # Deny answers the first reject row; the buttons stay for a "No" row only, as before (Cancel or Exit get none).
-        cases += [(dict(command, options=options('Yes', label)), False, agent)
-                  for label in ('Cancel', 'Exit', 'Reject') for agent in ('codex', 'claude', 'antigravity')]
-        cases += [(dict(command, options=options('Yes', 'Cancel', 'No')), False, 'codex')]
-        for approval, offered, agent in cases:
-            with self.subTest(options=[o['text'] for o in approval['options']], actionable=approval['actionable'], id=approval['id'], agent=agent):
+        for approval, offered in cases:
+            with self.subTest(options=[o['text'] for o in approval['options']], answers=approval.get('answers'),
+                              actionable=approval['actionable'], id=approval['id']):
                 send = Mock()
                 notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
-                notifier.observe(dict(self.entry, thread='t1', agent=agent), {'state': 'Approval', 'approval': approval})
+                notifier.observe(dict(self.entry, thread='t1'), {'state': 'Approval', 'approval': approval})
                 payload, urgent = send.call_args.args
                 self.assertTrue(urgent)
                 if offered:

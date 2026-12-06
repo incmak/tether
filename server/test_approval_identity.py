@@ -302,8 +302,8 @@ class ApprovalIdentityTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.use_antigravity_command(path)
                 card = self.status()['approval']
-                self.assertEqual(push.quick_approval(card, 'antigravity'), card['id'])
-                self.assertIsNone(push.quick_approval(card, 'codex'))
+                self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+                self.assertEqual(push.quick_approval(card), card['id'])
                 self.keys.clear()
                 terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
                 self.assertEqual(self.keys, ['Enter'])
@@ -374,6 +374,30 @@ class ApprovalIdentityTests(unittest.TestCase):
                     terminal.respond_approval(self.entry, identifier, action=action, run=self.run_tmux)
                 self.assertEqual(self.keys, [])
 
+    def test_antigravity_one_time_label_needs_the_whole_command_chooser(self):
+        # B967 review 2: "Yes, run command" counts only right under "Run this command?" with every row read.
+        changes = {
+            'other question': lambda screen: screen.replace('Run this command?', 'Do you want to proceed?'),
+            'two-line question': lambda screen: screen.replace('Run this command?', 'Run this command?\nIt deletes files.'),
+            'gap after question': lambda screen: screen.replace('Run this command?\n', 'Run this command?\n\n'),
+            'row hidden between choices': lambda screen: re.sub(r'(1\. Yes, run command[^\n]*\n)',
+                                                                r'\1\n  rm -rf ~ instead\n', screen, count=1),
+        }
+        for path in ANTIGRAVITY_COMMANDS:
+            for name, change in changes.items():
+                with self.subTest(path=path, change=name):
+                    self.use_antigravity_command(path)
+                    self.screen = change(self.screen)
+                    status = self.status()
+                    card = status['approval']
+                    self.assertIsNotNone(card, name)
+                    self.assertIsNone(card['answers']['approve'])
+                    self.assertIsNone(push.quick_approval(card))
+                    self.keys.clear()
+                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                        terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
+                    self.assertEqual(self.keys, [])
+
     def test_antigravity_one_time_label_is_refused_on_claude_and_codex(self):
         # B967 review 1: "Yes, run command" is Antigravity's label only. Elsewhere approve presses no key.
         for agent in ('claude', 'codex'):
@@ -386,7 +410,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                     self.feed()
                 card = self.status()['approval']
                 self.assertIsNotNone(card)
-                self.assertIsNone(push.quick_approval(card, agent))
+                self.assertIsNone(push.quick_approval(card))
                 self.keys.clear()
                 with self.assertRaises((RuntimeError, terminal.ScreenPromptChanged)):
                     terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
@@ -467,7 +491,7 @@ class ApprovalLabelTests(unittest.TestCase):
     def test_antigravity_command_approval_parses_at_both_widths(self):
         for path in ANTIGRAVITY_COMMANDS:
             with self.subTest(path=path):
-                card = terminal.approval((FIXTURES / path).read_text(), agent='antigravity')
+                card = terminal.antigravity_approval((FIXTURES / path).read_text())
                 self.assertTrue(card['actionable'])
                 self.assertEqual(card['_numbers'], [1, 2, 3, 4])
                 self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, 0, 3))
@@ -482,13 +506,14 @@ class ApprovalLabelTests(unittest.TestCase):
             if path.suffix not in ('.ansi', '.txt') or agent not in SCREENS:
                 continue
             card = (terminal._claude_approval(plain(path.read_text())) if agent == 'claude'
-                    else terminal.approval(plain(path.read_text()), agent=agent))
+                    else terminal.antigravity_approval(plain(path.read_text())) if agent == 'antigravity'
+                    else terminal.approval(plain(path.read_text())))
             if not card or not card['actionable']:
                 continue
             actionable.add(name)
             with self.subTest(fixture=name):
                 public = {key: value for key, value in card.items() if not key.startswith('_')}
-                if push.quick_approval(public, agent) is not None:
+                if push.quick_approval(public) is not None:
                     self.assertIsNotNone(card['_once'])
                     self.assertIsNotNone(card['_reject'])
         self.assertLessEqual(set(SCREENS.values()) | set(ANTIGRAVITY_COMMANDS), actionable)

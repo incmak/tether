@@ -581,6 +581,9 @@ def joined_lines(lines):
 
 
 
+AGY_COMMAND_QUESTION = 'Run this command?'
+
+
 def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Expose the native chooser; every submitted choice requires an explicit
     # user selection tied to this exact request. Never auto-accept a default.
@@ -642,6 +645,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
     options = []
     numbers = []
+    gap = False
     last = choices[-1][0] + 1
     for index, (line, _, label) in enumerate(choices):
         number = choice_numbers[index]
@@ -669,6 +673,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
                     complete = False  # A foreign row (including a new frame) interrupts the choice list.
                 break
             if not part.strip() or RULE_LINE.match(part) or INPUT_HINT.search(part) or re.match(r'^\s*(?:Enter|Esc)\b', part, re.I):
+                if index + 1 < len(choices):
+                    gap = True  # Rows between two choices were left out of the options.
                 break
             continuation.append(part.strip())
             if index == len(choices) - 1:
@@ -687,7 +693,11 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    once = one_time_index((option['text'] for option in options), 'claude' if claude else agent)
+    # Antigravity's "Yes, run command" counts only in its own command chooser, read whole: the question line, then the
+    # rows at once, with no row left out between choices (B967 review 2).
+    agy_command = (agent == 'antigravity' and not claude and not gap and question == AGY_COMMAND_QUESTION
+                   and question_end == start + 1 and choices[0][0] == question_end)
+    once = one_time_index((option['text'] for option in options), agy_command=agy_command)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -703,11 +713,19 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             '_numbers': numbers,
             '_selected': selected, '_once': once,
             '_reject': reject,
+            # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
+            # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
+            'answers': {'approve': None if once is None else numbers[once],
+                        'reject': None if reject is None else numbers[reject]},
             # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
             # trust option. The question names files the agent chose, so its words alone never decide this.
             '_trust': trust and (claude or not any(
                 NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
                 re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
+
+
+def antigravity_approval(screen):
+    return approval(screen, agent='antigravity')
 
 
 def claude_approval_request(lines, question, tops, plan):
@@ -2772,7 +2790,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
-    pending = parse_screen(_claude_approval if entry['agent'] == 'claude' else approval, screen)
+    pending = parse_screen({'claude': _claude_approval, 'antigravity': antigravity_approval}.get(entry['agent'], approval), screen)
     if pending:
         if not read_only:
             prompt_actions.ledger.forget(entry['id'])
