@@ -865,12 +865,24 @@ def held():
     return _reviewers(held_only=True)
 
 
-def stalled():
-    """Stalled reviews grouped by worker pane, including previews after push delivery."""
+def _current_pair(link, worker_thread, reviewer_thread):
+    """The link belongs to the conversations that the worker and reviewer panes show now (an unbound side matches)."""
+    return (link.get('worker_thread') in (None, worker_thread)
+            and link.get('reviewer_thread') in (None, reviewer_thread))
+
+
+def stalled(threads):
+    """Stalled reviews grouped by worker pane, including previews after push delivery.
+
+    threads maps each live pane to its current conversation. A stall from an earlier conversation of either tab is
+    not listed: its card would answer a review that the tab no longer shows."""
     with _lock:
         result = {}
         for link in _read():
             if not _is_link(link) or not all(re.fullmatch(r'%[0-9]+', link[key]) for key in ('worker', 'reviewer')):
+                continue
+            if (link['worker'] not in threads or link['reviewer'] not in threads
+                    or not _current_pair(link, threads[link['worker']], threads[link['reviewer']])):
                 continue
             request_id = link.get('stalled')
             if not isinstance(request_id, str) or not re.fullmatch(r'[0-9a-f]{8}', request_id):
@@ -1259,7 +1271,9 @@ def _raise_stall(link, request_id, reply):
                 awaiting=False, stall_alert={'id': request_id, 'preview': preview})
 
 
-def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, reviewer_entry=None):
+def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, reviewer_entry=None, conversations=None):
+    """Answer a stalled review. conversations: (worker thread, reviewer thread) that the panes show now. The UI and push
+    actions always pass it, so a stall of an earlier conversation of either tab refuses."""
     if not all(isinstance(pane, str) and re.fullmatch(r'%[0-9]+', pane)
                for pane in (worker, reviewer)) or not (
             isinstance(request_id, str) and re.fullmatch(r'[0-9a-f]{8}', request_id)):
@@ -1268,7 +1282,8 @@ def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, rev
         links = _read()
         link = next((item for item in links if _is_link(item)
                      and item.get('worker') == worker and item.get('reviewer') == reviewer
-                     and item.get('stalled') == request_id), None)
+                     and item.get('stalled') == request_id
+                     and (conversations is None or _current_pair(item, *conversations))), None)
         if link is None:
             raise ValueError('This review is no longer stalled.')
         if action not in ('resend', 'latest'):

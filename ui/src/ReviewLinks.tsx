@@ -40,18 +40,21 @@ export function ReviewGrantButton({ api, pane, onChanged, onToast, onGranted }: 
 
 // A stalled review (B1051): Tether could not read the reviewer's reply. Ask the reviewer again, or send its latest
 // reply to this tab. The same choice as the push notification; the server checks the review id, so a second answer fails.
+// A refusal shows in the card itself: in the popover, the chat's toast sits outside the modal.
 export function StalledReview({ api, worker, stall, onChanged, onToast, onDone }: {
   api: Api; worker: string; stall: ReviewStall; onChanged: () => void; onToast: (text: string) => void; onDone?: () => void
 }) {
   const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
   async function resume(action: 'resend' | 'latest') {
     setPending(true)
+    setError('')
     try {
       await api('review-stalled', { worker, reviewer: stall.reviewer, id: stall.id, action })
       onToast(action === 'resend' ? 'Asked the reviewer again.' : 'Sent the reviewer’s latest reply.')
       onDone?.()
     } catch (failure) {
-      onToast(`Review not resumed: ${errorText(failure)}`)
+      setError(`Not done: ${errorText(failure)}`)
     } finally {
       setPending(false)
       onChanged()
@@ -63,6 +66,7 @@ export function StalledReview({ api, worker, stall, onChanged, onToast, onDone }
       <button type="button" className="secondary" disabled={pending} onClick={() => void resume('resend')}>Ask again</button>
       <button type="button" className="secondary" disabled={pending} onClick={() => void resume('latest')}>Send this reply</button>
     </div>
+    {error && <p className="review-stalled-error" role="alert">{error}</p>}
   </div>
 }
 

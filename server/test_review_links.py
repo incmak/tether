@@ -1267,6 +1267,28 @@ class ReviewLinksTests(unittest.TestCase):
                                               last_reply=self.reply, reviewer_entry=self.reviewer)
         self.assertTrue(updated['awaiting'])
 
+    def threads(self, **changed):
+        """The panes' current conversations, as build_listing passes them to stalled()."""
+        return {'%13': WORKER_THREAD, '%12': THREAD, '%22': THREAD, '%21': THREAD, **changed}
+
+    def test_stalled_card_and_actions_follow_the_current_conversations(self):
+        request_id = self.stall_review()
+        self.assertEqual([item['id'] for item in review_links.stalled(self.threads())['%13']], [request_id])
+        for side in ('%13', '%12'):
+            with self.subTest(switched=side):
+                self.assertEqual(review_links.stalled(self.threads(**{side: 'another-thread'})), {})
+                self.assertEqual(review_links.stalled({k: v for k, v in self.threads().items() if k != side}), {})
+                worker_thread, reviewer_thread = ('another-thread', THREAD) if side == '%13' else (WORKER_THREAD, 'another-thread')
+                for action in ('resend', 'latest'):
+                    with self.assertRaisesRegex(ValueError, 'no longer stalled'):
+                        review_links.resume_stalled('%13', '%12', request_id, action, last_reply=self.reply,
+                                                    reviewer_entry=self.reviewer,
+                                                    conversations=(worker_thread, reviewer_thread))
+        self.assertEqual(self.links()[0]['stalled'], request_id)
+        updated = review_links.resume_stalled('%13', '%12', request_id, 'resend',
+                                              conversations=(WORKER_THREAD, THREAD))
+        self.assertNotIn('stalled', updated)
+
     def test_stalled_listing_keeps_preview_after_push_delivery(self):
         self.alert.side_effect = RuntimeError('Push service unavailable.')
         self.reply.return_value = '  First line\n' + 'x' * 120 + '  '
@@ -1274,30 +1296,30 @@ class ReviewLinksTests(unittest.TestCase):
         preview = 'First line ' + 'x' * 109 + '…'
         expected = {'%13': [{'reviewer': '%12', 'id': request_id, 'preview': preview}]}
         self.assertIn('stall_alert', self.links()[0])
-        self.assertEqual(review_links.stalled(), expected)
+        self.assertEqual(review_links.stalled(self.threads()), expected)
         self.alert.reset_mock(side_effect=True)
         self.observe()
         self.assert_raised_stall(request_id, preview)
         self.assertNotIn('stall_alert', self.links()[0])
-        self.assertEqual(review_links.stalled(), expected)
+        self.assertEqual(review_links.stalled(self.threads()), expected)
 
     def test_stalled_listing_clears_after_either_resume_action(self):
         for action in ('resend', 'latest'):
             with self.subTest(action=action):
                 self.add()
                 request_id = self.stall_review()
-                self.assertEqual(review_links.stalled()['%13'][0]['id'], request_id)
+                self.assertEqual(review_links.stalled(self.threads())['%13'][0]['id'], request_id)
                 updated = review_links.resume_stalled('%13', '%12', request_id, action,
                                                       last_reply=self.reply, reviewer_entry=self.reviewer)
                 self.assertNotIn('stalled_preview', updated)
-                self.assertEqual(review_links.stalled(), {})
+                self.assertEqual(review_links.stalled(self.threads()), {})
 
     def test_stalled_listing_reads_legacy_links_with_or_without_pending_push(self):
         legacy = dict(worker='%13', reviewer='%12', stalled='1234abcd', stalled_reply='digest')
         pending = dict(legacy, reviewer='%22', stalled='5678abcd',
                        stall_alert={'id': '5678abcd', 'preview': 'Pending push.'})
         self.file.write_text(json.dumps([legacy, pending]))
-        self.assertEqual(review_links.stalled(), {'%13': [
+        self.assertEqual(review_links.stalled(self.threads()), {'%13': [
             {'reviewer': '%12', 'id': '1234abcd', 'preview': ''},
             {'reviewer': '%22', 'id': '5678abcd', 'preview': 'Pending push.'},
         ]})
@@ -1310,7 +1332,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.file.write_text(json.dumps(rows))
         cleaned = (row for row in review_links._read() if 'reviewer' in row)
         self.assertTrue(all('stalled_preview' not in row for row in cleaned))
-        self.assertEqual(review_links.stalled(), {'%13': [
+        self.assertEqual(review_links.stalled(self.threads()), {'%13': [
             {'reviewer': '%12', 'id': '1234abcd', 'preview': ''},
         ]})
 
@@ -1595,9 +1617,19 @@ class ReviewLinksTests(unittest.TestCase):
                                ({'worker': '%13;pwd'}, 'This review is no longer stalled.'),
                                ({'id': None}, 'This review is no longer stalled.'),
                                ({'action': 'stop'}, 'Choose resend or latest.')]:
-            with self.subTest(changes=changes):
+            with self.subTest(changes=changes), \
+                    patch.object(server, 'sessions', return_value=[self.worker, self.reviewer]):
                 self.stalled_request({**payload, **changes}).assert_called_once_with(400, {'error': error})
                 self.assertEqual(self.file.read_bytes(), before)
+        # B1051: a tab that now shows another conversation cannot answer the old stall, by card or by push.
+        for switched in (dict(self.worker, thread='another-thread'), dict(self.reviewer, thread='another-thread')):
+            panes = [switched if pane['id'] == switched['id'] else pane for pane in (self.worker, self.reviewer)]
+            for action in ('resend', 'latest'):
+                with self.subTest(switched=switched['id'], action=action), \
+                        patch.object(server, 'sessions', return_value=panes), patch.object(server, 'last_reply', self.reply):
+                    self.stalled_request({**payload, 'action': action}).assert_called_once_with(
+                        400, {'error': 'This review is no longer stalled.'})
+                    self.assertEqual(self.file.read_bytes(), before)
 
     def test_old_link_without_request_id_uses_last_reply(self):
         self.request_review()

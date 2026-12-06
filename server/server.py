@@ -1336,7 +1336,7 @@ def build_listing():
     links = paused = held = stalls = {}
     try:
         links, paused, held = review_links.reviewed_by(), review_links.paused(), review_links.held()
-        stalls = review_links.stalled()
+        stalls = review_links.stalled({entry['id']: helper_tabs._thread(entry) for entry in entries})
     except Exception:  # a review-store read error must not hide the session list
         pass
     try:
@@ -4688,11 +4688,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'stopped': review_links.remove(worker, reviewer)})
                 return
             if self.path == '/mobile/api/review-stalled':
-                reviewer = None
-                if body.get('action') == 'latest':
-                    reviewer = next((entry for entry in current_sessions() if entry['id'] == body.get('reviewer')), None)
+                # Both tabs must still show the conversations of the stalled review (B1051).
+                by_id = {entry['id']: entry for entry in current_sessions()}
+                worker, reviewer = by_id.get(body.get('worker')), by_id.get(body.get('reviewer'))
+                if worker is None or reviewer is None:
+                    raise ValueError('This review is no longer stalled.')
                 review_links.resume_stalled(body.get('worker'), body.get('reviewer'), body.get('id'),
-                                            body.get('action'), last_reply=last_reply, reviewer_entry=reviewer)
+                                            body.get('action'), last_reply=last_reply, reviewer_entry=reviewer,
+                                            conversations=(helper_tabs._thread(worker), helper_tabs._thread(reviewer)))
                 self.respond(200, {'ok': True})
                 return
             if self.path in ('/mobile/api/continue-preview', '/mobile/api/continue'):

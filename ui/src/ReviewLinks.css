@@ -47,5 +47,6 @@
 .review-stalled-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .review-stalled-buttons button { min-height: 44px; }
 .review-message .review-stalled { margin-top: 8px; }
+.review-stalled p.review-stalled-error { color: var(--error); }
 .review-count.review-alert { color: var(--text); font-weight: 700; }
 @media (pointer: fine) { .review-stalled-buttons button { min-height: 34px; } }
