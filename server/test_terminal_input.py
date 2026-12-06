@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
 
@@ -431,10 +432,14 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.capture.return_value = frame('recently_blocked', 'ansi')
         for agent in ('codex', 'antigravity', 'shell'):
             with self.subTest(agent=agent):
+                self.capture.reset_mock()
                 self.entry['agent'] = agent
                 self.assertEqual(self.request(), (400, {'error': 'Open Recently blocked first.'}))
-        self.capture.assert_not_called()
-        self.run.assert_not_called()
+                if agent == 'antigravity':
+                    self.capture.assert_called_once_with(self.entry, ANY, styled=True)
+                else:
+                    self.capture.assert_not_called()
+                self.run.assert_not_called()
 
     def test_retry_uses_verified_live_styled_screen_under_lock(self):
         def capture(config, run, styled=False):
@@ -455,6 +460,52 @@ class PermissionsKeyRouteTests(unittest.TestCase):
         self.assertEqual(self.request(thread='old')[0], 409)
         self.capture.assert_not_called()
         self.run.assert_not_called()
+
+
+class AntigravityTrustKeyTests(unittest.TestCase):
+    fixtures = FIXTURES / 'antigravity_1.5.25_trust'
+    entry = {'id': '%811', 'agent': 'antigravity', 'owner_pid': 811, 'writable': True}
+    tool_approval = FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi'
+
+    def test_guard_refuses_keys_on_trust_captures(self):
+        for width in (120, 50, 36):
+            for suffix in ('txt', 'ansi'):
+                with self.subTest(width=width, suffix=suffix):
+                    screen = (self.fixtures / f'trust_{width}.{suffix}').read_text()
+                    run = Mock(return_value=SimpleNamespace(stdout=screen))
+                    with self.assertRaises(terminal.ScreenPromptChanged):
+                        terminal.refuse_antigravity_trust_key(self.entry, run)
+                    run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                                check=True, capture_output=True, text=True, timeout=5)
+
+    def test_guard_allows_idle_and_tool_approval_screens(self):
+        for fixture in (self.fixtures / 'after_yes_120.txt', self.tool_approval):
+            with self.subTest(fixture=fixture.name):
+                run = Mock(return_value=SimpleNamespace(stdout=fixture.read_text()))
+                self.assertIsNone(terminal.refuse_antigravity_trust_key(self.entry, run))
+                run.assert_called_once_with([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.entry['id']],
+                                            check=True, capture_output=True, text=True, timeout=5)
+
+    def test_live_status_exposes_no_raw_keys_for_antigravity_trust(self):
+        for width in (120, 50, 36):
+            with self.subTest(width=width):
+                screen = (self.fixtures / f'trust_{width}.ansi').read_text()
+                run = Mock(return_value=SimpleNamespace(stdout=screen))
+                card = terminal.live_status(self.entry, run, read_only=True)['approval']
+                self.assertEqual(card['screenKeys'], [])
+                self.assertTrue(card['actionable'])
+                self.assertEqual([option['text'] for option in card['options']],
+                                 ['Yes, I trust this folder', 'No, exit'])
+
+    def test_live_status_omits_screen_keys_for_codex_trust_and_antigravity_tool_approval(self):
+        codex_trust = 'Do you trust this folder?\n› Yes, I trust this folder\n  No, exit\n'
+        self.assertTrue(terminal.approval(codex_trust)['_trust'])
+        for agent, screen in (('codex', codex_trust), ('antigravity', self.tool_approval.read_text())):
+            with self.subTest(agent=agent):
+                run = Mock(return_value=SimpleNamespace(stdout=screen))
+                card = terminal.live_status(dict(self.entry, agent=agent), run, read_only=True)['approval']
+                self.assertTrue(card['actionable'])
+                self.assertNotIn('screenKeys', card)
 
 
 if __name__ == '__main__':

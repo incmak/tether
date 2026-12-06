@@ -65,6 +65,7 @@ ORIGINALS = [
     ('terminal_replies', ('claude', 'BANNER_START'), 'CLAUDE_BANNER_START', (r'Claude Code v\d'), 0),
     ('terminal_replies', ('claude', 'BANNER_END'), 'CLAUDE_BANNER_END', (r'^\s*(?:─{3,}|[❯>!]|⏺|●)'), 0),
     ('terminal_replies', ('codex', 'REPLIES_CONTEXT'), 'CONTEXT_LINE', (r'.*·\s*Context\b'), 0),
+    ('terminal_replies', ('antigravity', 'BANNER_START'), 'AGY_BANNER_START', (r'Antigravity CLI \d'), 0),
     ('terminal_replies', ('antigravity', 'BANNER_END'), 'AGY_BANNER_END', (r'^\s*─{3,}'), 0),
     ('prompt_actions', ('codex', 'REPORT_RULE'), 'RULE', (r'^\s*[─━═-]{3,}\s*$'), 0),
     ('codex_command_center', ('codex', 'CENTER_TITLE'), 'TITLE_ROW', (r'  Agent command center  Group: (Project|Directory|Status|Model)  g'), 0),

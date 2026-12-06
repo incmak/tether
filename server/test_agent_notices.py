@@ -167,6 +167,22 @@ class StartupBannerTests(unittest.TestCase):
         self.assertIn('Verbosity now defaults to medium', text)
         self.assertNotIn('@', text)
 
+    def test_agy_trust_prompt_is_not_a_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        for width in (120, 50, 36):
+            with self.subTest(width=width):
+                screen = (fixtures / f'trust_{width}.txt').read_text()
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_banner_after_trusting_folder(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        text = terminal_replies.banner_text('antigravity', (fixtures / 'after_yes_120.txt').read_text())
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
+        self.assertNotIn('@', text)
+
     def test_no_banner_on_other_screens(self):
         import terminal_replies
         self.assertEqual(terminal_replies.banner_text('codex', 'just some output'), '')

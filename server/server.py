@@ -5117,6 +5117,9 @@ class Handler(BaseHTTPRequestHandler):
                                 escape_sent(config)
                     else:
                         verify(config)
+                        if config['agent'] == 'antigravity':
+                            from terminal_input import refuse_antigravity_trust_key
+                            refuse_antigravity_trust_key(config, subprocess.run)
                         if key == 'r':
                             self.respond(400, {'error': 'Open Recently blocked first.'})
                             return

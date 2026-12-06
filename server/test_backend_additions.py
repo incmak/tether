@@ -107,6 +107,33 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'key': 'C-c'})[0], 409)
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-z'})[0], 400)
 
+    def test_antigravity_trust_rejects_escape_and_control_c_without_sending_keys(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        self.run.return_value.stdout = (fixtures / 'trust_50.ansi').read_text()
+        for key in ('Escape', 'C-c'):
+            with self.subTest(key=key):
+                self.run.reset_mock()
+                body = {'session': '%12', 'thread': CHAT, 'key': key,
+                        'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+                self.assertEqual(self.request('/mobile/api/key', body), (409, {
+                    'error': 'Antigravity is asking whether to trust this folder. Answer with Yes or No in the chat; '
+                             'Esc and other keys close Antigravity here.',
+                }))
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
+    def test_antigravity_idle_screen_allows_escape(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        self.run.return_value.stdout = (fixtures / 'after_yes_120.txt').read_text()
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape',
+                'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+        self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [
+            [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%12'],
+            [paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+        ])
+
     def test_stop_escape_returns_restored_text_under_send_lock(self):
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]

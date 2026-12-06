@@ -1054,6 +1054,19 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
+class AntigravityTrustKey(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'Antigravity is asking whether to trust this folder. '
+                              'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
+
+
+def refuse_antigravity_trust_key(entry, run=subprocess.run):
+    if entry.get('agent') == 'antigravity':
+        screen = prompt_actions.plain(capture(entry, run, styled=True))
+        if (approval(screen) or {}).get('_trust'):
+            raise AntigravityTrustKey()
+
+
 def screen_stamp(entry):
     """Return the transcript revision, or None when an expected transcript is unreadable."""
     if transcript := entry.get('transcript'):
@@ -2382,6 +2395,8 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
     if text_id and entry['agent'] != 'claude':
         status['approval']['id'] = identifier
         status['approval']['text_id'] = text_id
+        if entry['agent'] == 'antigravity' and trust:
+            status['approval']['screenKeys'] = []
     if status.get('attention'):
         status['attention'] = deepcopy(status['attention'])
     if not read_only and (status.get('attention') or {}).get('reason') != 'command-center':

@@ -141,6 +141,7 @@ CLAUDE_LOGO = re.compile(r'[▀▄█▌▐▛▜▝▘▙▟░▒▓]+')
 
 CLAUDE_BANNER_START = detection_rules.pattern('claude', 'BANNER_START')
 CLAUDE_BANNER_END = detection_rules.pattern('claude', 'BANNER_END')
+AGY_BANNER_START = detection_rules.pattern('antigravity', 'BANNER_START')
 AGY_BANNER_END = detection_rules.pattern('antigravity', 'BANNER_END')
 
 
@@ -157,7 +158,7 @@ def banner_text(agent, screen):
                 break
             block.append(line.strip().lstrip('>_').strip() if not block else line.strip())
     elif agent == 'antigravity':
-        begin = next((i for i, line in enumerate(lines) if 'Antigravity CLI' in line), None)
+        begin = next((i for i, line in enumerate(lines) if AGY_BANNER_START.search(line)), None)
         if begin is None:
             return ''
         block, previous_boxed = [], False

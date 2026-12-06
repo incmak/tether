@@ -21,6 +21,11 @@
       "flags": [],
       "comment": "Find the current model marker even when it is clipped."
     },
+    "BANNER_START": {
+      "regex": "Antigravity CLI \\d",
+      "flags": [],
+      "comment": "Find the Antigravity start-up banner: product name and version."
+    },
     "BANNER_END": {
       "regex": "^\\s*─{3,}",
       "flags": [],
