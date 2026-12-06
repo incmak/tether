@@ -73,13 +73,20 @@ def _write_choice(provider, checked):
     _write(FILE, json.dumps({'provider': provider, 'checked': checked}).encode())
 
 
+def agy_binary():
+    """Return the executable found by the provider's install check."""
+    binary = shutil.which('agy')
+    if binary:
+        return binary
+    local = paths.HOME / '.local/bin/agy'
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else None
+
+
 def _status():
     provider, checked = _choice()
     key_set = _key_set()
-    local = paths.HOME / '.local/bin/agy'
-    installed = bool(shutil.which('agy') or (local.is_file() and os.access(local, os.X_OK)))
     return {'provider': provider, 'key_set': key_set, 'key_checked': key_set and checked,
-            'agy_installed': installed, 'hint': UNCHECKED if key_set and not checked else None}
+            'agy_installed': agy_binary() is not None, 'hint': UNCHECKED if key_set and not checked else None}
 
 
 def status():
@@ -192,3 +199,5 @@ def post(handler, body):
         handler.respond(503, {'error': 'Could not update Antigravity sign-in on this server.'})
     else:
         handler.respond(200, result)
+        import antigravity_models
+        antigravity_models.warm()
