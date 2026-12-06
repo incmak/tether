@@ -780,6 +780,20 @@ def has_id(ref):
         return number in _ids(read()['text']) or number in _ids(_read(folder() / 'DONE.md'))
 
 
+def is_open(ref):
+    """Check whether the item is still open in any project or the Inbox."""
+    match = ID_QUERY.fullmatch(ref)
+    if not match:
+        return False
+    with _locked():
+        lines = read()['text'].split('\n')
+        try:
+            _by_id(lines, int(match[1]), need_open=True)
+        except ProjectError:
+            return False
+    return True
+
+
 def _open_items(lines, project, *, include_inbox=True):
     spans = [_section(lines, '')] if include_inbox else []
     if project:
