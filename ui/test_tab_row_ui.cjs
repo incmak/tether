@@ -1,7 +1,7 @@
 // The real app, with fixture-only sessions and writes.
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { getBrowser, overlaysClosed } = require('./browser_test_helper.cjs')
+const { getBrowser, overlaysClosed, prefsSettled } = require('./browser_test_helper.cjs')
 const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const viewport = { width: 1366, height: 800 }
@@ -414,6 +414,8 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   const strip = shell.getByRole('toolbar', { name: 'Recent tabs', exact: true })
   const active = strip.locator('.workspace-tab-cell[data-current]')
   await active.waitFor()
+  // B517 saves both keys of the choice, so another tab and the next load show the strip too.
+  await prefsSettled(page, { prefs: { recentMode: 'strip', recentStrip: true } })
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
   assert.equal((await shell.boundingBox()).height, 32)
   const top = await row.boundingBox()
@@ -449,6 +451,7 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   await toggle.press('Shift+F10')
   await mode('Dropdown').click()
   await shell.waitFor({ state: 'hidden' })
+  await prefsSettled(page, { prefs: { recentMode: 'dropdown', recentStrip: false } })
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   await toggle.click()
   await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()

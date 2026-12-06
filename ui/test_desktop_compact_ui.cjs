@@ -83,6 +83,8 @@ async function fixture(context, server, options = {}) {
   page.on('console', message => { if (message.text().startsWith('Tether stopped:')) errors.push(message.text()) })
   await page.clock.setFixedTime(new Date(now * 1000))
   await page.addInitScript(initial => {
+    // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+    if (window !== window.top) return
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
     localStorage.setItem('tether.backlog.seen', '1')

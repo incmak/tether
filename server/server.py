@@ -4490,18 +4490,23 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with prefs_sync.LOCK:  # the read before, the save and the record are one step for an undo (undo.run)
                         before = prefs_sync.load()['prefs']
-                        saved = prefs_sync.save(body.get('changes'))
+                        saved = prefs_sync.save(body.get('changes'), body.get('stamps'), body.get('browser'))
                         saved['zone'] = tether_zone.name()
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
-                            if isinstance(body.get('changes'), dict) and key in body['changes']:
+                            if key in body['changes'] and key not in saved.get('skipped', ()):
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))
                     tab_tidy.late_drafts(read=partial(_web_draft, bounded=True), run=subprocess.run)
                     if before.get('task_auto_close', False) != saved['prefs'].get('task_auto_close', False):
                         TASK_CLOSER.reset()
                     saved['prefs'].setdefault('task_auto_close', False)
+                    if 'stamps' in body or 'browser' in body:
+                        saved.setdefault('skipped', [])
                     self.respond(200, saved)
                 except ValueError as exc:
-                    self.respond(400, {'error': str(exc)})
+                    reply = {'error': str(exc)}
+                    if isinstance(exc, prefs_sync.InvalidDrafts):
+                        reply['invalid'] = exc.invalid
+                    self.respond(400, reply)
                 return
             if self.path == '/mobile/api/codex-provider':
                 try:

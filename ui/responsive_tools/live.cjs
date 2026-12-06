@@ -106,7 +106,8 @@ async function main() {
   })
   await page.addInitScript(()=>{
    if('serviceWorker'in navigator)navigator.serviceWorker.register=()=>Promise.reject(new Error('off'))
-   localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))
+   // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+   if(window===window.top){localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))}
    Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>{throw new DOMException('Blocked','NotAllowedError')}}})
   })
   const audit=async(selector,label)=>{const bad=await page.locator(selector).first().evaluate((root,selector)=>{const box=root.getBoundingClientRect();return [...root.querySelectorAll('button')].filter(el=>el.getClientRects().length).flatMap(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width<24||r.height<24||r.left<box.left-1||r.right>box.right+1||(selector==='.live'&&(r.top<box.top-1||r.bottom>box.bottom+1))||el.textContent.trim()&&el.scrollWidth>el.clientWidth+1&&s.textOverflow!=='ellipsis'?[{text:el.textContent,label:el.ariaLabel,w:r.width,h:r.height,left:r.left,right:r.right,top:r.top,bottom:r.bottom,scroll:el.scrollWidth,client:el.clientWidth}]:[]})},selector);check(label,!bad.length,JSON.stringify(bad))}
