@@ -132,17 +132,23 @@ def _resume_span(field, extra=lambda size: 0):
 
 _main_span = _resume_span('_offset', lambda size: min(size, TAIL_BYTES))
 _task_span = _resume_span('_offset')
+_parse_span = _resume_span('_offset')
+
+
+def _record(line):
+    record = json.loads(line)
+    if isinstance(record, dict) and isinstance(record.get('type'), str):
+        if record['type'] not in ('user', 'assistant') or isinstance(record.get('message'), dict):
+            return record
 
 
 def _records(lines):
     for line in lines:
         try:
-            record = json.loads(line)
+            record = _record(line)
         except (ValueError, UnicodeError, RecursionError):
             continue
-        if isinstance(record, dict) and isinstance(record.get('type'), str):
-            if record['type'] in ('user', 'assistant') and not isinstance(record.get('message'), dict):
-                continue
+        if record is not None:
             yield record
 
 
@@ -226,14 +232,35 @@ def _text(content):
     return ''
 
 
-def _parse(path):
+def _parse(path, previous=None):
     data = {'model': None, 'tokens': None, 'started': None, 'ended': None,
             'tools': 0, 'prompt': None, 'report': None, 'steps_cut': False, 'tool_ids': set(),
-            '_results': {}, '_assistant': False}
+            '_results': {}, '_assistant': False, '_offset': 0}
     steps, calls = deque(), {}
     seen = False
     with path.open('rb') as stream:
-        for record in _records(stream):
+        size = stream.seek(0, 2)
+        # A rewrite on the same inode can grow past the old size: resume only when the bytes before the old
+        # offset still match.
+        if (previous is not None and size > previous[0][1]
+                and _parse_check(path, previous[1]['_offset']) == previous[1]['_check']):
+            data = deepcopy(previous[1])
+            steps = deque(data.pop('steps'))
+            calls = {step['id']: step for step in steps if step['kind'] == 'tool'}
+            if not data.pop('_has_prompt'):
+                data['prompt'] = None
+            seen = True
+        stream.seek(data['_offset'])
+        while line := stream.readline():
+            if not line.endswith(b'\n'):
+                break  # An append can complete this line, even after a complete JSON object.
+            try:
+                record = _record(line)
+            except (ValueError, UnicodeError, RecursionError):
+                record = None
+            data['_offset'] += len(line)
+            if record is None:
+                continue
             if not seen:
                 data['started'] = record.get('timestamp')
                 seen = True
@@ -283,7 +310,15 @@ def _parse(path):
                         data['steps_cut'] = True
     if not seen:
         raise ValueError(_UNAVAILABLE)
-    return dict(data, _has_prompt=data['prompt'] is not None, prompt=data['prompt'] or '', steps=list(steps))
+    return dict(data, _has_prompt=data['prompt'] is not None, prompt=data['prompt'] or '', steps=list(steps),
+                _check=_parse_check(path, data['_offset']))
+
+
+def _parse_check(path, offset):
+    try:
+        return subagents_store.content_check(path, offset).hex()
+    except (OSError, ValueError):
+        return None
 
 
 def _folder(config):
@@ -535,7 +570,7 @@ def bar_candidates(config):
 def _agent_data(files):
     parsed = []
     for path in files:
-        data, _ = _cached(path, _parse)
+        data, _ = _cached(path, _parse, incremental=True, span=_parse_span, persist='parse')
         parsed.append((path, data))
     parsed.sort(key=lambda item: (_stamp(item[1]['started']) is not None, _stamp(item[1]['started']) or 0))
     data = deepcopy(parsed[0][1])
@@ -1371,7 +1406,8 @@ def tool(config, agent_id, call_id):
     files, _ = _agent_files(config, _tasks_dir(config))
     call, result = None, None
     try:
-        ordered = sorted(files[agent_id], key=lambda path: _stamp(_cached(path, _parse)[0]['started']) or 0)
+        ordered = sorted(files[agent_id], key=lambda path: _stamp(
+            _cached(path, _parse, incremental=True, span=_parse_span, persist='parse')[0]['started']) or 0)
         for path in ordered:
             with path.open('rb') as stream:
                 for record in _records(stream):

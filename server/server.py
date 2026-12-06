@@ -82,6 +82,7 @@ import delegate
 import worktrees
 import agent_tabs
 import self_close
+import tab_tidy
 import review_links
 import review_scope
 import foundry_spend
@@ -1225,24 +1226,27 @@ TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_ta
                '/mobile/api/side-shell/end', '/mobile/api/start', '/mobile/api/merge', '/mobile/api/auto-resume', '/mobile/api/review-stalled', undo_api.PATH} | groups_api.WRITES | task_tree_api.WRITES
 
 
-def _web_draft(pane, *, bounded=False):
-    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait."""
+def _web_draft(pane, *, bounded=False, scope=None):
+    """Closing a pane must warn about its current and recoverable drafts. Sleep reads with a bounded wait.
+    scope: read only the newest draft among these chat keys ([pane, thread] or [pane, None, agent], chatDrafts.ts)."""
     prefs = prefs_sync.load(bounded=True) if bounded else prefs_sync.load()
     drafts = prefs['prefs'].get('drafts') or {}
     latest_text, latest_at = '', 0
     for key, draft in drafts.items():
         if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
             continue
-        if key != pane:
+        if key != pane or scope is not None:
             if not key.startswith('['):
                 continue
             try:
-                scope = json.loads(key)
+                found = json.loads(key)
             except (ValueError, RecursionError):
                 continue
-            if not (isinstance(scope, list) and scope and scope[0] == pane and
-                    (len(scope) == 2 and isinstance(scope[1], str) or
-                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+            if not (isinstance(found, list) and found and found[0] == pane and
+                    (len(found) == 2 and isinstance(found[1], str) or
+                     len(found) == 3 and found[1] is None and isinstance(found[2], str))):
+                continue
+            if scope is not None and found not in scope:
                 continue
         at = draft.get('at')
         at = at if isinstance(at, (int, float)) else 0
@@ -1794,7 +1798,8 @@ def codex_consume(state, index, entry, *, offset=None):
                         started, ended = state.get('turn_since'), transcript_time(entry.get('timestamp'))
                         if started is not None and ended is not None and ended >= started:
                             duration = round((ended - started) * 1000)
-                    activity.mark_worked(messages, duration, state.get('turn_start', 0))
+                    activity.mark_worked(messages, duration, state.get('turn_start', 0),
+                                         turn_error=payload.get('error') is not None)
                 state.pop('turn_id', None)
                 state.pop('turn_since', None)
                 state['turn_start'] = index + 1
@@ -2333,6 +2338,32 @@ def last_reply(entry):
             text = message.get('text')
             if (message.get('role') == 'assistant' and not message.get('kind')
                     and message.get('phase') != 'commentary' and isinstance(text, str) and text.strip()):
+                return text
+    except Exception:
+        pass
+    return ''
+
+
+def last_turn(entry):
+    """Return final prose only when the agent marked its turn complete and it follows a user message in the current
+    conversation."""
+    try:
+        thread = helper_tabs.verified_thread(entry)
+        if not thread:
+            return ''
+        data = snapshot(entry)
+        if data.get('thread') != thread:
+            return ''
+        # worked_ms comes from the agent's own end record (Claude turn_duration, Codex task_complete). An interrupted
+        # or aborted turn has none, and its notice or interrupt message comes after the prose.
+        messages = (message for message in reversed(data['messages']) if message.get('phase') != 'commentary')
+        final = next((message for message in messages if not (
+            message.get('kind') == 'notice' and message.get('title') in agents.SYSTEM_NOTICES.values())), {})
+        text = final.get('text')
+        if (final.get('role') == 'assistant' and not final.get('kind')
+                and 'worked_ms' in final and not final.get('turn_error')
+                and isinstance(text, str) and text.strip()):
+            if any(message.get('role') == 'user' for message in messages):
                 return text
     except Exception:
         pass
@@ -4120,7 +4151,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, reply)
                 return
             # A waking pane may already look like a new shell or agent during discovery.
-            _check_pane_write(body)
+            tidy = (self.path == agent_tabs.PATH and tab_tidy.handles(body)
+                    or self.path == coordinator.PATH and body.get('action') in ('close', 'dismiss'))
+            if not tidy:  # The tab tidy action checks its caller and target under SEND_LOCK and audits refusals.
+                _check_pane_write(body)
 
             @contextmanager
             def pane_write(*, bind=False):
@@ -4168,7 +4202,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
+                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline,
+                                 task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
+                                 screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                 user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -4210,7 +4247,9 @@ class Handler(BaseHTTPRequestHandler):
                 coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=pane_write(bind='thread' in body),
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(send_text, held=True, resume_check=resume_check),
-                                  last_reply=last_reply, timeline=timeline)
+                                  last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
+                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
+                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return
             if self.path == '/mobile/api/preview':
                 try:
@@ -4293,6 +4332,7 @@ class Handler(BaseHTTPRequestHandler):
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
                             if isinstance(body.get('changes'), dict) and key in body['changes']:
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))
+                    tab_tidy.late_drafts(read=partial(_web_draft, bounded=True), run=subprocess.run)
                     if before.get('task_auto_close', False) != saved['prefs'].get('task_auto_close', False):
                         TASK_CLOSER.reset()
                     saved['prefs'].setdefault('task_auto_close', False)
