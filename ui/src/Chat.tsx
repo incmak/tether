@@ -1222,7 +1222,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Stop before Claude replies: Claude drops the turn and puts the message (and any queued ones) back in its input box.
   // The server moves the draft here if it can verify the text.
   async function stop() {
-    if (activePane.agent !== 'claude') { void sendKey(activePane.agent === 'shell' ? 'C-c' : 'Escape'); return }
+    if (activePane.agent !== 'claude' && activePane.agent !== 'antigravity') { void sendKey(activePane.agent === 'shell' ? 'C-c' : 'Escape'); return }
     if (!data || acting) return
     setActing(draftMount); setSendError(''); setDraftBlocked(false)
     try {
@@ -1242,7 +1242,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (shownDraft.current !== draftMount) return
       if (error instanceof ApiError && error.status === 409) {
         await refresh()
-        if (shownDraft.current === draftMount) setToast(errorText(error))
+        if (shownDraft.current === draftMount) {
+          const message = errorText(error)
+          setToast(activePane.agent === 'antigravity' ? { fullText: message } : message)
+        }
       }
       else { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
     } finally { setActing(current => current === draftMount ? false : current) }

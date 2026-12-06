@@ -4,8 +4,9 @@ import io
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
+import antigravity
 from own_time import own_time
 import paths
 import server
@@ -17,6 +18,73 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
+
+
+class AntigravityStopTests(unittest.TestCase):
+    ENTRY = {'id': '%45', 'agent': 'antigravity', 'agent_version': '1.5.25'}
+    BUSY = FIXTURES / 'antigravity_1.5.25_busy'
+    WORKING = FIXTURES / 'antigravity_1.5.22_working'
+    STOP = FIXTURES / 'antigravity_1.5.25_stop'
+    IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
+    UNKNOWN = ('Tether cannot read the Antigravity status row, so it did not send Escape. '
+               'Open the tab to check.')
+
+    def setUp(self):
+        self.tmux = Mock()
+        self.enterContext(patch.object(terminal, 'verify', self.tmux.verify))
+        self.enterContext(patch.object(terminal, 'capture', self.tmux.capture))
+
+    def screen(self, path):
+        self.tmux.reset_mock()
+        self.tmux.capture.return_value = terminal.ANSI_SGR.sub('', path.read_text())
+
+    def reads(self, entry):
+        return [call.verify(entry, self.tmux.run), call.capture(entry, self.tmux.run, join_wrapped=True)]
+
+    def refuses(self, entry, message):
+        with self.assertRaises(terminal.ScreenPromptChanged) as caught:
+            terminal.stop_antigravity(entry, self.tmux.run)
+        self.assertEqual(str(caught.exception), message)
+        self.assertEqual(self.tmux.mock_calls, self.reads(entry))
+
+    def test_stop_sends_escape_only_after_reading_working_screen(self):
+        working = [self.BUSY / name for name in ('busy_before_send.ansi', 'busy_narrow50.ansi', 'queued.ansi')]
+        working += [self.WORKING / 'working_tool.ansi', *sorted(self.STOP.glob('working_*.ansi'))]
+        for path in working:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.assertEqual(terminal.stop_antigravity(self.ENTRY, self.tmux.run), {})
+                self.assertEqual(self.tmux.mock_calls, self.reads(self.ENTRY) + [
+                    call.run([paths.TMUX, 'send-keys', '-t', '%45', 'Escape'],
+                             check=True, capture_output=True, timeout=5)])
+
+    def test_stop_refuses_idle_screens(self):
+        idle = [self.WORKING / name for name in ('idle_after_escape.ansi', 'idle_narrow50.ansi',
+                                                'idle_reply_quotes_status.ansi', 'idle_after_escape_draft.ansi')]
+        idle += sorted(self.STOP.glob('idle_*.ansi'))
+        for path in idle:
+            with self.subTest(fixture=path.name):
+                self.screen(path)
+                self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_refuses_hidden_composer_with_version_hint(self):
+        for name in ('approval_command.ansi', 'overlay_tasks.ansi'):
+            for version in ('1.5.25', None):
+                with self.subTest(fixture=name, version=version):
+                    self.screen(self.WORKING / name)
+                    hint = f'Antigravity {version}' if version else 'An Antigravity update'
+                    self.refuses(dict(self.ENTRY, agent_version=version),
+                                 f'{self.UNKNOWN} {hint} may have changed its screen.')
+
+    def test_stale_busy_hook_does_not_override_idle_screen(self):
+        self.screen(self.WORKING / 'idle_after_escape_draft.ansi')
+        with patch.object(antigravity, 'current_report', return_value={'agent_state': 'working'}):
+            self.refuses(self.ENTRY, self.IDLE)
+
+    def test_stop_rejects_other_agents_before_reading(self):
+        with self.assertRaises(ValueError):
+            terminal.stop_antigravity(dict(self.ENTRY, agent='codex'), self.tmux.run)
+        self.assertEqual(self.tmux.mock_calls, [])
 
 
 class Clock:

@@ -1054,6 +1054,18 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
+class AntigravityStopRefused(ScreenPromptChanged):
+    def __init__(self, entry, working):
+        if working is False:
+            message = 'Antigravity already finished this turn, so Tether did not send Escape.'
+        else:
+            version = _agent_version(entry)
+            changed = f'Antigravity {version}' if version else 'An Antigravity update'
+            message = ('Tether cannot read the Antigravity status row, so it did not send Escape. '
+                       f'Open the tab to check. {changed} may have changed its screen.')
+        RuntimeError.__init__(self, message)
+
+
 def screen_stamp(entry):
     """Return the transcript revision, or None when an expected transcript is unreadable."""
     if transcript := entry.get('transcript'):
@@ -3614,6 +3626,20 @@ def _draft_kept_message(entry, message):
     if version := _agent_version(entry):
         message += f' Tether checks this against Claude’s transcript; Claude {version} may have changed it.'
     return message
+
+
+def stop_antigravity(entry, run=subprocess.run):
+    """Interrupt Antigravity only while the terminal shows a working turn."""
+    if entry.get('agent') != 'antigravity':
+        raise ValueError('Antigravity Stop requires an Antigravity session.')
+    verify(entry, run)
+    screen = capture(entry, run, join_wrapped=True)
+    working = antigravity_screen_working(screen)
+    if working is not True:
+        raise AntigravityStopRefused(entry, working)
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
+        check=True, capture_output=True, timeout=5)
+    return {}
 
 
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=False):

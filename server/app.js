@@ -46,13 +46,12 @@ const stopButton = document.createElement('button'); stopButton.type = 'button';
 working.append(workingLabel, stopButton);
 stopButton.addEventListener('click', async () => {
   if (sending) return;
-  const claude = agent === 'claude';
   const draftKey = storageKey();
   sending = true;
   stopButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: claude})});
+      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity'})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not stop.');
     if (data.restored) {

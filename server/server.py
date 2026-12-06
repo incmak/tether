@@ -5115,6 +5115,9 @@ class Handler(BaseHTTPRequestHandler):
                                     approval_identity.answered(config)
                             if key == 'Escape':
                                 escape_sent(config)
+                    elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('stop') is True:
+                        from terminal_input import stop_antigravity
+                        stop_antigravity(config)
                     else:
                         verify(config)
                         if key == 'r':
