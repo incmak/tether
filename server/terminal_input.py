@@ -1,5 +1,4 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
-from bisect import bisect_right
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -23,7 +22,8 @@ import antigravity
 import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
-import codex_width_tables
+import codex_wrap
+from codex_wrap import _codex_minimum_cells
 import detection_rules
 import groups
 import login_flow
@@ -1906,12 +1906,13 @@ def _draft_picker_title(agent, screen, styled, lines):
 class _DraftRows(list):
     """Visual rows, with the bounds the same snapshot could prove."""
 
-    def __init__(self, rows, *, complete, height, width=None, scrolled=False):
+    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False):
         super().__init__(rows)
         self.complete = complete
         self.height = height
         self.width = width
         self.scrolled = scrolled
+        self.exact_codex_wrap = exact_codex_wrap
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
@@ -1962,12 +1963,14 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     # One styled snapshot binds text and attributes to the same screen redraw.
     agent = entry['agent']
     width = None
+    exact_codex_wrap = False
     codex_geometry = agent == 'codex' and not read_only and entry.get('agent_version') in ('0.172.0', 'v0.172.0')
     if codex_geometry:
         styled = capture(entry, run, styled=True, draft_width=True)
         if geometry := re.search(r'(?<=\n)tether-width=(\d+)\n\Z', styled):
             styled = styled[:geometry.start()]
             width = int(geometry[1]) - 3  # Two columns for the marker and one on the right.
+            exact_codex_wrap = width > 0
     else:
         styled = capture(entry, run, styled=True)
     screen = ANSI_SGR.sub('', styled)
@@ -2023,7 +2026,8 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
         if bounds is None and not read_only and claude_input_box(lines, start):
             # Some narrow Codex screens have horizontal rules instead of a footer.
             bounds = next(i for i in range(start + 1, len(lines)) if lines[i].startswith('─'))
-            width = _terminal_columns(lines[bounds].rstrip()) - 3
+            if not exact_codex_wrap:
+                width = _terminal_columns(lines[bounds].rstrip()) - 3
         footerless = (bounds is None and not read_only and _CODEX_STYLED_PROMPT.match(styled_rows[start])
                       and start + 1 < len(lines) - 1 and lines[-2].strip() and lines[-1] == ''
                       and all(not row or row.startswith('  ') for row in lines[start + 1:-1]))
@@ -2061,7 +2065,8 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
         continuation = lines[start + 1:end]
         aligned = aligned and all(not row or row.startswith('  ') for row in continuation)
         draft = _DraftRows([first, *(row.removeprefix('  ') for row in continuation)],
-                           complete=complete and aligned, width=width, height=len(lines), scrolled=scrolled and aligned)
+                           complete=complete and aligned, width=width, height=len(lines),
+                           scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap)
         complete = draft.complete
     colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
@@ -2463,9 +2468,26 @@ def _collapsed_draft(draft):
     return DRAFT_PLACEHOLDER.search(''.join(draft).replace(' ', ''))
 
 
+def _codex_draft_matches(draft, message, *, scrolled=False):
+    try:
+        expected = codex_wrap.rows(message, draft.width)
+    except Exception as exc:
+        raise DraftUnverified() from exc
+    if scrolled:
+        if not draft or len(expected) <= len(draft):
+            return False
+        expected = expected[-len(draft):]
+    # capture-pane drops right padding, including any drawn ASCII spaces. Tabs
+    # already occupy one space in the composer. Keep empty rows and all other
+    # characters. A literal newline is indistinguishable only at an identical wrap.
+    return [row.rstrip(' ') for row in draft] == [row.rstrip(' ') for row in expected]
+
+
 def _pending_draft(draft, message):
     if not any(draft) or _collapsed_draft(draft):
         return False
+    if getattr(draft, 'exact_codex_wrap', False):
+        return _codex_draft_matches(draft, message)
     width = getattr(draft, 'width', None)
     offset = 0
     for index, row in enumerate(draft):
@@ -2504,68 +2526,6 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
-_CODEX_WIDTH_STARTS = [first for first, _, _ in codex_width_tables.WIDTHS]
-_CODEX_JOIN_STARTS = [first for first, _ in codex_width_tables.JOINS]
-_CODEX_JAMO_STARTS = [first for first, _, _ in codex_width_tables.JAMO]
-_CODEX_JAMO_FOLLOW = {'L': 'LVS', 'V': 'VT', 'S': 'VT', 'T': 'T', '': ''}
-
-
-def _codex_width(code):
-    index = bisect_right(_CODEX_WIDTH_STARTS, code) - 1
-    return codex_width_tables.WIDTHS[index][2] if index >= 0 and code <= codex_width_tables.WIDTHS[index][1] else 1
-
-
-def _codex_joins(code):
-    index = bisect_right(_CODEX_JOIN_STARTS, code) - 1
-    return index >= 0 and code <= codex_width_tables.JOINS[index][1]
-
-
-def _codex_jamo(code):
-    index = bisect_right(_CODEX_JAMO_STARTS, code) - 1
-    return codex_width_tables.JAMO[index][2] if index >= 0 and code <= codex_width_tables.JAMO[index][1] else ''
-
-
-def _codex_minimum_cells(line, limit):
-    """Lower bound on cells Codex 0.172.0 gives non-whitespace clusters, capped at limit per cluster."""
-    total = cluster = 0
-    previous = 0
-    linked = False
-    odd_indicator = False
-    prepended = False
-    for index, char in enumerate(line):
-        code = ord(char)
-        indicator = 0x1F1E6 <= code <= 0x1F1FF
-        joins = _codex_joins(code)
-        jamo = _codex_jamo(code)
-        if char.isspace():
-            # Whitespace ends the cluster and counts zero.
-            total += min(cluster, limit)
-            cluster = 0
-            width = 0
-        elif previous == 0x200D or (jamo and jamo in _CODEX_JAMO_FOLLOW[_codex_jamo(previous)]):
-            # Joined emoji and Hangul-style jamo add nothing.
-            width = 0
-        elif joins or (indicator and odd_indicator) or linked:
-            # Spacing marks, the second flag letter and conjunct consonants add one if their width is one.
-            # A skin tone is two cells alone and adds nothing here.
-            width = int(_codex_width(code) == 1)
-        else:
-            # After a Prepend character, the next character joins its cluster.
-            if not prepended:
-                total += min(cluster, limit)
-                cluster = 0
-            width = _codex_width(code)
-        if width and line[index + 1:index + 2] == '\ufe0e':
-            # The text presentation selector caps the base at one cell.
-            width = min(width, 1)
-        cluster += width
-        linked = code in codex_width_tables.LINKERS or (linked and joins)
-        odd_indicator = indicator and not odd_indicator
-        previous = code
-        prepended = code in codex_width_tables.PREPENDS
-    return total + min(cluster, limit)
-
-
 def _codex_draft_exceeds_rows(message, width, visible):
     """Prove overflow at the composer width without assuming unverified wrap points."""
     for line in message.split('\n'):
@@ -2594,6 +2554,8 @@ def _long_draft(agent, draft, message):
         if (_collapsed_draft(draft) or draft.width is None or draft.width <= 0
                 or not _codex_draft_exceeds_rows(message, draft.width, len(draft))):
             return False
+        if getattr(draft, 'exact_codex_wrap', False):
+            return _codex_draft_matches(draft, message, scrolled=True)
         offset = len(message)
         for index in range(len(draft) - 1, -1, -1):
             row = draft[index]

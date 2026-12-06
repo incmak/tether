@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from own_time import own_time
+import codex_wrap
 import paths
 import server
 import terminal_input as terminal
@@ -548,9 +549,12 @@ class SubmitTimingTests(unittest.TestCase):
                  frame_with_first_row(accent), True),
                 ('CJK wrap', '\n'.join(['a' * 117 + ' ' + cjk, *visible[1:]]),
                  frame_with_first_row(cjk), True),
-                # 19 + 40 wide characters give 118 cells at a composer width of 117.
+                # Codex can break between CJK characters. At width 117 the
+                # space leaves room for 39 of the 40 chars after it.
                 ('wide CJK wrap', '\n'.join(['漢' * 19 + ' ' + cjk, *visible[1:]]),
-                 frame_with_first_row(cjk), True),
+                 frame_with_first_row('漢'), True),
+                ('wide CJK wrap at a false boundary', '\n'.join(['漢' * 19 + ' ' + cjk, *visible[1:]]),
+                 frame_with_first_row(cjk), False),
                 ('zero-width U+A8FA', '\n'.join(['꣺' * 300 + 'x ' + top, *visible[1:]]),
                  screen, False),
                 ('zero-width U+3164', '\n'.join(['ㅤ' * 300 + 'x ' + top, *visible[1:]]),
@@ -619,6 +623,139 @@ class SubmitTimingTests(unittest.TestCase):
                     # The last character of the message is visible in the last captured row.
                     self.assertEqual(draft[-1][-1], '文')
                     self.assertFalse(terminal._long_draft('codex', draft, message[:-1] + '字'))
+
+    def test_live_codex_scrolled_drafts_at_width_43(self):
+        ask = 'Do not run tools. Reply with only the one word {w}.'
+        messages = (
+            ('cjk', ask.format(w='CJKW43') + '\n' + '\n'.join(
+                '漢字のテスト文です' * 6 + '漢字のテスト文' for _ in range(13)), True),
+            ('accented', ask.format(w='ACCENTEDW43') + '\n' + '\n'.join(f'Café déjà vu {i}' for i in range(25)), True),
+            ('emoji', ask.format(w='EMOJIW43') + '\n' + '\n'.join('👍' * 59 + '🎉' for _ in range(13)), False),
+        )
+        self.reset_pane('codex')
+        self.entry['agent_version'] = '0.172.0'
+        for name, message, scrolled in messages:
+            with self.subTest(name=name):
+                fixture = FIXTURES / 'codex_0.172.0_widths' / f'scrolled-w43-{name}.ansi'
+                draft = terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=fixture.read_text('utf-8'))))
+                self.assertEqual(draft.width, 40)
+                self.assertFalse(draft.complete)
+                # The emoji draft's exact fill leaves a blank insertion row with no footer.
+                # The parser cannot prove the end of that composer from this frame.
+                self.assertEqual(draft.scrolled, scrolled)
+                self.assertEqual(terminal._long_draft('codex', draft, message), scrolled)
+                self.assertFalse(terminal._long_draft('codex', draft, message[:-1] + '!'))
+
+    def test_codex_composer_rows_match_the_rust_vectors(self):
+        path = FIXTURES / 'codex_0.172.0_widths' / 'wrap_vectors.jsonl'
+        with path.open(encoding='utf-8') as vectors:
+            for index, line in enumerate(vectors, start=1):
+                vector = json.loads(line)
+                for width, expected in vector['rows'].items():
+                    with self.subTest(vector=index, category=vector['class'], width=width):
+                        self.assertEqual(codex_wrap.rows(vector['text'], int(width)), expected)
+
+    def test_codex_compares_complete_drawn_rows_before_enter(self):
+        for message, width, shown in (
+                ('a foo-barbaz', 10, ['a foo-', 'barbaz']),
+                ('a foo/barbaz', 10, ['a foo/', 'barbaz']),
+                ('a foo–barbaz', 10, ['a foo–', 'barbaz']),
+                ('a foo—barbaz', 10, ['a foo—', 'barbaz']),
+                ('Then read /srv/var/docs/notes for more', 10, ['Then', 'read /srv/', 'var/docs/', 'notes for', 'more']),
+                ('❤️' * 59, 117, ['❤️' * 58, '❤️']),
+                ('👍🏽' * 59, 117, ['👍🏽' * 58, '👍🏽']),
+                ('🇮🇳' * 59, 117, ['🇮🇳' * 58, '🇮🇳']),
+                ('这' * 57 + '试，', 117, ['这' * 57, '试，']),
+                ('ab\tcd  ', 10, ['ab cd']),
+                ('abcdefghij', 10, ['abcdefghij', ''])):
+            for matches in (True, False):
+                with self.subTest(text=message[:20], matches=matches):
+                    captured = shown if matches else [shown[0][:-1] + 'X', *shown[1:]]
+                    self.reset_pane('codex', '\n'.join([captured[0], *('  ' + row if row else '' for row in captured[1:])]))
+                    self.entry['agent_version'] = '0.172.0'
+
+                    def run(command, **kwargs):
+                        result = self.run_tmux(command, **kwargs)
+                        if command[1] == 'capture-pane':
+                            result.stdout += f'tether-width={width + 3}\n'
+                        return result
+
+                    if matches:
+                        terminal.submit(self.entry, message, run)
+                        self.assertEqual(self.enters, [0])
+                    else:
+                        with self.assertRaises(terminal.DraftUnverified):
+                            terminal.submit(self.entry, message, run)
+                        self.assertEqual(self.enters, [])
+
+    def test_codex_checks_the_same_rows_after_enter(self):
+        for message, rendered, retry in (
+                # A newline is indistinguishable at the hyphen wrap. After an
+                # exact fill it adds an insertion row and the check refuses.
+                ('a foo-barbaz', 'a foo-\n  barbaz', True),
+                ('abcdefghija', 'abcdefghij\n\n  a', False)):
+            with self.subTest(message=message):
+                initial = 'a foo-\n  barbaz' if retry else 'abcdefghij\n  a'
+                self.reset_pane('codex', initial)
+                self.entry['agent_version'] = '0.172.0'
+                self.swallow = 1
+
+                def run(command, **kwargs):
+                    result = self.run_tmux(command, **kwargs)
+                    if command[1] == 'capture-pane':
+                        if len(self.enters) == 1:
+                            result.stdout = self.input_screen(rendered)
+                        result.stdout += 'tether-width=13\n'
+                    return result
+
+                if retry:
+                    terminal.submit(self.entry, message, run)
+                    self.assertEqual(len(self.enters), 2)
+                else:
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal.submit(self.entry, message, run)
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_codex_wrap_requires_the_pinned_version_and_capture_width(self):
+        for version, geometry, exact in (
+                ('v0.172.0', 'tether-width=13\n', True),
+                ('0.172.1', '', False),
+                ('0.172.0', '', False)):
+            with self.subTest(version=version, geometry=geometry):
+                self.reset_pane('codex', 'a foo-\n  barbaz')
+                self.entry['agent_version'] = version
+
+                def run(command, **kwargs):
+                    result = self.run_tmux(command, **kwargs)
+                    if command[1] == 'capture-pane':
+                        self.assertEqual('tether-width=#{pane_width}' in command, version != '0.172.1')
+                        result.stdout += geometry
+                    return result
+
+                if exact:
+                    terminal.submit(self.entry, 'a foo-barbaz', run)
+                    self.assertEqual(self.enters, [0])
+                else:
+                    with self.assertRaises(terminal.DraftUnverified):
+                        terminal.submit(self.entry, 'a foo-barbaz', run)
+                    self.assertEqual(self.enters, [])
+
+    def test_codex_wrap_exception_refuses_enter(self):
+        self.reset_pane('codex', 'a foo-\n  barbaz')
+        self.entry['agent_version'] = '0.172.0'
+
+        def run(command, **kwargs):
+            result = self.run_tmux(command, **kwargs)
+            if command[1] == 'capture-pane':
+                result.stdout += 'tether-width=13\n'
+            return result
+
+        with patch.object(codex_wrap, 'rows', side_effect=ValueError('invalid range')) as wrap:
+            with self.assertRaises(terminal.DraftUnverified) as refused:
+                terminal.submit(self.entry, 'a foo-barbaz', run)
+        wrap.assert_called_once_with('a foo-barbaz', 10)
+        self.assertIsInstance(refused.exception.__cause__, ValueError)
+        self.assertEqual(self.enters, [])
 
     def test_pending_draft_checks_whether_the_next_character_fits(self):
         for first, following, matches in (
