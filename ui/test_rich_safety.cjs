@@ -19,6 +19,7 @@ async function main() {
   }
   imports['./richExtensions'] = load('richExtensions')
   const { richBlocks } = load('richSafety')
+  assert.equal(typeof imports['@tiptap/markdown'].MarkdownManager.prototype.parseHTMLToken, 'function')
 
   const html = [
     '| Key | Action |\n| --- | --- |\n| `a|b` | <kbd>Enter</kbd> |',
@@ -34,6 +35,9 @@ async function main() {
     '> A quote with <u>markup</u>',
     '- Parent\n  - Child with <u>markup</u>',
     '- [ ] x <u>t</u>',
+    '- Plain\n- [ ] `first\n  <kbd>second</kbd>`',
+    '- Plain\n- [ ] `first\n  <!-- c -->`',
+    '- Plain\n- [x] Press <kbd>Enter</kbd>.',
     '- [x] Parent\n  - [ ] Child with <!-- c -->',
     '1. First with <u>markup</u>',
     '| <u>Header</u> |\n| --- |\n| Cell |',
@@ -43,6 +47,7 @@ async function main() {
     '| Key | Action |\n| --- | --- |\n| `a|b` | `<kbd>` |',
     '',
     'A plain note.\n\n# Heading\n\n- A list',
+    '- Plain\n- [ ] `first\n  second`',
     'a < b and c > d',
     '<https://example.com>',
     '`<div>`',
