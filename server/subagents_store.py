@@ -19,7 +19,7 @@ _TASK_FIELDS = {'starts', 'calls', 'stop_calls', 'shell_stops', 'notifications',
                 'completion_notices', 'refs', '_offset'}
 _MAIN_FIELDS = {'model', 'context', 'title', '_notifications', '_offset'}
 _PARSE_FIELDS = {'model', 'tokens', 'started', 'ended', 'tools', 'prompt', 'report', 'steps_cut',
-                 'tool_ids', '_results', '_assistant', '_has_prompt', 'steps', '_offset'}
+                 'tool_ids', '_results', '_assistant', '_has_prompt', 'steps', '_offset', '_check'}
 _TOOL_TEXT_FIELDS = {'id', 'name', 'title', 'status'}
 
 
@@ -114,6 +114,7 @@ def decode(kind, blob):
         _require(all(_text_or_none(value[field]) for field in ('model', 'prompt', 'report')))
         _require(value['tokens'] is None or type(value['tokens']) is int)
         _require(type(value['tools']) is int and value['tools'] >= 0)
+        _require(isinstance(value['_check'], str) and len(value['_check']) == 64)
         _require(all(type(value[field]) is bool for field in ('steps_cut', '_assistant', '_has_prompt')))
         _require(all(value[field] is None or type(value[field]) in (str, int, float)
                      for field in ('started', 'ended')))

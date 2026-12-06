@@ -326,7 +326,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(last, subagents._parse(path))
         self.assertEqual(last['_offset'], path.stat().st_size)
 
-    def test_parse_resumes_after_an_incomplete_line_and_accepts_a_complete_final_line(self):
+    def test_parse_reads_a_line_only_after_its_newline(self):
         path = self.agent(records=[self.record('user', 'Prompt')])
         offset = path.stat().st_size
         line = json.dumps(self.record('assistant', 'Complete report', seconds=-90)).encode()
@@ -337,20 +337,46 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(partial['_offset'], offset)
         self.assertIsNone(partial['report'])
 
+        # A complete JSON object without its newline can still grow into a longer, malformed line.
         with path.open('ab') as stream:
             stream.write(line[30:])
-        complete = subagents._parse(path, ((info.st_mtime_ns, info.st_size), partial))
-        self.assertEqual(complete['report'], 'Complete report')
-        self.assertEqual(complete['_offset'], path.stat().st_size)
-        self.assertEqual(complete, subagents._parse(path))
+        whole = subagents._parse(path, ((info.st_mtime_ns, info.st_size), partial))
+        self.assertEqual(whole['_offset'], offset)
+        self.assertIsNone(whole['report'])
+        info = path.stat()
+        with path.open('ab') as stream:
+            stream.write(json.dumps(self.record('assistant', 'Glued report', model='next-model')).encode() + b'\n')
+        glued = subagents._parse(path, ((info.st_mtime_ns, info.st_size), whole))
+        self.assertEqual(glued, subagents._parse(path))
+        self.assertIsNone(glued['report'])
+        self.assertNotEqual(glued['model'], 'next-model')
+        self.assertEqual(glued['_offset'], path.stat().st_size)
 
         info = path.stat()
         with path.open('ab') as stream:
-            stream.write(b'\n{malformed}\n' + json.dumps(self.record('assistant', 'Next report')).encode() + b'\n')
-        resumed = subagents._parse(path, ((info.st_mtime_ns, info.st_size), complete))
+            stream.write(b'{malformed}\n' + json.dumps(self.record('assistant', 'Next report')).encode() + b'\n')
+        resumed = subagents._parse(path, ((info.st_mtime_ns, info.st_size), glued))
         self.assertEqual(resumed, subagents._parse(path))
-        self.assertEqual([step['text'] for step in resumed['steps']], ['Complete report', 'Next report'])
+        self.assertEqual([step['text'] for step in resumed['steps']], ['Next report'])
         self.assertEqual(resumed['_offset'], path.stat().st_size)
+
+    def test_parse_reads_from_start_after_a_growing_rewrite_on_the_same_inode(self):
+        path = self.agent(records=[self.record('user', 'Prompt'),
+                                   self.record('assistant', 'Old report', model='old-model')])
+        info = path.stat()
+        first = subagents._parse(path)
+        replacement = b''.join(json.dumps(record).encode() + b'\n' for record in [
+            self.record('user', 'New prompt ' + 'x' * 400),
+            self.record('assistant', 'New report', model='new-model')])
+        self.assertGreater(len(replacement), info.st_size)
+        with path.open('r+b') as stream:  # Same inode.
+            stream.write(replacement)
+            stream.truncate()
+        self.assertEqual(path.stat().st_ino, info.st_ino)
+        second = subagents._parse(path, ((info.st_mtime_ns, info.st_size), first))
+        self.assertEqual(second, subagents._parse(path))
+        self.assertEqual(second['model'], 'new-model')
+        self.assertEqual(second['report'], 'New report')
 
     def test_parse_cache_reads_from_start_after_a_shrinking_rewrite(self):
         path = self.agent()

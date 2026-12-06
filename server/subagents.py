@@ -240,7 +240,10 @@ def _parse(path, previous=None):
     seen = False
     with path.open('rb') as stream:
         size = stream.seek(0, 2)
-        if previous is not None and size > previous[0][1]:
+        # A rewrite on the same inode can grow past the old size: resume only when the bytes before the old
+        # offset still match.
+        if (previous is not None and size > previous[0][1]
+                and _parse_check(path, previous[1]['_offset']) == previous[1]['_check']):
             data = deepcopy(previous[1])
             steps = deque(data.pop('steps'))
             calls = {step['id']: step for step in steps if step['kind'] == 'tool'}
@@ -249,11 +252,11 @@ def _parse(path, previous=None):
             seen = True
         stream.seek(data['_offset'])
         while line := stream.readline():
+            if not line.endswith(b'\n'):
+                break  # An append can complete this line, even after a complete JSON object.
             try:
                 record = _record(line)
             except (ValueError, UnicodeError, RecursionError):
-                if not line.endswith(b'\n'):
-                    break  # An append can complete this line.
                 record = None
             data['_offset'] += len(line)
             if record is None:
@@ -307,7 +310,15 @@ def _parse(path, previous=None):
                         data['steps_cut'] = True
     if not seen:
         raise ValueError(_UNAVAILABLE)
-    return dict(data, _has_prompt=data['prompt'] is not None, prompt=data['prompt'] or '', steps=list(steps))
+    return dict(data, _has_prompt=data['prompt'] is not None, prompt=data['prompt'] or '', steps=list(steps),
+                _check=_parse_check(path, data['_offset']))
+
+
+def _parse_check(path, offset):
+    try:
+        return subagents_store.content_check(path, offset).hex()
+    except (OSError, ValueError):
+        return None
 
 
 def _folder(config):
