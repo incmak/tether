@@ -90,7 +90,11 @@ SEND_GAP = 6
 DEFER_PROBE_GAP = 10
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
 PENDING_IDLE_TICKS = 150  # about five minutes of Idle polls with an incomplete reply
+RESEND_TICKS = 60
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
+REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
+NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall')
+MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall')
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 _lock = threading.Lock()
 _last_sent = {}
@@ -161,11 +165,11 @@ def _sanitize(row):
     row.pop('follow_up_ticks', None)  # obsolete idle-poll counter
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
-          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals'),
+          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
         ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at', 'auto_started'), _is_time),
-        (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at'),
+        (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at', 'resend_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
@@ -194,6 +198,14 @@ def _sanitize(row):
         row.setdefault('agent', '')
         row.setdefault('reviewer_thread', None)
         row.setdefault('seen_working', False)
+        for field in ('resend_from', 'stall_resent', 'stall_notice'):
+            if not isinstance(row.get(field), str) or not re.fullmatch(r'[0-9a-f]{8}', row[field]):
+                row.pop(field, None)
+        if 'resend_from' not in row:
+            row.pop('resend_ticks', None)
+            row.pop('resend_at', None)
+        if row.get('stall_notice') != row.get('stalled'):
+            row.pop('stall_notice', None)
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
     if ('auto_started' not in row or type(row.get('auto_rounds')) is not int
@@ -827,7 +839,8 @@ def unreviewed_work(worker, reviewer, scope):
     verdict_at = (link.get('approved_state') or {}).get('at')
     open_follow_up = link.get('approved_turn') and not (
         verdict_at is not None and link.get('follow_up_untimed_at', 0) > verdict_at)
-    if (open_follow_up or any(link.get(key) for key in ('seen_working', 'held_work', 'awaiting', 'stalled', 'request_id'))
+    if (open_follow_up or any(link.get(key) for key in
+                             ('seen_working', 'held_work', 'awaiting', 'stalled', 'request_id', 'resend_from'))
             or any(key.startswith('stale_') for key in link)):
         return True
     changed, target = _follow_up_change(link, worker, scope)
@@ -1144,6 +1157,30 @@ def escalate(worker, sender, sender_thread=None, *, worker_thread=None):
         _write(rows)
 
 
+def _clear_stall(link):
+    for field in ('stalled', 'stalled_reply', 'stall_notice'):
+        link.pop(field, None)
+
+
+def _clear_resend(link):
+    for field in ('resend_from', 'resend_ticks', 'resend_at'):
+        link.pop(field, None)
+
+
+def _queue_resend(link, request_id, *, automatic=False):
+    _clear_stall(link)
+    link.pop('last_review_request', None)
+    link.update(resend_from=request_id, resend_at=time.time())
+    if automatic:
+        link['resend_ticks'] = 0
+
+
+def _raise_stall(link, request_id, reply, reply_effect):
+    _clear_resend(link)
+    link.update(stalled=request_id, stalled_reply=_digest(reply), stall_notice=request_id, awaiting=False)
+    reply_effect['stall_preview'] = reply
+
+
 def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, reviewer_entry=None):
     if not all(isinstance(pane, str) and re.fullmatch(r'%[0-9]+', pane)
                for pane in (worker, reviewer)) or not (
@@ -1161,14 +1198,12 @@ def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, rev
         if action == 'latest' and (last_reply is None or reviewer_entry is None
                                    or _digest(last_reply(reviewer_entry)) != link.get('stalled_reply')):
             raise ValueError('The reviewer replied again. Open the tab.')
-        if action == 'latest':
-            link['send_reply'] = link['stalled_reply']
-        link.pop('last_review_request', None)
-        link.pop('stalled')
-        link.pop('stalled_reply', None)
         if action == 'resend':
-            link['seen_working'] = True
+            _queue_resend(link, request_id)
         else:
+            link['send_reply'] = link['stalled_reply']
+            _clear_stall(link)
+            link.pop('last_review_request', None)
             link.update(awaiting=True, reviewer_seen_working=True, idle_ticks=0)
             link.pop('request_id', None)
         _write(links)
@@ -1612,7 +1647,7 @@ def _binding_pending(rows, key, entries):
         _is_link(row) and _cap_key(row) == (worker, None) and _reviewer_ready(row, entries) for row in rows))
 
 
-def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction=None, peer_links=None):
+def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=None, resend=None, peer_links=None):
     """Check the link and decision again after the transcript reads and before terminal I/O."""
     with _lock:
         rows = _read()
@@ -1623,7 +1658,7 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction
                 or _decision(cap) != _decision(snapshot) or key in _feedback_in_flight
                 or _binding_pending(rows, key, entries)):
             return False
-        if delivery is None and stored.get('held'):
+        if (delivery is None or resend is not None) and stored.get('held'):
             return False
         if blocking is not None and _at_cap(blocking):
             return False
@@ -1632,8 +1667,12 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction
             if peer_links is not None and _peer_links(rows, link) != peer_links:
                 return False
             # A competing tick may have consumed or replaced this request while its reply was read.
-            if correction is not None:
-                if stored.get('stale_correction') != correction:
+            if resend is not None:
+                if stored.get('resend_from') != resend:
+                    return False
+            elif notice is not None:
+                field, value = notice
+                if stored.get(field) != value:
                     return False
             elif not stored.get('awaiting') or any(stored.get(field) != link.get(field)
                     for field in ('request_id', 'send_reply', 'reviewer_before')):
@@ -1826,10 +1865,10 @@ def _send_message(entry, text, state, send, clear):
 
 
 def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries, delivery,
-                 *, summary=False, blocking=False, correction=None, peer_links=None):
+                 *, kind=None, blocking=False, notice=None, peer_links=None):
     if not (_can_send(worker, state, clear)
             and _linked(link, snapshot, entries, delivery=delivery, blocking=cap if blocking else None,
-                        correction=correction, peer_links=peer_links)):
+                        notice=notice, peer_links=peer_links)):
         return False
     key = _cap_key(link)
     sent_at = time.time()
@@ -1843,13 +1882,12 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
                 _release(key, delivery)
     if not sent:
         return False
-    if summary or correction is not None:
-        kind = 'review-summary' if summary else 'review-correction'
+    if kind is not None:
         cap['review_prompts'] = [*cap.get('review_prompts', ()), [kind, sent_at]]
     cap['feedback_turn'] = {'sent_at': sent_at, 'phase': 'queued' if state == 'Working' else 'pending'}
     if state == 'Working':
         link['worker_busy_send'] = True
-        if correction is None:
+        if notice is None:
             link['seen_working'] = True
     return True
 
@@ -1866,8 +1904,19 @@ def _send_correction(link, correction, cap, snapshot, entries, status, send, cle
     text = f"{CORRECTION_HEAD}{correction['commit']} only. {detail} {CORRECTION_ACTION} {end}"
     # Claude can receive the correction while working, after it may already have acted on the approval.
     if _send_worker(link, cap, snapshot, worker, text, status(worker)['state'], send, clear, entries, delivery,
-                    correction=correction):
+                    kind='review-correction', notice=('stale_correction', correction)):
         link.pop('stale_correction')
+
+
+def _send_stall_notice(link, request_id, cap, snapshot, entries, status, send, clear, delivery):
+    worker = entries.get(link['worker'])
+    if worker is None or helper_tabs._thread(worker) != link.get('worker_thread') or not _reviewer_ready(link, entries):
+        return
+    resent = STALL_RESENT if link.get('stall_resent') else ''
+    text = f"{STALL_HEAD}{link['reviewer']} to review id {request_id}{resent}. {STALL_ACTION}{STALL_TAIL}"
+    if _send_worker(link, cap, snapshot, worker, text, status(worker)['state'], send, clear, entries, delivery,
+                    kind='review-stall', notice=('stall_notice', request_id)):
+        link.pop('stall_notice')
 
 
 def _prompt_kind(marker):
@@ -1883,7 +1932,7 @@ def _idle_source(link, cap, turn_read):
         grant_marker = None
     observed = ('restart' in cap or link['seen_working'] or
                 feedback and feedback['phase'] == 'working'
-                and any([kind, feedback['sent_at']] in pending for kind in ('review-correction', 'review-grant')))
+                and any([kind, feedback['sent_at']] in pending for kind in MARKED_FEEDBACK))
     fresh = finished_at is None or finished_at > cap.get('review_turn_at', float('-inf'))
     clipped = source in ('unknown', 'unknown-background')
     unbound = source == injected_prompts.UNKNOWN_RECEIPT
@@ -1926,10 +1975,10 @@ def _idle_source(link, cap, turn_read):
                     cap.pop('review_prompts', None)
                 if source == 'user' and started_at is not None:
                     cap.setdefault('restart', _restart_state(cap))
-                elif not unbound and source not in ('review-summary', 'review-notice'):
+                elif not unbound and source not in NON_WORK_REVIEW_SOURCES:
                     # Reuse the between-polls grant path for a link that never saw the worker Working.
                     source = 'review-grant'
-        elif after_send and source in ('review-feedback', 'review-summary', 'review-correction', 'review-grant'):
+        elif after_send and source in ('review-feedback', 'review-summary', *MARKED_FEEDBACK):
             cap.pop('feedback_turn')
         elif feedback['phase'] == 'queued':
             # An idle tick can be the end of the turn that was already running when we queued feedback.
@@ -1938,8 +1987,11 @@ def _idle_source(link, cap, turn_read):
             cap.pop('feedback_turn')
             # A delivered turn ended unmatched (Antigravity has no prompt time). Retire its marker.
             if not unbound and cap.get('review_prompts'):
+                if started_at is None and source == 'user' and ['review-stall', sent_at] in cap['review_prompts']:
+                    source = 'review-stall'
                 cap['review_prompts'] = [marker for marker in cap['review_prompts']
-                                         if marker not in (['review-correction', sent_at], ['review-grant', sent_at])]
+                                         if not (isinstance(marker, list) and marker[0] in MARKED_FEEDBACK
+                                                 and marker[1] == sent_at)]
                 if not cap['review_prompts']:
                     cap.pop('review_prompts')
             if source == 'user' and started_at is not None:
@@ -1996,6 +2048,13 @@ CORRECTION_ACTION = 'Do not push, deploy or merge on that approval.'
 CORRECTION_PAUSED = 'The review is paused: Mak decides.'
 CORRECTION_REQUESTED = 'Tether asked the reviewer to review the current commit.'
 CORRECTION_WAIT = 'Wait for the next review.'
+STALL_HEAD = '[Tether review] Stalled review: Tether could not read the reply of reviewer '
+STALL_RESENT = ' after one automatic resend'
+STALL_ACTION = ('The review is not approved: do not push, deploy or merge on it. '
+                'Mak has a "Review stalled" card to resend the request or forward the reviewer\'s latest reply. ')
+STALL_TAIL = 'Tell Mak in one line that the review of this tab is stalled, then stop and wait.'
+STALL_PROMPT = re.compile(rf'{re.escape(STALL_HEAD)}%[0-9]+ to review id [0-9a-f]{{8}}'
+                          rf'(?:{re.escape(STALL_RESENT)})?\. {re.escape(STALL_ACTION + STALL_TAIL)}')
 GRANT_HEAD = '[Tether review] Mak allowed 2 more review rounds'
 GRANT_ACTION = 'Fix the open findings from the last review, then stop and wait.'
 GRANT_PROMPT = re.compile(
@@ -2025,6 +2084,8 @@ def _relay_source(text):
     notice = PARENT_NOTICE.match(text)
     if notice and text.rstrip().endswith(_parent_options(notice[1])):
         return 'review-notice'
+    if STALL_PROMPT.fullmatch(text.rstrip()):
+        return 'review-stall'
     if text.startswith(CORRECTION_HEAD) and any(text.rstrip().endswith(f'{CORRECTION_ACTION} {end}')
             for end in (CORRECTION_PAUSED, CORRECTION_REQUESTED, CORRECTION_WAIT)):
         return 'review-correction'
@@ -2221,7 +2282,7 @@ def _turn_ended_on_limit(worker):
 
 
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
-          work_mark, review_reply, stalled_replies, turn_source, turn_reads, sources, level, parent, reply_effect,
+          work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
@@ -2254,22 +2315,25 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
     recovery = cap.get('scope_recovery')
     pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
+    queued_resend = link.get('resend_from')
     if pending_recovery and state == 'Working':
         _drop_scope_recovery(cap)
         link['seen_working'] = False  # The flag belongs to the completion the recovery was retrying.
         pending_recovery = False
-    if key in turn_reads and turn_reads[key] is None and not (can_probe or pending_recovery):
+    if key in turn_reads and turn_reads[key] is None and not (can_probe or pending_recovery or queued_resend):
         raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
-    # Only the correction's own pending turn is not a work turn. A marker left by another turn must not block reviews.
-    correction_turn = ((feedback := cap.get('feedback_turn')) is not None
-                       and ['review-correction', feedback['sent_at']] in cap.get('review_prompts', ()))
+    # A marker left by another turn must not block work.
+    notice_turn = ((feedback := cap.get('feedback_turn')) is not None
+                   and any([kind, feedback['sent_at']] in cap.get('review_prompts', ())
+                           for kind in ('review-correction', 'review-stall')))
     source = started_at = finished_at = None
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
     read_turn = state == 'Idle' and (
-        pending_recovery or between_ticks or 'restart' in cap or link['seen_working'] or resumed_work and cap.get('unreadable')
+        pending_recovery or queued_resend or between_ticks or 'restart' in cap or link['seen_working']
+        or resumed_work and cap.get('unreadable')
         or link.get('approved_turn') or cap.get('review_prompts') or cap.get('feedback_turn') or turn in sources)
     if read_turn and key not in turn_reads:
         turn_reads[key] = None
@@ -2277,7 +2341,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
         except injected_prompts.ReceiptsUnreadable:
             # A state probe can still run. Leave the cap's turn markers for the next readable tick.
-            if not (can_probe or pending_recovery):
+            if not (can_probe or pending_recovery or queued_resend):
                 raise
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
@@ -2320,6 +2384,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 sources[turn] = _idle_source(link, cap, turn_reads[key])
             source, started_at, finished_at, clipped = sources[turn]
     summary = source == 'review-summary'
+    stall_turn = source == 'review-stall'
+    if (queued_resend and source in ('user', 'tether', 'review-feedback') and not clipped
+            and started_at is not None and finished_at is not None
+            and finished_at >= started_at >= link.get('resend_at', float('inf'))):
+        link['seen_working'] = True
     if state == 'Idle' and 'restart' in cap and not turn_unavailable:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
@@ -2345,7 +2414,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap['review_turn_at'] = max(finished_at, cap.get('review_turn_at', float('-inf')))
         else:
             by_agent = start.get('agent', False) or _agent_prompt_fresh(cap)
-            if not (summary or source == 'review-notice' or source == 'background' and cap.get('review_prompts')):
+            if not (source in NON_WORK_REVIEW_SOURCES or source == 'background' and cap.get('review_prompts')):
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
@@ -2379,8 +2448,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         and key[1] is not None and _call(helper_tabs.verified_thread, worker) == key[1]):
                     cap['auto_rounds'] = 0
     probe_only = turn_unavailable
-    if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not summary:
-        if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
+    if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not (summary or stall_turn):
+        if any(_prompt_kind(marker) in ('review-summary', 'review-stall') for marker in cap.get('review_prompts', ())):
             link['seen_working'] = False
         if not link.get('approved_turn') or finished_at is None:
             if not (can_probe or resumed_work):
@@ -2388,7 +2457,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             probe_only = True  # The queued notice says nothing about changes to the work.
         else:
             link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
-    if source in ('review-summary', 'review-notice'):
+    if source in NON_WORK_REVIEW_SOURCES:
         link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
             cap['agent_prompt'] = time.time()
@@ -2399,8 +2468,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap['feedback_turn'] = {**feedback, 'phase': 'working'}
         elif (not link['seen_working'] or on_hold or upgrade_paused) and link['worker'] not in awaiting:
             # While held, seen_working can still be latched from a previous turn.
+            if queued_resend and 'restart' not in cap:
+                _clear_resend(link)  # This turn started after the resend was queued.
             cap.setdefault('restart', _restart_state(cap))
-        if on_hold and link['worker'] not in awaiting and not correction_turn:
+        if on_hold and link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True  # Keep a work turn even while its earlier review is in flight.
     if state == 'Working' and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
         cap['restart'] = {**cap['restart'], 'agent': True}
@@ -2437,6 +2508,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('pending_idle_ticks', None)
         elif reviewer_state == 'Idle' and not pending and link.pop('reviewer_busy_send', False) and not anchored:
             return link
+        elif reply is REPLY_INTERRUPTED:
+            _raise_stall(link, link['request_id'], last_reply(reviewer), reply_effect)
         elif reviewer_state == 'Idle' and (
                 pending or anchored and not reply or not anchored and not link.get('reviewer_seen_working', False)
                 and _digest(last_reply(reviewer)) == link.get('reviewer_before')):
@@ -2449,18 +2522,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link[counter] = link.get(counter, 0) + 1
             if link[counter] >= limit:
                 if anchored:
-                    link['stalled'] = link['request_id']
-                    latest = last_reply(reviewer)
-                    link['stalled_reply'] = _digest(latest)
-                    stalled_replies[link['worker'], link['reviewer']] = latest
+                    if link.get('stall_resent'):
+                        _raise_stall(link, link['request_id'], last_reply(reviewer), reply_effect)
+                    else:
+                        _queue_resend(link, link['request_id'], automatic=True)
                 link['awaiting'] = False
         elif reviewer_state == 'Idle':
             raw = reply if anchored else last_reply(reviewer)
             if not anchored and 'send_reply' in link and _digest(raw) != link['send_reply']:
-                link['stalled'] = secrets.token_hex(4)
-                link['stalled_reply'] = _digest(raw)
-                stalled_replies[link['worker'], link['reviewer']] = raw
-                link['awaiting'] = False
+                _raise_stall(link, secrets.token_hex(4), raw, reply_effect)
             else:
                 reply = raw.strip()
                 count = 'empty_rounds' if link.get('empty_turn') else 'rounds'
@@ -2611,6 +2681,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
                                             entries, delivery, blocking=True):
                             return link
+                        link.pop('stall_resent', None)
                         link['deferrals'] = link.get('deferrals', 0) + 1
                         if requested is not None:
                             link['deferred'] = dict(requested, wait=wait)
@@ -2680,7 +2751,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             text = (f"[Tether review] Feedback from the reviewer tab ({link['reviewer']}):\n\n"
                                     f'{findings}\n\nFix what it raises, then stop and wait.')
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
-                                            entries, delivery, summary=stage is not None, blocking=True,
+                                            entries, delivery, kind='review-summary' if stage is not None else None,
+                                            blocking=True,
                                             peer_links=peer_links if automatic else None):
                             return link
                         forwarded = True
@@ -2704,6 +2776,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         link['awaiting'] = False
                 if forwarded:
                     link.pop('deferrals', None)
+                    link.pop('stall_resent', None)
                 if forwarded and verdict is not None:
                     # Preserve the last delivered verdict while a newer request waits for its own verdict.
                     link['approved_state'] = dict(verdict, at=cap['feedback_turn']['sent_at'])
@@ -2715,17 +2788,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         'retries', 'request_id', 'send_reply', 'verify_ticks'):
                 link.pop(key, None)
         return link
+    if stall_turn and not queued_resend:
+        return link
     if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT:
         # This completion cannot start a review. A later turn can still do so.
         link['seen_working'] = False
         probe_only = True
     if state == 'Working':
-        if link['worker'] not in awaiting and not correction_turn:
+        if link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True
     elif state == 'Idle':
         if not probe_only and source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls, including while held.
         if on_hold:
+            if queued_resend and link.get('held_work') and not stall_turn:
+                _clear_resend(link)
             return link  # Keep the completed turn and any follow-up or deferral for resume.
         probe_folder, target = None, None
         recovery = cap.get('scope_recovery')
@@ -2735,7 +2812,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             # this completion takes the normal path in this tick, never the saved target.
             _drop_scope_recovery(cap)
             link['seen_working'] = True
-        turn_trigger = resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn'))
+        turn_trigger = not stall_turn and (
+            resumed_work or not probe_only and (link['seen_working'] or link.get('approved_turn')))
         recovery = cap.get('scope_recovery')
         if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
             recovery = None
@@ -2770,6 +2848,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if resumed_work and not turn_trigger and (
                     not link.get('approved_turn') or link.get('follow_up_untimed_at') != untimed):
                 link.pop('held_work', None)  # A completed acknowledgement leaves no held work to review.
+        if turn_trigger or recovery is not None:
+            _clear_resend(link)
+        resend = link.get('resend_from') if not probe_only else None
         if turn_trigger and recovery is None:
             # A limit or login error starts no review of its own. Work from a hold still needs a request.
             if not resumed_work and _turn_ended_on_limit(worker):
@@ -2790,7 +2871,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                                    turn=link.pop('scope_retry_seen'), created=time.time())
             for key in SCOPE_RETRY_FIELDS:
                 link.pop(key, None)
-        if not turn_trigger and recovery is None:
+        if not turn_trigger and recovery is None and not resend:
             # Probe path. The end of a deferral wait depends on the work state only: a commit or a file change that
             # Git shows releases it, however the last turn ended. Add no check of the turn here.
             if not can_probe:
@@ -2830,8 +2911,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         link.pop(key, None)
                     return link
             elif target is None:
-                target = _call(scope, _review_entry(worker, probe_folder or link.get('follow_up_folder')))
+                target = _call(scope, _review_entry(worker, probe_folder or link.get('follow_up_folder')
+                                                    or (link.get('review_folder') if resend else None)))
             if isinstance(target, ScopeUnconfirmed):
+                if 'resend_ticks' in link:
+                    return link
                 return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
                                        attempt=target.attempt, reason=target.reason)
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
@@ -2847,6 +2931,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
                 target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
             if target is None and was_bound:
+                if 'resend_ticks' in link:
+                    return link
                 # Only a turn can settle the timeout. A probe keeps the cap and the binding and reads again: a pause
                 # here would block the probe after Git recovers, with a confirmed commit that nobody reviews.
                 if turn_trigger:
@@ -2921,29 +3007,38 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             agent = 'Claude' if link['agent'] == 'claude' else 'Codex'
             request_id = secrets.token_hex(4)
             mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
-            empty = mark is not None and mark == link.get('work_mark')
-            unchanged = (target is not None and isinstance(target.get('folder'), str)
+            empty = not resend and mark is not None and mark == link.get('work_mark')
+            unchanged = (not resend and target is not None and isinstance(target.get('folder'), str)
                          and type(target.get('dirty')) is bool
                          and _same_scope(link.get('request_scope'), target))
             unchanged_note = 'No file and no commit changed since your last review request. ' if unchanged else ''
             if worker_reply is not None and _call(level, worker) == 5:
                 prior = cap.get('auto_findings', {}).get(link.get('reviewer_thread'))
                 binding += review_progress.terms(prior.get('open', ()) if isinstance(prior, dict) else ())
+            notes = (f'Tether resends this request: it could not read your reply to review id {resend}. '
+                     'Review the work again and reply in full. ' if resend else unchanged_note + DEFERRAL_RULE)
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
-                    f'{INTRO} Review id: {request_id}. {binding}{unchanged_note}{DEFERRAL_RULE}'
+                    f'{INTRO} Review id: {request_id}. {binding}{notes}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
             before = _digest(last_reply(reviewer))
+
+            def ready():
+                return _linked(link, snapshot, entries, delivery=delivery if resend else None, resend=resend)
+
             try:
                 if request_send is None:
-                    if not _linked(link, snapshot, entries):
+                    if not ready():
                         return link
                     send(reviewer, text, reviewer_state)
                     delivered = True
                 else:
-                    delivered = bool(request_send(reviewer, text, reviewer_state,
-                                                  ready=lambda: _linked(link, snapshot, entries)))
+                    delivered = bool(request_send(reviewer, text, reviewer_state, ready=ready))
             except (DraftError, RuntimeError):
                 pass
+            finally:
+                if resend and not delivered:
+                    with _lock:
+                        _release(key, delivery)
         if not delivered and recovery is not None and _scope_recovery_expired(cap):
             _drop_scope_recovery(cap)
             link['seen_working'] = True
@@ -2955,8 +3050,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('deferred', None)
             link.pop('request_scope', None)
             link['request_unchanged'] = unchanged
-            link.pop('stalled', None)
-            link.pop('stalled_reply', None)
+            _clear_stall(link)
+            if resend and 'resend_ticks' in link:
+                link['stall_resent'] = request_id
+            elif not resend:
+                link.pop('stall_resent', None)
+            _clear_resend(link)
             link.pop('pending_idle_ticks', None)
             link.pop('send_reply', None)
             link['request_id'] = request_id
@@ -3037,6 +3136,12 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                 return False, None
             if stored.get('cap_reset') != snapshot.get('cap_reset'):
                 return False, None
+            if (not reserved and link is not None and updated is not None
+                    and any(updated.get(field) and updated.get(field) != old.get(field)
+                            for field in ('stalled', 'resend_from'))
+                    and any(link.get(field) != old.get(field)
+                            for field in ('awaiting', 'request_id', 'send_reply', 'resend_from', 'stalled'))):
+                return False, None  # Another tick already handled this request.
             request_delivered = updated is not None and updated.get('awaiting') and not old.get('awaiting')
             if (link is not None and link.get('held') and not old.get('held') and not reserved
                     and updated is not None and 'lost_reason' not in updated and not request_delivered):
@@ -3153,7 +3258,6 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 return True
             return False
 
-        stalled_replies = {}
         turn_reads = {}
         sources = {}
         for original in links:
@@ -3171,14 +3275,21 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 link = dict(current)
                 cap = dict(snapshot)
                 updated = _step(link, cap, snapshot, by_pane, status, send, last_reply, awaiting, clear,
-                                delivery, work_mark, review_reply, stalled_replies, turn_source,
+                                delivery, work_mark, review_reply, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply)
-                # Give any new verdict priority. Only a correction already stored before this tick can be sent.
+                if updated is not None and 'resend_ticks' in current and 'resend_ticks' in updated:
+                    updated['resend_ticks'] += 1
+                    if updated['resend_ticks'] >= RESEND_TICKS:
+                        latest = last_reply(by_pane[updated['reviewer']]) if updated['reviewer'] in by_pane else ''
+                        _raise_stall(updated, updated['resend_from'], latest, reply_effect)
+                # Only send notices that were already stored and still apply after this step.
                 if (turn_reads.get(key, False) is not None and updated is not None
-                        and 'lost_reason' not in updated and 'verdict' not in reply_effect
-                        and (correction := current.get('stale_correction')) and 'stale_correction' in updated):
-                    _send_correction(updated, correction, cap, snapshot, by_pane, status, send, clear, delivery)
+                        and 'lost_reason' not in updated and 'verdict' not in reply_effect):
+                    if (correction := current.get('stale_correction')) and 'stale_correction' in updated:
+                        _send_correction(updated, correction, cap, snapshot, by_pane, status, send, clear, delivery)
+                    if (notice := current.get('stall_notice')) and updated.get('stall_notice') == notice:
+                        _send_stall_notice(updated, notice, cap, snapshot, by_pane, status, send, clear, delivery)
                 if updated is not None and updated != current:
                     updated.pop('wait_ticks', None)
                     updated.pop('retries', None)
@@ -3224,10 +3335,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     message = ('Tether cannot read the commit in the folder of that tab, so it cannot tie the review '
                                'to a commit.')
                 notify(key, ('Review needs you', f'“{name}”: {message} {retry}'))
-            elif updated.get('stalled') and not current.get('stalled'):
+            if updated is not None and 'stall_preview' in reply_effect:
                 reviewer = link['reviewer']
                 print(f"review stalled: worker={key[0]} reviewer={reviewer} name={name}", file=sys.stderr, flush=True)
-                preview = stalled_replies[key[0], reviewer].strip().replace('\n', ' ')
+                preview = (reply_effect['stall_preview'] or '').strip().replace('\n', ' ')
                 preview = preview[:120] + ('…' if len(preview) > 120 else '')
                 notify(key, ('Review stalled',
                              f'“{name}”: Tether could not find the reviewer reply. '

@@ -2235,10 +2235,12 @@ def last_reply(entry):
     return ''
 
 
-def _end_review_turn(state, text=''):
+def _end_review_turn(state, text='', *, interrupted=False):
     current = state.pop('current', None)
     if current is not None:
         state['replies'][current] = text
+        if interrupted:
+            state['interrupted'] = [*state.get('interrupted', ()), current]
     state['draft'] = ''
 
 
@@ -2249,6 +2251,9 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
         if any(record.get(flag) for flag in ('isSidechain', 'isMeta', 'isCompactSummary', 'isAutoCompactSummary')):
             return
         kind = record.get('type')
+        if request_key is None and kind == 'user' and record.get('interruptedMessageId'):
+            _end_review_turn(state, interrupted=True)
+            return
         if kind == 'system' and record.get('subtype') == 'turn_duration':
             # A model's end_turn can still be followed by a blocking Stop hook.
             _end_review_turn(state, state['draft'])
@@ -2271,7 +2276,8 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 if kind == 'task_complete':
                     _end_review_turn(state, state['draft'])
                 elif kind in ('task_started', 'turn_aborted'):
-                    _end_review_turn(state)
+                    _end_review_turn(state, interrupted=(request_key is None and kind == 'turn_aborted'
+                                                         and payload.get('reason') == 'interrupted'))
             return
         if record.get('type') != 'response_item' or kind != 'message':
             return
@@ -2286,6 +2292,10 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
         text = message['text']
         if message['role'] == 'user':
             if request_key is None:
+                if agent == 'claude' and kind == 'user' and text.strip() in (
+                        '[Request interrupted by user]', '[Request interrupted by user for tool use]'):
+                    _end_review_turn(state, interrupted=True)
+                    continue
                 match = review_links.REQUEST_PATTERN.search(text)
                 request = match[1] if match else None
             else:
@@ -2303,16 +2313,18 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
                 replies[current] = review_links.REPLY_PENDING
                 if len(replies) > review_links.MAX_LINKS:
                     replies.pop(next(iter(replies)))
+                if 'interrupted' in state:
+                    state['interrupted'] = [key for key in state['interrupted'] if key != current and key in replies]
         elif 'current' in state and text.strip():
             state['draft'] = text
 
 
-REVIEW_PARSER_VERSION = 3  # Bump when the review parser state or transcript interpretation changes.
+REVIEW_PARSER_VERSION = 4  # Bump when the review parser state or transcript interpretation changes.
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
 def review_reply(entry, request_id):
-    """Return this request's completed verdict, or distinguish a pending turn from missing or empty history."""
+    """Return the request's verdict or distinguish pending and interrupted turns."""
     try:
         agent = entry.get('agent')
         if agent in ('claude', 'codex') and not entry.get('ambiguous'):
@@ -2322,6 +2334,8 @@ def review_reply(entry, request_id):
                 key = (agent, path, info.st_dev, info.st_ino)
                 state = REVIEW_PARSERS.advance(pane, key, info, lambda: {'replies': {}, 'draft': ''},
                                                partial(_review_record, agent=agent))
+                if request_id in state.get('interrupted', ()):
+                    return review_links.REPLY_INTERRUPTED
                 return state['replies'].get(request_id)
     except Exception:
         pass
