@@ -368,7 +368,8 @@ class LaunchTests(unittest.TestCase):
         prompt, = (self.root / 'delegate').glob('*.md')
         self.assertEqual(prompt.read_text(), delegate.reviewer_prompt(source, '', 'User: Recent task'))
         add.assert_called_once_with(worker='%12', reviewer='%13', reviewer_thread=None,
-                                    name='Source title', agent='claude', seen_working=True, worker_thread=THREAD)
+                                    name='Source title', agent='claude', seen_working=True, worker_thread=THREAD,
+                                    worker_entry=source)
 
     def test_new_reviewer_checks_cap_again_at_launch(self):
         source = entry()
@@ -379,6 +380,28 @@ class LaunchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Review feedback is being delivered'):
                 delegate.start(source, request, '/project', run=Mock())
         window.assert_not_called()
+
+    def test_new_reviewer_launch_recognizes_maks_reply_without_a_watcher_tick(self):
+        source = entry()
+        request = body(review='new')
+        links = delegate.review_links
+        read = Mock(return_value=('user', 1001, None))
+        with own_time(links, time=lambda: 1010):
+            delegate.validate(request, [source])
+            links.add(worker='%12', worker_thread=THREAD, reviewer='%14', reviewer_thread=THREAD,
+                      name='Task', agent='claude')
+            rows = json.loads(links.FILE.read_text())
+            cap = next(row for row in rows if row.get('cap'))
+            cap.update(paused=True, counts={f'%14:{THREAD}': {'rounds': links.MAX_ROUNDS}})
+            links.FILE.write_text(json.dumps(rows))
+            with own_time(links, time=lambda: 1000):
+                self.assertTrue(links.remove('%12'))
+            with patch.object(links, 'TURN_SOURCE', read), \
+                    patch.object(delegate, 'new_window_after', return_value='%13'):
+                self.assertEqual(delegate.start(source, request, '/project', run=Mock())[0], '%13')
+            read.assert_called_once_with(source)
+            links.check_cap('%12', THREAD)
+            self.assertEqual(links.reviewed_by(), {'%12': ['%13']})
 
     def test_reviewer_link_refusal_after_pane_creation_closes_the_pane(self):
         for review, error in (('new', ValueError('Review link refused.')),

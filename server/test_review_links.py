@@ -2729,6 +2729,175 @@ class ReviewLinksTests(unittest.TestCase):
                     link, = self.links()
                     self.assertNotIn('rounds', link)
 
+    def stopped_cap(self, *, mak_grant=False, **fields):
+        self.file.write_text('[]')
+        grant = (dict(limit=7, grant_rounds=5, mak_grants=1, auto_until=7, auto_started=990, auto_rounds=7,
+                      auto_findings={'%12': FINDINGS}) if mak_grant else dict(limit=5, grant_rounds=3))
+        self.capped_worker(rounds=grant['limit'], **{**grant, 'paused': True, **fields})
+        with own_time(review_links, time=lambda: 1000):
+            self.assertTrue(review_links.remove('%13'))
+        cap, = self.rows()
+        self.assertEqual(cap['saved_at'], 1000)
+        return cap
+
+    def assert_saved_cap_restarted(self, previous):
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertEqual(cap['counts'], {})
+        for field in ('paused', 'pause_alert_pending', 'limit', 'grant_rounds', 'mak_grants',
+                      'auto_until', 'auto_rounds', 'auto_findings'):
+            self.assertNotIn(field, cap)
+        self.assertNotEqual(cap['cap_reset'], previous['cap_reset'])
+        review_links.check_cap('%13', WORKER_THREAD)
+
+    def test_linkless_mak_turn_restarts_cap_on_watcher_tick(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        for mak_grant, (state, finished) in product((False, True), (('Working', None), ('Idle', 1002))):
+            with self.subTest(mak_grant=mak_grant, state=state):
+                previous = self.stopped_cap(mak_grant=mak_grant, pause_alert_pending=True)
+                self.turn_source = Mock(return_value=('user', 1001, finished))
+                with patch.object(audit, 'record') as record:
+                    self.observe(**{'%13': state})
+                self.assert_saved_cap_restarted(previous)
+                self.turn_source.assert_called_once_with(self.worker)
+                record.assert_called_once()
+                kind, summary = record.call_args.args
+                self.assertEqual(kind, 'review.restart')
+                self.assertIn("Mak's reply restarted the review", summary)
+                self.alert.assert_not_called()
+                self.add(worker_thread=WORKER_THREAD, reset=False)
+                self.assertEqual(review_links.reviewed_by(), {'%13': ['%12']})
+                self.assert_saved_cap_restarted(previous)
+
+    def test_linkless_watcher_reads_a_running_native_turn(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+
+        def at(record, stamp):
+            return dict(record, timestamp=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+
+        for agent, prompt in product(('claude', 'codex'), ('More rounds', 'More rounds\n\n[Tether id 0123456789abcdef]')):
+            with self.subTest(agent=agent, prompt=prompt):
+                previous = self.stopped_cap()
+                self.worker['agent'] = agent
+                record = claude if agent == 'claude' else codex
+                write_records(Path(self.worker['transcript']), [at(record('user', 'Old task'), 990),
+                              at(record('assistant', 'Done'), 995), at(record('user', prompt), 1001)])
+                source = injected_prompts.UNKNOWN_RECEIPT if '[Tether id' in prompt else 'user'
+                self.turn_source = server.saved_review_turn_source
+                self.assertEqual(self.turn_source(self.worker), (source, 1001, None))
+                self.observe(**{'%13': 'Working'})
+                if source == 'user':
+                    self.assert_saved_cap_restarted(previous)
+                else:
+                    self.assertEqual(self.rows(), [previous])
+
+    def test_linkless_watcher_ignores_scheduled_and_unconfirmed_turn_starts(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        queued = {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': 'Queued'}}
+        starting = {'type': 'event_msg', 'payload': {'type': 'task_started'}}
+        for agent, record, latest in (('claude', claude, claude('user', 'Run job', turnOrigin='scheduled')),
+                                      ('claude', claude, queued), ('codex', codex, starting)):
+            with self.subTest(latest=latest):
+                previous = self.stopped_cap()
+                self.worker['agent'] = agent
+                records = [record('user', 'Earlier reply'), record('assistant', 'Done'), latest]
+                write_records(Path(self.worker['transcript']), [
+                    dict(item, timestamp=datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+                    for stamp, item in enumerate(records, start=1001)])
+                self.turn_source = server.saved_review_turn_source
+                self.observe(**{'%13': 'Working'})
+                self.assertEqual(self.rows(), [previous])
+
+    def test_linkless_mak_turn_restarts_cap_when_validating_a_reviewer(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        for mak_grant in (False, True):
+            with self.subTest(mak_grant=mak_grant):
+                previous = self.stopped_cap(mak_grant=mak_grant)
+                read = Mock(return_value=('user', 1001, None))
+                request = dict(session='%13', thread=WORKER_THREAD, agent='claude', message='', review='new')
+                worker = dict(self.worker, writable=True)
+                with patch.object(review_links, 'TURN_SOURCE', read):
+                    self.assertIs(delegate.validate(request, [worker]), worker)
+                read.assert_called_once_with(worker)
+                self.assert_saved_cap_restarted(previous)
+                self.add(worker_thread=WORKER_THREAD, reset=False)
+                self.assertEqual(review_links.reviewed_by(), {'%13': ['%12']})
+
+    def test_linkless_mak_turn_restarts_cap_when_linking_a_reviewer(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        for mak_grant in (False, True):
+            with self.subTest(mak_grant=mak_grant):
+                previous = self.stopped_cap(mak_grant=mak_grant)
+                read = Mock(return_value=('user', 1001, 1002))
+                with patch.object(review_links, 'TURN_SOURCE', read), \
+                        patch.object(agent_tabs, 'live_status', self.status):
+                    linked = agent_tabs.link_pair({'worker': '%13', 'reviewer': '%12'}, self.entries, self.reply)
+                self.assertEqual(linked, {'linked': True})
+                read.assert_called_once_with(self.worker)
+                self.assertEqual(review_links.reviewed_by(), {'%13': ['%12']})
+                self.assert_saved_cap_restarted(previous)
+
+    def test_linkless_cap_refuses_turns_without_a_new_mak_reply(self):
+        self.enterContext(own_time(review_links, time=lambda: 1010))
+        cases = [
+            (source, (source, 1001, 1002), {}, self.worker)
+            for source in ('tether', 'review-grant', 'review-feedback', 'background', 'unknown', 'unknown-background',
+                           injected_prompts.UNKNOWN_RECEIPT, None)
+        ] + [
+            ('older than saved cap', ('user', 999, 1002), {}, self.worker),
+            ('same time as saved cap', ('user', 1000, None), {}, self.worker),
+            ('no start time', ('user', None, 1002), {}, self.worker),
+            ('already judged', ('user', 1001, 1002), {'review_turn_at': 1001}, self.worker),
+            ('unreadable', None, {}, self.worker),
+            ('parent send', ('user', 1001, None), {'parent_send_at': 1000}, self.worker),
+            ('fresh agent marker', ('user', 1001, None), {'agent_prompt': 1000}, self.worker),
+            ('different thread', ('user', 1001, None), {}, dict(self.worker, thread=PARENT_THREAD)),
+            ('upgrade pause', ('user', 1001, None), {'paused': review_links.UPGRADE_PAUSE, 'upgrade_alerted': True},
+             self.worker),
+        ]
+        for label, turn, fields, worker in cases:
+            with self.subTest(turn=label):
+                previous = self.stopped_cap(**fields)
+                self.turn_source = (Mock(side_effect=injected_prompts.ReceiptsUnreadable('unavailable'))
+                                    if label == 'unreadable' else Mock(return_value=turn))
+                self.observe(entries=[worker, self.reviewer])
+                self.assertEqual(self.rows(), [previous])
+                error = review_links.UPGRADE_ERROR if label == 'upgrade pause' else review_links.CAP_ERROR
+                with self.assertRaises(ValueError) as caught:
+                    review_links.check_cap('%13', WORKER_THREAD)
+                self.assertEqual(str(caught.exception), error)
+                if worker is self.worker:
+                    with patch.object(review_links, 'TURN_SOURCE', self.turn_source), \
+                            patch.object(agent_tabs, 'live_status', self.status):
+                        with self.assertRaises(ValueError) as caught:
+                            agent_tabs.link_pair({'worker': '%13', 'reviewer': '%12'}, self.entries, self.reply)
+                    self.assertEqual(str(caught.exception), error)
+                self.assertEqual(self.rows(), [previous])
+
+    def test_owner_send_to_a_linkless_capped_worker_is_not_maks_reply(self):
+        # A helper send has no receipt, so its turn reads as 'user'. The stamp before delivery must refuse it.
+        clock = [1001]
+        self.enterContext(own_time(review_links, time=lambda: clock[0]))
+        previous = self.stopped_cap()
+        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+        stamped = self.rows()
+        self.assertEqual(stamped, [dict(previous, parent_send_at=1001)])
+        clock[0] = 1010
+        self.turn_source = Mock(return_value=('user', 1002, None))
+        self.observe(entries=[self.worker, self.reviewer])
+        self.assertEqual(self.rows(), stamped)
+        with patch.object(review_links, 'TURN_SOURCE', self.turn_source):
+            with self.assertRaises(ValueError) as caught:
+                review_links.check_cap('%13', WORKER_THREAD, worker_entry=self.worker)
+        self.assertEqual(str(caught.exception), review_links.CAP_ERROR)
+        # Mak's own reply after the stamp's window still restarts the review.
+        later = 1001 + review_links.AGENT_PROMPT_TTL + 1
+        clock[0] = later + 5
+        self.turn_source = Mock(return_value=('user', later, None))
+        self.observe(entries=[self.worker, self.reviewer])
+        cap, = self.rows()
+        self.assertNotIn('paused', cap)
+        self.assertEqual(cap['counts'], {})
+
     def test_saved_counts_follow_the_reviewer_pane_and_thread_on_relink(self):
         for counts in ((3, 1), (1, 3)):
             with self.subTest(counts=counts):
@@ -10710,7 +10879,8 @@ class ServerWatcherTests(unittest.TestCase):
                                    scope=server.review_scope_of, commit=server.review_commit,
                                    fresh=server.fresh_status, folder=server.review_folder,
                                    request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                   turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
+                                   turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                   saved_turn_source=server.saved_review_turn_source)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -10735,7 +10905,8 @@ class ServerWatcherTests(unittest.TestCase):
                                         scope=server.review_scope_of, commit=server.review_commit,
                                         fresh=server.fresh_status, folder=server.review_folder,
                                         request_send=send, worker_reply=server.auto_grant_worker_reply,
-                                        turn_reply=server.review_worker_reply, turn_open=server.review_turn_open)
+                                        turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                        saved_turn_source=server.saved_review_turn_source)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 

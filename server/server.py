@@ -311,15 +311,17 @@ def review_turn_open(entry):
     return entry.get('agent') == 'codex' and isinstance(path, str) and transcript_busy(path)
 
 
-def review_turn_source(entry):
+def review_turn_source(entry, *, include_running=False):
     """Return the source and transcript times of the latest turn for the review watcher."""
+    include_running = include_running and entry.get('agent') in ('claude', 'codex')
+
     def classify(records, **options):
         identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
-                                                 **options)
+                                                 include_running=include_running, **options)
 
-    result = classify(notification_records(entry, with_offset=True, require_read=True))
+    result = classify(notification_records(entry, with_offset=True, require_read=True), latest_turn=include_running)
     if entry.get('agent') == 'antigravity':
         if result[0] in ('user', 'unknown', 'unknown-background'):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
@@ -335,6 +337,9 @@ def review_turn_source(entry):
         result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
     return result
+
+
+saved_review_turn_source = partial(review_turn_source, include_running=True)
 
 
 REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
@@ -893,7 +898,8 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
                              folder=review_folder, request_send=send_review, worker_reply=auto_grant_worker_reply,
-                             turn_reply=review_worker_reply, turn_open=review_turn_open)
+                             turn_reply=review_worker_reply, turn_open=review_turn_open,
+                             saved_turn_source=saved_review_turn_source)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -5205,6 +5211,7 @@ if __name__ == '__main__':
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()
     injected_prompts.initialize()
+    review_links.TURN_SOURCE = saved_review_turn_source
     audit.prune()
     import share_api
     share_api.get_store()  # Reconcile private storage before accepting requests.

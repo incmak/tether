@@ -36,7 +36,7 @@ KINDS = {
     'tab.start': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',
-    'review.hold': 'reviews', 'review.resume': 'reviews',
+    'review.hold': 'reviews', 'review.resume': 'reviews', 'review.restart': 'reviews',
     'backlog.add': 'backlog', 'backlog.start': 'backlog', 'backlog.done': 'backlog',
     'backlog.move': 'backlog', 'backlog.remove': 'backlog',
     'lesson.add': 'lessons', 'lesson.remove': 'lessons', 'lesson.dispute': 'lessons',

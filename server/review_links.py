@@ -32,6 +32,7 @@ import shell_log
 from terminal_input import DraftError
 
 FILE = paths.CACHE / 'review-links.json'
+TURN_SOURCE = None
 MAX_LINKS = 50
 MAX_SAVED_CAPS = 100
 MAX_ROUNDS = 3
@@ -450,19 +451,63 @@ def _check_delivery(worker, thread):
         raise ValueError(DELIVERY_ERROR)
 
 
-def _check_cap(rows, worker, thread):
+def _can_restart_saved_cap(cap, entry, live):
+    key = _cap_key(cap)
+    return (_saved(cap) and key not in live and key[1] is not None and entry is not None
+            and entry.get('id') == key[0] and helper_tabs._thread(entry) == key[1]
+            and cap.get('paused') != UPGRADE_PAUSE and _at_cap(cap))
+
+
+def _read_saved_cap_turn(turn_source, entry):
+    try:
+        turn = turn_source(entry)
+    except (injected_prompts.ReceiptsUnreadable, OSError):
+        return None
+    return turn if isinstance(turn, tuple) and len(turn) == 3 else (None, None, None)
+
+
+def _is_saved_cap_restart(cap, turn):
+    if turn is None:
+        return False
+    source, started_at, _ = turn
+    return (source == 'user' and _is_time(started_at)
+            and started_at > cap['saved_at'] and started_at > cap.get('review_turn_at', float('-inf'))
+            and not _parent_sent(cap, started_at) and not _agent_prompt_fresh(cap))
+
+
+def _audit_restart(cap):
+    audit.record('review.restart', f"Mak's reply restarted the review for {cap['name']}",
+                 actor={'source': 'server'}, worker=cap['worker'])
+
+
+def _check_cap(rows, worker, thread, worker_entry=None):
     caps = [row for row in rows if _is_cap(row) and _matches(row, worker, thread)]
     if any(cap.get('paused') == UPGRADE_PAUSE for cap in caps):
         raise ValueError(UPGRADE_ERROR)
     blocked = [cap for cap in caps if _at_cap(cap)]
+    restarted = None
+    if blocked and TURN_SOURCE is not None and worker_entry is not None:
+        live = {_cap_key(row) for row in rows if _is_link(row)}
+        cap = next((cap for cap in blocked if _cap_key(cap) not in _feedback_in_flight
+                    and _can_restart_saved_cap(cap, worker_entry, live)), None)
+        if cap is not None and _is_saved_cap_restart(cap, _read_saved_cap_turn(TURN_SOURCE, worker_entry)):
+            _reset_cap(cap)
+            blocked.remove(cap)
+            restarted = cap
     if blocked:
         raise ValueError(CAP_ERROR if all(map(_grant_offered, blocked)) else CAP_BLOCKED)
     _check_delivery(worker, thread)
+    return restarted
 
 
-def check_cap(worker, thread):
+def check_cap(worker, thread, *, worker_entry=None):
     with _lock:
-        _check_cap(_read(), worker, thread)
+        rows = _read()
+        restarted = _check_cap(rows, worker, thread, worker_entry)
+        if restarted is not None:
+            _write(rows)
+    if restarted is not None:
+        _audit_restart(restarted)
 
 
 def _failed_rounds(cap):
@@ -692,19 +737,20 @@ def _adopt_orphaned_counts(cap, links):
 
 
 def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False,
-        source=False):
+        source=False, worker_entry=None):
     """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it)."""
     link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread,
                 name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
     if source:
         link['source'] = True
     key = _cap_key(link)
+    restarted = None
     with _lock:
         rows = _read()
         if reset:
             _check_delivery(worker, worker_thread)
         else:
-            _check_cap(rows, worker, worker_thread)
+            restarted = _check_cap(rows, worker, worker_thread, worker_entry)
             if worker_thread is None and any(
                     _matches(row, worker, None) and row.get('worker_thread') is not None
                     and (_is_cap(row) and (_saved(row) or row.get('counts'))
@@ -734,6 +780,8 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
         remaining = (remaining + [link])[-MAX_LINKS:]
         adopt = {key} | {_cap_key(row) for row in links if row not in remaining}
         _write([row for row in rows if _is_cap(row)] + remaining, adopt=adopt)
+        if restarted is not None:
+            _audit_restart(restarted)
         audit.record('review.link', f'Linked reviewer {reviewer} to {name}', worker=worker, reviewer=reviewer)
 
 
@@ -1090,15 +1138,17 @@ def _parent_can_decide(cap):
 
 
 def mark_parent_send(worker, *, worker_thread=None):
-    """Stamp the worker's live caps before a parent prompt is delivered: its turn can finish before the send
-    returns. Only an upgrade pause reads the stamp. A failed send keeps it: the pause then holds for at most
+    """Stamp the worker's caps before a parent prompt is delivered: its turn can finish before the send
+    returns. An upgrade pause reads the stamp, and so does a saved cap bound to a conversation: a helper send has no receipt, so its turn
+    must not read as Mak's restart (B626). A failed send keeps it: the pause then holds for at most
     AGENT_PROMPT_TTL. agent_prompt() still runs after delivery (B189)."""
     with _lock:
         rows = _read()
         at = time.time()
         marked = False
         for cap in rows:
-            if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
+            if _is_cap(cap) and _matches(cap, worker, worker_thread) and (
+                    not _saved(cap) or cap.get('worker_thread') is not None):
                 cap['parent_send_at'] = at
                 marked = True
         if marked:
@@ -1678,6 +1728,28 @@ def _clear_unreadable_scope(cap):
 def _drop_scope_recovery(cap):
     if cap.pop('scope_recovery', None) is not None:
         cap['scope_reset'] = secrets.token_hex(8)  # Retry timers for the old completion must expire with it.
+
+
+def _reset_cap(cap, start=None, *, replayed=False):
+    _drop_scope_recovery(cap)
+    for field in ('agent_prompt', 'parent_stage', 'parent_missing', 'grant_pending', 'escalate'):
+        cap.pop(field, None)
+    # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
+    if not replayed or 'auto_until' not in cap:
+        for field in ('limit', 'grant_rounds', 'mak_grants', 'auto_until'):
+            cap.pop(field, None)
+    if not replayed:
+        cap.pop('auto_rounds', None)
+        cap.pop('auto_findings', None)
+    if start is None:
+        cap.pop('restart', None)  # A saved cap has no live turn baseline.
+    cap['counts'] = {} if start is None else _reviewer_counts_since(cap.get('counts', {}), start.get('counts', {}))
+    cap.pop('stale_paused', None)
+    if start is None or start.get('paused') or not _at_round_limit(cap):
+        for field in ('paused', 'pause_alert_pending', 'upgrade_alerted', 'upgrade_alert_deferred', 'upgrade_at'):
+            cap.pop(field, None)
+        _clear_unreadable_scope(cap)
+    cap['cap_reset'] = secrets.token_hex(8)
 
 
 def _scope_recovery_expired(cap):
@@ -2349,29 +2421,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
-            _drop_scope_recovery(cap)
             user_started = started_at if turn_reads[key][0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
-            cap.pop('agent_prompt', None)
-            for field in ('parent_stage', 'parent_missing', 'grant_pending', 'escalate'):
-                cap.pop(field, None)
-            # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
-            if not replayed or 'auto_until' not in cap:
-                for field in ('limit', 'grant_rounds', 'mak_grants', 'auto_until'):
-                    cap.pop(field, None)
-            if not replayed:
-                cap.pop('auto_rounds', None)
-                cap.pop('auto_findings', None)
-            cap['counts'] = _reviewer_counts_since(cap.get('counts', {}), start.get('counts', {}))
-            cap.pop('stale_paused', None)
-            if start.get('paused') or not _at_round_limit(cap):
-                cap.pop('paused', None)
-                cap.pop('pause_alert_pending', None)
-                _clear_unreadable_scope(cap)
-                cap.pop('upgrade_alerted', None)
-                cap.pop('upgrade_alert_deferred', None)
-                cap.pop('upgrade_at', None)
-            cap['cap_reset'] = secrets.token_hex(8)
+            _reset_cap(cap, start, replayed=replayed)
             if not replayed and worker_reply is not None and user_started is not None:
                 cap['auto_started'] = user_started
                 created = link.get('created')
@@ -3103,9 +3155,40 @@ def _claim_upgrade_alerts(rows, entries, unavailable):
     return alerts, deferred
 
 
+def _restart_saved_caps(rows, links, entries, turn_source):
+    if turn_source is None:
+        return set()
+    live = {_cap_key(link) for link in links}
+    candidates = {_cap_key(cap): cap for cap in rows if _is_cap(cap)
+                  and _can_restart_saved_cap(cap, entries.get(cap['worker']), live)}
+    unavailable, restarts = set(), {}
+    for key, cap in candidates.items():
+        turn = _read_saved_cap_turn(turn_source, entries[key[0]])
+        if turn is None:
+            unavailable.add(key)
+        elif _is_saved_cap_restart(cap, turn):
+            restarts[key] = cap
+    if restarts:
+        with _lock:
+            rows = _read()
+            live = {_cap_key(row) for row in rows if _is_link(row)}
+            restarted = []
+            for key, snapshot in restarts.items():
+                cap = _cap_for(rows, key)
+                # A relink, grant or parent marker may have arrived during the transcript read.
+                if cap == snapshot and key not in live and key not in _feedback_in_flight:
+                    _reset_cap(cap)
+                    restarted.append(cap)
+            if restarted:
+                _write(rows)
+        for cap in restarted:
+            _audit_restart(cap)
+    return unavailable
+
+
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
-            worker_reply=None, turn_reply=None, turn_open=None):
+            worker_reply=None, turn_reply=None, turn_open=None, saved_turn_source=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     if turn_open is not None:
         def with_turn_state(read_status):
@@ -3140,6 +3223,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
         links = [row for row in rows if _is_link(row)]
         upgrade_paused = {_cap_key(row) for row in rows if _is_cap(row) and row.get('paused') == UPGRADE_PAUSE}
         awaiting = {link['reviewer'] for link in links if link.get('awaiting') and _cap_key(link) not in upgrade_paused}
+        unavailable = _restart_saved_caps(rows, links, by_pane,
+                                          turn_source if saved_turn_source is None else saved_turn_source)
 
         def clear(pane):
             return pane not in awaiting and time.monotonic() - _last_sent.get(pane, float('-inf')) >= SEND_GAP
@@ -3233,7 +3318,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                              f'“{name}”: Tether could not find the reviewer reply. '
                              f'Ask the reviewer again, or send its latest reply. Latest reply: “{preview}”'),
                        review={'worker': key[0], 'reviewer': reviewer, 'id': updated['stalled']})
-        unavailable = {key for key, read in turn_reads.items() if read is None}
+        unavailable.update(key for key, read in turn_reads.items() if read is None)
         with _lock:
             rows = _read()
             caps = [row for row in rows if _is_cap(row)]
