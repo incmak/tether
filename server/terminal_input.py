@@ -4138,6 +4138,10 @@ def rename_agent(entry, name, run=subprocess.run):
     return ''
 
 
+class OpenTabToAnswer(RuntimeError):
+    """A notification action Tether refuses on purpose: the service worker shows why and opens the tab (B967)."""
+
+
 def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
     claude = entry.get('agent') == 'claude'
 
@@ -4197,7 +4201,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     if choice is None and action == 'reject' and entry.get('agent') == 'antigravity':
         # Only an older notification sends this: Antigravity notifications offer Approve and Open (B967). Refuse before
         # reading the screen, so no key reaches the pane; the app's Deny names its row (choice).
-        raise RuntimeError('Deny from a notification is off for Antigravity. Open the tab to answer.')
+        raise OpenTabToAnswer('Deny from a notification is off for Antigravity. Open the tab to answer.')
     verify(entry, run)
     pending = look('The approval changed. Reload and review it again.')
     if not pending['actionable']:

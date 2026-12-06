@@ -182,16 +182,23 @@ async function notify(payload) {
 // approve a newer request. The result replaces the notification quietly; a refusal says why and opens the pane on tap.
 async function answer(notification, approve) {
   const { session, thread, approval, holdEpoch, body } = notification.data || {}
-  let error = ''
+  let error = '', open = false
   try {
     const response = await fetch('/mobile/api/approval', { method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', 'X-Codex-Mobile': '1' },
       body: JSON.stringify({ session, thread, approval, holdEpoch, action: approve ? 'approve' : 'reject' }) })
-    if (!response.ok) error = (await response.json().catch(() => ({}))).error || `Error ${response.status}`
+    if (!response.ok) {
+      const refusal = await response.json().catch(() => ({}))
+      error = refusal.error || `Error ${response.status}`
+      open = refusal.open === true
+    }
   } catch { error = 'Could not reach the server.' }
   const title = error ? `${notification.title}: not ${approve ? 'approved' : 'denied'}` : `${notification.title}: ${approve ? 'Approved' : 'Denied'}`
   await self.registration.showNotification(title, { body: error ? `${error} Tap to open.` : (body || ''), tag: notification.tag, silent: !error,
     icon: '/chat/icon-192.png', badge: '/chat/badge-96.png', data: { session } })
+  // The server refused this action on purpose and asks for the tab (an older Antigravity notification's Deny, B967): open
+  // it now, while the tap still allows a new window.
+  if (open) await openPane(session)
   if (!error) {
     await new Promise(resolve => setTimeout(resolve, 4000))
     for (const shown of await self.registration.getNotifications({ tag: notification.tag })) if (shown.title === title) shown.close()
