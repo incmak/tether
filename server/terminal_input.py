@@ -1054,6 +1054,17 @@ class ScreenPromptChanged(RuntimeError):
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
 
 
+class AntigravityStopRefused(ScreenPromptChanged):
+    def __init__(self, working):
+        if working is False:
+            message = 'Antigravity already finished this turn, so Tether did not send Escape.'
+        else:
+            # A live entry has no agy version (agy writes none Tether can read), so name the version Tether knows.
+            message = ('Tether cannot verify that Antigravity is working, so it did not send Escape. '
+                       'Open the tab to check.' + AGY_SCREEN_CHANGED)
+        RuntimeError.__init__(self, message)
+
+
 def screen_stamp(entry):
     """Return the transcript revision, or None when an expected transcript is unreadable."""
     if transcript := entry.get('transcript'):
@@ -3110,6 +3121,10 @@ AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
+# B911: the same footer as AGY_FOOTER (agy 1.5.25), with the hint captured as its own field.
+AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER)
+                             + r')?(?: {2,}\S.*)?')
 
 
 def _antigravity_composer(rows):
@@ -3164,6 +3179,26 @@ def antigravity_screen_working(plain_screen):
     rows = [row.rstrip() for row in plain_screen.splitlines()]
     if box := _antigravity_composer(rows):
         return _antigravity_working_above(rows, box[0])
+    return None
+
+
+def antigravity_stop_state(plain_screen):
+    """B911: True when the spinner row and the footer both show a working turn, False when both show an idle
+    composer, None when the composer is hidden or the two disagree."""
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    if not (box := _antigravity_composer(rows)):
+        return None
+    start, _, footer = box
+    # AGY_FOOTER also reads a changed hint as right-column text, so take the hint only as its own whole field.
+    hint = AGY_STOP_FOOTER.fullmatch(footer)
+    hint = hint[1] if hint else None
+    # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
+    queued = start >= 2 and AGY_QUEUED_LAST.match(rows[start - 2]) is not None
+    if queued != (hint == AGY_QUEUE_FOOTER):
+        return None
+    working = _antigravity_working_above(rows, start)
+    if working == (hint in (AGY_BUSY_HINT, AGY_QUEUE_FOOTER)):
+        return working
     return None
 
 
@@ -3614,6 +3649,19 @@ def _draft_kept_message(entry, message):
     if version := _agent_version(entry):
         message += f' Tether checks this against Claude’s transcript; Claude {version} may have changed it.'
     return message
+
+
+def stop_antigravity(entry, run=subprocess.run):
+    """Interrupt Antigravity only while the terminal shows a working turn."""
+    if entry.get('agent') != 'antigravity':
+        raise ValueError('Antigravity Stop requires an Antigravity session.')
+    verify(entry, run)
+    working = antigravity_stop_state(capture(entry, run, join_wrapped=True))
+    if working is not True:
+        raise AntigravityStopRefused(working)
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
+        check=True, capture_output=True, timeout=5)
+    return {}
 
 
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=False):
