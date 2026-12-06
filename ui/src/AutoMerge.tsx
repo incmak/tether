@@ -9,7 +9,7 @@ import { usePolling } from './hooks'
 // Auto-merge by risk and the trust ladder (server: auto_merge.py). Observe is the default: Tether records what it
 // would merge and merges nothing. Only the user moves it to Enforce, here.
 export type AutoMergeMode = 'off' | 'observe' | 'enforce'
-type Outcome = 'would_merge' | 'wait' | 'merged' | 'failed'
+type Outcome = 'would_merge' | 'wait' | 'merged' | 'failed' | 'unknown'
 interface Check { key: string; ok: boolean; text: string }
 interface Decision {
   at: number; mode: AutoMergeMode; outcome: Outcome; repo: string | null; root: string | null; branch: string | null
@@ -24,7 +24,7 @@ export interface AutoMergeState {
   decisions: Decision[]; trust: Trust[]; rungs: number[]; rules_file: string
 }
 
-const OUTCOME: Record<Outcome, string> = { would_merge: 'Would merge', wait: 'Waits for you', merged: 'Merged', failed: 'Merge failed' }
+const OUTCOME: Record<Outcome, string> = { would_merge: 'Would merge', wait: 'Waits for you', merged: 'Merged', failed: 'Merge failed', unknown: 'Result unknown' }
 
 function trustText(area: TrustArea, rungs: number[]) {
   if (area.rung === 0) return 'Trust is at zero after a revert. You merge this area until you restore it.'
@@ -44,7 +44,7 @@ function DecisionRow({ item }: { item: Decision }) {
       <span className="auto-merge-what"><strong>{title}</strong>
         <small>{[item.repo, item.branch, item.head?.slice(0, 12), when === 'now' ? 'now' : `${when} ago`].filter(Boolean).join(' · ')}</small>
         {item.outcome === 'wait' && failed[0] && <small className="auto-merge-reason">{failed[0].text}</small>}
-        {item.outcome === 'failed' && item.error && <small className="auto-merge-reason">{item.error}</small>}
+        {(item.outcome === 'failed' || item.outcome === 'unknown') && item.error && <small className="auto-merge-reason">{item.error}</small>}
         {item.outcome === 'merged' && item.merge && <small className="auto-merge-reason">Merge commit {item.merge.slice(0, 12)} on {item.target}. Not deployed.</small>}
       </span>
     </summary>

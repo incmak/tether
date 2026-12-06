@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from io import BytesIO
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,11 @@ from own_time import own_time
 from test_auto_resume import FakeTmux
 from test_tmux_isolation import private_tmux
 
+LATE_CLAUDE = ('An MCP server in this tab ({name}) started more than 30 s after the agent. Tether verified late MCP '
+               'launches only for Claude Code 2.1.332, 2.1.333, 2.1.336, 2.1.337, and Claude Code of an unknown '
+               'version may launch them differently. Restart the agent in this tab to let it sleep.')
+MCP_BACKGROUND_RESULT = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'c1', 'content': [
+    {'type': 'text', 'text': 'MCP tool "srv/slow" is still running after 120s. It was moved to the background as task kres31tzs'}]}]}}
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 OTHER = 'c1a121f8-e24d-43a7-a1fc-e0dfa30e21ba'
 FIXTURES = Path(__file__).with_name('fixtures')
@@ -161,6 +167,7 @@ class SleepTests(unittest.TestCase):
         self.patch(sleep_tabs.helper_tabs, 'read_panes', return_value={'%1': helper_tabs.PaneOptions(None, session='$1')})
         self.patch(sleep_tabs.subagents, 'listing', return_value={'agents': [], 'tasks': []})
         self.patch(sleep_tabs.live, 'read', return_value={'goal': None, 'tasks': []})
+        self.patch(sleep_tabs.live, 'mcp_calls', return_value=[])
         self.audits = self.patch(sleep_tabs.audit, 'record')
 
     def write_registry(self, pid, thread=THREAD):
@@ -408,6 +415,28 @@ class SleepTests(unittest.TestCase):
         with patch.object(sleep_tabs.live, 'codex_goal', side_effect=sqlite3.DatabaseError('locked')):
             self.reason('Codex goal', codex)
 
+    def test_a_background_mcp_call_of_this_agent_process_vetoes(self):
+        reason = sleep_tabs.BLOCKERS['mcp_call'][1]
+        for started, since, refused in ((1000, 990, True), (1000, None, True), (None, 990, True),
+                                        (900, 990, False), (1000, 1004, True)):
+            calls = [{'id': 'kres31tzs', 'title': 'mcp__srv__slow', 'started': started, 'state': 'running'},
+                     {'id': 'old0001', 'title': 'mcp__srv__slow', 'started': 10, 'state': 'ended'}]
+            with self.subTest(started=started, since=since), \
+                    patch.object(sleep_tabs.live, 'mcp_calls', return_value=calls), \
+                    patch.object(sleep_tabs.subagents, 'owner_since',
+                                 side_effect=ValueError('unverified') if since is None else lambda *_a, **_k: since):
+                reasons = sleep_tabs.eligibility(self.entry, THREAD, entries=[self.entry], web_draft=self.web_draft,
+                                                 browser_grant=self.grant, run=self.run)
+                self.assertEqual(reason in reasons, refused, reasons)
+                self.assertFalse(any('background shells' in text for text in reasons), reasons)
+        with patch.object(sleep_tabs.live, 'mcp_calls', return_value=[]) as calls, \
+                patch.object(sleep_tabs.subagents, 'owner_since', return_value=990):
+            self.assertNotIn(reason, sleep_tabs.eligibility(self.entry, THREAD, entries=[self.entry], web_draft=self.web_draft,
+                                                            browser_grant=self.grant, run=self.run))
+            calls.assert_called_once_with(self.entry['transcript'], 990)  # linked transcripts since the agent start
+        with patch.object(sleep_tabs.live, 'mcp_calls', side_effect=ValueError('The transcript has an incomplete record.')):
+            self.reason('MCP call records')
+
     def process_refusal(self, reason):
         self.assertEqual(self.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'],
                          [dict(pane='%1', ok=False, reasons=[reason])])
@@ -425,7 +454,10 @@ class SleepTests(unittest.TestCase):
                 self.load_process_fixture(f'{agent}_idle')
                 if extra:
                     self.load_process_fixture(extra)
-                    self.process_refusal('A process still runs in this tab (codex-code-mode). Stop it first.')
+                    self.process_refusal(
+                        'An MCP server in this tab (codex-code-mode) started more than 30 s after the agent. Tether '
+                        'verified late MCP launches only for Codex 0.172.0, and Codex of an unknown version may launch '
+                        'them differently. Restart the agent in this tab to let it sleep.')
                     self.starts[206] = str(int(self.starts[201]) + 11 * os.sysconf('SC_CLK_TCK'))
                 result = self.action('check', panes=[dict(pane='%1', thread=THREAD)])
                 self.assertEqual(result['results'], [dict(pane='%1', ok=True, reasons=[])])
@@ -451,7 +483,161 @@ class SleepTests(unittest.TestCase):
                     env.argvs[pid] = [name, '60' if role == 'head' else './unconfigured.mjs']
                     env.fds[pid] = env.fds[102]
                 env.starts[pid] = str(int(env.starts[101]) + seconds * ticks)
-                env.process_refusal(f'A process still runs in this tab ({name}). Stop it first.')
+                env.process_refusal(LATE_CLAUDE.format(name=name) if role == 'configured'
+                                    else f'A process still runs in this tab ({name}). Stop it first.')
+
+    def name_of(self, pid):
+        argv = self.argvs.get(pid)
+        return os.path.basename(argv[0]) if argv else self.procs[pid][1]
+
+    def codex_binary(self, owner, version, *, form='npm'):
+        """Point the agent's executable at a fake Codex install of `version` (None: not a known install form)."""
+        if version is None:
+            return
+        if form == 'npm':
+            package = self.root / 'node_modules' / '@openai' / 'codex-linux-x64'
+            binary = package / 'vendor' / 'x86_64-unknown-linux-musl' / 'bin' / 'codex'
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            (package / 'package.json').write_text(json.dumps({'name': '@openai/codex', 'version': f'{version}-linux-x64'}))
+        else:
+            binary = self.root / '.codex' / 'packages' / 'releases' / f'{version}-x86_64-unknown-linux-musl' / 'bin' / 'codex'
+            binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b'')
+        self.exes[owner] = str(binary)
+        self.patch(sleep_tabs, '_exe_is', side_effect=lambda pid, path, _proc: pid == owner and Path(path) == binary)
+
+    def late_launch(self, agent, seconds, *, session=None, version):
+        """Move the idle fixture's MCP launch (head and chain) to start `seconds` after the agent."""
+        ticks = os.sysconf('SC_CLK_TCK')
+        self.pid = 100 if agent == 'claude' else 200
+        self.entry['agent'] = agent
+        self.procs.clear()
+        self.load_process_fixture(f'{agent}_idle')
+        owner = self.pid + 1
+        if agent == 'claude':
+            self.entry['agent_version'] = version  # from the running process's session registry
+        else:
+            self.codex_binary(owner, version)
+        heads = [pid for pid, (parent, _) in self.procs.items() if parent == owner]
+        for head in heads:
+            shift = int(self.starts[owner]) + seconds * ticks - int(self.starts[head])
+            branch = [head]
+            while branch:
+                pid = branch.pop()
+                self.starts[pid] = str(int(self.starts[pid]) + shift)
+                if session is not None:
+                    self.sessions[pid] = session
+                branch.extend(child for child, (parent, _) in self.procs.items() if parent == pid)
+        return heads
+
+    def test_verified_late_mcp_launch_sleeps_and_a_tool_lookalike_refuses_at_any_age(self):
+        # Live 2026-11-25: Codex started its MCP servers 99 s late, after its update dialog closed (B602).
+        for (agent, version), seconds in product((('claude', '2.1.337'), ('codex', '0.172.0')), (2, 31, 99, 3600)):
+            with self.subTest(agent=agent, seconds=seconds), ExitStack() as cleanup, \
+                    patch.object(sleep_tabs.live, 'codex_goal', return_value=None):
+                env = SleepTests()
+                cleanup.callback(env.doCleanups)
+                env.setUp()
+                env.late_launch(agent, seconds, version=version)
+                self.assertEqual(env.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'],
+                                 [dict(pane='%1', ok=True, reasons=[])])
+            # The same processes, started by a tool call: the tool runner starts a new session (setsid) and the
+            # process stays its leader. Identical argv, executable, cwd, parent and agent-held stdio.
+            with self.subTest(agent=agent, seconds=seconds, lookalike=True), ExitStack() as cleanup, \
+                    patch.object(sleep_tabs.live, 'codex_goal', return_value=None):
+                env = SleepTests()
+                cleanup.callback(env.doCleanups)
+                env.setUp()
+                heads = env.late_launch(agent, seconds, version=version)
+                env.sessions[heads[0]] = heads[0]
+                env.process_refusal(f'A process still runs in this tab ({env.name_of(heads[0])}). Stop it first.')
+
+    def test_codex_gate_reads_the_running_binary_not_the_chat_creator(self):
+        # Review 1: a rollout keeps the session_meta of the Codex that created the chat; a resume never rewrites it.
+        for created, running, ok in (('0.166.0', '0.172.0', True), ('0.172.0', '0.174.0', False), ('0.172.0', None, False)):
+            with self.subTest(created=created, running=running), ExitStack() as cleanup, \
+                    patch.object(sleep_tabs.live, 'codex_goal', return_value=None):
+                env = SleepTests()
+                cleanup.callback(env.doCleanups)
+                env.setUp()
+                env.late_launch('codex', 99, version=running)
+                env.transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {'cli_version': created}}) + '\n')
+                result = env.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'][0]
+                self.assertEqual(result['ok'], ok, result)
+                if not ok:
+                    self.assertIn(f'and Codex {running or "of an unknown version"} may launch', result['reasons'][0])
+
+    def test_running_codex_version_forms(self):
+        proc = Path('/proc')
+        entry = {'agent': 'codex', 'owner_pid': 201}
+        self.codex_binary(201, '0.172.0', form='releases')
+        self.assertEqual(sleep_tabs._running_version(entry, proc), '0.172.0')
+        self.codex_binary(201, '0.172.0')
+        self.assertEqual(sleep_tabs._running_version(entry, proc), '0.172.0')
+        for label, change in (
+                ('updated since start', lambda: self.exes.update({201: self.exes[201] + ' (deleted)'})),
+                ('another file at the path', lambda: self.patch(sleep_tabs, '_exe_is', return_value=False)),
+                ('unknown layout', lambda: self.exes.update({201: '/usr/bin/codex'})),
+                ('bad version', lambda: (Path(self.exes[201]).parents[3] / 'package.json').write_text('{"version": "next"}')),
+                ('npm prerelease', lambda: (Path(self.exes[201]).parents[3] / 'package.json').write_text(
+                    '{"version": "0.172.0-alpha.2.1-linux-x64"}')),
+                ('releases prerelease', lambda: self.codex_binary(201, '0.172.0-alpha.5', form='releases')),
+                ('npm other platform', lambda: (Path(self.exes[201]).parents[3] / 'package.json').write_text(
+                    '{"version": "0.172.0-darwin-arm64"}')),
+                ('oversized package file', lambda: (Path(self.exes[201]).parents[3] / 'package.json').write_text(' ' * 70000))):
+            with self.subTest(label):
+                self.codex_binary(201, '0.172.0')
+                change()
+                self.assertIsNone(sleep_tabs._running_version(entry, proc))
+
+    def test_mcp_chain_members_start_within_the_window_of_their_head(self):
+        ticks = os.sysconf('SC_CLK_TCK')
+        for version, head_at, member_after_head, ok in (
+                ('2.1.337', 99, 29, True), ('2.1.337', 99, 31, False),
+                ('2.1.338', 2, 27, True), ('2.1.338', 2, 29, False)):  # unverified: the agent window still holds
+            with self.subTest(version=version, head_at=head_at, member_after_head=member_after_head), ExitStack() as cleanup:
+                env = SleepTests()
+                cleanup.callback(env.doCleanups)
+                env.setUp()
+                heads = env.late_launch('claude', head_at, version=version)
+                member = next(pid for pid, (parent, _) in env.procs.items() if parent == heads[0])
+                env.starts[member] = str(int(env.starts[heads[0]]) + member_after_head * ticks)
+                if ok:
+                    self.assertEqual(env.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'],
+                                     [dict(pane='%1', ok=True, reasons=[])])
+                else:
+                    env.process_refusal(f'A process still runs in this tab ({env.name_of(member)}). Stop it first.')
+
+    def test_an_mcp_head_older_than_the_agent_refuses(self):
+        ticks = os.sysconf('SC_CLK_TCK')
+        heads = self.late_launch('claude', 2, version='2.1.337')
+        self.starts[heads[0]] = str(int(self.starts[101]) - ticks)
+        self.process_refusal(f'A process still runs in this tab ({self.name_of(heads[0])}). Stop it first.')
+
+    def test_late_mcp_chain_member_outside_the_agent_session_refuses(self):
+        heads = self.late_launch('claude', 99, version='2.1.337')
+        child = next(pid for pid, (parent, _) in self.procs.items() if parent == heads[0])
+        self.sessions[child] = child
+        self.process_refusal(f'A process still runs in this tab ({self.name_of(child)}). Stop it first.')
+
+    def test_late_mcp_launch_on_an_unverified_version_names_the_version(self):
+        for agent, version, text in (('claude', '2.1.338', 'Claude Code 2.1.338'), ('codex', '0.170.0', 'Codex 0.170.0'),
+                                     ('codex', None, 'Codex of an unknown version')):
+            with self.subTest(agent=agent, version=version), ExitStack() as cleanup, \
+                    patch.object(sleep_tabs.live, 'codex_goal', return_value=None):
+                env = SleepTests()
+                cleanup.callback(env.doCleanups)
+                env.setUp()
+                env.late_launch(agent, 99, version=version)
+                result = env.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'][0]
+                self.assertFalse(result['ok'])
+                self.assertIn(f'({env.name_of(min(env.procs.keys() - {env.pid, env.pid + 1}))}) started more than 30 s',
+                              result['reasons'][0])
+                self.assertIn(f'and {text} may launch them differently', result['reasons'][0])
+                # Inside the window the old rule still applies on any version.
+                env.late_launch(agent, 2, version=version)
+                self.assertEqual(env.action('check', panes=[dict(pane='%1', thread=THREAD)])['results'],
+                                 [dict(pane='%1', ok=True, reasons=[])])
 
     def test_invalid_mcp_json_and_toml_refuse_before_respawn(self):
         for agent, file in (('claude', self.claude_file), ('codex', self.codex_file)):
@@ -1227,6 +1413,9 @@ cwd = "worker"
                 'history': env.transcript.unlink,
                 'subagents': lambda: write(env.transcript, {'type': 'agent', 'state': 'running'}),
                 'background': lambda: write(env.transcript, {'type': 'task-started'}),
+                # Claude writes the transcript when it moves a call to the background; the final check sees that.
+                'mcp_call': lambda: (write(env.transcript, MCP_BACKGROUND_RESULT), sleep_tabs.live.mcp_calls.return_value.append(
+                    {'id': 'kres31tzs', 'title': 'mcp__srv__slow', 'started': None, 'state': 'running'})),
                 'goal': lambda: write(env.transcript, {'type': 'goal', 'status': 'active'}),
                 'review': lambda: write(sleep_tabs.review_links.FILE, [{'worker': '%2', 'reviewer': '%1'}]),
                 'coordinator': lambda: options.update({'%1': helper_tabs.PaneOptions(None, role='coordinator')}),

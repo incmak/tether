@@ -33,6 +33,10 @@ import shell_log
 from terminal_input import DraftError, UnconfirmedDelivery
 
 FILE = paths.CACHE / 'review-links.json'
+USED_FILE = FILE.with_name(FILE.stem + '-used.json')
+# Undo keeps snapshots for 24 hours (undo_store.MAX_AGE). Approvals older than 24 hours cannot claim.
+USED_APPROVAL_TTL = 7 * 24 * 3600
+MAX_USED_APPROVALS = 2000
 MAX_LINKS = 50
 MAX_SAVED_CAPS = 100
 MAX_ROUNDS = 3
@@ -100,6 +104,7 @@ REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
 NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall')
 MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall')
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_request')
 _lock = threading.Lock()
 _last_sent = {}
 _last_defer_probe = {}
@@ -171,6 +176,7 @@ def _sanitize(row):
         return row
     row = dict(row)
     row.pop('follow_up_ticks', None)  # obsolete idle-poll counter
+    row.pop('approval_used', None)  # used approvals now live outside the link store
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
           'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks', 'stall_notice_ticks',
@@ -287,7 +293,7 @@ def _sanitize(row):
             and re.fullmatch(r'[0-9a-f]{8}|[0-9a-f]{64}', correction['request'])
             and type(correction['requested']) is bool):
         row['stale_correction'] = correction
-    for field in ('review_folder', 'follow_up_folder', 'approved_folder'):
+    for field in ('review_folder', 'follow_up_folder', 'approved_folder', 'approved_request'):
         if not isinstance(row.get(field), str):
             row.pop(field, None)
     for folder, identity in (('review_folder', 'review_git_dir'), ('follow_up_folder', 'follow_up_git_dir')):
@@ -1025,20 +1031,104 @@ def _is_git_dir(value):
             and commit_gate.git_dir_key(value) is not None)
 
 
+def _approval_key(link):
+    return link.get('approved_commit'), link.get('approved_request')
+
+
+def _valid_used_entry(entry):
+    if not isinstance(entry, list) or len(entry) != 3:
+        return False
+    commit, request, used_at = entry
+    return isinstance(commit, str) and FULL.fullmatch(commit) and isinstance(request, str) and _is_time(used_at)
+
+
+def _read_used():
+    """Read the used approvals. None means the ledger cannot be trusted."""
+    try:
+        entries = json.loads(USED_FILE.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(entries, list) and all(_valid_used_entry(entry) for entry in entries):
+        return entries
+    return None
+
+
+def _write_used(entries):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=USED_FILE.parent,
+                                         prefix=USED_FILE.name + '.', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(entries, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, USED_FILE)
+        directory = os.open(USED_FILE.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def approved_commits():
-    """{worker: {reviewer: {'commit': full hash, 'at': Unix seconds, 'folder': worktree or None, 'repo': identity or
-    None}}} for approvals bound to a commit with a clean tree. 'folder' is the worktree whose clean HEAD the approval
-    checked; 'repo' is its repository (review_scope.repo_identity), the same when the request was sent and at the
-    approval. An approval saved before B368 has None. An approval of uncommitted work, or of a folder with no readable
-    commit, is not listed."""
+    """Return commit, time, folder, repository, request and used flag for each reviewer's clean approval.
+
+    The folder and repository identify the checkout the review checked. Old approvals may lack a request ID.
+    The used flag is true when the ledger contains the commit and request or the ledger cannot be read.
+    """
     with _lock:
         result = {}
+        used = _read_used()
+        keys = {(commit, request) for commit, request, _ in used or ()}
         for link in _read():
             if _is_link(link) and isinstance(link.get('approved_commit'), str):
                 result.setdefault(link['worker'], {})[link['reviewer']] = {
                     'commit': link['approved_commit'], 'at': link.get('approved_at'),
-                    'folder': link.get('approved_folder'), 'repo': deepcopy(link.get('approved_repo'))}
+                    'folder': link.get('approved_folder'), 'repo': deepcopy(link.get('approved_repo')),
+                    'request': link.get('approved_request'), 'used': used is None or _approval_key(link) in keys}
         return result
+
+
+def claim_approval(worker, reviewer, expected, max_age):
+    """Claim all current approvals for the worker. Keep the claims across link replacement and Undo."""
+    import review_gate
+
+    with _lock:
+        try:
+            links = review_gate.links_for(worker, FILE)
+        except review_gate.GateRefused:
+            return False
+        commit = expected.get('commit')
+        if not isinstance(commit, str) or not FULL.fullmatch(commit) or not links:
+            return False
+        used = _read_used()
+        if used is None:
+            return False
+        now = time.time()
+        keys = {(used_commit, request) for used_commit, request, _ in used}
+        approvals = {}
+        for row in links:
+            key = _approval_key(row)
+            at = row.get('approved_at')
+            if (key[0] != commit or not isinstance(key[1], str) or key in keys
+                    or not _is_time(at) or at < now - max_age):
+                return False
+            approvals[key] = [*key, now]
+        # approved_commits exposes the last row for a reviewer if the store has duplicates.
+        link = next((link for link in reversed(links) if link['reviewer'] == reviewer), None)
+        if link is None or expected != {key: link.get(f'approved_{key}')
+                                        for key in ('commit', 'at', 'folder', 'repo', 'request')}:
+            return False
+        retained = [entry for entry in used if entry[2] > now - USED_APPROVAL_TTL]
+        if len(retained) + len(approvals) > MAX_USED_APPROVALS:
+            return False
+        _write_used(retained + list(approvals.values()))
+        return True
 
 
 def remove(worker, reviewer=None):
@@ -2964,7 +3054,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 if stale is not None:
                     # Not an approval of the current work and not a finding either: ask for a review of the current
                     # commit. The count stops a loop.
-                    for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):
+                    for key in APPROVAL_FIELDS:
                         link.pop(key, None)
                     link['stale_commit'] = stale
                     link['stale_unreadable'] = unverified
@@ -3005,7 +3095,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         pass  # not delivered: the same checks run again on the next tick
                     elif bound and (after_send := _call(commit, review_entry)) != bound:
                         # The tab has the approval text. A different commit or a failed read needs a new review.
-                        for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):
+                        for key in APPROVAL_FIELDS:
                             link.pop(key, None)
                         now = after_send if isinstance(after_send, str) and FULL.fullmatch(after_send) else None
                         link['stale_commit'] = bound
@@ -3022,8 +3112,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                          if owner != reviewer_key}
                         _clear_restart_counts(cap, reviewer_key, COUNTS)
                         _clear_follow_up(link)
-                        for key in ('stale_commit', 'approved_commit', 'approved_at', 'approved_folder', 'approved_repo',
-                                    'stale_delivered',
+                        for key in (*APPROVAL_FIELDS, 'stale_commit', 'stale_delivered',
                                     'confirm_commit', 'stale_unreadable', 'stale_correction'):
                             link.pop(key, None)
                         # Proof of an approved commit needs a clean tree and a reply at the transcript anchor of this
@@ -3034,6 +3123,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             if isinstance(now, dict) and now.get('commit') == bound and now.get('dirty') is False:
                                 link['approved_commit'] = bound
                                 link['approved_at'] = int(time.time())
+                                link['approved_request'] = link['request_id']
                                 # B368: auto-merge merges the worktree the request named, not the tab's cwd. A request
                                 # with no saved worktree names none: a clean HEAD elsewhere does not show what was read.
                                 named = link.get('review_folder')
@@ -3140,7 +3230,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                             peer_links=peer_links if automatic else None):
                             return link
                         forwarded = True
-                        for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):
+                        for key in APPROVAL_FIELDS:
                             link.pop(key, None)
                         link.pop('stale_correction', None)
                         paused_now = _record_round(cap, link, count)

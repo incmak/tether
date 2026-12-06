@@ -342,9 +342,10 @@ Observe until you approve Enforce again. At the push, the server will need to ho
 must come after the grant and be at most 24 hours old. Tether will check the worker branch, its head commit, the
 clean worktree and the current approval again before the push.
 
-Tether reads the push URL from the repository's local config. It uses a private bare scratch repository for Git
-object commands. Trial merges use empty-tree Git attributes. Network commands still use your global credential
-helpers. Enforce will skip the worker repository's pre-push hook because agents can write to its folder.
+Tether reads the push URL from the repository's local config. Enforce pushes only to a network remote. A private
+bare scratch repository holds its own copies of the Git objects. Trial merges use empty-tree Git attributes.
+Network commands use your global credential helpers. Enforce skips the worker repository's pre-push hook because
+agents can write to its folder.
 
 `docs/auto-merge.json` names the areas. Tether reads it from the main branch, never from the worker branch:
 
