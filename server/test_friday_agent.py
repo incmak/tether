@@ -2847,6 +2847,60 @@ class FridayRulesTests(unittest.TestCase):
             self.assertIsNotNone(friday.check_tool('think_say', {'text': words}, 'speech', words, set(),
                                                   think_grant=grant))
 
+    def test_think_resume_refuses_only_an_active_relay_grant(self):
+        grant = dict(id='T1', pane='%5', thread='plan-thread', role=friday.THINK_ROLE)
+        active = "The thinking chat is already active. Ask Claude with think_say in the user's words."
+        for current, expected in ((grant, active),
+                                  (dict(grant, close_only=True), friday.READBACK_REQUIRED),
+                                  (None, friday.READBACK_REQUIRED)):
+            with self.subTest(grant=current):
+                self.assertEqual(friday.check_tool('think_resume', {}, 'speech', 'Pick it up.', set(),
+                                                   think_grant=current), expected)
+
+    def test_think_say_accepts_consecutive_whole_unsent_finals(self):
+        grant = dict(id='T1', pane='%5', thread='plan-thread', role=friday.THINK_ROLE)
+        review = ('Please pass this to Claude.', 'I want the review shorter.')
+        check_in = ('Tell Claude this.', 'We should drop the Friday check-in.')
+        longer_turn = ('One more thing.', *check_in, 'Use the new agenda.')
+        for texts, words, expected in (
+                (review, review[0], None),
+                (review, review[1], None),
+                (review, 'the review shorter', friday.THINK_OWN_WORDS),
+                (review, 'Please shorten the review.', friday.THINK_OWN_WORDS),
+                (check_in, check_in[1], None),
+                (longer_turn, 'TELL CLAUDE THIS! We should drop the Friday check-in.', None),
+                (longer_turn, f'{check_in[0]} {longer_turn[-1]}', friday.THINK_OWN_WORDS)):
+            with self.subTest(texts=texts, words=words):
+                joined = ' '.join(texts)
+                self.assertEqual(friday.check_tool('think_say', {'text': words}, 'speech', joined, set(),
+                    think_grant=grant, user_texts=texts, think_unsent_text=joined), expected)
+
+    def test_think_say_still_checks_readback_relay_controls_and_boundary(self):
+        grant = dict(id='T1', pane='%5', thread='plan-thread', role=friday.THINK_ROLE)
+        pending = friday.SendProposal('send_to_chat', 'Docs', 'Send it.', 0, heard=True)
+        texts = ('Use the south window.', 'Yes.')
+        joined = ' '.join(texts)
+        self.assertIn('pending read-back', friday.check_tool('think_say', {'text': 'Yes.'}, 'speech', joined,
+            set(), friday.send_readback(pending), pending, 1, think_grant=grant, user_texts=texts,
+            think_unsent_text=joined))
+        texts = ('Use the south window.', 'Close it.')
+        joined = ' '.join(texts)
+        self.assertEqual(friday.check_tool('think_say', {'text': texts[0]}, 'speech', joined, set(),
+            friday.THINK_CLOSE_QUESTION, think_grant=grant, user_texts=texts, think_unsent_text=joined),
+            friday.THINK_RELAY_CONTROL)
+        self.assertEqual(friday.check_tool('think_say', {'text': 'Old idea.'}, 'speech', 'Old idea. New idea.',
+            set(), think_grant=grant, user_texts=('New idea.',), think_unsent_text='New idea.'), friday.THINK_OWN_WORDS)
+
+    def test_successful_think_say_only_suppresses_the_active_resume_misroute(self):
+        misroute = ('think_resume', friday.THINK_RESUME_NOT_RELAYED)
+        other_failures = [('think_resume', None), ('think_say', 'Could not relay the earlier words.')]
+        failures = [('think_close', None), other_failures[0], misroute, other_failures[1]]
+        run = SimpleNamespace(source='speech', succeeded_action=True, succeeded_tools={'switch_chat'},
+                              failed_calls=failures, failed_named=1)
+        self.assertEqual(friday.mixed_failures(run), failures[1:])
+        run.succeeded_tools.add('think_say')
+        self.assertEqual(friday.mixed_failures(run), other_failures)
+
     def test_state_append_only_across_five_turns(self):
         messages = friday.llm_prefix()['messages']
         sent = None
@@ -4799,6 +4853,56 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         mint.assert_called_once_with('say', expected)
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+
+    async def test_think_say_relays_all_unsent_finals_when_the_model_quotes_one(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        result = dict(ok=True, id='T1', n=2, state='thinking')
+        for first, second, options in (
+                ('Please pass this to Claude.', 'I want the review shorter.', {}),
+                ("Don't use wayfinder.", 'Review the plan.', {'skill': '/wayfinder'})):
+            with self.subTest(first=first), patch.object(friday, 'resolve_think_grant', return_value=live), \
+                    patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint, patch('sys.stderr'):
+                history = [{'role': 'user', 'content': text} for text in (first, second)]
+                action = ('think_say', dict(text=second, **options), result)
+                session, frames = await self.tool_flow(history, [('', 1, [action])], think_grant=grant.copy())
+                expected = dict(id='T1', pane='%12', thread='actual-thread', text=f'{first} {second}')
+                mint.assert_called_once_with('say', expected)
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+
+    async def test_active_think_resume_misroute_is_silent_after_a_successful_relay(self):
+        words = 'I want the review shorter.'
+        history = [{'role': 'user', 'content': words}]
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, title='Office', state='ready', role_ok=True)
+        resume = ('think_resume', {}, None)
+        relay = ('think_say', {'text': words}, dict(ok=True, id='T1', n=2, state='thinking'))
+        with (patch.object(friday.friday_think, 'latest', return_value=live),
+              patch.object(friday, 'resolve_think_grant', return_value=live),
+              patch.object(friday, 'mint_think_ticket', return_value='test-ticket'), patch('sys.stderr')):
+            _, frames = await self.tool_flow(history, [('', 1, [resume]), ('', 1, [relay]),
+                                                       ('Claude has your words.', 1, [])], think_grant=grant)
+        self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+        self.assertNotIn(('dispatch', 'think_resume'), frames)
+        refused, = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                    and f.function_name == 'think_resume']
+        self.assertEqual(refused, {'error': friday.THINK_RESUME_ACTIVE})
+        spoken = ' '.join(f.text for f in frames if isinstance(f, (self.rt.TTSSpeakFrame, self.rt.LLMTextFrame)))
+        self.assertNotIn('did not reach Claude', spoken)
+        self.assertNotIn('did not pick up', spoken)
+
+    async def test_active_think_resume_misroute_reports_the_failed_relay_without_a_retry(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, title='Office', state='ready', role_ok=True)
+        resume = ('think_resume', {}, None)
+        with patch.object(friday.friday_think, 'latest', return_value=live), patch('sys.stderr'):
+            _, frames = await self.tool_flow('I want the review shorter.', [('', 1, [resume]),
+                ('I picked up the thinking chat.', 1, [])], think_grant=grant)
+        self.assertNotIn(('dispatch', 'think_resume'), frames)
+        self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         ['Your words did not reach Claude.'])
 
     async def test_think_say_sends_only_unsent_speech_after_an_interrupted_acknowledgment(self):
         await self.check_thinking_say_after_interruption({'ok': True}, 'B')

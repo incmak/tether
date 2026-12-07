@@ -225,6 +225,8 @@ THINK_READBACK_START = 'Open a thinking chat with Claude Opus about '
 THINK_RESUME_READBACK_START = 'Pick up the thinking chat about '
 NO_THINK_GRANT = 'No thinking chat is open.'
 THINK_ALREADY_ACTIVE = 'The thinking chat is already active in this call.'
+THINK_RESUME_ACTIVE = "The thinking chat is already active. Ask Claude with think_say in the user's words."
+THINK_RESUME_NOT_RELAYED = 'Your words did not reach Claude.'
 THINK_OWN_WORDS = 'Friday must pass your own words.'
 THINK_ALREADY_SENT = 'That was already sent to the thinking chat.'
 THINK_RELAY_IN_FLIGHT = 'I am not sure your last words reached Claude. I will check before sending more.'
@@ -1105,7 +1107,10 @@ def mixed_failures(run):
     """The failed calls of a spoken run that also succeeded at an action, not yet named to the user."""
     if run is None or run.source != 'speech' or not run.succeeded_action:
         return []
-    return run.failed_calls[run.failed_named:]
+    failed = run.failed_calls[run.failed_named:]
+    if 'think_say' in run.succeeded_tools:
+        return [call for call in failed if call != ('think_resume', THINK_RESUME_NOT_RELAYED)]
+    return failed
 
 
 def after_readback_failures(run):
@@ -1157,6 +1162,11 @@ def stray_text(text):
 
 def norm(text):
     return re.sub(r'[\W_]+', ' ', text.casefold()).strip()
+
+
+def whole_finals_match(words, texts):
+    return any(words == norm(' '.join(texts[start:end]))
+               for start in range(len(texts)) for end in range(start + 1, len(texts) + 1))
 
 
 def same_text(text):
@@ -1992,6 +2002,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
     if name == 'think_resume':
         if name in used:
             return 'Only one think_resume is allowed per spoken turn.'
+        if think_grant and not think_grant.get('close_only'):
+            return THINK_RESUME_ACTIVE
         if args != {}:
             return 'Think resume takes no arguments.'
         if live and pending.name == name and pending.follows(previous_assistant):
@@ -2012,7 +2024,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 return THINK_ALREADY_SENT
             text = args.get('text')
             words = norm(text) if isinstance(text, str) else ''
-            if not words or words not in (norm(last_user_text), norm(think_unsent_text or '')):
+            if not words or (words not in (norm(last_user_text), norm(think_unsent_text or ''))
+                             and not whole_finals_match(words, user_texts)):
                 return THINK_OWN_WORDS
             joined = last_user_text if think_unsent_text is None else think_unsent_text
             if think_relay_control(user_texts, joined, think_title, previous_assistant):
@@ -4588,6 +4601,8 @@ def runtime_types():
                         # It joins failed_calls below only when no read-back is spoken.
                         run.failed_action = True
                         run.failed_reason = None
+                    elif reason == THINK_RESUME_ACTIVE:
+                        record_failure(run, name, THINK_RESUME_NOT_RELAYED)
                     else:
                         fixed = name == 'think_close' or reason == THINK_ALREADY_SENT
                         record_failure(run, name, reason if fixed else None)
