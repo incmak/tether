@@ -20,10 +20,31 @@ import terminal_input as terminal
 
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+CODEX_MODEL_CAPTURES = FIXTURES / 'codex_0.172.0_model'
 
 
 def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
+
+
+class CodexComposerTests(unittest.TestCase):
+    def test_fresh_default_composer_is_ready_at_both_widths(self):
+        for width in (60, 120):
+            with self.subTest(width=width):
+                screen = (CODEX_MODEL_CAPTURES / f'fresh_default_{width}.ansi').read_text()
+                self.assertTrue(terminal.codex_composer_ready(terminal.ANSI_SGR.sub('', screen)))
+
+    def test_model_switch_redraw_is_not_a_verified_composer(self):
+        screen = (CODEX_MODEL_CAPTURES / 'redraw_after_switch_60.ansi').read_text()
+        self.assertFalse(terminal.codex_composer_ready(terminal.ANSI_SGR.sub('', screen)))
+
+    def test_default_effort_must_be_a_single_complete_word(self):
+        for effort, ready in (('default', True), ('defaulted', False), ('default default', False)):
+            with self.subTest(effort=effort):
+                screen = ('  Worked for 5s • 12:00\n\n› Ask Codex to do anything\n\n'
+                          f'  GPT-6.2-Sol {effort} · ~/x · Context 0% used\n  ? for shortcuts\n')
+                self.assertIs(terminal.codex_composer_ready(screen), ready)
+                self.assertIs(terminal._idle_status_rows('codex', screen, {'~/x'}, '', '', 120), ready)
 
 
 class AntigravityStopTests(unittest.TestCase):
@@ -1138,6 +1159,20 @@ class SubmitTimingTests(unittest.TestCase):
         entry = {'agent': 'codex', 'id': '%45'}
         self.assertEqual(terminal.prompt_draft(entry, Mock(return_value=Mock(stdout=blank))),
                          ['START  double   triple', '', '  indent END'])
+
+    def test_codex_review_pointer_draft_matches_the_complete_message(self):
+        screen = (CODEX_MODEL_CAPTURES / 'review_pointer_draft_120.ansi').read_text()
+        entry = {'agent': 'codex', 'id': '%45', 'agent_version': '0.172.0'}
+        run = Mock(return_value=Mock(stdout=screen + 'tether-width=120\n'))
+        message = ('[Tether review request] Review id: 3a0b6a74. Read the full text in '
+                   '/srv/tet1/.cache/mobile-tmux/prompt-files/2d34140621ca4f68865a1f7a63916b64.txt'
+                   '\n\n[Tether id 9058548ccb13b52a]')
+
+        draft = terminal.prompt_draft(entry, run)
+
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, message))
+        self.assertFalse(terminal._pending_draft(draft, message.replace('/tet1/', '/tet2/')))
 
     def test_scrolled_codex_composer_cannot_prove_a_match_even_for_its_visible_suffix(self):
         scrolled = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll.ansi').read_text()

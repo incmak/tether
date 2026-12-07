@@ -119,13 +119,43 @@ class ValidationTests(unittest.TestCase):
                         delegate.first_task(request)
             listing.assert_not_called()
 
-    def test_agent_tab_entry_points_allow_only_claude_or_codex_targets(self):
-        with self.assertRaisesRegex(ValueError, 'invalid choice'):
+    def test_agent_tab_entry_points_allow_antigravity_only_for_vertex_tests(self):
+        with self.assertRaisesRegex(ValueError, 'only as test tabs'):
             agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-test', 'Task'])
-        with self.assertRaisesRegex(ValueError, 'Choose Claude or Codex'):
-            agent_tabs._start_request(body(agent='antigravity', model='gemini-test'), entry())
+        for test in (False, 'true', 1, None):
+            with self.subTest(test=test), self.assertRaisesRegex(ValueError, 'only as test tabs'):
+                agent_tabs._start_request(body(agent='antigravity', test=test), entry())
+        request = agent_tabs._start_request(body(agent='antigravity', test=True, credential='gemini-key'), entry())
+        self.assertEqual(request['credential'], antigravity_provider.VERTEX)
+        request = agent_tabs._start_request(body(agent='codex', credential='vertex'), entry())
+        self.assertNotIn('credential', request)
         request = agent_tabs._start_request({'message': 'Task', 'effort': 'high'}, entry(agent='antigravity'))
         self.assertEqual((request['agent'], request['effort']), ('claude', 'high'))
+
+    def test_vertex_model_validation_uses_the_vertex_catalog_and_checks_ready(self):
+        source = entry()
+        request = body(agent='antigravity', test=True, credential=antigravity_provider.VERTEX, model='vertex-model')
+        with (patch.object(antigravity_provider, 'vertex_ready', return_value=True) as ready,
+              patch.object(antigravity_provider, 'status', return_value={'agy_installed': True}),
+              patch.object(antigravity_provider, 'launch') as consumer,
+              patch.object(antigravity_models, 'models', return_value=[{'id': 'vertex-model'}]) as models):
+            self.assertIs(delegate.validate(request, [source]), source)
+            delegate._check_launch_model('antigravity', request['model'], request['credential'])
+            with self.assertRaisesRegex(ValueError, 'Choose a model from the list'):
+                delegate.validate(dict(request, model='consumer-model'), [source])
+            self.assertEqual([call.args for call in models.call_args_list], [('vertex',)] * 3)
+            ready.return_value = False
+            models.reset_mock()
+            with self.assertRaises(ValueError) as raised:
+                delegate.validate(request, [source])
+            self.assertEqual(str(raised.exception), antigravity_provider.VERTEX_MISSING)
+            consumer.assert_not_called()
+            models.assert_not_called()
+
+    def test_ui_delegate_refuses_a_client_supplied_credential(self):
+        for credential in ('vertex', 'gemini-key', None):
+            with self.subTest(credential=credential), self.assertRaisesRegex(ValueError, 'Plan usage'):
+                delegate.check_place(body(agent='antigravity', credential=credential))
 
     def test_worktree_refuses_new_reviewer_but_accepts_source_reviewer(self):
         source = entry()

@@ -28,6 +28,7 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.enterContext(patch.object(agents, 'codex_database', side_effect=self.codex_database))
         self.enterContext(patch.object(agents.codex_provider, 'pane_profile', return_value=None))
         self.enterContext(patch.object(agents.antigravity_provider, 'pane_credential', return_value=None))
+        self.enterContext(patch.object(agents.antigravity_provider, 'pane_root', return_value=Path('/agy-home/.gemini/antigravity-cli')))
         self.enterContext(patch.object(agents, 'codex_names', return_value={}))
         self.enterContext(patch.object(agents.procinfo, 'fd_targets',
                                        side_effect=lambda pid: [('7', '/r/rollout-' + str(pid) + '.jsonl')]))
@@ -204,4 +205,5 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.assertEqual((helper['agent'], helper['owner_pid']), ('antigravity', 200))
         self.assertEqual(helper['agy_credential'], 'gemini-key')
         agents.antigravity_provider.pane_credential.assert_called_once_with(200)
-        live.assert_called_once_with([200], cwd='/work')
+        live.assert_called_once_with([200], cwd='/work', root=Path('/agy-home/.gemini/antigravity-cli'))
+        self.assertEqual(helper['agy_root'], '/agy-home/.gemini/antigravity-cli')

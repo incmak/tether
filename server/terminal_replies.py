@@ -177,6 +177,8 @@ def banner_text(agent, screen):
                 break
             boxed = line.strip().startswith('┃')
             text = re.sub(r'^\s*┃\s?', '', LOGO.sub(' ', line)).strip()
+            if text.startswith(('ADC:', 'GCP Project:')):
+                return ''  # The ADC header contains account identifiers and may wrap across rows.
             if boxed and block and block[-1] and not previous_boxed:
                 block.append('')
             previous_boxed = boxed

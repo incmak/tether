@@ -1,0 +1,40 @@
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m~/apps/tether-b895[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [1mSelect Reasoning Level for GPT-6-Luna[0m
+
+
+  1. Low                        [2mFast responses with lighter reasoning[0m
+  2. Medium (default)           [2mBalances speed and reasoning depth for everyday tasks[0m
+  3. High                       [2mGreater reasoning depth for complex problems[0m
+  4. Extra high                 [2mExtra high reasoning depth for complex problems[0m
+[1;7m› 5. More reasoning… (current)  [0;7mMax consumes usage limits faster[1m
+[0m
+  [1menter[0;2m select · [0;1mesc[0;2m back

@@ -549,6 +549,28 @@ def capture_screen(entry, lines=80, run=subprocess.run):
 
 
 COUNTDOWN = re.compile(r'(block\s+this\s+request\s+in\s+)(?:\d+[:hms.]?\s?)+', re.I)
+AUTO_BLOCK_NOTICE = detection_rules.pattern('claude', 'AUTO_BLOCK_NOTICE', groups=2)
+
+
+def claude_auto_block(screen, card=None):
+    """Read the auto-block countdown immediately above the approval question. `card`: approval(screen, True)."""
+    card = approval(screen, True) if card is None else card
+    if card is None:
+        return None
+    tail = [line.strip() for line in card['text'].rstrip().splitlines()[-3:]]
+    for count, line in enumerate(reversed(tail), 1):
+        if line.startswith('⚠ Claude Code will automatically block this request in'):
+            match = AUTO_BLOCK_NOTICE.fullmatch(' '.join(tail[-count:]))
+            if match:
+                # The card hides box rules. Check the physical rows so command text stays inside its box.
+                rows = '\n'.join(row.strip() for row in ANSI_SGR.sub('', screen).splitlines())
+                above, _, _ = rows.rpartition('\nDo you want to proceed?\n')
+                if above.rstrip().splitlines()[-count:] == tail[-count:]:
+                    return int(match[1]) * 60 + int(match[2])
+            break
+    return None
+
+
 DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
 # The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
@@ -2066,7 +2088,10 @@ def _settings_row(lines):
 
 
 def _has_input_hint(lines, agent):
-    return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
+    if not INPUT_HINT.search(joined_lines(hint_rows(lines, agent))):
+        return False
+    # A verified busy Antigravity composer uses "esc to cancel" for its running turn.
+    return agent != 'antigravity' or antigravity_stop_state('\n'.join(lines)) is not True
 
 
 def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
@@ -2468,6 +2493,14 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
                                   parse_screen=parse_screen, read_only=read_only)
             if entry['agent'] == 'claude':
                 status = ask_bridge.overlay(entry, status)
+                ask = (status.get('attention') or {}).get('askBridge')
+                if ((status['state'] == 'Approval' and status.get('approval'))
+                        or (status['state'] == 'Input needed' and ask and ask.get('kind') not in ('ask', 'plan'))):
+                    # The memoized card: a frame that holds still is parsed once (test_pane_status_memo).
+                    card = parse_screen(_claude_approval, screen)
+                    left = claude_auto_block(screen, card) if card else None
+                    if left is not None:
+                        status['autoBlock'] = {'left': left}
         text_id = (status.get('approval') or {}).get('id')
         if text_id and styled_screen is not None and entry['agent'] != 'claude':
             trust = bool((parse_screen(approval, screen) or {}).get('_trust'))
@@ -2612,7 +2645,7 @@ CODEX_STARTUP_ART_ROWS = 17
 CODEX_STARTUP_ART_SHA256 = 'f58a7b6c6e311096a01200ebcff7600ab22014dba05bccd9dd7258866221f49c'
 # GPT-<dotted version> and optional name words ("GPT-6.2-Sol", "GPT-6-Luna", "GPT-6.1"), then the effort and speed.
 CODEX_IDLE_MODEL = re.compile(r'GPT-\d+(?:\.\d+)*(?:-[A-Z][A-Za-z0-9]*)*'
-                              r'(?: (?:minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
+                              r'(?: (?:default|minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
 CODEX_IDLE_STATUS_FIELD = re.compile(
     r'No changes|Ask for approval|Approve for me|granular'
     r'|Context \d+(?:\.\d+)?% (?:used|left)|(?:weekly|5h|7d) \d+(?:\.\d+)?% (?:used|left)')
@@ -2921,7 +2954,9 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if screen_working is None and has_composer:
             idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
-            return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
+            text = ('Antigravity waits for tool confirmation. Check the terminal view.'
+                    if entry.get('agy_credential') == antigravity_provider.VERTEX else screen.strip())
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text, 'actionable': False}}
     else:
         working = False
     info = None
@@ -3018,7 +3053,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
                 raise ConversationChanged('The Claude conversation changed. Reload its tab.')
     elif entry['agent'] == 'antigravity':
         if not entry.get('pending_conversation'):
-            lock = AGY_ROOT / 'presence' / (entry['thread'] + '.lock')
+            lock = Path(entry.get('agy_root') or AGY_ROOT) / 'presence' / (entry['thread'] + '.lock')
             if lock.exists():
                 if not any(target == lock for target in procinfo.resolved_fds(pid, proc)):
                     raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -3197,7 +3232,8 @@ def small_pane_reason(entry, run=subprocess.run):
 # model ("GPT-6.2-Sol max · ~/project ·") and wraps anywhere (a long folder path fills whole rows), then one hint row
 # ("← for agents · ? for shortcuts", with an optional "⚠ 4 warnings · f2 to view"). Every row must fit: a phrase
 # somewhere in the rows is not enough (R8). Codex indents every footer row by exactly two spaces, wrapped rows too.
-CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*(?:\s+(?:none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*'
+                                r'(?:\s+(?:default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
 CODEX_HINT = r'(?:\?\s+for\s+shortcuts|←\s+for\s+agents)'
@@ -3701,6 +3737,9 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
         return []
     if read_only and agent != 'claude':
         if not has_text:
+            if agent == 'antigravity' and end + 1 < len(lines) and lines[end + 1].startswith('? for shortcuts'):
+                # agy 1.5.25 draws no placeholder. Its idle footer right under the verified box proves an empty draft.
+                return []
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
@@ -4344,7 +4383,8 @@ def antigravity_submit(entry, message, run):
     pid = entry['owner_pid']
     thread = entry['thread']
     pending = entry.get('pending_conversation')
-    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    root = Path(entry.get('agy_root') or paths.ANTIGRAVITY)
+    live = antigravity.live_entry([pid], root=root)  # Only the process's own presence lock can prove a bound thread.
     same_process = live.get('process_start') == entry['process_start']
     if same_process and not live.get('pending_conversation') and live['thread'] != thread:
         raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -4363,21 +4403,23 @@ def antigravity_submit(entry, message, run):
     check_queue = _antigravity_working_above(rows, box[0]) is not False
     queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
     clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1
-    history_path = paths.ANTIGRAVITY / 'history.jsonl'
+    history_path = root / 'history.jsonl'
     history_mark = _antigravity_history_mark(history_path) if check_queue else None
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         for _ in range(8 if after is not None or check_queue else 0):
             time.sleep(.5)
-            live = antigravity.live_entry([pid])
+            live = antigravity.live_entry([pid], root=root)
             if live.get('process_start') != entry['process_start']:
                 break
             if not live.get('pending_conversation'):
                 if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
                     break
                 if after is not None:
-                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'],
+                                                                   root=live.get('agy_root') or entry.get('agy_root'),
+                                                                   **evidence)
                     if confirmed:
                         verify({**entry, **live, 'pending_conversation': False}, run)
                         return 'submitted'
@@ -5067,6 +5109,8 @@ def idle_shell_prompt(entry, run=subprocess.run):
 def antigravity_command(credential):
     if credential is None:
         return LAUNCHERS['antigravity']
+    if credential == antigravity_provider.VERTEX:
+        return f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
     if credential != antigravity_provider.GEMINI_KEY:
         raise ValueError('Choose a supported Antigravity credential.')
     script = Path(__file__).with_name('agy_gemini.sh')

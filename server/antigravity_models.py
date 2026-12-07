@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -54,6 +55,12 @@ def _source(credential=_CURRENT):
             if not key:
                 return None
             return f'gemini:{sha256(key).hexdigest()[:16]}:{executable}', ['sh', str(script), None, 'models'], key
+        if credential == antigravity_provider.VERTEX:
+            digest = antigravity_provider.vertex_identity()
+            if not digest:
+                return None
+            return (f'vertex:{digest}:{executable}',
+                    [sys.executable, '-I', str(antigravity_provider.VERTEX_LAUNCHER), 'models'], None)
         if credential is not None:
             return None
         token_file = paths.HOME / '.gemini/antigravity-cli/antigravity-oauth-token'
@@ -67,8 +74,8 @@ def _source(credential=_CURRENT):
     return None
 
 
-def identity():
-    source = _source()
+def identity(credential=_CURRENT):
+    source = _source(credential)
     return source[0] if source else None
 
 
@@ -133,15 +140,16 @@ def _run_models(argv, secret):
 
 def _refresh(key, job):
     argv, secret = job
+    credential = antigravity_provider.VERTEX if key.startswith('vertex:') else _CURRENT
     # A queued job can outlive a sign-in change. Check again before publishing its output.
-    if identity() != key:
+    if identity(credential) != key:
         return None
     try:
         result = _run_models(argv, secret)
         rows = _parse(result.stdout) if result.returncode == 0 else []
         if not rows:
             return False
-        if identity() != key:
+        if identity(credential) != key:
             return None
         cache = _read()
         cache.pop(key, None)
@@ -174,8 +182,8 @@ def _work():
 
 def state(credential=_CURRENT):
     """(rows, loading) for one sign-in, read once: the current one, or the launch credential given
-    (None = Google sign-in, antigravity_provider.GEMINI_KEY = the key). Schedules a refresh when the list is
-    missing or stale; never runs agy on the caller's thread."""
+    (Google sign-in, Gemini API key or Vertex). Schedules a refresh when the list is missing or stale;
+    never runs agy on the caller's thread."""
     global _worker
     source = _source(credential)
     if source is None:

@@ -40,6 +40,15 @@ REVIEWER_SEND_ERROR = (
 
 
 class PaneOptionsTests(unittest.TestCase):
+    def test_only_a_dict_marks_a_test_tab(self):
+        records = (None, {'kind': 'helper'}, {'test': True}, {'test': 'claude'}, {'test': []},
+                   {'test': {}}, {'kind': 'helper', 'test': {'agent': 'claude'}})
+        options = {f'%{i}': helpers.PaneOptions(record) for i, record in enumerate(records)}
+        for record, expected in zip(records, (False, False, False, False, False, True, True)):
+            with self.subTest(record=record):
+                self.assertIs(helpers.is_test(record), expected)
+        self.assertEqual(helpers.test_panes(options), {'%5', '%6'})
+
     def test_read_panes_preserves_done_author_and_existing_columns(self):
         rows = f'%12\tuser\treviewer\t\t$1\t{OWNER}\t{HELPER}\t123\tagent\n%13\t\t\t\t$1\t\t\t\t\n'
         run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=rows))

@@ -1663,7 +1663,7 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
 .pill-warning { flex: none; color: var(--attention); }
 .provider-warning { margin: 8px 0 0; padding: 8px 10px; border-left: 3px solid var(--attention); background: var(--hover); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; font-size: 13px; line-height: 1.5; color: var(--text); }
 .provider-tag { color: var(--attention); font-weight: 600; }
-.agy-billing { flex: none; align-self: center; max-width: 100%; margin: 0; padding: 0 14px; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: center; }
+.agy-billing { flex: none; align-self: center; max-width: 100%; margin: 0; padding: 0 14px; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: center; text-wrap: balance; }
 .provider-badge { flex: none; padding: 1px 6px; border: 1px solid var(--attention); border-radius: var(--radius-sm); color: var(--attention); font-size: 11px; font-weight: 600; }
 .codex-provider .segmented input:disabled + span { opacity: .5; }
 .codex-provider .segmented input:disabled { cursor: not-allowed; }

@@ -11,7 +11,8 @@ runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
-function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve(), onShowDraft, onThinkWatch } = {}) {
+function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork,
+  disconnect = Promise.resolve(), onShowDraft, onThinkWatch, onTurn = () => {}, onWarning } = {}) {
   const exports = {}
   const timeouts = new Map()
   const intervals = new Map()
@@ -66,11 +67,19 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     clearInterval: id => intervals.delete(id),
     console,
   })
-  const agent = new exports.FridayAgent({ tools: {}, onClosed: reason => closed.push(reason), onShowDraft, onThinkWatch })
+  const agent = new exports.FridayAgent({
+    tools: {}, onTurn, onWarning, onShowDraft, onThinkWatch,
+    onClosed: reason => {
+      closed.push(reason)
+      agent.close('transport')
+    },
+  })
   return {
     agent, window, PeerConnection, timeouts, intervals, stopped, sent, closed, listeners,
     FridayRefused: exports.FridayRefused,
     drop: () => clientOptions.callbacks.onDisconnected(),
+    error: data => clientOptions.callbacks.onError({ data }),
+    stopSpeaking: () => clientOptions.callbacks.onUserStoppedSpeaking(),
     disconnects: () => disconnects,
     channel: dc => { clientOptions.transport.dc = dc },
     showDraft: d => clientOptions.callbacks.onServerMessage({ t: 'show_draft', d }),
@@ -134,18 +143,22 @@ async function main() {
     [400, '{"error":"  "}', 'Friday refused the call (status 400).'],
     [422, new ReadableStream(), 'Friday refused the call (status 422).'],
   ]) {
+    const warnings = []
     const refusal = setup({
       connect: callbacks => {
-        callbacks.onError({ data: { message: 'Transport failed.' } })
+        callbacks.onError({ data: { message: 'Transport warning.', fatal: false } })
+        callbacks.onError({ data: { message: 'Transport failed.', fatal: true } })
         callbacks.onDisconnected()
         throw Object.assign(new Error(`WebRTC offer rejected with status ${status}`, {
           cause: new Response(body, { status }),
         }), { status })
       },
+      onWarning: reason => warnings.push(reason),
     })
     const opening = observe(refusal.agent)
     await refusal.advance(0)
     assert.deepEqual(refusal.closed, [], 'Startup failures reach the open caller')
+    assert.deepEqual(warnings, [])
     if (status === 422) {
       assert.equal(opening.settled, false)
       await refusal.advance(2000)
@@ -176,6 +189,34 @@ async function main() {
   await opened.agent.open()
   opened.drop()
   assert.deepEqual(opened.closed, ['Friday hung up.'])
+
+  const warnings = []
+  const turns = []
+  const call = setup({ onTurn: turn => turns.push(turn), onWarning: reason => warnings.push(reason) })
+  await call.agent.open()
+  call.stopSpeaking()
+  assert.deepEqual(turns, ['thinking'])
+
+  call.error({ error: 'TTS context x completed with no audio', fatal: false })
+  assert.deepEqual(call.closed, [])
+  assert.deepEqual(warnings, ['TTS context x completed with no audio'])
+  assert.equal(call.disconnects(), 0)
+  assert.deepEqual(turns, ['thinking'], 'A warning does not end the pending reply')
+
+  call.error({ message: 'Message data too large.', fatal: false })
+  assert.deepEqual(call.closed, [])
+  assert.deepEqual(warnings, ['TTS context x completed with no audio', 'Message data too large.'])
+  assert.equal(call.disconnects(), 0)
+
+  call.error({ error: 'Pipeline failed.', fatal: true })
+  assert.deepEqual(call.closed, ['Friday stopped.'])
+  call.drop()
+  assert.deepEqual(call.closed, ['Friday stopped.'])
+
+  const fatalMessage = setup()
+  await fatalMessage.agent.open()
+  fatalMessage.error({ message: 'Transport failed.', fatal: true })
+  assert.deepEqual(fatalMessage.closed, ['Transport failed.'])
 
   const normal = setup()
   await normal.agent.open()
@@ -263,6 +304,7 @@ async function main() {
     }
   }
   console.log('Friday startup: refusals, disconnects, timeouts, cleanup, mic denial identity and import reload errors pass')
+  console.log('Friday calls: warnings keep the call and the turn, fatal errors close once')
 }
 
 module.exports = { setup }

@@ -1,0 +1,15 @@
+$ agy
+
+      ▄▀▀▄        Antigravity CLI 1.5.25
+     ▀▀▀▀▀▀       ADC: <service-account>@<project>.iam.gserviceaccount.com (Agent Platform)
+    ▀▀▀▀▀▀▀▀      GCP Project: <project>
+   ▄▀▀    ▀▀▄     Gemini 4 Carbon (Medium)
+  ▄▀▀      ▀▀▄    ~/work
+
+────────────────────────────────────────────────────────────
+> Write the numbers one to two hundred in English words, one per line, then the line DONE. Do not use any tools.
+⡿  Generating...
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                                                                           Gemini 4 Carbon · medium

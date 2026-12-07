@@ -326,6 +326,9 @@ COMPUTED_ROUTES = {
     # These paths use named constants, including Share's API base and encoded IDs.
     ('Backlog.tsx', 'GET', 'api', 'PATH'): ('projects/backlog',),
     ('Backlog.tsx', 'POST', 'api', 'PATH'): ('projects/backlog',),
+    ('CallsSetup.tsx', 'GET', 'api', 'PATH'): ('urgent-calls',),
+    ('CallsSetup.tsx', 'POST', 'api', 'PATH'): ('urgent-calls',),
+    ('CallsSetup.tsx', 'POST', 'withApproval', 'PATH'): ('urgent-calls',),
     ('CommandMenu.tsx', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('Factory.tsx', 'GET', 'usePoll', 'BACKLOG_PATH'): ('projects/backlog',),
     ('HeldNotes.tsx', 'POST', 'api', '`${PATH}/drop`'): ('friday-notes/drop',),
@@ -389,6 +392,7 @@ COMPUTED_ROUTES = {
 # Track repeated shapes so copying a computed call also needs an explicit decision.
 REPEATED_COMPUTED = {
     ('Backlog.tsx', 'POST', 'api', 'PATH'): 3,
+    ('CallsSetup.tsx', 'GET', 'api', 'PATH'): 2,
     ('Live.tsx', 'GET', 'api', 'BACKLOG_PATH'): 2,
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): 2,
     ('approval.ts', 'POST', 'api', 'path'): 2,

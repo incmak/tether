@@ -4040,6 +4040,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service._client.close()
 
+    async def test_tts_silent_contexts_end_the_call_only_when_tts_is_written_off(self):
+        from pipecat.frames.frames import ErrorFrame
+
+        def upstream_errors(push_frame):
+            return [frame for (frame, direction), _ in push_frame.await_args_list
+                    if isinstance(frame, ErrorFrame) and direction == self.rt.FrameDirection.UPSTREAM]
+
+        session = SimpleNamespace(turn=4, tts_ttfb=None)
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False])
+            self.assertTrue(service.is_usable)
+
+            await service._record_context_audio_outcome('c3', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, True])
+            self.assertFalse(service.is_usable)
+
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', True)
+            await service._record_context_audio_outcome('c3', False)
+            await service._record_context_audio_outcome('c4', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, False])
+            self.assertTrue(service.is_usable)
+
     async def test_tts_preroll_keeps_ttfb_and_measures_slack_from_flush(self):
         session = SimpleNamespace(turn=4, tts_ttfb=None)
         service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
@@ -5823,6 +5851,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)
                                   and f.append_to_context],
                                  ['Not sent yet. Should I send this to Docs? Fix docs. Yes or no?'])
+                result, = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                           and f.function_name == 'send_to_chat']
+                self.assertFalse(result.properties.run_llm)
+                self.assertEqual(session.llm.tool_run.refusals, {})
                 self.assertEqual(sum(isinstance(f, self.rt.LLMContextFrame) for f in frames), 0)
                 self.assertFalse(session.waiting_for_read)
                 self.assertFalse(session.llm.tool_work_pending)
@@ -6049,6 +6081,49 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
                 self.assertEqual(result, {'error': reason})
                 self.assertNotIn(('dispatch', 'send_to_chat'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 ['That did not go through.'])
+
+    async def test_stale_send_prompt_readback_corrects_false_send_claims(self):
+        # B766: a send_prompt refused because the run, turn or confirmation changed while the draft loaded
+        # takes the shared failure path, so a model "I have sent that." is corrected.
+        loop = asyncio.get_running_loop()
+        draft = draft_proposal(heard=False)
+        heard = draft_proposal()
+        confirmation = [{'role': 'assistant', 'content': friday.send_readback(heard)},
+                        {'role': 'user', 'content': 'Yes.'}]
+        new_turn = friday.Session.new_turn
+        session = None
+
+        def capture_session(current):
+            nonlocal session
+            session = current
+            new_turn(current)
+
+        for change, user, proposal, reason in (
+                ('turn', 'Send the Auth prompt to API Server.', None, 'This spoken request is no longer current.'),
+                ('turn', confirmation, heard, 'This spoken request is no longer current.'),
+                ('proposal', confirmation, heard, 'The send confirmation changed. Ask again.')):
+            with self.subTest(change=change, confirmed=proposal is not None):
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    else:
+                        session.pending_proposal = None
+
+                def load(args, turn):
+                    loop.call_soon_threadsafe(change_authority)
+                    return replace(draft, turn=turn)
+
+                with patch.object(friday.Session, 'new_turn', capture_session), \
+                        patch.object(friday, 'load_prompt_readback', side_effect=load), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(user, [
+                        ('', 1, [('send_prompt', {'topic': 'Auth'}, {'ok': True})]),
+                        (['I have s', 'ent that.'], 1, [])], proposal)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': reason})
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
                 self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
                 self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
                                  ['That did not go through.'])
@@ -7273,6 +7348,252 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame,
                                                                            self.rt.TTSSpeakFrame))], spoken)
 
+    async def test_repeated_tool_refusal_ends_speech_run_after_two_model_requests(self):
+        name = 'hold_note'
+        reason = 'The user did not ask to keep a note.'
+        requests, results = [], []
+        results_seen = asyncio.Event()
+
+        def respond(number):
+            if number > 2:
+                return self.chunk(content='An unexpected follow-up.')
+            args = {'topic': 'Docs', 'notes': [f'Attempt {number}.']}
+            return self.chunk(tool_calls=[{'index': 0, 'id': str(number), 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(args)}}])
+
+        async def exercise(session):
+            @session.aggregators.assistant().event_handler('on_after_process_frame')
+            async def collect(processor, frame):
+                if isinstance(frame, self.rt.FunctionCallResultFrame):
+                    results.append(frame)
+                    if len(results) == 2:
+                        results_seen.set()
+
+            session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
+            session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
+            session.context.add_message({'role': 'user', 'content': 'What did Docs say?'})
+            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+            await results_seen.wait()
+
+        with redirect_stderr(io.StringIO()) as stderr:
+            _, _, _, synth = await self.voice_pipeline('server', [exercise], llm_calls=requests, respond=respond)
+        first, second = results
+        self.assertEqual([first.result, second.result], [{'error': reason}] * 2)
+        self.assertIsNone(first.properties)
+        self.assertIsNone(first.run_llm)
+        self.assertIsInstance(second.properties, self.rt.FridaySpokenToolResult)
+        self.assertFalse(second.properties.run_llm)
+        self.assertEqual(second.properties.text, friday.spoken_failure(reason))
+        self.assertEqual(synth.call_args_list, [call(friday.spoken_failure(reason))])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(stderr.getvalue().count(f'Friday stopped re-run after repeated refusal of {name}\n'), 1)
+
+    async def test_repeated_browser_tool_error_ends_speech_run(self):
+        reason = 'No matching chat. Ask which one.'
+        name = 'switch_chat'
+        responses = [('', 1, [(name, {'chat': chat}, {'error': reason})]) for chat in ('Docs', 'Doc')]
+        _, frames = await self.tool_flow('Switch to Docs.', responses, aggregate=True)
+        first, second = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+        self.assertIsNone(first.properties)
+        self.assertIsNone(first.run_llm)
+        self.assertEqual(first.result, second.result)
+        self.assertIsInstance(second.properties, self.rt.FridaySpokenToolResult)
+        self.assertFalse(second.properties.run_llm)
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         [friday.spoken_failure(reason)])
+        rerun, = [f for f in frames if isinstance(f, self.rt.LLMContextFrame)]
+        self.assertLess(frames.index(first), frames.index(rerun))
+        self.assertLess(frames.index(rerun), frames.index(second))
+
+    async def test_repeated_browser_lookup_error_ends_speech_run_after_two_model_requests(self):
+        name = 'list_chats'
+        reason = 'The chat list is unavailable.'
+        requests, results = [], []
+        results_seen = asyncio.Event()
+
+        def respond(number):
+            if number > 2:
+                return self.chunk(content='An unexpected follow-up.')
+            return self.chunk(tool_calls=[dict(self.tool_call(str(number)), index=0)])
+
+        async def exercise(session):
+            @session.aggregators.assistant().event_handler('on_after_process_frame')
+            async def collect(processor, frame):
+                if isinstance(frame, self.rt.FunctionCallResultFrame):
+                    results.append(frame)
+                    if len(results) == 2:
+                        results_seen.set()
+
+            async def dispatch(params):
+                await params.result_callback({'error': reason})
+
+            session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
+            session.rtvi.handle_function_call = dispatch
+            session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
+            session.context.add_message({'role': 'user', 'content': 'List my chats.'})
+            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+            await results_seen.wait()
+
+        with patch('sys.stderr'):
+            session, _, _, synth = await self.voice_pipeline('server', [exercise], llm_calls=requests, respond=respond)
+        first, second = results
+        self.assertEqual([f.result for f in results], [{'error': reason}] * 2)
+        self.assertIsNone(first.properties)
+        self.assertIsInstance(second.properties, self.rt.FridaySpokenToolResult)
+        self.assertIs(second.properties.run_llm, False)
+        self.assertEqual(synth.call_args_list, [call(friday.READ_FILLERS[name]), call(friday.spoken_failure(reason))])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(session.llm.tool_run.failed_calls, [])
+
+    async def test_browser_lookup_frame_error_matches_result_error(self):
+        reason = 'The chat list is unavailable.'
+        responses = [('', 1, [('list_chats', {}, result)])
+                     for result in ({'error': reason}, RuntimeError(reason))]
+        with patch('sys.stderr'):
+            session, frames = await self.tool_flow('List my chats.', responses, aggregate=True)
+        first, second = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+        self.assertIsNone(first.properties)
+        self.assertEqual(second.error, reason)
+        self.assertIsInstance(second.properties, self.rt.FridaySpokenToolResult)
+        self.assertIs(second.properties.run_llm, False)
+        self.assertEqual(second.properties.text, friday.spoken_failure(reason))
+        self.assertEqual(session.llm.tool_run.failed_calls, [])
+
+    async def test_repeated_refusal_stops_successful_lookup_sibling_from_rerunning(self):
+        hold = ('hold_note', {'topic': 'Docs', 'notes': ['Keep the route.']}, None)
+        listing = ('list_chats', {}, {'chats': [{'name': 'Docs'}]})
+        for calls in ([hold, listing], [listing, hold]):
+            with self.subTest(first=calls[0][0]), patch('sys.stderr'):
+                responses = [('', 1, [hold]), ('', 1, calls)]
+                _, frames = await self.tool_flow('What did Docs say?', responses, aggregate=True)
+                lookup, = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                           and f.function_name == 'list_chats']
+                self.assertIs(lookup.run_llm, False)
+                rerun, = [f for f in frames if isinstance(f, self.rt.LLMContextFrame)]
+                self.assertLess(frames.index(rerun), frames.index(lookup))
+
+    async def test_stopped_batch_with_lookup_filler_leaves_friday_idle(self):
+        reason = 'The user did not ask to keep a note.'
+        requests, results = [], []
+        results_seen = asyncio.Event()
+        hold = {'name': 'hold_note', 'arguments': json.dumps({'topic': 'Docs', 'notes': ['Keep the route.']})}
+        listing = {'name': 'list_chats', 'arguments': '{}'}
+
+        def respond(number):
+            if number > 2:
+                return self.chunk(content='An unexpected follow-up.')
+            calls = [hold] if number == 1 else [hold, listing]
+            return [self.chunk(tool_calls=[{'index': i, 'id': f'{number}-{i}', 'type': 'function', 'function': f}])
+                    for i, f in enumerate(calls)]
+
+        async def exercise(session):
+            @session.aggregators.assistant().event_handler('on_after_process_frame')
+            async def collect(processor, frame):
+                if isinstance(frame, self.rt.FunctionCallResultFrame):
+                    results.append(frame)
+                    if len(results) == 3:
+                        results_seen.set()
+
+            async def dispatch(params):
+                await params.result_callback({'chats': [{'name': 'Docs'}]})
+
+            session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
+            session.rtvi.handle_function_call = dispatch
+            for name in ('hold_note', 'list_chats'):
+                session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
+            session.context.add_message({'role': 'user', 'content': 'What did Docs say?'})
+            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+            await results_seen.wait()
+
+        async def idle(session):
+            # The stopped run ends the reply: the read filler's wait must not keep Friday busy (B1096 review 2).
+            self.assertFalse(session.llm.tool_work_pending)
+            self.assertFalse(session.waiting_for_read)
+            self.assertFalse(session.busy)
+
+        from pipecat.tests.utils import SleepFrame
+        with patch('sys.stderr'):
+            _, _, _, synth = await self.voice_pipeline('server', [exercise, SleepFrame(0.5), idle],
+                                                       llm_calls=requests, respond=respond)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(synth.call_args_list,
+                         [call(friday.spoken_failure(reason)), call(friday.READ_FILLERS['list_chats'])])
+
+    async def test_matching_repeated_refusal_siblings_speak_once(self):
+        reason = 'The user did not ask to keep a note.'
+        hold = ('hold_note', {'topic': 'Docs', 'notes': ['Keep the route.']}, None)
+        with patch('sys.stderr'):
+            _, frames = await self.tool_flow('What did Docs say?', [('', 1, [hold]), ('', 1, [hold, hold])],
+                                             aggregate=True)
+        results = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+        self.assertEqual([f.result for f in results], [{'error': reason}] * 3)
+        self.assertTrue(all(f.properties.run_llm is False for f in results[1:]))
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         [friday.spoken_failure(reason)])
+        self.assertEqual(sum(isinstance(f, self.rt.LLMContextFrame) for f in frames), 1)
+
+    async def test_repeated_refusal_releases_held_readback_after_speech(self):
+        reason = 'The user did not ask to keep a note.'
+        hold = ('hold_note', {'topic': 'Docs', 'notes': ['Keep the route.']})
+        send = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Fix docs'})
+        requests, results = [], []
+        results_seen = asyncio.Event()
+
+        def respond(number):
+            if number > 2:
+                return self.chunk(content='An unexpected follow-up.')
+            return [self.chunk(tool_calls=[{'index': index, 'id': f'{number}-{index}', 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(args)}}])
+                for index, (name, args) in enumerate([hold] if number == 1 else [send, hold])]
+
+        async def exercise(session):
+            @session.aggregators.assistant().event_handler('on_after_process_frame')
+            async def collect(processor, frame):
+                if isinstance(frame, self.rt.FunctionCallResultFrame):
+                    results.append(frame)
+                    if len(results) == 3:
+                        results_seen.set()
+
+            async def run_handlers(items):
+                for item in items:
+                    await session.llm._run_function_call(item)
+
+            session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
+            session.rtvi.handle_function_call = AsyncMock()
+            session.send_binding = True
+            # Let the send result settle before the repeated refusal.
+            session.llm._run_parallel_function_calls = run_handlers
+            for name, _ in (hold, send):
+                session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
+            session.context.add_message({'role': 'user', 'content': 'Send Fix docs to Docs.'})
+            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+            await results_seen.wait()
+
+        with patch('sys.stderr'):
+            session, _, _, synth = await self.voice_pipeline('server', [exercise], llm_calls=requests, respond=respond)
+        self.assertEqual([f.function_name for f in results], ['hold_note', 'send_to_chat', 'hold_note'])
+        session.rtvi.handle_function_call.assert_not_awaited()
+        self.assertEqual(synth.call_args_list, [call(friday.spoken_failure(reason)),
+            call('Not sent yet. Should I send this to Docs? Fix docs. Yes or no?')])
+        self.assertEqual(len(requests), 2)
+        self.assertFalse(session.llm.tools_in_flight)
+        self.assertFalse(session.llm.tool_work_pending)
+
+    async def test_same_response_refusals_and_different_reasons_allow_followup(self):
+        no_topic = ('hold_note', {'notes': ['Keep the route.']}, None)
+        no_notes = ('hold_note', {'topic': 'Docs'}, None)
+        for responses, reasons, reruns in (
+                ([('', 1, [no_topic, no_topic])], ['Provide a topic name.'] * 2, 1),
+                ([('', 1, [no_topic]), ('', 1, [no_notes])],
+                 ['Provide a topic name.', 'Provide one to five notes with text.'], 2)):
+            with self.subTest(reasons=reasons), patch('sys.stderr'):
+                _, frames = await self.tool_flow('Keep a note for Docs.', responses, aggregate=True)
+                results = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+                self.assertEqual([f.result['error'] for f in results], reasons)
+                self.assertTrue(all(f.properties is None for f in results))
+                self.assertEqual(sum(isinstance(f, self.rt.LLMContextFrame) for f in frames), reruns)
+                self.assertFalse(any(isinstance(f, self.rt.TTSSpeakFrame) for f in frames))
+
     async def test_failed_note_actions_replace_claims_and_keep_questions(self):
         error = 'The notes could not be changed.'
         hold = ('hold_note', {'topic': 'Auth', 'notes': ['Keep the route.']}, {'error': error})
@@ -7605,6 +7926,19 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             await llm.expire_browser_tool('switch', deadline, run)
         self.assertEqual(spoken, [friday.BROWSER_TIMEOUT_ACTION, 'I did not add that reminder.', readback])
         self.assertEqual(batch.held, [])
+
+    async def test_browser_timeout_cannot_rerun_a_stopped_batch(self):
+        llm = self.rt.FridayLLM(SimpleNamespace(turn=1), friday.brain_config({}))
+        self.addAsyncCleanup(llm._client.close)
+        deadline = self.rt.BrowserToolDeadline('list_chats', 1)
+        llm.browser_deadlines['lookup'] = deadline
+        # A sibling settled before the refusal and had already asked for a follow-up.
+        llm.tool_batches['lookup'] = self.rt.ToolBatch({'lookup'}, None, {}, needs_followup=True, stop_rerun=True)
+        with patch.object(llm, 'browser_deadline', AsyncMock()), patch.object(llm, 'push_frame', AsyncMock()), \
+                patch.object(llm, 'broadcast_frame', AsyncMock()) as broadcast, patch('sys.stderr'):
+            await llm.expire_browser_tool('lookup', deadline, None)
+        broadcast.assert_awaited_once_with(self.rt.FunctionCallCancelFrame, function_name='list_chats',
+                                           tool_call_id='lookup', run_llm=False)
 
     async def test_mixed_turn_keeps_an_honest_reply_and_adds_the_refused_action(self):
         switched = ('switch_chat', {'chat': 'Docs'}, {'ok': True, 'chat': 'Docs'})
@@ -9688,7 +10022,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         async def delayed_call():
             await gate.wait()
             await service.handle_browser_tool(SimpleNamespace(function_name='answer_approval',
-                arguments={'decision': 'approve'}, result_callback=result))
+                tool_call_id='approval', arguments={'decision': 'approve'}, result_callback=result))
 
         task = None
         try:

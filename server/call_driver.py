@@ -22,9 +22,9 @@ PIN_SECONDS = 20
 APPROVAL_SECONDS = 30
 # Delayed keypad tones can pass approval until BriskBot supplies receive timestamps.
 PHONE_APPROVALS = False
-STOP_TONES = ['#', '1', '2', '3', '5', '9']
-RECORD = dict(maxSeconds=120, initialSilence=5, maxSilence=2, stopTones=STOP_TONES, playBeep=True)
-KEY_ACTION = {'1': 'next', '2': 'snooze', '3': 'repeat', '5': 'approve', '9': 'deny', '#': 'stop'}
+STOP_TONES = ['#', '0', '1', '2', '3', '5', '9']
+RECORD = dict(maxSeconds=60, initialSilence=5, maxSilence=2, stopTones=STOP_TONES, playBeep=True)
+KEY_ACTION = {'0': 'stop', '1': 'next', '2': 'snooze', '3': 'repeat', '5': 'approve', '9': 'deny'}
 YES = re.compile(r"\s*(yes|yeah|yep|send( it)?|correct|ok(ay)?)\s*[.!]?\s*", re.I)
 SENTENCE = re.compile(r'(?<=[.!?])\s+')
 TEST_ASK = dict(id='test', pane='', thread=None, call='This is a test call from Tether.')
@@ -336,7 +336,7 @@ class Session:
                 while chosen is None and (key := self._key(TONE_KEYS.values(), min(repeat, expires))):
                     choose(key)
                 if chosen is not None:
-                    return chosen != '#'
+                    return chosen not in ('#', '0')
             return False
         finally:
             self.deadline = call_deadline
@@ -351,15 +351,22 @@ class Session:
         op = self._start_op('record', RECORD)
         event = self._finish_op(op, self.driver.monotonic() + 130, capture)
         self._check()
-        if (event.get('resultInfo') or {}).get('subcode') == 8514:
+        subcode = (event.get('resultInfo') or {}).get('subcode')
+        fields = dict(stopped='silence', subcode=subcode)
+        if subcode == 8514:
             # A late tone callback must still match the record that the keypad stopped.
             key = pressed[0] if pressed else self._key(STOP_TONES, self.driver.monotonic() + 1)
-            return key, ''
+            fields.update(stopped='key', key=key)
+            if key != '#':
+                self.log('recorded', **fields)
+                return key, ''
         moment = self._start_op('play', self.fixed['moment'])
         text = ''
         started = self.driver.monotonic()
         try:
             if event.get('recordingLocation') or event.get('recordingAccessToken'):
+                if subcode != 8514:
+                    fields['stopped'] = 'speech'
                 audio = self.driver.bot.recording(event, timeout=self._timeout(10))
                 try:
                     if len(audio) > MAX_RECORDING:
@@ -367,7 +374,8 @@ class Session:
                     text = self.driver.worker.transcribe(audio, timeout=self._timeout(20))
                 finally:
                     del audio
-            self.log('recorded', latency_ms=round((self.driver.monotonic() - started) * 1000))
+            self.log('recorded', latency_ms=round((self.driver.monotonic() - started) * 1000),
+                     heard=bool(text.strip()), **fields)
         finally:
             # Finish the wait cue even if STT fails. Graph plays the failure cue next.
             self._finish_op(moment, started + 30)
@@ -411,14 +419,17 @@ class Session:
         self.close_names[ask['id']] = tab
         line = ask['call'] if 'call' in ask else ask['next']
         reply = state.get('last_reply') or ''
-        context = context_sentence(reply)
+        context = '' if self.test else context_sentence(reply)
         opening = f'From {tab}: {sentence(line)}'
-        if context:
-            opening += f' {sentence(context)}'
-        opening += " Say your answer, or say 'more' for details."
-        more = len(self.urgent) + len(self.other)
-        if more:
-            opening += f' And {more} more after this.'
+        if self.test:
+            opening += ' Say a few words, then press hash, and I will repeat them.'
+        else:
+            if context:
+                opening += f' {sentence(context)}'
+            opening += " Say your answer, then press hash. Or say 'more' for details."
+            more = len(self.urgent) + len(self.other)
+            if more:
+                opening += f' And {more} more after this.'
         self._prompt(opening)
         self.told.append(ask['id'])
         return dict(tab=tab, urgent=line, context=context, last_reply=reply[:20000])
@@ -429,9 +440,9 @@ class Session:
         return self.driver.worker.decide(body, timeout=self._timeout(10))
 
     def _answer(self, ask, text):
-        self._utter(f"Send: '{text}'?")
+        self._utter(f"Send: '{text}'? Say yes, then press hash. Or press 1.")
         key, transcript = self._listen()
-        if key == '#':
+        if key == '0':
             return 'stop'
         if key != '1' and (key is not None or not YES.fullmatch(transcript)):
             self._utter('Not sent.')
@@ -463,14 +474,14 @@ class Session:
         self._utter(details)
         if PHONE_APPROVALS:
             self._fixed('approve')
-            keys = '59#'
+            keys = '590#'
         else:
-            self._utter('To approve, use Tether. Press 9 to deny, or the hash key to go on.')
-            keys = '9#'
+            self._utter('To approve, use Tether. Press 9 to deny, or press 0 to end.')
+            keys = '90#'
         approval_mark = self.last_tone
         key = self._key(keys, self.driver.monotonic() + APPROVAL_SECONDS, after=approval_mark)
-        if key in (None, '#'):
-            return 'stop' if key == '#' else None
+        if key in (None, '0', '#'):
+            return None if key is None else 'stop'
         action = 'reject'
         if key == '5':
             if not self.driver.pins.usable(self.call_id):
@@ -532,9 +543,14 @@ class Session:
 
     def _ask(self, ask, topic):
         if self.test:
-            _, text = self._listen()
+            key, text = self._listen()
             if text:
                 self._utter(f'I heard: {sentence(text)}')
+            elif key is not None:
+                spoken_key = {'#': 'hash', '*': 'star'}.get(key, key)
+                self._utter(f'You pressed {spoken_key}. The test is done.')
+            else:
+                self._utter('I did not hear anything. The test is done.')
             return 'stop'
         while True:
             key, transcript = self._listen()
@@ -575,11 +591,12 @@ class Session:
                 continue
             if outcome:
                 return outcome
-            self._prompt(f'Back to {topic["tab"]}: {sentence(topic["urgent"])}')
+            self._prompt(f'Back to {topic["tab"]}: {sentence(topic["urgent"])}'
+                         ' Say your answer, then press hash.')
 
     def _offer_other(self, waiting):
         prompt = (f'{len(waiting)} other {"ask waits" if len(waiting) == 1 else "asks wait"}. '
-                  "Say 'next' or press 1 to hear them, or press hash to end.")
+                  'Press 1 to hear them, or press 0 to end.')
         self._prompt(prompt)
         topic = dict(tab='', urgent='', context='', last_reply='')
         while True:
