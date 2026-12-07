@@ -318,7 +318,7 @@ export interface ChatData {
 export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
 export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
-  agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : undefined
+  agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys
 export interface Approval extends ScreenBinding { id: string | null; text_id?: string; text: string; actionable: boolean; options?: Choice[] }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
@@ -541,7 +541,9 @@ export class ApiError extends Error {
   readonly code?: string
   readonly hold: boolean  // the Claude pane reservation or its epoch refused a write
   deliveryUnknown?: AntigravityDelivery | null
-  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false) {
+  invalid?: Record<string, string[]>
+  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false,
+    invalid?: Record<string, string[]>) {
     super(message)
     this.status = status
     this.draft = draft
@@ -549,6 +551,7 @@ export class ApiError extends Error {
     this.code = code
     this.hold = status === 409 && hold
     this.deliveryUnknown = deliveryUnknown
+    this.invalid = invalid
   }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
@@ -593,9 +596,14 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     if (response.ok) announceApiSuccess()
   }
   if (init.method !== 'GET') announceUndo(response, data, path)
-  if (!response.ok) throw new ApiError(response.status, data?.error || failed,
-    data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
-    path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true)
+  if (!response.ok) {
+    const invalid = data?.invalid
+    const valid = invalid && typeof invalid === 'object' && !Array.isArray(invalid) &&
+      Object.values(invalid).every(ids => Array.isArray(ids) && ids.every(id => typeof id === 'string'))
+    throw new ApiError(response.status, data?.error || failed,
+      data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
+      path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true, valid ? invalid : undefined)
+  }
   const endpoint = path.split('?', 1)[0]
   if (endpoint === 'chat' || endpoint === 'prompt-action') return normalizeBridge(data) as T
   if (endpoint === 'sessions') return normalizeSessionBridges(data) as T

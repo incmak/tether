@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import unicodedata
 
@@ -37,6 +38,7 @@ import paths
 import push
 import review_links
 import sleep_state
+from terminal_input import DeliveryUncertain, DraftUnverified, tracked_tether_delivery
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -194,6 +196,9 @@ def _change_mark(body, caller, entries, run, *, send_rules=None):
             return {'released': pane}
         mode = _mode(body, None)
         _set(run, pane, mode)
+        queue = FEED.queues.get(pane)
+        if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
+            queue['resume'] = True
         return {'events': mode}
 
     # Hold the record lock from the placement check to the mark: a move, sort or Undo cannot place the tab in a task
@@ -338,9 +343,13 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
     if mine is None:
         raise ValueError(CLAIM_FIRST)
     if action == 'tabs':
-        return 200, {'events': mine[1],
-                     'tabs': [row(entry, status, last_reply, timeline(entry['id']).get('finished'))
-                              for entry in _peers(caller, entries)]}
+        reply = {'events': mine[1],
+                 'tabs': [row(entry, status, last_reply, timeline(entry['id']).get('finished'))
+                          for entry in _peers(caller, entries)]}
+        queue = FEED.queues.get(pane)
+        if queue and _same_chat(caller, queue['session'], queue['chat']) and (error := queue.get('delivery_error')):
+            reply['delivery_error'] = error
+        return 200, reply
     if action == 'reply':
         target = _target(body, caller, entries)
         reply = last_reply(target)
@@ -581,8 +590,8 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
                 {'pane': event['pane'], 'session': event['session'], 'thread': by_pane[event['pane']].get('thread')}
                 for event in live
             ]
-            with injected_prompts.track_send(coordinator, text, 'status', tabs=tabs) as delivery:
-                submit_locked(delivery, coordinator)
+            with tracked_tether_delivery(coordinator, text, f'{MARK} A coordinator update.', 'status', tabs=tabs) as delivery:
+                submit_locked(delivery, coordinator, exact=True)
         return live, held
     finally:
         lock.release()
@@ -742,6 +751,11 @@ class Feed:
             coordinators.setdefault(session, pane)
         for pane, queue in self.queues.items():
             coordinators.setdefault(queue['session'], pane)
+            if queue.pop('resume', None) and queue.pop('delivery_error', None):
+                # Keep the latest update per tab in arrival order. Only the feed changes the batch.
+                events = queue['events']
+                latest = {event['pane']: index for index, event in enumerate(events)}
+                events[:] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
         if not coordinators:
             self.seen.clear()
             return
@@ -764,8 +778,9 @@ class Feed:
                         stale_kinds += ('needs',)
                     if stale_kinds:
                         for queue in self.queues.values():
-                            queue['events'] = [old for old in queue['events']
-                                               if old['pane'] != pane or old['kind'] not in stale_kinds]
+                            if not queue.get('delivery_error'):
+                                queue['events'] = [old for old in queue['events']
+                                                   if old['pane'] != pane or old['kind'] not in stale_kinds]
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:
@@ -773,7 +788,9 @@ class Feed:
             queue = self.queues[target]
             if not wanted(event, queue['mode']):
                 continue
-            queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
+            # Keep the failed batch while paused, subject to the same oldest-first cap.
+            if not queue.get('delivery_error'):
+                queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
             queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
                                         session=entry.get('tmux_session'), chat=entry.get('transcript')))
             del queue['events'][:-MAX_EVENTS]
@@ -783,6 +800,8 @@ class Feed:
 
     def _flush(self, pane, coordinator, queue, status, deliver, now):
         """Wait for the send window before checking the live panes."""
+        if queue.get('delivery_error'):
+            return
         events = queue['events']
         if not events or now - events[-1]['at'] < JOIN and now - events[0]['at'] < 4 * JOIN:
             return
@@ -794,6 +813,10 @@ class Feed:
             if status(coordinator).get('state') != 'Idle':
                 return
             result = deliver(pane, queue, events)
+        except (DraftUnverified, DeliveryUncertain) as exc:
+            queue.update(delivery_error=str(exc), retry_at=None)
+            print(f'Coordinator feed paused for {pane}. {exc}', file=sys.stderr, flush=True)
+            return
         except Exception:  # a draft in the input, a prompt on screen, a closed pane: try again later
             queue['retry_at'] = now + RETRY
             return

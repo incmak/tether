@@ -94,7 +94,7 @@ export function useDecisionAnswers(api: Api, onRefresh: () => unknown) {
       const done = await answerItem(api, item, reply)
       const fix = !done.fix ? '' : done.fix.started ? ' Fix tab started.' : ` Fix tab not started: ${done.fix.why}`
       show(done.sent ? { id: item.id, text: `${item.id}: answer sent to the tab.${fix}`, ok: !done.fix || done.fix.started }
-        : { id: item.id, text: `${item.id}: answer saved. Not sent: ${done.why}${fix}`, ok: false })
+        : { id: item.id, text: `${item.id}: answer saved. ${done.uncertain ? 'Delivery unconfirmed' : 'Not sent'}: ${done.why}${fix}`, ok: false })
       return true
     } catch (failure) {
       const changed = failure instanceof ApiError && failure.status === 409

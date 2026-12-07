@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore, prefsSettled } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('session-link')
@@ -80,6 +80,7 @@ async function main() {
       await active.first().waitFor({ state: 'attached' })
       check(`${width}px: the linked tab opens, not the last selected one`, (await active.evaluateAll(nodes => nodes.map(node => node.dataset.pane))).includes('%3'))
       check(`${width}px: the link is consumed`, new URL(page.url()).search === '')
+      await prefsSettled(page)
       check(`${width}px: the linked tab is saved as selected`, await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).selected) === '%3')
       await page.screenshot({ path: path.join(SHOTS, `session-link-${width}.png`) })
     }

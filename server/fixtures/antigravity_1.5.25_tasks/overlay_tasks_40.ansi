@@ -1,0 +1,40 @@
+  [90muser@example.com      (Antigravity Sta
+[39m  [90mGemini 4 Hydrogen (High)[39m
+  [90m/workspace/agyrun[39m
+
+[90m─────────────────────────────────────[39m
+[1m[34m> Start two shell commands as[0m
+[1m[34m  background tasks, without waiting for[0m
+[1m[34m  either: `sleep 200` and `sleep 25`.[0m
+[1m[34m  Then reply with the single word[0m
+[1m[34m  started.[0m
+
+[37m○[39m [37mThought for 5.2s[39m [37m(Execution param...)[39m
+[32m●[39m [1m[33mRan[0m 2 commands [37m(ctrl+o to expand)[39m
+
+  started
+
+[37m▸ Thought for 3s, 253 tokens[39m
+
+  The [94msleep 25[39m background task
+  ([4m[34m]8;id=jkc756e48dbdeb05f;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-3.log\~/.gemini/antigravity-cli/brain/00[0m]8;;\
+  [4m[34m]8;id=jkc756e48dbdeb05f;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-3.log\000000-0000-0000-0000-000000000000/[0m]8;;\
+  [4m[34m]8;id=jkc756e48dbdeb05f;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-3.log\.system_generated/tasks/task-3.log[0m]8;;\)
+  finished after 25s with exit code
+  0. The [94msleep 200[39m task
+  ([4m[34m]8;id=jk2203aba24741b921;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-2.log\~/.gemini/antigravity-cli/brain/00[0m]8;;\
+  [4m[34m]8;id=jk2203aba24741b921;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-2.log\000000-0000-0000-0000-000000000000/[0m]8;;\
+  [4m[34m]8;id=jk2203aba24741b921;file:///redacted/.gemini/antigravity-cli/brain/00000000-0000-0000-0000-000000000000/.system_generated/tasks/task-2.log\.system_generated/tasks/task-2.log[0m]8;;\)
+  has not reported completion yet.
+
+[90m────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────
+[1m[39mTasks[0m
+[1mAgent Backgrounded[0m
+[94m> [32m●[39m [90m[01:59:52][39m [94msleep 25[39m  [32mcompleted (exit
+[39m  [33m●[39m [90m[01:59:51][39m [94msleep 200[39m         [33mrunning
+
+[1m[39mKeyboard: [0m[94m↑/↓[39m [90mNavigate[39m  [94m←/→[39m [90mPage[39m  [94menter[39m
+
+                [2mGemini 4 Hydrogen · high

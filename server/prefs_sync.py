@@ -1,14 +1,16 @@
 """Sidebar and tab choices (pins, order, pane-tab order, seen marks, ...) kept on the server so every device shares them.
 
 Each save sends only the keys that changed; the newest value of a key wins. 'seen' merges per pane and keeps the latest time,
-so two devices never undo each other's Done marks. 'drafts' ({pane: {text, at}}) keeps the newest edit per pane; an empty text is a
-cleared draft, kept for two days so an old copy on another device cannot bring it back.
+so two devices never undo each other's Done marks. 'drafts' ({conversation: {text, at, stamp?}}) keeps the newest edit
+per conversation by (at, stamp time, stamp tab). An empty text is a cleared draft, kept for two days so an old copy
+on another device cannot bring it back.
 'repos' ({folder: [repo, ...]}) is the Changes panel's repository choice per parent folder; it merges per folder.
 'hosts' ([{name, url}, ...]) is the host menu's other Tether servers; the newest list wins.
 'timeZone' is the shared IANA time zone for Tether's clocks and schedules.
 'files.pinned' ([~/folder, ...]) is the Files explorer's pinned places; the newest list wins. Device-only choices (open pane, text size) never come here.
 """
 import json
+import math
 import os
 import re
 import threading
@@ -28,6 +30,8 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
+MAX_STAMP_BROWSERS = 32
+STAMP_ID = re.compile(r'[!-~]{1,128}')
 MAX_SEEN = 500
 MAX_DRAFTS = 200
 MAX_DRAFT_TEXT = 20000
@@ -38,7 +42,7 @@ _lock = threading.RLock()
 LOCK = _lock  # undo.py holds it over an undo's check and change, so a save cannot slip in between
 
 
-def load(*, bounded=False):
+def _read(*, bounded=False):
     try:
         if bounded:
             from sleep_files import read_small
@@ -52,11 +56,19 @@ def load(*, bounded=False):
     except (OSError, ValueError):
         if bounded:
             raise
-        data = {}
-    prefs = data.get('prefs') if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _stored(data):
+    prefs = data.get('prefs')
     prefs = prefs if isinstance(prefs, dict) else {}
     return {'prefs': {key: value for key, value in prefs.items() if isinstance(value, KEYS.get(key, ()))},
-            'version': data.get('version', 0) if isinstance(data, dict) and isinstance(data.get('version'), int) else 0}
+            'version': data['version'] if isinstance(data.get('version'), int) else 0}
+
+
+def load(*, bounded=False):
+    return _stored(_read(bounded=bounded))
 
 
 ORIGIN = re.compile(r'https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?')
@@ -95,10 +107,7 @@ def session_folder(value=None):
     return str(folder.resolve())
 
 
-def save(changes):
-    """Merge changed keys and return the stored copy. Raises ValueError for a bad body."""
-    if not isinstance(changes, dict) or not changes:
-        raise ValueError('Invalid preferences.')
+def _validate_changes(changes):
     for key, value in changes.items():
         if key == 'sessionFolder':
             session_folder(value)
@@ -147,10 +156,59 @@ def save(changes):
             raise ValueError('Invalid preference: waitingOrder.')
         if key == 'mainModel' and value not in ('auto', 'none', 'claude', 'codex'):
             raise ValueError('Invalid preference: mainModel.')
+
+
+def _valid_id(value):
+    return isinstance(value, str) and STAMP_ID.fullmatch(value) is not None
+
+
+def _valid_stamp(value):
+    return (isinstance(value, list) and len(value) == 2 and type(value[0]) is int
+            and 0 <= value[0] <= 2**53 - 1 and (_valid_id(value[1]) or value == [0, '']))
+
+
+def _stored_stamps(data):
+    stamps = data.get('stamps')
+    if not isinstance(stamps, dict):
+        return {}
+    return {key: {browser: stamp for browser, stamp in rows.items() if _valid_id(browser) and _valid_stamp(stamp)}
+            for key, rows in stamps.items() if key in KEYS and isinstance(rows, dict)}
+
+
+class InvalidDrafts(ValueError):
+    def __init__(self, ids, message='Invalid draft.'):
+        super().__init__(message)
+        self.invalid = {'drafts': ids}
+
+
+def save(changes, stamps=None, browser=None):
+    """Merge changed keys and report duplicate or stale edits from this browser."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError('Invalid preferences.')
     with _lock:
-        stored = load()
+        data = _read()
+        stored = _stored(data)
         prefs = stored['prefs']
+        saved_stamps = _stored_stamps(data)
+        skipped = []
+        accepted = {}
         for key, value in changes.items():
+            stamp = stamps.get(key) if _valid_id(browser) and isinstance(stamps, dict) else None
+            if key in KEYS and key not in ('drafts', 'seen') and _valid_stamp(stamp):
+                rows = saved_stamps.setdefault(key, {})
+                previous = rows.get(browser)
+                if previous is not None and previous >= stamp:
+                    skipped.append(key)
+                    continue
+                rows[browser] = stamp
+                if len(rows) > MAX_STAMP_BROWSERS:
+                    oldest = min(rows, key=lambda client: (rows[client], client))
+                    del rows[oldest]
+            accepted[key] = value
+        if not accepted:
+            return {**stored, 'skipped': skipped}
+        _validate_changes(accepted)
+        for key, value in accepted.items():
             try:
                 if key == 'colors':
                     value = {item: color for item, color in value.items()
@@ -176,14 +234,16 @@ def save(changes):
                 if key == 'repos':
                     value = merge_repos(prefs.get('repos') or {}, value)
                 prefs[key] = value
+            except InvalidDrafts as exc:
+                raise InvalidDrafts(sorted(exc.invalid['drafts'])[:MAX_DRAFTS], 'Invalid preference: drafts.') from None
             except (TypeError, ValueError):
                 raise ValueError('Invalid preference: %s.' % key) from None
         stored['version'] += 1
         FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = FILE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(stored))
+        temporary.write_text(json.dumps({**stored, 'stamps': saved_stamps}))
         os.replace(temporary, FILE)
-        return stored
+        return {**stored, 'skipped': skipped} if stamps is not None or browser is not None else stored
 
 
 def merge_repos(stored, incoming):
@@ -200,15 +260,32 @@ def merge_repos(stored, incoming):
     return dict(list(merged.items())[-MAX_REPO_FOLDERS:])
 
 
+def _draft_order(entry):
+    stamp = entry.get('stamp')
+    return (entry['at'], *stamp) if _valid_stamp(stamp) else (entry['at'], 0, '')
+
+
+def _valid_draft(entry):
+    if not (isinstance(entry, dict) and isinstance(entry.get('text'), str) and len(entry['text']) <= MAX_DRAFT_TEXT
+            and type(entry.get('at')) in (int, float)
+            and ('stamp' not in entry or _valid_stamp(entry['stamp']))):
+        return False
+    try:
+        return math.isfinite(entry['at'])
+    except OverflowError:
+        return False
+
+
 def merge_drafts(stored, incoming, now=None):
-    """Newest edit per pane wins. Raises ValueError for a bad entry."""
+    """Newest edit per conversation wins. Raises ValueError for a bad entry."""
+    invalid = [pane for pane, entry in incoming.items() if not _valid_draft(entry)]
+    if invalid:
+        raise InvalidDrafts(invalid)
     now = now or time.time()
     merged = dict(stored)
     for pane, entry in incoming.items():
-        if not (isinstance(entry, dict) and isinstance(entry.get('text'), str) and len(entry['text']) <= MAX_DRAFT_TEXT
-                and isinstance(entry.get('at'), (int, float)) and not isinstance(entry.get('at'), bool)):
-            raise ValueError('Invalid draft.')
-        if entry['at'] > (merged.get(pane) or {}).get('at', 0):
-            merged[pane] = {'text': entry['text'], 'at': entry['at']}
+        previous = merged.get(pane)
+        if previous is None or _draft_order(entry) > _draft_order(previous):
+            merged[pane] = {key: entry[key] for key in ('text', 'at', 'stamp') if key in entry}
     kept = {pane: entry for pane, entry in merged.items() if entry['text'] or now - entry['at'] < CLEARED_KEEP}
     return dict(sorted(kept.items(), key=lambda item: item[1]['at'])[-MAX_DRAFTS:])

@@ -1,5 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from collections import deque
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,8 +11,11 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import attention
 import paths
+import server
 import teams_replies
+from terminal_input import DeliveryUncertain, DraftUnverified
 import urgent_ping
 
 
@@ -120,6 +125,141 @@ class TeamsRepliesTest(unittest.TestCase):
         self.assertEqual(len(self.confirms()), 1)
         self.assertIn('Not sent to B126 work: The tab shows a prompt. Answer in Tether.', self.confirms()[0])
 
+    def test_unverified_and_uncertain_answers_are_reported_once(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', ask_id='ask-a', clock=lambda: self.now)
+        errors = (DraftUnverified(), DeliveryUncertain())
+        self.pages[0] = {'replies': [{'sequence': sequence, 'key': key, 'text': f'Answer {sequence}'}
+                                     for sequence in (1, 2)], 'last': 2}
+        failures = iter(errors)
+
+        def process(text, item):
+            self.delivered.append((text, item))
+            error = next(failures)
+            result = {'pane': item['pane'], 'result': 'failed', 'reason': str(error)}
+            if isinstance(error, DeliveryUncertain):
+                result['uncertain'] = True
+            return result
+
+        self.deliver = process
+        self.poll()
+        self.poll()
+        self.assertEqual([item['ask_id'] for _, item in self.delivered], ['ask-a', 'ask-a'])
+        self.assertEqual(self.statuses(), [
+            ['--sequence', '1', '--state', 'failed', '--tab=%7', '--reason=' + str(errors[0])],
+            ['--sequence', '2', '--state', 'uncertain', '--tab=%7'],
+        ])
+        self.assertEqual([argv[-1] for argv in self.confirms()], [
+            f'Not sent to %7: {errors[0]} Answer in Tether.',
+            'Maybe sent to %7. Tether pressed Enter but could not confirm it. '
+            'Check the tab in Tether before you answer again.',
+        ])
+
+    def test_uncertain_card_falls_back_to_maybe_sent_and_leaves_the_ask_open(self):
+        self.with_status_tool(code=1)
+        store = attention.Attention(self.root / 'attention.json', clock=lambda: self.now)
+        store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+        ask_id = store.ask('%7', 'thread-a')['id']
+        key = teams_replies.open_key('%7', 'thread-a', ask_id=ask_id, clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'send: Plan B'}], 'last': 1}
+        self.deliver = server.teams_answer
+        result = {'pane': '%7', 'name': 'build', 'result': 'failed', 'uncertain': True}
+        with (mock.patch.object(attention, 'STORE', store),
+              mock.patch.object(server.broadcast, 'deliver', return_value={'results': [result]})):
+            self.poll()
+        self.assertEqual(self.statuses(), [['--sequence', '1', '--state', 'uncertain', '--tab=build']])
+        plain, = self.confirms()
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Maybe sent to build. Tether pressed Enter but could not confirm it. '
+                                   'Check the tab in Tether before you answer again.')
+        self.assertEqual(store.ask('%7', 'thread-a')['id'], ask_id)
+
+    def test_command_is_done_and_question_posts_new_card_with_same_target(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', ask_id='ask-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'later'},
+                                     {'sequence': 2, 'key': key, 'text': 'maybe'}], 'last': 2}
+        results = iter([('command', 'Snoozed until 16:40.'), ('question', 'Which one?')])
+
+        def process(text, item):
+            kind, reason = next(results)
+            saved = json.loads((paths.CACHE / 'teams-replies.json').read_text())
+            self.assertEqual(saved['after'], 1 if kind == 'command' else 2)
+            self.assertEqual(item, {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'})
+            return {'pane': '%7', 'result': kind, 'reason': reason}
+
+        teams_replies.poll_once(self.config, process, clock=lambda: self.now, runner=self.runner)
+        self.assertEqual(self.statuses(), [
+            ['--sequence', '1', '--state', 'done', '--tab=%7', '--reason=Snoozed until 16:40.'],
+            ['--sequence', '2', '--state', 'done', '--tab=%7', '--reason=Tether asked a question below.'],
+        ])
+        card, = self.confirms()
+        self.assertEqual(card[2:4], ['Tether', 'Tether asked a question'])
+        self.assertIn('--line=Question|Which one?', card)
+        self.assertNotIn('--urgent', card)
+        self.assertNotIn('--plain', card)
+        followup = card[card.index('--reply-key') + 1]
+        self.assertNotEqual(followup, key)
+
+        self.pages[2] = {'replies': [{'sequence': 3, 'key': followup, 'text': 'send: Plan B'}], 'last': 3}
+        self.poll()
+        self.assertEqual(self.delivered, [('[Answer from Teams] send: Plan B',
+                                          {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'})])
+
+    def test_question_falls_back_to_plain_message_when_card_post_fails(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'maybe'}], 'last': 1}
+        self.deliver = lambda *_: {'result': 'question', 'reason': 'Which one?'}
+        run = self.runner
+
+        def runner(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if '--reply-key' in argv:
+                result.returncode = 1
+            return result
+
+        self.runner = runner
+        self.poll()
+        card, plain = self.confirms()
+        self.assertIn('--reply-key', card)
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Which one?')
+
+    def test_command_falls_back_to_plain_confirmation_when_done_is_refused(self):
+        self.with_status_tool(code=2)  # The old CLI rejects done in argparse.
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'later'}], 'last': 1}
+        self.deliver = lambda *_: {'result': 'command', 'reason': 'Snoozed until 16:40.'}
+        self.poll()
+        self.assertEqual(self.statuses(), [['--sequence', '1', '--state', 'done', '--tab=',
+                                           '--reason=Snoozed until 16:40.']])
+        plain, = self.confirms()
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Snoozed until 16:40.')
+
+    def test_errors_do_not_log_reply_text_or_card_reason(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'private reply'},
+                                     {'sequence': 2, 'key': key, 'text': 'private reply'}], 'last': 2}
+        self.deliver = mock.Mock(side_effect=[ValueError('private reply'),
+                                             {'result': 'question', 'reason': 'private reply'}])
+        read = self.runner
+
+        def runner(argv, **kwargs):
+            if Path(argv[1]).name != 'chat-replies.py':
+                raise OSError(f'private reply in {argv}')
+            return read(argv, **kwargs)
+
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            teams_replies.poll_once(self.config, self.deliver, clock=lambda: self.now, runner=runner)
+        self.assertIn('delivery failed (ValueError)', stderr.getvalue())
+        self.assertIn('status failed (OSError)', stderr.getvalue())
+        self.assertIn('confirm failed (OSError)', stderr.getvalue())
+        self.assertNotIn('private reply', stderr.getvalue())
+
     def test_a_card_that_cannot_show_the_result_gets_a_message(self):
         self.with_status_tool(code=3)  # an old card, or Teams refused the update
         key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
@@ -200,12 +340,13 @@ class TeamsRepliesTest(unittest.TestCase):
         with mock.patch.object(urgent_ping, '_PANES', {}), mock.patch.object(urgent_ping, '_SENT', deque()), \
                 mock.patch.object(urgent_ping, '_name', lambda pane: ''), \
                 mock.patch.object(urgent_ping.threading, 'Thread') as thread:
-            self.assertTrue(urgent_ping.send({'pane': '%7', 'thread': 'thread-a', 'next': 'Pick one'}, runner=runner))
+            self.assertTrue(urgent_ping.send({'pane': '%7', 'thread': 'thread-a', 'id': 'ask-a', 'next': 'Pick one'}, runner=runner))
             argv = thread.call_args.kwargs['args'][0]
             key = argv[argv.index('--reply-key') + 1]
             self.assertTrue(teams_replies.reader(self.config))
             saved = json.loads((paths.CACHE / 'teams-replies.json').read_text())['keys'][key]
             self.assertEqual((saved['pane'], saved['thread']), ('%7', 'thread-a'))
+            self.assertEqual(saved['ask_id'], 'ask-a')
             (paths.CONFIG / 'urgent-ping.json').write_text(json.dumps({**self.config, 'fields': {'space': 'team'}}))
             self.assertTrue(urgent_ping.send({'pane': '%8', 'thread': 't', 'next': 'Pick'}, runner=runner))
             self.assertNotIn('--reply-key', thread.call_args.kwargs['args'][0])

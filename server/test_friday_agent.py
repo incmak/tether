@@ -2606,6 +2606,13 @@ class FridayRulesTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertEqual(friday.spoken_failure(reason), 'That did not go through.' + suffix)
 
+    def test_spoken_failure_keeps_delivery_uncertainty(self):
+        for reason in (friday.DeliveryUncertain.ENTER_MESSAGE, friday.DeliveryUncertain.HANDOFF_MESSAGE):
+            with self.subTest(reason=reason):
+                self.assertEqual(friday.spoken_failure(reason), reason)
+        reason = 'Tether did not press Enter.'
+        self.assertEqual(friday.spoken_failure(reason), 'That did not go through. ' + reason)
+
     def test_stray_text(self):
         for text in ('層', '사', 'あ', 'ｱ', 'ก', 'ش'):
             self.assertTrue(friday.stray_text(text), text)
@@ -7327,6 +7334,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             ('', 1, [failed_send]), (['The prompt was sent', ' to neither chat, not even Docs.'], 1, [])], proposal)
         self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)],
                          ['The prompt was sent', ' to neither chat, not even Docs.'])
+
+    async def test_unconfirmed_send_replaces_a_definite_model_report(self):
+        for reply in ('It was sent.', 'It was not sent.'):
+            with self.subTest(reply=reply):
+                reason = friday.DeliveryUncertain.ENTER_MESSAGE
+                action = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Fix docs'}, {'error': reason})
+                proposal, confirmation = self.send_confirmation(action[1])
+                _, frames = await self.tool_flow(confirmation, [
+                    ('', 1, [action]), ([reply], 1, [])], proposal)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [reason])
+                self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
 
     async def test_failed_show_tools_replace_false_success_and_keep_the_error_reply(self):
         error = {'error': 'Friday can act in Tether is off in Settings.'}

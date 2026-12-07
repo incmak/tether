@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import io
 from itertools import count
+from functools import partial
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
@@ -146,6 +147,23 @@ class ReviewDraftTests(unittest.TestCase):
                 self.assertIs(caught.exception, failure)
                 self.assertEqual(events, ['clear', 'C-s'])
 
+    def test_review_send_keeps_the_input_and_stash_on_unconfirmed_delivery(self):
+        for failure_type in ('DeliveryUncertain', 'DraftUnverified'):
+            with self.subTest(failure_type=failure_type):
+                failure = getattr(terminal, failure_type)()
+                with patch.object(server, 'stash_quiet_draft', return_value='my draft'), \
+                        patch.object(server, 'send_text', side_effect=failure), \
+                        patch.object(server, 'clear_unsent') as clear_unsent, \
+                        patch.object(server, 'terminal_clear_draft') as clear, \
+                        patch.object(server, 'restore_check') as restore, \
+                        patch.object(server, 'prompt_draft', return_value=[]) as read, \
+                        patch.object(server.subprocess, 'run') as run:
+                    with self.assertRaises(type(failure)) as caught:
+                        server.review_send(self.entry, self.message, 'Working')
+                self.assertIs(caught.exception, failure)
+                for action in (clear_unsent, clear, restore, read, run):
+                    action.assert_not_called()
+
     def test_review_send_failure_preserves_other_text_and_original_error(self):
         failure = terminal.DraftError('send failed')
         with patch.object(server, 'stash_quiet_draft', return_value='my draft'), \
@@ -166,7 +184,8 @@ class ReviewDraftTests(unittest.TestCase):
                 patch.object(server, 'send_text', return_value='queued') as send, \
                 patch.object(server, 'restore_check', side_effect=restore):
             self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
-        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=False)
+        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=True,
+                                     expected_restore='my draft')
         self.run.assert_not_called()
 
     def test_every_review_send_marks_config_without_mutating_the_caller(self):
@@ -176,21 +195,20 @@ class ReviewDraftTests(unittest.TestCase):
                     patch.object(server, 'send_text') as send:
                 entry = dict(self.entry, agent=agent)
                 server.review_send(entry, self.message)
-                send.assert_called_once_with(dict(entry, _review=True), self.message, None, held=False)
+                send.assert_called_once_with(dict(entry, _review=True), self.message, None, held=True)
                 self.assertNotIn('_review', entry)
 
-    def test_failed_submit_clears_our_placeholder_or_folder_note_directly(self):
-        for contents in (['[Pasted text #1'], ['Folder note', self.message]):
+    def test_unconfirmed_review_keeps_placeholder_or_folder_note(self):
+        for contents in (['[Pasted text #1]'], ['Folder note', self.message]):
             with self.subTest(contents=contents), \
                     patch.object(server, 'stash_quiet_draft', return_value=None), \
-                    patch.object(server, 'send_text', side_effect=terminal.DraftError(
-                        'The message reached the agent input but was not submitted.')), \
+                    patch.object(server, 'send_text', side_effect=terminal.DeliveryUncertain()), \
                     patch.object(server, 'prompt_draft', return_value=contents), \
                     patch.object(server, 'terminal_clear_draft') as clear, \
                     patch.object(server, 'clear_unsent') as clear_unsent:
-                with self.assertRaises(terminal.DraftError):
+                with self.assertRaises(terminal.DeliveryUncertain):
                     server.review_send(self.entry, self.message)
-                clear.assert_called_once_with(dict(self.entry, _review=True))
+                clear.assert_not_called()
                 clear_unsent.assert_not_called()
 
     def test_other_delivery_error_keeps_prefix_cleanup(self):
@@ -203,8 +221,9 @@ class ReviewDraftTests(unittest.TestCase):
             clear.assert_not_called()
             clear_unsent.assert_called_once_with(dict(self.entry, _review=True), self.message)
 
-    def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
-        for review, expected_enters in ((True, 1), (False, 2)):
+    def test_multiline_submit_preserves_preexisting_stash(self):
+        # Claude restores a stashed draft after the send; a second Enter would submit the person's text.
+        for review in (True, False):
             with self.subTest(review=review):
                 self.run.reset_mock()
                 self.draft.return_value = []
@@ -220,10 +239,11 @@ class ReviewDraftTests(unittest.TestCase):
                 self.run.side_effect = run
                 with patch.object(terminal, 'leave_scrollback'), \
                         own_time(terminal, monotonic=count(step=.05).__next__):
-                    terminal.submit(dict(self.entry, **({'_review': True} if review else {})),
-                                    self.message, self.run)
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal.submit(dict(self.entry, **({'_review': True} if review else {})),
+                                        self.message, self.run)
                 enters = [call for call in self.run.call_args_list if call.args[0][-1] == 'Enter']
-                self.assertEqual(len(enters), expected_enters)
+                self.assertEqual(len(enters), 1)
 
     def test_review_send_codex_uses_existing_draft_guard(self):
         with patch.object(server, 'stash_quiet_draft') as stash, \
@@ -248,7 +268,87 @@ class ReviewDraftTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 server.review_send(self.entry, self.message)
 
-    def test_multiline_review_submit_does_not_submit_the_restored_draft(self):
+    def test_blocked_review_deliveries_leave_no_prompt_files(self):
+        message = self.message + '\n\n' + 'review details ' * 100
+
+        def stash(entry):
+            self.assertFalse((paths.CACHE / 'prompt-files').exists())
+            return self.stash()
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(paths, 'CACHE', Path(folder)), \
+                    patch.object(server, 'stash_quiet_draft', side_effect=stash), \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server, 'clear_unsent'), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                for _ in range(5):
+                    with self.assertRaises(terminal.DraftError):
+                        server.review_send(dict(self.entry, agent=agent), message, 'Idle', receipt=True)
+                self.assertEqual(list((Path(folder) / 'prompt-files').glob('*.txt')), [])
+
+    def test_oversize_review_pointer_is_refused_before_touching_the_draft_or_creating_a_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder).joinpath(*(['long-cache-path' * 10] * 6))
+            entry = dict(self.entry, agent_version='2.1.336')
+            with patch.object(paths, 'CACHE', cache), \
+                    patch.object(server, 'stash_quiet_draft', return_value=None) as stash, \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                with self.assertRaisesRegex(terminal.DraftUnverified, 'too long'):
+                    server.review_send(entry, 'review details ' * 100, 'Idle', receipt=True)
+            stash.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_review_pointer_cleanup_depends_on_whether_paste_reached_tmux(self):
+        message = 'review details ' * 100
+        for stage, failure in (('load-buffer', RuntimeError), ('read draft', terminal.DraftUnverified),
+                               ('send-keys', terminal.DeliveryUncertain)):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(paths, 'CACHE', Path(folder)), \
+                    patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                    patch.object(server, 'clear_unsent'), \
+                    patch.object(server.shell_log, 'folder_note', return_value=''):
+                self.draft.return_value = []
+                self.run.reset_mock()
+                wire = None
+
+                def run(command, **kwargs):
+                    nonlocal wire
+                    operation = command[1]
+                    if operation == 'load-buffer':
+                        wire = kwargs['input'].decode()
+                    if operation == stage:
+                        raise subprocess.TimeoutExpired(operation, 5)
+                    if operation == 'paste-buffer':
+                        self.draft.return_value = [wire]
+                    return subprocess.CompletedProcess(command, 0, stdout='')
+
+                self.run.side_effect = run
+                def read(*args, **kwargs):
+                    if stage == 'read draft' and self.draft.return_value:
+                        raise terminal.PaneTooSmall(terminal.SIZE_HELP)
+                    return self.draft.return_value
+
+                with patch.object(terminal, 'prompt_draft', side_effect=read), self.assertRaises(failure) as caught:
+                    server.review_send(dict(self.entry, agent='codex'), message, 'Idle', receipt=True)
+                self.assertIs(type(caught.exception), failure)
+                keys = [call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys']
+                files = list((Path(folder) / 'prompt-files').glob('*.txt'))
+                self.assertEqual(keys, ['Enter'] if stage == 'send-keys' else [])
+                if stage != 'load-buffer':
+                    self.assertEqual([path.read_text() for path in files], [message])
+                else:
+                    self.assertEqual(files, [])
+
+    def test_review_delivery_accepts_the_exact_restored_draft(self):
+        self.check_review_delivery_with_restored_draft('my draft', sent=True)
+
+    def test_review_delivery_with_a_changed_restored_draft_is_uncertain(self):
+        self.check_review_delivery_with_restored_draft('my draft with more text', sent=False)
+
+    def check_review_delivery_with_restored_draft(self, restored, *, sent):
         self.quiet()
         enters = []
         def run(argv, **kwargs):
@@ -258,16 +358,27 @@ class ReviewDraftTests(unittest.TestCase):
                 self.draft.return_value = self.message.splitlines()
             elif argv[-1] == 'Enter':
                 enters.append(self.draft.return_value)
-                self.draft.return_value = ['my draft'] if len(enters) == 1 else []
+                self.draft.return_value = [restored] if len(enters) == 1 else []
             return subprocess.CompletedProcess(argv, 0, stdout='')
         self.run.side_effect = run
         with patch.object(server, 'stash_quiet_draft', side_effect=lambda entry: self.stash()), \
-                patch.object(server, 'send_text', side_effect=lambda entry, text, state, **_: terminal.submit(entry, text, self.run)), \
-                patch.object(server, 'restore_check', side_effect=lambda entry, text: terminal.restore_check(entry, text, self.run, Mock())), \
-                patch.object(terminal, 'leave_scrollback'):
-            server.review_send(self.entry, self.message, 'Working')
+                patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(server, 'restore_check') as restore, patch.object(server, 'clear_unsent') as clear, \
+                patch.object(server, 'terminal_clear_draft') as clear_draft, \
+                patch.object(terminal, 'leave_scrollback'), \
+                own_time(terminal, monotonic=count(step=.05).__next__):
+            if sent:
+                self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
+                restore.assert_called_once_with(dict(self.entry, _review=True), 'my draft')
+            else:
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    server.review_send(self.entry, self.message, 'Working')
+                restore.assert_not_called()
+        for action in (clear, clear_draft):
+            action.assert_not_called()
         self.assertEqual(len(enters), 1, 'The second Enter would submit the person\'s restored draft.')
-        self.assertEqual(self.draft.return_value, ['my draft'])
+        self.assertEqual(self.draft.return_value, [restored])
 
 
 class SessionControlTests(unittest.TestCase):
@@ -585,7 +696,7 @@ class FakeClaudePane:
         if cmd == 'capture-pane':
             if '-e' in argv:
                 body = '\x1b[2m' + self.text.replace(' ', '\x1b[0m \x1b[2m') + '\x1b[0m' if self.ghost else self.text
-                return SimpleNamespace(stdout='─' * 10 + '\n\x1b[39m❯\xa0' + body + '\n', returncode=0)
+                return SimpleNamespace(stdout='─' * 10 + '\n\x1b[39m❯\xa0' + body + '\n' + '─' * 10 + '\n', returncode=0)
             return SimpleNamespace(stdout='done\n' + '\u2500' * 10 + '\n\u276f ' + self.text + '\n' + '\u2500' * 10 + '\n', returncode=0)
         if cmd == 'load-buffer':
             self.pending = kwargs['input'].decode()
@@ -675,35 +786,40 @@ class DraftHandlingTests(unittest.TestCase):
         self.assertEqual(pane.enters, 3)
         self.assertEqual(pane.text, '')
 
-    def test_image_placeholder_swallowed_enter_is_retried(self):
-        pane = FakeClaudePane(swallow_enters=1, placeholder='[Image #14]')
-        terminal.submit(self.entry, '/tmp/image.png', run=pane)
-        self.assertEqual(pane.enters, 2)
-        self.assertEqual(pane.text, '')
+    def test_claude_image_placeholder_is_kept_without_enter(self):
+        for swallowed in (1, 99):
+            with self.subTest(swallowed=swallowed):
+                pane = FakeClaudePane(swallow_enters=swallowed, placeholder='[Image #14]')
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, '/tmp/image.png', run=pane)
+                self.assertEqual(pane.enters, 0)
+                self.assertEqual(pane.text, '[Image #14]')
 
-    def test_image_placeholder_never_submitted_raises_draft_error(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='[Image #14]')
-        with self.assertRaises(terminal.DraftError):
-            terminal.submit(self.entry, '/tmp/image.png', run=pane)
-        self.assertEqual(pane.enters, 4)
-        self.assertEqual(pane.text, '[Image #14]')
-
-    def test_pasted_text_placeholder_never_submitted_raises_draft_error(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='[Pasted text #1 +20 lines]')
-        with self.assertRaises(terminal.DraftError):
+    def test_claude_paste_placeholder_with_wrong_line_count_is_kept_without_enter(self):
+        placeholder = '[Pasted text #1 +20 lines]'
+        pane = FakeClaudePane(placeholder=placeholder)
+        with self.assertRaises(terminal.DraftUnverified):
             terminal.submit(self.entry, 'long pasted text ' * 100, run=pane)
-        self.assertEqual(pane.enters, 4)
-        self.assertEqual(pane.text, '[Pasted text #1 +20 lines]')
+        self.assertEqual(pane.enters, 0)
+        self.assertEqual(pane.text, placeholder)
 
-    def test_non_placeholder_mismatch_returns_after_one_enter(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='1. Default (recommended)')
-        terminal.submit(self.entry, '/model', run=pane)
+    def test_non_placeholder_mismatch_is_uncertain_after_one_enter(self):
+        pane = FakeClaudePane(swallow_enters=99)
+
+        def run(argv, **kwargs):
+            result = pane(argv, **kwargs)
+            if argv[1] == 'send-keys' and 'Enter' in argv[4:]:
+                pane.text = '1. Default (recommended)'  # the command opened its picker
+            return result
+
+        with self.assertRaises(terminal.DeliveryUncertain):
+            terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(pane.enters, 1)
         self.assertEqual(pane.text, '1. Default (recommended)')
 
-    def test_enter_never_registering_raises_draft_error(self):
+    def test_enter_never_registering_is_uncertain_after_four_attempts(self):
         pane = FakeClaudePane(swallow_enters=99)
-        with self.assertRaises(terminal.DraftError):
+        with self.assertRaises(terminal.DeliveryUncertain):
             terminal.submit(self.entry, 'hello', run=pane)
         self.assertEqual(pane.enters, 4)
 
@@ -1993,7 +2109,7 @@ class SmallPanePromptTests(unittest.TestCase):
                 with self.assertRaises(terminal.PaneTooSmall):
                     action(input_run)
 
-    def test_pane_that_shrinks_after_enter_preserves_the_small_pane_error(self):
+    def test_pane_that_shrinks_after_enter_is_uncertain(self):
         entry = {'id': '%1', 'agent': 'claude'}
         small_run, _ = self.run_pane()
         commands = []
@@ -2013,7 +2129,7 @@ class SmallPanePromptTests(unittest.TestCase):
             return small_run(argv, **kwargs)
         with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), \
                 own_time(terminal, sleep=Mock()):
-            with self.assertRaises(terminal.PaneTooSmall):
+            with self.assertRaises(terminal.DeliveryUncertain):
                 terminal.submit(entry, 'hello', run=run)
         self.assertEqual(commands.count('send-keys'), 1)
         self.assertNotIn('delete-buffer', commands)  # The successful paste already removed the buffer.
@@ -2097,15 +2213,28 @@ class PickerEnterTests(unittest.TestCase):
             return __import__('types').SimpleNamespace(stdout=out, returncode=0)
         return run, state
 
-    def test_picker_rows_are_not_mistaken_for_an_unsent_draft(self):
-        picker = 'Select model\n❯\xa01. Default (recommended)\n  2. Opus\n  3. Haiku\nEnter to confirm · Esc to exit'
+    def test_an_unframed_picker_row_leaves_delivery_unconfirmed(self):
+        for picker in ('❯\xa01. Default (recommended)',
+                       'Select model\n❯\xa01. Default (recommended)\n  2. Opus\n'
+                       '  3. Haiku\nEnter to confirm · Esc to exit'):
+            with self.subTest(picker=picker):
+                run, state = self.run_pane(picker)
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    terminal.submit(self.entry, '/model', run=run)
+                self.assertEqual(state['enters'], 1)
+
+    def test_model_picker_without_chat_history_completes_the_command(self):
+        fixture = Path(__file__).parent / 'fixtures/claude_2.1.332_model_picker/tall_120x40.txt'
+        screen = fixture.read_text()
+        picker = screen[screen.index('  Select model'):]
         run, state = self.run_pane(picker)
         terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(state['enters'], 1)
 
-    def test_a_picker_with_no_marker_at_all_also_ends_the_wait(self):
+    def test_unverified_picker_like_text_leaves_delivery_unconfirmed(self):
         run, state = self.run_pane('Select model\n  1. Default\n  2. Opus')
-        terminal.submit(self.entry, '/model', run=run)
+        with self.assertRaisesRegex(RuntimeError, 'delivery is unconfirmed'):
+            terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(state['enters'], 1)
 
 

@@ -111,6 +111,36 @@ class TetherZoneTests(unittest.TestCase):
                 handler.respond.assert_called_once_with(
                     200, {'prefs': {'task_auto_close': False, 'timeZone': chosen}, 'version': version, 'zone': chosen})
 
+    def test_post_prefs_passes_ordering_context_and_returns_skipped(self):
+        handler = object.__new__(server.Handler)
+        handler.command, handler.path = 'POST', '/mobile/api/prefs'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        for at, theme, skipped in [(10, 'dark', []), (9, 'light', ['theme'])]:
+            body = json.dumps({'changes': {'theme': theme}, 'stamps': {'theme': [at, 'tab']}, 'browser': 'a'}).encode()
+            handler.rfile = io.BytesIO(body)
+            handler.headers = {'Host': 'local', 'Origin': 'http://local', 'Content-Length': str(len(body)),
+                               'X-Codex-Mobile': '1'}
+            handler.do_POST()
+            status, reply = handler.respond.call_args.args
+            self.assertEqual(status, 200)
+            self.assertEqual(reply['prefs']['theme'], 'dark')
+            self.assertEqual(reply['skipped'], skipped)
+
+    def test_r11_post_prefs_returns_invalid_draft_ids(self):
+        handler = object.__new__(server.Handler)
+        handler.command, handler.path = 'POST', '/mobile/api/prefs'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        body = b'{"changes":{"drafts":{"z":{"text":"draft","at":NaN},"a":{"text":"draft","at":true}}}}'
+        handler.rfile = io.BytesIO(body)
+        handler.headers = {'Host': 'local', 'Origin': 'http://local', 'Content-Length': str(len(body)),
+                           'X-Codex-Mobile': '1'}
+        handler.do_POST()
+        handler.respond.assert_called_once_with(400, {'error': 'Invalid preference: drafts.',
+                                                      'invalid': {'drafts': ['a', 'z']}})
+        self.assertFalse(prefs_sync.FILE.exists())
+
     def test_repeated_hour_stamp_reads_as_the_later_occurrence(self):
         prefs_sync.save({'timeZone': 'America/New_York'})
         at = datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc).timestamp()

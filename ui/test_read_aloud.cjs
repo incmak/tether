@@ -212,6 +212,7 @@ function silenceWav() {
       const params = new URLSearchParams(location.search)
       const autoRead = params.has('auto-read')
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: !autoRead, voiceSound: false, readAloud: autoRead, handsFree: autoRead && !params.has('no-hands-free') }))
     })

@@ -169,7 +169,7 @@ class InjectedPromptTests(unittest.TestCase):
         self.assertTrue(delivered)
         delivery = send.call_args.args[1]
         self.assertRegex(delivery, r'^Review feedback while working\n\n\[Tether id [0-9a-f]{16}\]$')
-        send.assert_called_once_with(dict(self.chat, _review=True), delivery, 'Working', held=True)
+        send.assert_called_once_with(dict(self.chat, _review=True), delivery, 'Working', held=True, exact=True)
         self.assertEqual(self.sources(), [None])
         self.now += 40
         self.append(self.chat, record={'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': delivery}})
@@ -230,8 +230,9 @@ class InjectedPromptTests(unittest.TestCase):
         self.assertEqual((marked['source'], marked['text']), ('tether', 'First line\nsecond line'))
 
     def test_failed_review_send_keeps_its_pending_receipt(self):
-        def fail(entry, delivery, _state, *, held):
+        def fail(entry, delivery, _state, *, held, exact):
             self.assertTrue(held)
+            self.assertTrue(exact)
             pending, = json.loads(injected_prompts._file(entry['transcript']).read_text())['receipts']
             self.assertNotIn('id', pending)
             self.append(entry, delivery)
@@ -975,6 +976,8 @@ class InjectedPromptTests(unittest.TestCase):
         done['thread'] = 'done'
         waiting['thread'] = 'waiting'
         unmarked_target = target.copy()
+        submit = Mock(wraps=world.submit_locked)
+        world.deliver = partial(world.deliver, submit_locked=submit)
         with patch.object(injected_prompts, 'anchor', wraps=injected_prompts.anchor) as anchor, \
                 patch.object(injected_prompts, '_record') as record:
             world.fail = RuntimeError('Draft exists.')
@@ -1009,7 +1012,8 @@ class InjectedPromptTests(unittest.TestCase):
             world.deliver('%1', queue, events)
             path, text, kind = record.call_args.args
             self.assertEqual((path, kind), (Path(target['transcript']).absolute(), 'status'))
-            self.assertEqual(text, injected_prompts.strip_delivery_id(world.sent[-1][1]))
+            self.assertEqual(text, injected_prompts.strip_delivery_id(submit.call_args.args[0]))
+            self.assertEqual(world.sent[-1][1], coordinator.message(events, 'all'))
             self.assertEqual(record.call_args.kwargs['tabs'], [
                 {'pane': '%3', 'session': '$0', 'thread': 'waiting'},
                 {'pane': '%2', 'session': '$0', 'thread': 'done'},

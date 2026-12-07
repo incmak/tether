@@ -23,6 +23,7 @@ import audit
 import codex_level
 import paths
 import server
+import terminal_input
 from own_time import own_time
 
 
@@ -466,6 +467,28 @@ class Ceremonies(PasskeyCase):
             handler.do_POST()
             handler.respond.assert_called_with(413, {'error': 'Message is too large.'})
             post.assert_not_called()
+
+    def test_server_old_antigravity_notification_deny_asks_to_open_the_tab(self):
+        # B967 review 6: an older Antigravity notification's Deny refuses with zero keys and tells the service worker to
+        # open the tab (open: True), so the tap lands where the person can answer.
+        handler = object.__new__(server.Handler)
+        handler.path, handler.command = '/mobile/api/approval', 'POST'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        body = {'session': '%12', 'thread': 'chat', 'approval': 'terminal-prompt', 'action': 'reject'}
+        request = Handler(body=body)
+        handler.headers, handler.rfile = request.headers, request.rfile
+        config = {'id': '%12', 'thread': 'chat', 'writable': True, 'agent': 'antigravity'}
+        run = mock.Mock(side_effect=AssertionError('no tmux call'))
+        with mock.patch.object(server, 'choose', return_value=config), \
+                mock.patch.object(server, 'respond_approval', side_effect=lambda *args, **kwargs:
+                                  terminal_input.respond_approval(*args, run=run, **kwargs)), \
+                mock.patch.object(server.attention.STORE, 'clear') as clear:
+            handler.do_POST()
+        handler.respond.assert_called_with(409, {
+            'error': 'Deny from a notification is off for Antigravity. Open the tab to answer.', 'open': True})
+        run.assert_not_called()
+        clear.assert_not_called()
 
     def test_server_dispatch_guards_and_keeps_terminal_approval(self):
         handler = object.__new__(server.Handler)

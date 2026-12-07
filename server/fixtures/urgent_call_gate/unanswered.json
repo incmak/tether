@@ -1,0 +1,6 @@
+[
+  {"seq": 1, "at": 1795249164666, "changeType": "updated", "kind": "call", "state": "establishing"},
+  {"seq": 2, "at": 1795249199401, "changeType": "updated", "kind": "call", "state": "established"},
+  {"seq": 3, "at": 1795249199420, "changeType": "updated", "kind": "call", "state": "established"},
+  {"seq": 4, "at": 1795249246182, "changeType": "deleted", "kind": "call", "state": "terminated", "resultInfo": {"@odata.type": "#microsoft.graph.resultInfo", "code": 200, "subcode": 1020009, "message": "The conversation has ended. DiagCode: 200#1020009.@", "resultCategories": ["Success"]}}
+]

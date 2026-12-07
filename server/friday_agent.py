@@ -44,6 +44,7 @@ from uuid import uuid4
 
 try:
     from . import auth, command_history, friday_notes, friday_think, paths, tether_zone
+    from .terminal_input import DeliveryUncertain
 except ImportError:
     import auth
     import command_history
@@ -51,6 +52,9 @@ except ImportError:
     import friday_think
     import paths
     import tether_zone
+    from terminal_input import DeliveryUncertain
+
+UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE)
 
 SYSTEM_PROMPT = (
     'You are Friday, the voice assistant for Tether. You drive Claude Code and Codex coding agents in tmux. '
@@ -990,12 +994,16 @@ def failure_reason(reason):
         # Browser errors end with an instruction to the model ("Ask which one."). The user must not hear it.
         reason = ' '.join(sentence for sentence in re.split(r'(?<=[.!?])\s+', reason)
                           if not re.match(r'ask\b', sentence, re.I))
+    if reason in UNCONFIRMED_DELIVERY:
+        return reason
     if not reason or len(reason) > 300:
         return None
     return reason if reason.endswith(('.', '!', '?')) else reason + '.'
 
 
 def spoken_failure(reason):
+    if reason in UNCONFIRMED_DELIVERY:
+        return reason
     reason = failure_reason(reason)
     return 'That did not go through. ' + reason if reason else 'That did not go through.'
 
@@ -5097,9 +5105,11 @@ def runtime_types():
                             run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
                             print(f'Friday dropped a reply after a read-back ({len(failed)} failed)',
                                   file=sys.stderr, flush=True)
-                        elif (run.source == 'speech' and run.failed_action and not run.succeeded_action
-                              and false_success(spoken)):
-                            print('Friday corrected false success', file=sys.stderr, flush=True)
+                        elif run.failed_action and not run.succeeded_action and (
+                                run.failed_reason in UNCONFIRMED_DELIVERY
+                                or (run.source == 'speech' and false_success(spoken))):
+                            if run.failed_reason not in UNCONFIRMED_DELIVERY:
+                                print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
                         elif correction := failed_reply_correction(run, spoken):
                             print('Friday corrected a failed action claim', file=sys.stderr, flush=True)

@@ -33,6 +33,8 @@ KINDS = {
     'setting.advisor': 'settings', 'setting.claude_advisor': 'settings',
     'setting.learning': 'settings', 'setting.automation': 'settings',
     'passkey.add': 'settings', 'passkey.remove': 'settings',
+    'setting.urgent_calls': 'settings', 'setting.call_pin': 'settings',
+    'setting.urgent_calls_on': 'settings', 'setting.urgent_call_test': 'settings',
     'tab.start': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',

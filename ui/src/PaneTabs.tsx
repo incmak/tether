@@ -59,6 +59,8 @@ interface WorkspaceTabs extends TabFitChoice {
   touch: boolean
   onDismissActions: () => void
   recent?: (onHold: StartWorkspaceHold | undefined) => React.ReactNode
+  /** Tab row mode: the recent tabs after +, given the ids of the tabs that the row shows. */
+  recentInline?: (shown: Set<string>) => React.ReactNode
 }
 
 interface Props {
@@ -682,7 +684,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       event.preventDefault()
       setRowMenu(anchorOf(event))
     } : undefined}>
-    {workspace?.recent?.(startHold)}{tabList}{addTab}
+    {workspace?.recent?.(startHold)}{tabList}{addTab}{workspace?.recentInline?.(new Set([...ids, pane.id]))}
     {workspace && rowMenu && <PopMenu at={rowMenu} label="Tab row" onClose={() => setRowMenu(null)}>
       <div className="action-list" role="menu" aria-label="Tab row actions">
         <button type="button" role="menuitem" onClick={() => { setRowMenu(null); setTaskAt(rowMenu) }}><Plus size={16} />New tab</button>

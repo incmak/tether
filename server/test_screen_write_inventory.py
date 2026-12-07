@@ -26,6 +26,7 @@ WRITES = {
                                   'from a shell), undo._reopen (the recorded agent in a new shell).'),
     'side_question:copy_answer': ('B', 'Automatic copy, bound to the observed overlay under the reservation.'),
     'tab_tidy:dismiss.menu_run': ('A', 'dismiss through agent-tab and coordinator, under screen_write; keys bound to the tmux server.'),
+    'terminal_input:antigravity_command_submit': ('C', 'Antigravity slash commands only, after the idle composer check.'),
     'terminal_input:antigravity_submit': ('C', 'Antigravity only.'),
     'terminal_input:answer_program': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:clear_draft': ('A', '/clear-draft, /unqueue and Stop. Review cleanup inherits its B reservation.'),
