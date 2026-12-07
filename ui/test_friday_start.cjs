@@ -199,7 +199,7 @@ async function main() {
   assert.deepEqual(call.closed, [])
   assert.deepEqual(warnings, ['TTS context x completed with no audio'])
   assert.equal(call.disconnects(), 0)
-  assert.deepEqual(turns, ['thinking', 'listening'])
+  assert.deepEqual(turns, ['thinking'], 'A warning does not end the pending reply')
 
   call.error({ message: 'Message data too large.', fatal: false })
   assert.deepEqual(call.closed, [])
@@ -302,7 +302,7 @@ async function main() {
     }
   }
   console.log('Friday startup: refusals, disconnects, timeouts, cleanup, mic denial identity and import reload errors pass')
-  console.log('Friday calls: warnings keep the call open, clear thinking, and fatal errors close once')
+  console.log('Friday calls: warnings keep the call and the turn, fatal errors close once')
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })

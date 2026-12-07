@@ -226,7 +226,6 @@ export class FridayAgent {
               (value): value is string => typeof value === 'string' && value.length > 0,
             ) ?? 'Friday stopped.'
             this.events.onWarning?.(reason)
-            if (this.turn === 'thinking') this.setTurn('listening')
           }
         },
       },
