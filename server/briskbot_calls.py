@@ -13,8 +13,6 @@ from call_audio import MAX_RECORDING
 import paths
 from urgent_call import CallRefused
 
-CONFIG_FILE = paths.CONFIG / 'briskbot-calls.json'
-TOKEN_FILE = paths.CONFIG / 'briskbot-call-token'
 HTTP_TIMEOUT = 10
 MAX_RESPONSE = 1024 * 1024
 TONE_KEYS = {f'tone{digit}': digit for digit in '0123456789'} | {'star': '*', 'pound': '#'}
@@ -46,7 +44,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def _valid_token(token):
-    return bool(token) and all(33 <= ord(char) <= 126 for char in token)
+    return isinstance(token, str) and bool(token) and all(33 <= ord(char) <= 126 for char in token)
 
 
 def _read_token(filename):
@@ -63,33 +61,46 @@ def _read_token(filename):
     return 'invalid', ''
 
 
+def _read_saved():
+    path = paths.CALLS_CONFIG
+    try:
+        path.lstat()  # A broken Tether file still overrides the environment.
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {}
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        return saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 def _read_config():
     url, address = '', 'invalid'
-    try:
-        CONFIG_FILE.lstat()  # A broken Tether file still overrides the environment.
-    except FileNotFoundError:
-        source = 'env'
+    env = 'BRISKBOT_URL' in os.environ or 'BRISKBOT_POST_TOKEN_FILE' in os.environ
+    saved = _read_saved()
+    if saved is None:
         raw_url = os.environ.get('BRISKBOT_URL')
         filename = os.environ.get('BRISKBOT_POST_TOKEN_FILE')
+        source = 'env' if raw_url or filename else None
         if not raw_url:
             address = 'missing'
-        if not raw_url and not filename:
-            source = None
-    except OSError:
-        source, raw_url, filename = 'tether', None, TOKEN_FILE
+        token_state, token = _read_token(filename)
     else:
-        source, filename = 'tether', TOKEN_FILE
-        try:
-            raw_url = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))['url']
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            raw_url = None
+        source = 'tether'
+        raw_url = saved.get('url')
+        token = saved.get('token')
+        if _valid_token(token):
+            token_state = 'ok'
+        else:
+            token_state, token = ('invalid' if 'token' in saved else 'missing'), ''
     try:
         url = https_url(raw_url, origin=True)
         address = 'ok'
     except BotError:
         pass
-    token_state, token = _read_token(filename)
-    return dict(source=source, url=url, address=address, token=token_state), token
+    return dict(source=source, url=url, address=address, token=token_state, env=env), token
 
 
 def _config():
@@ -111,6 +122,8 @@ def _write(path, data):
         try:
             os.fchmod(out.fileno(), 0o600)
             out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
             out.close()
             os.replace(temp, path)
         finally:
@@ -128,29 +141,20 @@ def connect(url, token):
     if len(token) > 4096 or (token and not _valid_token(token)):
         raise ValueError('Enter a valid posting token.')
     with _lock:
-        _, saved_token = _read_token(TOKEN_FILE)
         if not token:
-            if not saved_token:
+            token = (_read_saved() or {}).get('token')
+            if not _valid_token(token):
                 raise ValueError('Paste the posting token.')
-            token = saved_token
-        CONFIG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write(TOKEN_FILE, token.encode('ascii'))
-        try:
-            _write(CONFIG_FILE, json.dumps({'url': origin}).encode('utf-8'))
-        except OSError:
-            # Keep the previous address paired with its previous token if saving the address fails.
-            if saved_token:
-                _write(TOKEN_FILE, saved_token.encode('ascii'))
-            else:
-                TOKEN_FILE.unlink(missing_ok=True)
-            raise
+        config = paths.CALLS_CONFIG
+        config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.parent.chmod(0o700)
+        _write(config, json.dumps({'url': origin, 'token': token}).encode('utf-8'))
     return origin
 
 
 def disconnect():
     with _lock:
-        TOKEN_FILE.unlink(missing_ok=True)
-        CONFIG_FILE.unlink(missing_ok=True)
+        paths.CALLS_CONFIG.unlink(missing_ok=True)
 
 
 def available():

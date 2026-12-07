@@ -3131,9 +3131,9 @@ def _start_calls():
         while True:
             try:
                 with urgent_call_api.setup_lock:
-                    if briskbot_calls.available():
-                        now = time.time()
-                        PLANNER.tick(attention.STORE.call_candidates(now), now=now)
+                    now = time.time()
+                    candidates = attention.STORE.call_candidates(now) if briskbot_calls.available() else []
+                    PLANNER.tick(candidates, now=now)
             except Exception as exc:
                 _call_log('tick_failed', error=type(exc).__name__)
             time.sleep(15)

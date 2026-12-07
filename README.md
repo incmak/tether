@@ -514,7 +514,7 @@ Set it up in the app:
 
 1. Open Plan usage, then Urgent calls.
 2. Under Connect BriskBot, enter the BriskBot address (an `https://` origin with no path) and the posting token. Approve with your passkey.
-   Tether saves the address in `briskbot-calls.json` and the token in `briskbot-call-token` (mode 0600), both in its config folder. It never shows the token again.
+   Tether saves both in `calls/briskbot.json` (mode 0600, in a 0700 folder) in its config folder. It never shows the token again, and Files never shows that folder.
 3. Under Start the speech worker, press Start. Tether writes `~/.config/systemd/user/tether-call.service` and starts it with `systemctl --user`. The speech models load in up to 3 minutes.
 4. Press Test call. Answer, then press 1.
 
@@ -527,7 +527,7 @@ Tether then shows "As a system service" and does not start a second copy. A seco
 Without systemd user services (macOS, Termux), start `server/call_worker.py` with the Friday venv's Python yourself. `TETHER_CALL_WORKER_PORT` changes its port on both sides.
 
 Servers set up before the in-app step can keep `BRISKBOT_URL` and `BRISKBOT_POST_TOKEN_FILE` in the Tether service environment.
-Tether uses them when its own `briskbot-calls.json` does not exist. Plan usage then shows "by the server's service settings".
+Tether uses them when its own `calls/briskbot.json` does not exist. Plan usage then shows "by the server's service settings".
 
 After a deploy that touches calls, run this on the Tether host:
 

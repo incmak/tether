@@ -121,7 +121,10 @@ def start_worker():
         if state == 'manual':
             raise ValueError(MANUAL)
 
-        repo, python = str(REPO), str(_python())
+        base = Path.home() / '.local/share/tether'
+        current = base / 'current'
+        managed = REPO.parent == base / 'releases' and current.is_symlink() and current.resolve() == REPO
+        repo, python = str(current if managed else REPO), str(_python())
         if any(not char.isprintable() or char in ' %' for char in repo + python):
             raise ValueError('The Tether and Friday paths cannot contain spaces, % or control characters.')
         config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')

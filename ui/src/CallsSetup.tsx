@@ -9,14 +9,17 @@ import './CallsSetup.css'
 type Step = 'ok' | 'missing' | 'invalid'
 type WorkerState = 'running' | 'starting' | 'stopped' | 'failed' | 'no_friday' | 'manual'
 export type CallSetup = {
-  briskbot: { source: 'tether' | 'env' | null; url: string; address: Step; token: Step }
+  /** env: the service environment names BriskBot too; it applies again after Disconnect. */
+  briskbot: { source: 'tether' | 'env' | null; url: string; address: Step; token: Step; env?: boolean }
   worker: { state: WorkerState; owner: 'system' | 'user' | null; note: string }
 }
 type SetupView = { available: boolean; ready?: boolean; setup?: CallSetup; state: { live: boolean } | null }
 
 const PATH = 'urgent-calls'
 // The speech models load for up to 3 minutes after a start; check often until the worker answers.
-const STARTING_POLL = 5000
+// A test call is live for up to about 3 minutes too: keep checking so Test call comes back after the hangup.
+const POLL = 5000
+const TEST_WATCH = 4 * 60_000
 
 /** Plan usage › Urgent calls (B1143): connect BriskBot, start the call speech worker, and place a test call. */
 export function CallsSetup({ api }: { api: Api }) {
@@ -37,11 +40,16 @@ export function CallsSetup({ api }: { api: Api }) {
     return () => controller.abort()
   }, [api])
   const starting = view?.setup?.worker.state === 'starting'
+  const live = !!view?.state?.live
+  const [testAt, setTestAt] = useState(0)
   useEffect(() => {
-    if (!starting) return
-    const timer = setInterval(() => void load(), STARTING_POLL)
+    if (!starting && !live && !testAt) return
+    const timer = setInterval(() => {
+      if (testAt && Date.now() - testAt > TEST_WATCH) setTestAt(0)
+      void load()
+    }, POLL)
     return () => clearInterval(timer)
-  }, [starting, load])
+  }, [starting, live, testAt, load])
 
   async function send(key: string, body: Record<string, unknown>, done: string, approval = false) {
     setBusy(key); setFailure(''); setNotice('')
@@ -60,7 +68,6 @@ export function CallsSetup({ api }: { api: Api }) {
   const bot = setup.briskbot
   const botDone = bot.address === 'ok' && bot.token === 'ok'
   const workerDone = setup.worker.state === 'running'
-  const live = !!view.state?.live
   const left = Number(!botDone) + Number(!workerDone)
   return <div className="calls-setup">
     <p className="hint">Tether calls your phone through BriskBot when an urgent ask waits 3 minutes. Choose when in Settings › Notifications › Urgent calls.</p>
@@ -78,7 +85,7 @@ export function CallsSetup({ api }: { api: Api }) {
           : 'Finish the steps above first.'}</p>
         <div className="calls-setup-actions">
           <button type="button" className="secondary" disabled={!!busy || !botDone || !workerDone || live}
-            onClick={() => void send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')}>
+            onClick={async () => { if (await send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')) setTestAt(Date.now()) }}>
             <PhoneCall size={15} aria-hidden="true" />{busy === 'test' ? 'Starting…' : 'Test call'}</button>
         </div>
       </StepRow>
@@ -103,16 +110,22 @@ function BotStep({ bot, busy, send }: { bot: CallSetup['briskbot']; busy: string
   const [editing, setEditing] = useState(false)
   const [confirm, setConfirm] = useState(false)
   const done = bot.address === 'ok' && bot.token === 'ok'
-  if (bot.source === 'env') return <p className="hint">{done
-    ? <>Connected to <span className="calls-setup-url">{bot.url}</span> by the server's service settings.</>
-    : 'The server\'s service settings name BriskBot, but the address or the token file does not work. Fix BRISKBOT_URL and BRISKBOT_POST_TOKEN_FILE, then restart Tether.'}</p>
+  // Settings saved here win over the service settings, so a broken or old service setting can be replaced in the app.
+  if (bot.source === 'env') return <>
+    <p className="hint">{done
+      ? <>Connected to <span className="calls-setup-url">{bot.url}</span> by the server's service settings.</>
+      : 'The server\'s service settings (BRISKBOT_URL and BRISKBOT_POST_TOKEN_FILE) do not work. Connect BriskBot here instead.'}</p>
+    {!done || editing ? <BotForm saved={false} url={bot.url} busy={busy} send={send} onCancel={done ? () => setEditing(false) : undefined} onDone={() => setEditing(false)} />
+      : <div className="calls-setup-actions"><button type="button" className="secondary" disabled={!!busy} onClick={() => setEditing(true)}>Replace</button></div>}
+  </>
   if (!bot.source || editing) return <BotForm saved={bot.source === 'tether' && bot.token === 'ok'} url={bot.url} busy={busy} send={send}
     onCancel={bot.source ? () => setEditing(false) : undefined} onDone={() => setEditing(false)} />
   return <>
     <p className="hint">{done ? <>Connected to <span className="calls-setup-url">{bot.url}</span>.</>
       : bot.address !== 'ok' ? 'The saved BriskBot address does not work. Replace it.' : 'The saved posting token does not work. Replace it.'}</p>
     {confirm ? <div className="calls-setup-confirm" role="group" aria-label="Disconnect BriskBot">
-      <p className="hint">Disconnect BriskBot? Tether stops calling and deletes the saved token.</p>
+      <p className="hint">{bot.env ? 'Disconnect? Tether deletes the saved token and uses the server\'s service settings for BriskBot again.'
+        : 'Disconnect BriskBot? Tether stops calling and deletes the saved token.'}</p>
       <div className="calls-setup-actions">
         <button type="button" className="danger" disabled={!!busy} onClick={async () => { if (await send('disconnect', { action: 'disconnect' }, 'BriskBot disconnected.', true)) setConfirm(false) }}>
           {busy === 'disconnect' ? 'Disconnecting…' : 'Disconnect'}</button>

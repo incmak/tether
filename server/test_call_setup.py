@@ -138,6 +138,23 @@ WantedBy=default.target
         unit = Path(os.environ.get('XDG_CONFIG_HOME') or Path(os.environ['HOME']) / '.config') / 'systemd/user/tether-call.service'
         self.assertIn('Environment=TETHER_CALL_WORKER_PORT=7790\n', unit.read_text())
 
+    def test_managed_unit_uses_current_only_for_the_running_release(self):
+        base = self.home / '.local/share/tether'
+        repo = base / 'releases/r1'
+        repo.mkdir(parents=True)
+        current = base / 'current'
+        with mock.patch.object(worker, 'REPO', repo):
+            for target, expected in ((repo, current), (base / 'releases/r2', repo)):
+                with self.subTest(target=target):
+                    current.unlink(missing_ok=True)
+                    target.mkdir(exist_ok=True)
+                    current.symlink_to(target)
+                    self.user = 'inactive'
+                    worker.start_worker()
+                    unit = self.unit.read_text()
+                    self.assertIn(f'Environment=TETHER_REPO={expected}\n', unit)
+                    self.assertIn(f'ExecStart={self.python} {expected}/server/call_worker.py\n', unit)
+
     def test_start_command_failures_do_not_report_success(self):
         for failure in (RELOAD, ENABLE):
             with self.subTest(failure=failure):

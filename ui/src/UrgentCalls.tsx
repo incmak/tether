@@ -67,7 +67,7 @@ export function UrgentCalls({ api }: { api: Api }) {
       <PinSetting pin={view.pin} approvals={view.phone_approvals === true} busy={busy} send={send} />
       <div className="review-entry"><span><strong>Test call</strong>
         <small>{view.state?.live ? 'A call is live now. Try the test when it ends.' : 'Tether calls your phone now with a short test. Nothing is sent to a tab.'}</small></span>
-        <button type="button" className="secondary" disabled={!!busy || !view.available || !!view.state?.live} onClick={() => void send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')}>
+        <button type="button" className="secondary" disabled={!!busy || !view.available || view.ready === false || !!view.state?.live} onClick={() => void send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')}>
           <PhoneCall size={15} aria-hidden="true" />{busy === 'test' ? 'Starting…' : 'Test call'}</button></div>
       <p className="urgent-calls-status" role="status">{notice}</p>
       {failure && <p className="error" role="alert">{failure}</p>}
