@@ -3023,8 +3023,8 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
-    if not detection_rules.available(entry['agent']):
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False, identity_only=False):
+    if not identity_only and not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
     proc = Path(procinfo.ROOT)
@@ -3046,7 +3046,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
     valid_command = command in {'claude': ('claude',), 'codex': ('node', 'codex'), 'antigravity': ('agy', 'exe')}[entry['agent']]
     if procinfo.DARWIN and entry['agent'] == 'claude' and re.fullmatch(r'\d+\.\d+\.\d+', command):
         valid_command = True
-    if (in_mode != '0' and not scrollback) or not valid_command:
+    if not identity_only and ((in_mode != '0' and not scrollback) or not valid_command):
         raise RuntimeError('Return to the agent prompt in Termius before sending.')
     ancestor = pid
     try:
@@ -3775,6 +3775,9 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
 
 def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, exact_codex_wrap,
                        scroll_margin, agent):
+    if agent == 'claude' and styled.split('\n')[end - 1].endswith('\x1b[7m \x1b[0m'):
+        # Claude 2.1.337 draws a reverse-video cursor in a new cell at the end of the text.
+        lines[end - 1] = lines[end - 1].removesuffix(' ')
     first = lines[start][1:]
     aligned = not first or first.startswith((' ', '\xa0'))
     first = first[1:] if first.startswith((' ', '\xa0')) else first
@@ -4862,7 +4865,7 @@ def _transcript_prompt(agent, record):
     return text
 
 
-def _confirm_transcript(entry, message, anchor):
+def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
     """Require a new user prompt in this pane's transcript within the post-Enter budget."""
     from history import records
     from injected_prompts import timestamp_ms
@@ -4897,14 +4900,19 @@ def _confirm_transcript(entry, message, anchor):
                         offset = position + length
                         stamp = timestamp_ms(record.get('timestamp')) if isinstance(record, dict) else None
                         if stamp is not None and stamp >= anchor['at']:
-                            text = _transcript_prompt(entry['agent'], record)
+                            queued = (allow_queue and entry['agent'] == 'claude' and record.get('type') == 'queue-operation'
+                                      and record.get('operation') == 'enqueue')
+                            text = record.get('content') if queued else _transcript_prompt(entry['agent'], record)
+                            if queued and not isinstance(text, str):
+                                continue
                             if text is not None:
                                 if text == message or text == expected:
-                                    return
+                                    return 'queued' if queued else 'submitted'
                                 if entry['agent'] == 'claude' and (wrapper := _CLAUDE_PASTE_WRAPPER.fullmatch(text)):
                                     if wrapper[2] == message:
-                                        return
-                                raise DeliveryUncertain()
+                                        return 'queued' if queued else 'submitted'
+                                if not queued:
+                                    raise DeliveryUncertain()
         except FileNotFoundError:
             if identity is not None:
                 raise DeliveryUncertain() from None
@@ -4919,6 +4927,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     agent = entry['agent']
+    from injected_prompts import anchor as transcript_anchor, has_delivery_id
+
+    tracked_claude = agent == 'claude' and has_delivery_id(message)
     if agent != 'claude':
         expected_restore = None
     parts = [message]
@@ -4936,9 +4947,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         expected_restore = None
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
-    def confirmed():
+    def confirmed(delivery=None):
         if proof is not None:
             proof['delivered'] = True
+        return delivery
 
     try:
         for index, part in enumerate(parts):
@@ -4999,8 +5011,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     if not full_draft and not long_draft:
                         raise DraftUnverified()
                     anchor = None
-                    if long_draft or same_stash:
-                        from injected_prompts import anchor as transcript_anchor
+                    if long_draft or same_stash or tracked_claude:
                         try:
                             anchor = transcript_anchor(entry)
                         except OSError:
@@ -5015,8 +5026,15 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if long_draft:
                     _confirm_transcript(entry, message, anchor)
                     return confirmed()
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
-                                       submitted=message, expected_restore=expected_restore)
+                try:
+                    draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
+                                           submitted=message, expected_restore=expected_restore)
+                except DraftUnverified:
+                    if not tracked_claude:
+                        raise
+                    # Claude can draw its queue hint where the draft was. Use the new native record
+                    # to confirm this exact prompt after Enter without mistaking that hint for a draft.
+                    return confirmed(_confirm_transcript(entry, message, anchor, allow_queue=True))
                 if not any(draft):
                     return confirmed()
                 if same_stash:

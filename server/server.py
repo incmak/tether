@@ -68,7 +68,7 @@ from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
-from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
+from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, tracked_tether_delivery, verify_screen_key
 import model_picker
 import prompt_actions
 import notification_priority
@@ -2985,6 +2985,55 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
         return result
 
 
+def _task_stop_notice(config, task, body):
+    """Use the normal Claude queue without disturbing a draft or a permission prompt."""
+    title = task.get('title') or task.get('command') or task['kind']
+    title = ' '.join(''.join(char if char.isprintable() else ' ' for char in title).split())[:80].rstrip()
+    title = title.replace('"', "'") or task['kind']
+    text = (f'[Tether] The user stopped background task "{title}" ({task["id"]}). '
+            'Do not restart it or arm a new waiter for it unless the user asks.')
+    try:
+        with ask_bridge.screen_reply(config):
+            if 'holdEpoch' in body:
+                ask_bridge.pending.check_epoch(config['id'], body)
+            state = fresh_status(config).get('state')
+            if state not in ('Idle', 'Working'):
+                raise RuntimeError('Claude is not at an idle prompt or able to queue a message.')
+            with tracked_tether_delivery(config, text, '[Tether task stop]', injected_prompts.TASK_STOP) as wire:
+                delivery = send_text(config, wire, state, held=True, exact=True)
+        return {'notice': 'queued' if delivery == 'queued' else 'sent'}
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else 'Could not confirm delivery in the terminal.'
+        return {'notice': 'not-sent', 'reason': reason}
+
+
+def _stop_background_task(body):
+    pane, thread = body.get('session'), body.get('thread')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane) or not isinstance(thread, str) or not thread:
+        raise ValueError('Select a tab and its current conversation.')
+    with SEND_LOCK:
+        config = choose(pane, allow_stale=False)
+        _check_tab_write(config, thread)
+        if config['agent'] != 'claude':
+            raise ValueError('Select a Claude conversation.')
+        if thread != helper_tabs.verified_thread(config) or config.get('ambiguous') or not config.get('transcript'):
+            raise pane_transition.Conflict(SEND_CONVERSATION_CHANGED)
+
+        def check_identity():
+            try:
+                verify(config, identity_only=True)
+            except ConversationChanged as exc:
+                raise pane_transition.Conflict(str(exc)) from exc
+
+        check_identity()
+        task = body.get('task')
+        result = live_state.stop_task(config, task, notify=partial(_task_stop_notice, config, body=body),
+                                      check_identity=check_identity)
+        audit.record('task.stop', 'Stopped a background task', pane=pane, thread=thread, task=task,
+                     notice=result['notice'])
+        return result
+
+
 @contextmanager
 def ask_hold(pane, thread, ask_id, reason, *, due=False):
     """Hold the Attention lock while the ask is current, else raise RuntimeError(reason). A Teams answer makes its
@@ -4810,11 +4859,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
                 return
             if self.path == '/mobile/api/stop-task':
-                config = choose(body.get('session'), allow_stale=False)
-                if config['agent'] != 'claude':
-                    raise ValueError('Select a Claude conversation.')
-                # No pane guard: this signals the task's own process group and sends nothing to the Claude screen.
-                self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
+                self.respond(200, _stop_background_task(body))
                 return
             if self.path == '/mobile/api/shell':
                 command = body.get('command')

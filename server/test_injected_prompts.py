@@ -857,6 +857,26 @@ class InjectedPromptTests(unittest.TestCase):
                     self.append(entry, 'Read again.', assistant=True)
                     self.assertEqual(server.review_turn_source(entry)[0], 'user')
 
+    def test_task_stop_receipt_is_low_priority_and_never_a_user_review_turn(self):
+        self.append(self.chat, 'Start the background task.')
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                text = '[Tether] The user stopped background task "Shell" (b1234567).'
+                with injected_prompts.track_send(self.chat, text, 'task-stop') as wire:
+                    if queued:
+                        self.append(self.chat, record={'type': 'attachment',
+                            'attachment': {'type': 'queued_command', 'prompt': wire}})
+                    else:
+                        self.append(self.chat, wire)
+                self.append(self.chat, 'Stopped.', assistant=True)
+                records = server.notification_records(self.chat, with_offset=True)
+                self.assertEqual(server.review_turn_source(self.chat)[0], 'task-stop')
+                self.assertEqual(notification_priority.classify('finished', 'claude', records, 'Stopped?',
+                                                               entry=self.chat), ('low', 'Stopped?'))
+                self.assertEqual(notification_priority.turn_source('claude', records, entry=self.chat,
+                                                                  latest_user=True), 'user')
+                self.assertIn('task-stop', review_links.NON_WORK_REVIEW_SOURCES)
+
     def test_tagged_review_request_still_starts_a_claude_turn_and_gets_its_reply(self):
         request_id = '0a1b2c3d'
         text = CLAUDE_REVIEW_REQUEST.format(request_id=request_id)

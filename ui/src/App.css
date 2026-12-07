@@ -2457,3 +2457,5 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
   .chat-page:has(.status-content:not([hidden])) .composer-area { flex-shrink: 0; }
   .chat-page:has(.status-content:not([hidden])) .composer textarea { max-height: 28px; }
 }
+.live-actions button.danger { background: var(--danger); border-color: transparent; color: #fff; }
+.live-actions button.danger:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 86%, #000); }

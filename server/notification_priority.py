@@ -65,8 +65,9 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                 if identify is not None:
                     source = identify(record, text)
                 elif entry is not None:
-                    if injected_prompts.bound_receipt(entry, record) is not None:
-                        source = 'tether'
+                    if (receipt := injected_prompts.bound_receipt(entry, record)) is not None:
+                        kind = receipt['metadata']['prompt']
+                        source = kind if kind == injected_prompts.TASK_STOP else 'tether'
                     elif injected_prompts.has_delivery_id(text):
                         source = injected_prompts.UNKNOWN_RECEIPT
             except injected_prompts.ReceiptsUnreadable:
@@ -251,6 +252,8 @@ def classify(kind, agent, records, reply, *, entry=None, source_unknown=False):
             agent, records, entry=entry, require_receipts=True)
     except injected_prompts.ReceiptsUnreadable:
         source = injected_prompts.UNKNOWN_RECEIPT
+    if source == injected_prompts.TASK_STOP:
+        return 'low', preview
     level = 'low' if source in ('background', injected_prompts.UNKNOWN_RECEIPT) else 'important'
     if status is None:
         plain = re.sub(r'[*`]', '', preview).strip()

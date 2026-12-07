@@ -6392,6 +6392,22 @@ class ReviewLinksTests(unittest.TestCase):
                     self.request_review()
                     self.assert_stopped_review(3)
 
+    def test_task_stop_does_not_start_a_review_or_reset_rounds(self):
+        self.add(agent='claude', worker_thread=WORKER_THREAD)
+        self.worker.update(agent='claude', registry='session-registry')
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        self.set_counts(cap, '%12', rounds=1)
+        self.file.write_text(json.dumps(rows))
+        self.turn_source = server.review_turn_source
+        self.send.reset_mock()
+        with injected_prompts.track_send(self.worker, '[Tether] The user stopped a monitor.', 'task-stop') as wire:
+            self.write_worker_turn(wire, mode='a')
+        self.assertEqual(self.turn_source(self.worker)[0], 'task-stop')
+        self.request_review()
+        self.send.assert_not_called()
+        self.assertEqual(self.links()[0]['rounds'], 1)
+
     def test_unread_work_turn_requests_review_without_resetting_rounds(self):
         for agent in REVIEW_TRANSCRIPT_AGENTS:
             with self.subTest(agent=agent):

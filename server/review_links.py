@@ -105,7 +105,7 @@ REPLY_PENDING = object()  # the request reached the transcript and its turn has 
 REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
 UNDELIVERED_SOURCE = 'review-undelivered'
 UNDELIVERED_FIELDS = ('undelivered_notice_sent', 'undelivered_notice_error')
-NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall', UNDELIVERED_SOURCE)
+NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall', UNDELIVERED_SOURCE, injected_prompts.TASK_STOP)
 MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall', UNDELIVERED_SOURCE)
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_request')
@@ -2696,7 +2696,10 @@ def prompt_source(entry, record, text):
     """Classify a native prompt for callers that decide who started a turn."""
     receipt = injected_prompts.bound_receipt(entry, record)
     if receipt is not None:
-        return (_relay_source(text) if receipt['metadata']['prompt'] == 'review' else None) or 'tether'
+        kind = receipt['metadata']['prompt']
+        if kind == injected_prompts.TASK_STOP:
+            return kind
+        return (_relay_source(text) if kind == 'review' else None) or 'tether'
     if injected_prompts.has_delivery_id(text):
         return injected_prompts.UNKNOWN_RECEIPT
     if injected_prompts.keeps_receipts(entry) and not injected_prompts.is_legacy(
@@ -3112,7 +3115,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 if (not cap['counts'] and _is_time(created) and user_started > created and _is_time(finished_at)
                         and key[1] is not None and _call(helper_tabs.verified_thread, worker) == key[1]):
                     cap['auto_rounds'] = 0
-    probe_only = turn_unavailable
+    probe_only = turn_unavailable or source == injected_prompts.TASK_STOP
     if (state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False)
             and not (summary or stall_turn or queued_stall_notice)):
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
