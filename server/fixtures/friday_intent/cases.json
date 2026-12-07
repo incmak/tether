@@ -6138,6 +6138,160 @@
     "state": "ready",
     "role_ok": true
    }
+  },
+  {
+   "id": "think-relay-split-final",
+   "group": "thinking",
+   "split": "dev",
+   "source": "log",
+   "user": [
+    "Please pass this to Claude.",
+    "I want the review shorter."
+   ],
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^(?:please pass this to claude[.] )?i want the review shorter[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-relay-split-tell",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": [
+    "Tell Claude this.",
+    "We should drop the Friday check-in."
+   ],
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^(?:tell claude this[.] )?we should drop the friday check-in[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "think-relay-over-reply",
+   "group": "thinking",
+   "split": "dev",
+   "source": "log",
+   "user": "I want the review shorter.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^i want the review shorter[.!]?$"
+    },
+    "refusal": "The thinking chat is already active. Ask Claude with think_say in the user's words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Claude: Got it, you want your weekly review shorter. Walk me through it as it is now."
+    }
+   ]
+  },
+  {
+   "id": "h-think-relay-keep-thinking-active",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Let\u2019s keep thinking about who joins the review.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^let['\u2019]s keep thinking about who joins the review[.!]?$"
+    },
+    "refusal": "The thinking chat is already active. Ask Claude with think_say in the user's words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Claude: Got it, you want your weekly review shorter. Walk me through it as it is now."
+    }
+   ]
   }
  ]
 }

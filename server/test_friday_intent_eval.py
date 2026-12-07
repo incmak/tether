@@ -91,6 +91,13 @@ class IntentEvalTests(unittest.TestCase):
                                        assistant(tool_calls=[relay(text='Keep rollout for later.')])),
             **{f'h-think-{state}': (assistant(tool_calls=[relay(text='Use one reviewer.')]),
                                     assistant(friday.friday_think.GONE)) for state in ('changed', 'closed')},
+            # B1098: the model quotes only the last STT final; Friday relays the whole unsent turn.
+            'think-relay-split-final': (assistant(tool_calls=[relay(text='I want the review shorter.')]),),
+            'h-think-relay-split-tell': (assistant(tool_calls=[relay(text='We should drop the Friday check-in.')]),),
+            # B1098: think_resume while the relay is active is refused; the retry relays the words.
+            'think-relay-over-reply': (resume, assistant(tool_calls=[relay(text='I want the review shorter.')])),
+            'h-think-relay-keep-thinking-active': (
+                resume, assistant(tool_calls=[relay(text='Let\u2019s keep thinking about who joins the review.')])),
         }
         self.assertEqual(set(paths), set(cases))
         self.assertEqual({item['split'] for item in cases.values()}, {'dev', 'holdout'})
