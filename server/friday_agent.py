@@ -2753,6 +2753,13 @@ def runtime_types():
             self.voice_cancelled = self.voice_speaking = self.voice_playback_ended = False
             self.voice_playback_complete = False
 
+        async def push_error_frame(self, error, force_treat_as_permanent=False):
+            # A voice that cannot speak again ends the call, so the browser falls back to the basic voice.
+            # A nonfatal error (one silent reply) keeps the call.
+            if force_treat_as_permanent:
+                error.fatal = True
+            await super().push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
+
         async def process_frame(self, frame, direction):
             if (hasattr(frame, 'friday_event_generation')
                     and frame.friday_event_generation != self.session.event_generation):

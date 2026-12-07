@@ -48,6 +48,8 @@ export interface AgentEvents {
   onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
+  /** Reports a nonfatal error during an open call. */
+  onWarning?: (reason: string) => void
   tools: Record<string, ToolHandler>
 }
 
@@ -214,7 +216,19 @@ export class FridayAgent {
           if (opened) this.events.onClosed('Friday hung up.')
           else onStartDrop?.()
         },
-        onError: message => { if (opened && !this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
+        onError: message => {
+          if (!opened || this.closed) return
+          const data = message.data as { fatal?: unknown; error?: unknown; message?: unknown } | null
+          if (data?.fatal === true) {
+            this.events.onClosed(typeof data?.message === 'string' && data.message ? data.message : 'Friday stopped.')
+          } else {
+            const reason = [data?.error, data?.message].find(
+              (value): value is string => typeof value === 'string' && value.length > 0,
+            ) ?? 'Friday stopped.'
+            this.events.onWarning?.(reason)
+            if (this.turn === 'thinking') this.setTurn('listening')
+          }
+        },
       },
     })
     this.client = client

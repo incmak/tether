@@ -3745,6 +3745,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service._client.close()
 
+    async def test_tts_silent_contexts_end_the_call_only_when_tts_is_written_off(self):
+        from pipecat.frames.frames import ErrorFrame
+
+        def upstream_errors(push_frame):
+            return [frame for (frame, direction), _ in push_frame.await_args_list
+                    if isinstance(frame, ErrorFrame) and direction == self.rt.FrameDirection.UPSTREAM]
+
+        session = SimpleNamespace(turn=4, tts_ttfb=None)
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False])
+            self.assertTrue(service.is_usable)
+
+            await service._record_context_audio_outcome('c3', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, True])
+            self.assertFalse(service.is_usable)
+
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', True)
+            await service._record_context_audio_outcome('c3', False)
+            await service._record_context_audio_outcome('c4', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, False])
+            self.assertTrue(service.is_usable)
+
     async def test_tts_preroll_keeps_ttfb_and_measures_slack_from_flush(self):
         session = SimpleNamespace(turn=4, tts_ttfb=None)
         service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)

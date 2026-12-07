@@ -781,6 +781,7 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
           setProblem(`${reason} Using the basic voice instead.`)
           classic()
         },
+        onWarning: reason => reportVoice({ kind: 'friday', event: 'warning', detail: String(reason) }),
       })
       agent.current = friday
       setAgentOn(true)
