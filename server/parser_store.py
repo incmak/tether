@@ -55,15 +55,19 @@ def _valid_review_state(state):
             and isinstance(state.get('current'), text_or_null))
 
 
-def install_sigterm_flush(stores):
+def install_sigterm_flush(stores, *, cleanup=None):
     def flush(signum, _frame):
         try:
             for store in stores:
                 store.save(force=True, timeout=2)
         finally:
-            # Preserve signal termination without running the browser cleanup at exit.
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
+            try:
+                if cleanup is not None:
+                    cleanup()
+            finally:
+                # Preserve signal termination without running the browser cleanup at exit.
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
 
     signal.signal(signal.SIGTERM, flush)
 

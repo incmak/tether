@@ -800,8 +800,8 @@ def _render(pid, settings, home, group=None, backlog_project=None):
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
-    fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
-                 'Re-arm it when it expires. Use CronCreate for scheduled work only, never to poll.\n')
+    fixed.append('\n## Watchers\nFor messages, CI, logs over 30 min, run `tether watch add --name N --cmd \'SCRIPT\'` (see `--help`). '
+                 'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n')
     fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for search, research and side work. '
                  'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
@@ -845,7 +845,7 @@ def _render(pid, settings, home, group=None, backlog_project=None):
              'only if the user names them.\n'
              f'- Reminders ("remind me", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
              '- Times like `in 2h` and `tomorrow 10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
-             '- `tether tools` lists each Tether agent command: full path and purpose.\n')
+             '- `tether tools` lists all Tether agent commands.\n')
     waiting = []
     if backlog_project is not None:
         import backlog as backlog_store  # backlog imports this module

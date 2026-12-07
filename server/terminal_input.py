@@ -4476,7 +4476,7 @@ def _antigravity_history_matches(path, mark, thread, key):
     return False
 
 
-def antigravity_submit(entry, message, run):
+def antigravity_submit(entry, message, run, *, idle_only=False):
     """Send Enter once and look for a native user step or a matching new queue row."""
     time.sleep(.2)  # Let the bracketed paste finish before Enter.
     verify(entry, run)
@@ -4501,6 +4501,8 @@ def antigravity_submit(entry, message, run):
     rows = [row.rstrip() for row in lines]
     # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
     check_queue = _antigravity_working_above(rows, box[0]) is not False
+    if idle_only and check_queue:
+        raise DraftUnverified()
     queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
     clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1
     history_path = root / 'history.jsonl'
@@ -4922,7 +4924,7 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
         time.sleep(min(.05, remaining))
 
 
-def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None):
+def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None, idle_only=False):
     """Send a verified draft and record positive delivery evidence in proof when requested."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
@@ -4958,7 +4960,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=part.encode(), check=True, capture_output=True, timeout=5)
             verify(entry, run, leave_copy_mode=not index)
             if not index:
-                empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt else {}))
+                empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
             elif approval(capture(entry, run)):
                 raise DraftUnverified()
             with hold() if index == 0 and hold is not None else nullcontext():
@@ -4979,7 +4981,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             if not agy_prompt:
                 return antigravity_command_submit(entry, message, run)
-            delivery = antigravity_submit(entry, message, run)
+            delivery = antigravity_submit(entry, message, run, **({'idle_only': True} if idle_only else {}))
             if proof is not None:
                 proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
             return delivery
