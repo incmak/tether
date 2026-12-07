@@ -458,6 +458,20 @@ class CodexFooterTests(unittest.TestCase):
         self.assertEqual(footer.codex_screen('  GPT high · ~/x · Credits 0')['credits'], {'balance': '0'})
         self.assertNotIn('context', footer.codex_screen('  GPT high · 5h 87% left'))
 
+    def test_fresh_codex_default_footer_reports_model_and_tier_without_effort(self):
+        for width in (60, 120):
+            with self.subTest(width=width):
+                frame = (self.fixture / 'codex_0.172.0_model' / f'fresh_default_{width}.ansi').read_text()
+                result = footer.codex_screen(frame)
+                self.assertEqual(result, {'model': 'GPT-6-Luna', 'tier': 'fast',
+                                          'context': {'percent': 0}, 'windows': []})
+        for effort, accepted in (('default', True), ('defaulted', False), ('default default', False)):
+            with self.subTest(effort=effort):
+                result = footer.codex_screen(f'  GPT-6.2-Sol {effort} · ~/x · Context 0% used')
+                self.assertEqual(result.get('model'), 'GPT-6.2-Sol' if accepted else None)
+                self.assertNotIn('effort', result)
+        self.assertNotIn('effort', footer.codex({'model': 'GPT-6.2-Sol', 'effort': 'default'}))
+
     def test_codex_screen_reports_canonical_effort_ids(self):
         for label, effort in (('extra high', 'xhigh'), ('XHIGH', 'xhigh'), ('Max', 'max'), ('ULTRA', 'ultra'),
                               ('minimal', 'minimal'), ('none', 'none')):

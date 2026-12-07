@@ -927,12 +927,16 @@ def _observe_push(entries):
     except Exception as exc:
         opened = set()
         print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
+    sampled_status = {}
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
-                NOTIFIER.observe(entry, shared_status(entry), opened_by_tab=entry['id'] in opened)
+                status = shared_status(entry)
+                sampled_status[entry['id']] = status
+                NOTIFIER.observe(entry, status, opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
+    return sampled_status
 
 
 HELPER_CLOSER = helper_close.Closer(scope=lambda entry: review_scope_of(entry, light=True))
@@ -1057,7 +1061,7 @@ def monitor_notices():
             print(f'session discovery failed: {exc!r}', file=sys.stderr)
             time.sleep(2)
             continue
-        _observe_push(entries)
+        sampled_status = _observe_push(entries)
         fix = partial(start_canary_fix, entries=entries)
         try:
             claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
@@ -1075,7 +1079,8 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
-                             read_stall_notice=review_stall_notice, **REVIEW_GIT_CALLBACKS)
+                             read_stall_notice=review_stall_notice, sampled_status=sampled_status,
+                             **REVIEW_GIT_CALLBACKS)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,

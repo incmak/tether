@@ -14,6 +14,7 @@ import re
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -102,8 +103,10 @@ STALL_NOTICE_WAIT_TICKS = 60
 STALL_NOTICE_UNREADABLE_TICKS = 30
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
 REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
-NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall')
-MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall')
+UNDELIVERED_SOURCE = 'review-undelivered'
+UNDELIVERED_FIELDS = ('undelivered_notice_sent', 'undelivered_notice_error')
+NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall', UNDELIVERED_SOURCE)
+MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall', UNDELIVERED_SOURCE)
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_request')
 _lock = threading.Lock()
@@ -240,6 +243,10 @@ def _sanitize(row):
     error = row.pop('delivery_error', None)
     if (_is_link(row) and isinstance(error, dict) and error.get('pane') in (row['worker'], row['reviewer'])
             and isinstance(error.get('message'), str)):
+        error = dict(error)
+        request = error.pop('request', None)
+        if error['pane'] == row['reviewer'] and (request := _delivery_request(request)) is not None:
+            error['request'] = request
         row['delivery_error'] = error
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
@@ -269,7 +276,7 @@ def _sanitize(row):
             **approved, 'mark': None, 'folder': folder if isinstance(folder, str) else None}
     if _is_link(row) and _cap_key(row) not in _feedback_in_flight:
         request = row.pop('resend_intent', None)
-        if (row.get('resend_from') and not row.get('awaiting')
+        if (row.get('resend_from') and not row.get('awaiting') and not row.get('delivery_error')
                 and isinstance(request, dict) and isinstance(request.get('request_id'), str)
                 and re.fullmatch(r'[0-9a-f]{8}', request['request_id'])):
             # A saved intent counts as sent. A missing resend reply stalls again, and the notice follows the alert.
@@ -345,6 +352,30 @@ def _sanitize(row):
             or feedback.get('phase') not in ('queued', 'pending', 'working')):
         row.pop('feedback_turn', None)
     return row
+
+
+def _delivery_request(request):
+    if (not isinstance(request, dict) or not isinstance(request.get('request_id'), str)
+            or not re.fullmatch(r'[0-9a-f]{8}', request['request_id'])):
+        return None
+    for fields, check in (
+        (('request_unchanged', 'review_clean', 'reviewer_busy_send', 'empty_turn'), lambda value: type(value) is bool),
+        (('review_commit', 'review_folder', 'reviewer_before', 'last_review_request', 'scope_recovery_sent',
+          'stall_resent'), lambda value: isinstance(value, str)),
+        (('work_mark',), lambda value: value is None or isinstance(value, str)),
+        (('review_git_dir',), _is_git_dir),
+        (('review_repo',), _is_repo),
+    ):
+        if any(field in request and not check(request[field]) for field in fields):
+            return None
+    if 'request_scope' in request:
+        scope = request['request_scope']
+        if (not isinstance(scope, dict) or scope.keys() - {'git_dir'} != {'commit', 'dirty', 'mark', 'folder'}
+                or not isinstance(scope['commit'], str) or type(scope['dirty']) not in (bool, type(None))
+                or any(scope[field] is not None and not isinstance(scope[field], str) for field in ('mark', 'folder'))
+                or 'git_dir' in scope and not _is_git_dir(scope['git_dir'])):
+            return None
+    return {field: request[field] for field in REQUEST_FIELDS if field in request}
 
 
 def _counts_since(counts, baseline):
@@ -1883,17 +1914,25 @@ def _stall_notice_waits(link):
     return _pending_work(link) and link.get('stall_notice_ticks', 0) < STALL_NOTICE_WAIT_TICKS
 
 
+def _delivery_target(rows, link, snapshot, entries, delivery):
+    key = _cap_key(link)
+    stored = _link_for(rows, link)
+    cap = _cap_for(rows, key)
+    if (stored is None or _cap_key(stored) != key or cap is None
+            or _decision(cap) != _decision(snapshot) or _feedback_in_flight.get(key) not in (None, delivery)
+            or _binding_pending(rows, key, entries)):
+        return None, None
+    return stored, cap
+
+
 def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=None, resend=None, peer_links=None,
             intent=None, prompt=None, feedback=None, request=False):
     """Check the link and decision again after the transcript reads and before terminal I/O."""
     with _lock:
         rows = _read()
-        stored = _link_for(rows, link)
         key = _cap_key(link)
-        cap = _cap_for(rows, key)
-        if (stored is None or stored.get('delivery_error') or _cap_key(stored) != key or cap is None
-                or _decision(cap) != _decision(snapshot) or _feedback_in_flight.get(key) not in (None, delivery)
-                or _binding_pending(rows, key, entries)):
+        stored, cap = _delivery_target(rows, link, snapshot, entries, delivery)
+        if stored is None or stored.get('delivery_error'):
             return False
         if (delivery is None or resend is not None) and stored.get('held'):
             return False
@@ -1934,6 +1973,23 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                 _write(rows)
             _feedback_in_flight[key] = delivery
         return True
+
+
+def _claim_undelivered_notice(link, snapshot, entries, delivery, error, intent, prompt, feedback):
+    """Reserve just the worker notice while normal delivery remains blocked on this link."""
+    with _lock:
+        rows = _read()
+        stored, cap = _delivery_target(rows, link, snapshot, entries, delivery)
+        if (stored is None or stored.get('delivery_error') != error
+                or any(field in stored for field in UNDELIVERED_FIELDS)
+                or cap.get('feedback_turn') != snapshot.get('feedback_turn')):
+            return False
+        field, value = intent
+        stored[field] = value
+        _record_feedback(cap, prompt, feedback)
+        _write(rows)
+        _feedback_in_flight[_cap_key(link)] = delivery
+    return True
 
 
 def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_feedback=None,
@@ -2255,7 +2311,7 @@ def _can_send(entry, state, clear):
     return (state == 'Idle' or state == 'Working' and entry.get('agent') == 'claude') and clear(entry['id'])
 
 
-def _send_message(entry, text, state, send, clear, *, accept_unknown=False):
+def _send_message(entry, text, state, send, clear, *, accept_unknown=False, report_failure=False):
     if not _can_send(entry, state, clear):
         return False
     try:
@@ -2264,9 +2320,13 @@ def _send_message(entry, text, state, send, clear, *, accept_unknown=False):
     except (DraftUnverified, DeliveryUncertain):
         raise
     except UnconfirmedDelivery:
+        if report_failure:
+            raise
         if not accept_unknown:
             return False
     except (DraftError, RuntimeError):
+        if report_failure:
+            raise
         return False
     _last_sent[entry['id']] = time.monotonic()
     return True
@@ -2282,6 +2342,7 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
                  *, kind=None, blocking=False, notice=None, peer_links=None, intent=None,
                  guarded_send=None, ready_state=None):
     prompt = feedback = None
+    undelivered = notice is not None and notice[0] == 'delivery_error'
     # A later notice in this step must not release an earlier delivery's reservation.
     already_reserved = _feedback_in_flight.get(_cap_key(link)) is delivery
 
@@ -2292,6 +2353,8 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
         sent_at = time.time()
         prompt = [kind, sent_at] if kind is not None else None
         feedback = {'sent_at': sent_at, 'phase': 'queued' if state == 'Working' else 'pending'}
+        if undelivered:
+            return _claim_undelivered_notice(link, snapshot, entries, delivery, notice[1], intent, prompt, feedback)
         return _linked(link, snapshot, entries, delivery=delivery, blocking=cap if blocking else None,
                        notice=notice, peer_links=peer_links, intent=intent, prompt=prompt, feedback=feedback)
 
@@ -2303,12 +2366,18 @@ def _send_worker(link, cap, snapshot, worker, text, state, send, clear, entries,
     elif not ready():
         return False
     try:
-        sent = _send_message(worker, text, state, send, clear, accept_unknown=intent is not None)
-    except (DraftUnverified, DeliveryUncertain) as exc:
-        if isinstance(exc, DraftUnverified):
+        sent = _send_message(worker, text, state, send, clear, accept_unknown=intent is not None,
+                             report_failure=undelivered)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        if not undelivered and not isinstance(exc, (DraftUnverified, DeliveryUncertain)):
+            raise
+        if not isinstance(exc, UnconfirmedDelivery):
             _cancel_send(link, delivery, intent, prompt=prompt, feedback=feedback,
                          prior_feedback=snapshot.get('feedback_turn'), keep_reservation=True)
-        link['delivery_error'] = {'pane': worker['id'], 'message': str(exc)}
+        if undelivered:
+            link['undelivered_notice_error'] = str(exc)
+        else:
+            link['delivery_error'] = {'pane': worker['id'], 'message': str(exc)}
         return False
     if not sent:
         _cancel_send(link, delivery, intent, prompt=prompt, feedback=feedback,
@@ -2419,6 +2488,25 @@ def _send_stall_notice(link, request_id, cap, snapshot, entries, status, send, c
                     guarded_send=request_send, ready_state=status):
         link.pop('stall_notice')
         link.pop('stall_notice_ticks', None)
+
+
+def _send_undelivered_notice(link, error, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    if error['pane'] != link['reviewer'] or any(field in link for field in UNDELIVERED_FIELDS):
+        return
+    worker = entries.get(link['worker'])
+    if (worker is None or helper_tabs._thread(worker) != link.get('worker_thread')
+            or not _reviewer_ready(link, entries) or status(worker)['state'] != 'Idle'):
+        return
+    request_id = error.get('request', {}).get('request_id')
+    subject = f'Review request {request_id}' if request_id else 'A review request'
+    # Only the first sentence: the rest of the message tells Mak what to do in the reviewer tab.
+    reason = re.split(r'(?<=\.)\s', ' '.join(error['message'].split()), maxsplit=1)[0]
+    text = f"{UNDELIVERED_HEAD}{subject} did not reach reviewer tab {link['reviewer']}: {reason} {UNDELIVERED_TAIL}"
+    marker = request_id or 'unknown'
+    if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
+                    kind=UNDELIVERED_SOURCE, notice=('delivery_error', error), intent=('undelivered_notice_sent', marker),
+                    guarded_send=request_send, ready_state=status):
+        link['undelivered_notice_sent'] = marker
 
 
 def _prompt_kind(marker):
@@ -2564,6 +2652,12 @@ STALL_PROMPT = re.compile(rf'{re.escape(STALL_HEAD)}%[0-9]+ to review id (?P<req
 STALL_POINTER = '[Tether stalled review]'
 STALL_POINTER_PATTERN = re.compile(
     rf'{re.escape(STALL_POINTER)} Review id: (?P<request_id>[0-9a-f]{{8}})\. Read the full text in .+')
+UNDELIVERED_HEAD = '[Tether review] '
+UNDELIVERED_TAIL = ('The review is not approved: do not push, deploy or merge on it. Tell Mak in one line that the '
+                    'review request waits in the reviewer tab, then stop and wait. Do not type in the reviewer tab.')
+UNDELIVERED_PROMPT = re.compile(
+    rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
+    rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
 GRANT_HEAD = '[Tether review] Mak allowed 2 more review rounds'
 GRANT_ACTION = 'Fix the open findings from the last review, then stop and wait.'
 GRANT_PROMPT = re.compile(
@@ -2576,6 +2670,7 @@ REVIEW_POINTERS = {
     'review-correction': '[Tether review correction]',
     'review-notice': '[Tether review parent notice]',
     'review-grant': '[Tether review grant]',
+    UNDELIVERED_SOURCE: '[Tether undelivered review request]',
 }
 
 
@@ -2627,6 +2722,8 @@ def _relay_source(text):
         return 'review-notice'
     if _stall_message(text):
         return 'review-stall'
+    if UNDELIVERED_PROMPT.fullmatch(text.rstrip()):
+        return UNDELIVERED_SOURCE
     if text.startswith(CORRECTION_HEAD) and any(text.rstrip().endswith(f'{CORRECTION_ACTION} {end}')
             for end in (CORRECTION_PAUSED, CORRECTION_REQUESTED, CORRECTION_WAIT)):
         return 'review-correction'
@@ -2850,7 +2947,7 @@ def _turn_ended_on_limit(worker):
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None,
-          *, peer_named_retry=False):
+          *, recovery_status, peer_named_retry=False):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -2875,7 +2972,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         return _lost(link, 'worker conversation changed')
     link.pop('lost_ticks', None)
     link.pop('lost_reason', None)
-    if link.get('delivery_error'):
+    if error := link.get('delivery_error'):
+        request = error.get('request')
+        if error['pane'] == reviewer['id'] and request and review_reply is not None:
+            reply = review_reply(reviewer, request['request_id'])
+            if ((reply is REPLY_INTERRUPTED or isinstance(reply, str) and reply.strip())
+                    and recovery_status(reviewer).get('state') == 'Idle'):
+                _record_request(link, request)
+                for field in ('delivery_error', *UNDELIVERED_FIELDS):
+                    link.pop(field, None)
+                # Save the request before the next step uses the normal guarded reply path.
         return link
     state = status(worker)['state']
     on_hold = link.get('held', False)
@@ -2895,7 +3001,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     # A marker left by another turn must not block work.
     notice_turn = ((feedback := cap.get('feedback_turn')) is not None
                    and any([kind, feedback['sent_at']] in cap.get('review_prompts', ())
-                           for kind in ('review-correction', 'review-stall')))
+                           for kind in ('review-correction', 'review-stall', UNDELIVERED_SOURCE)))
     # Older watchers could queue a stall notice during the worker's previous turn.
     queued_stall_notice = (notice_turn and feedback['phase'] == 'queued'
                            and ['review-stall', feedback['sent_at']] in cap['review_prompts'])
@@ -3694,7 +3800,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             except (DraftUnverified, DeliveryUncertain) as exc:
                 if isinstance(exc, DraftUnverified):
                     _cancel_send(link, delivery, intent, keep_reservation=True)
-                link['delivery_error'] = {'pane': reviewer['id'], 'message': str(exc)}
+                link['delivery_error'] = {'pane': reviewer['id'], 'message': str(exc), 'request': request}
             except UnconfirmedDelivery:
                 # A named retry restarts a review only on a confirmed send.
                 delivered = bool(resend) and not (named or link.get('named_paused'))
@@ -3771,7 +3877,8 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                 return False, None
             if stored.get('cap_reset') != snapshot.get('cap_reset'):
                 return False, None
-            if not reserved and link is not None and old.get('resend_from') != link.get('resend_from'):
+            if not reserved and link is not None and any(old.get(field) != link.get(field)
+                    for field in ('resend_from', 'delivery_error')):
                 return False, None
             if (not reserved and link is not None and updated is not None
                     and any(updated.get(field) and updated.get(field) != old.get(field)
@@ -3802,6 +3909,9 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                         merged_link.pop('held_work', None)
                         if reserved:
                             merged_link.pop('resend_intent', None)
+                        if old.get('delivery_error'):
+                            for field in UNDELIVERED_FIELDS:
+                                merged_link.pop(field, None)
                     if not reserved and old.get('stale_correction') != link.get('stale_correction'):
                         # A request send must not restore a correction another tick has already retired.
                         merged_link.pop('stale_correction', None)
@@ -3875,8 +3985,14 @@ def _send_stall_alert(link, notify):
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
-            worker_reply=None, turn_reply=None, turn_open=None, read_stall_notice=None):
+            worker_reply=None, turn_reply=None, turn_open=None, read_stall_notice=None, sampled_status=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
+    sampled_status = sampled_status or {}
+
+    def recovery_status(entry):
+        # Recovery uses the monitor's existing sample and never asks for a second screen read.
+        return sampled_status.get(entry['id'], {})
+
     if turn_open is not None:
         def with_turn_state(read_status):
             def read(entry):
@@ -3887,6 +4003,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             return read
 
         status = with_turn_state(status)
+        recovery_status = with_turn_state(recovery_status)
         if fresh is not None:
             fresh = with_turn_state(fresh)
     try:
@@ -3952,6 +4069,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 delivery, work_mark, review_reply, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
+                                recovery_status=recovery_status,
                                 peer_named_retry=cap_version in unreadable_caps)
                 if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
                     if snapshot.get('unreadable'):
@@ -3961,7 +4079,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                         else:
                             cap.pop('scope_reset', None)
                     updated['seen_working'] = False
-                if updated is not None and 'resend_ticks' in current and 'resend_ticks' in updated:
+                if (updated is not None and not updated.get('delivery_error')
+                        and 'resend_ticks' in current and 'resend_ticks' in updated):
                     updated['resend_ticks'] += 1
                     if updated['resend_ticks'] >= RESEND_TICKS:
                         latest = last_reply(by_pane[updated['reviewer']]) if updated['reviewer'] in by_pane else ''
@@ -3970,6 +4089,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     if _stall_notice_waits(updated):
                         updated['stall_notice_ticks'] = updated.get('stall_notice_ticks', 0) + 1
                 # Only send notices that were already stored and still apply after this step.
+                if (updated is not None and 'lost_reason' not in updated and (error := current.get('delivery_error'))
+                        and updated.get('delivery_error') == error):
+                    _send_undelivered_notice(updated, error, cap, snapshot, by_pane, fresh or status,
+                                             send, clear, delivery, request_send)
                 if (turn_reads.get(key, False) is not None and updated is not None
                         and 'lost_reason' not in updated and 'delivery_error' not in updated
                         and 'verdict' not in reply_effect):
