@@ -3803,12 +3803,13 @@ def runtime_types():
                     await params.result_callback({'error': run.failed_reason})
                     return
                 # A second call may have used the grant while the store and destination were checked.
+                # The refusal takes the shared failure path below, so a false send claim is corrected (B766).
                 if (run is not self.tool_run
-                        or (response and response.turn != getattr(self.session, 'turn', None))
-                        or (reason is None and proposal is not self.session.pending_proposal)):
-                    await params.result_callback({'error': READBACK_REQUIRED})
-                    return
-                if reason is None and draft_readback.key != proposal.key:
+                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                    reason = 'This spoken request is no longer current.'
+                elif reason is None and proposal is not self.session.pending_proposal:
+                    reason = 'The send confirmation changed. Ask again.'
+                elif reason is None and draft_readback.key != proposal.key:
                     self.session.pending_proposal = None
                     reason = READBACK_REQUIRED
             if reason:

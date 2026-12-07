@@ -4489,6 +4489,49 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
                                  ['That did not go through.'])
 
+    async def test_stale_send_prompt_readback_corrects_false_send_claims(self):
+        # B766: a send_prompt refused because the run, turn or confirmation changed while the draft loaded
+        # takes the shared failure path, so a model "I have sent that." is corrected.
+        loop = asyncio.get_running_loop()
+        draft = draft_proposal(heard=False)
+        heard = draft_proposal()
+        confirmation = [{'role': 'assistant', 'content': friday.send_readback(heard)},
+                        {'role': 'user', 'content': 'Yes.'}]
+        new_turn = friday.Session.new_turn
+        session = None
+
+        def capture_session(current):
+            nonlocal session
+            session = current
+            new_turn(current)
+
+        for change, user, proposal, reason in (
+                ('turn', 'Send the Auth prompt to API Server.', None, 'This spoken request is no longer current.'),
+                ('turn', confirmation, heard, 'This spoken request is no longer current.'),
+                ('proposal', confirmation, heard, 'The send confirmation changed. Ask again.')):
+            with self.subTest(change=change, confirmed=proposal is not None):
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    else:
+                        session.pending_proposal = None
+
+                def load(args, turn):
+                    loop.call_soon_threadsafe(change_authority)
+                    return replace(draft, turn=turn)
+
+                with patch.object(friday.Session, 'new_turn', capture_session), \
+                        patch.object(friday, 'load_prompt_readback', side_effect=load), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(user, [
+                        ('', 1, [('send_prompt', {'topic': 'Auth'}, {'ok': True})]),
+                        (['I have s', 'ent that.'], 1, [])], proposal)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': reason})
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 ['That did not go through.'])
+
     async def test_browser_draft_guard_keeps_the_optional_new_chat_prompt_and_fails_closed(self):
         args = {'name': 'Docs', 'agent': 'codex'}
         for optional in ({}, {'prompt': ''}, {'prompt': None}, {'prompt': ' \n\ufeff\x85'}):
