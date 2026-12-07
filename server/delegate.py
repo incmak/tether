@@ -9,6 +9,7 @@ import time
 import unicodedata
 from uuid import uuid4
 
+import antigravity_models
 import antigravity_provider
 import codex_provider
 import helper_close
@@ -41,29 +42,56 @@ def task_models(home=None):
     claude += [{'id': row['slug'], 'label': row['name']} for row in model_catalog.claude()['models']]
     models = {'claude': claude, 'codex': codex}
     if antigravity_provider.status()['agy_installed']:
-        models['antigravity'] = []
+        # One read: the list and the loading flag belong to the same sign-in.
+        models['antigravity'], loading = antigravity_models.state()
+        if loading:
+            models['antigravity_loading'] = True
     return models
 
 
-def _check_model(agent, model, models):
-    if model is None and agent != 'antigravity':
-        return
-    if models is None and model is None:
-        # The install check alone: the full list can scan the Claude binary after an update (model_catalog.claude).
-        models = {'antigravity': []} if antigravity_provider.status()['agy_installed'] else {}
-    models = task_models() if models is None else models
-    if agent == 'antigravity' and agent not in models:
-        raise ValueError('Antigravity is not installed on this server.')
-    if model is not None:
+def _check_model(agent, model, models, *, credential=None):
+    if agent == 'antigravity':
+        vertex = credential == antigravity_provider.VERTEX
+        installed = antigravity_provider.status()['agy_installed'] if models is None or vertex else agent in models
+        if not installed:
+            raise ValueError('Antigravity is not installed on this server.')
+        if model is None:
+            return
+        rows = (antigravity_models.models(credential) if vertex else
+                antigravity_models.models() if models is None else models[agent])
+        allowed = [row['id'] for row in rows]
+    else:
+        if model is None:
+            return
+        models = task_models() if models is None else models
         allowed = [row['id'] for row in models.get(agent, [])]
         if agent == 'claude':
             allowed += [slug for slug, _ in CLAUDE_MODELS]
-        if not isinstance(model, str) or model not in allowed:
-            raise ValueError('Choose a model from the list.')
+    if not isinstance(model, str) or model not in allowed:
+        raise ValueError('Choose a model from the list.')
 
 
-def _launch_credential(agent, entry):
+def _check_launch_model(agent, model, credential):
+    """Check the model again against the list of the credential this launch uses: the sign-in can change after
+    validate, and agy -i starts its default model without a word for a model it does not offer."""
+    if agent == 'antigravity' and model is not None and model not in [row['id'] for row in antigravity_models.models(credential)]:
+        raise ValueError('The Antigravity sign-in changed and does not offer this model. Choose a model again.')
+
+
+def _check_effort(agent, model, effort):
+    if agent == 'antigravity' and model is not None and effort is not None:
+        raise ValueError('An Antigravity model sets its own effort. Send the model or the effort, not both.')
+    efforts = (*EFFORTS, 'ultra') if agent == 'codex' else EFFORTS
+    if effort is not None and effort not in efforts:
+        raise ValueError('Choose an effort from the list.')
+
+
+def _launch_credential(agent, entry, request=None):
     if agent == 'antigravity':
+        if request and request.get('credential') == antigravity_provider.VERTEX:
+            if not antigravity_provider.vertex_ready():
+                raise ValueError(antigravity_provider.VERTEX_MISSING)
+            return antigravity_provider.VERTEX
         try:
             return antigravity_provider.launch(entry)
         except RuntimeError as exc:
@@ -94,10 +122,9 @@ def validate(body, entries, models=None):
     agent = body.get('agent')
     if agent not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
-    _check_model(agent, body.get('model'), models)
-    efforts = (*EFFORTS, 'ultra') if agent == 'codex' else EFFORTS
-    if body.get('effort') is not None and body['effort'] not in efforts:
-        raise ValueError('Choose an effort from the list.')
+    _check_effort(agent, body.get('model'), body.get('effort'))
+    credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
+    _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
     if agent == 'antigravity' and review:
         raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
@@ -132,7 +159,8 @@ def validate(body, entries, models=None):
         raise ValueError('Context needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
     if review == 'source' and (not supported or not entry.get('writable')):
         raise ValueError('Review needs a writable Claude or Codex chat.')
-    _launch_credential(agent, entry)
+    if credential is None:
+        _launch_credential(agent, entry, body)
     return entry
 
 
@@ -276,7 +304,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         folder = cwd
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
-    credential = _launch_credential(agent, entry)
+    credential = _launch_credential(agent, entry, body)
+    _check_launch_model(agent, body.get('model'), credential)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -335,6 +364,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
 def check_place(body):
     """The place fields of POST /mobile/api/delegate (the New tab and New stack popovers): cwd or worktree, and a stack
     id (group) or a new stack name (stack). Agent tabs use other rules: there "group" is a --stack name."""
+    if 'credential' in body:
+        raise ValueError('Antigravity sign-in for new tasks comes from Plan usage.')
     if 'cwd' in body and 'worktree' in body:
         raise ValueError('Choose a folder or a new worktree, not both.')
     if 'stack' in body and 'group' in body:
@@ -346,8 +377,7 @@ def check_place(body):
 
 
 def first_task(value, models=None):
-    """The optional first task of a new session (POST tmux-sessions "task"): {agent, message, model?}. Returns a clean
-    dict or raises ValueError. Check it before the session is made, so a bad task makes no session."""
+    """Check the optional first task and return a clean dict before creating a session."""
     if not isinstance(value, dict) or value.get('agent') not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the first task.')
     agent = value['agent']
@@ -357,9 +387,16 @@ def first_task(value, models=None):
     if any(unicodedata.category(char) == 'Cc' and char not in '\n\t' for char in message):
         raise ValueError('The task contains terminal control characters.')
     model = value.get('model')
+    effort = value.get('effort') if agent == 'antigravity' else None
+    _check_effort(agent, model, effort)
     _check_model(agent, model, models)
     _launch_credential(agent, None)
-    return {'agent': agent, 'message': message, **({'model': model} if model is not None else {})}
+    task = {'agent': agent, 'message': message}
+    if model is not None:
+        task['model'] = model
+    if effort is not None:
+        task['effort'] = effort
+    return task
 
 
 def launch_in(pane, task, run=subprocess.run):
@@ -368,12 +405,14 @@ def launch_in(pane, task, run=subprocess.run):
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
     credential = _launch_credential(agent, None)
+    _check_launch_model(agent, task.get('model'), credential)
     name = task_name(task['message'])
     run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],
         check=True, capture_output=True, timeout=5)
     path = write_prompt(task['message'].strip())
-    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'), credential=credential)
+    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
+                             effort=task.get('effort'), credential=credential)
     run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
     run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
     return name

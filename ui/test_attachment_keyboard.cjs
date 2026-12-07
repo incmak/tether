@@ -72,6 +72,8 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
+      // Each load starts empty; IndexedDB would keep the draft that an earlier case typed.
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
       window.filesPickerCalls = []

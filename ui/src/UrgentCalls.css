@@ -1,0 +1,26 @@
+/* B350 step 5: Settings › Notifications › Urgent calls. Plain rows like the other server settings; no motion. */
+.urgent-calls .urgent-calls-off { color: var(--muted); }
+.urgent-calls-mode { margin-top: 10px; }
+.urgent-calls-hours { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 12px 0 0; padding: 0; border: 0; min-width: 0; }
+.urgent-calls-hours legend { padding: 0; margin-bottom: 6px; font-size: 14px; font-weight: 550; }
+.urgent-calls-hours label { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
+.urgent-calls-hours select, .urgent-calls-pin-form input { min-height: 44px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; }
+.urgent-calls-hours small { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+.urgent-calls-state { margin-top: 16px; }
+.urgent-calls-state ul { margin: 6px 0 0; padding: 0; list-style: none; font-size: 14px; line-height: 1.6; }
+.urgent-calls-state li { display: flex; align-items: center; gap: 6px; }
+.urgent-calls .review-entry > .urgent-calls-actions { display: flex; flex-direction: row; flex-wrap: wrap; gap: 8px; flex: none; }
+.urgent-calls-locked { color: var(--error) !important; }
+.urgent-calls-confirm, .urgent-calls-pin-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 4px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+.urgent-calls-confirm p { flex-basis: 100%; margin: 0 0 4px; font-size: 14px; }
+.urgent-calls-pin-form label { flex-basis: 100%; font-size: 14px; font-weight: 550; }
+.urgent-calls form.urgent-calls-pin-form input[type=password] { flex: none; width: 9ch; max-width: 9ch; font-variant-numeric: tabular-nums; letter-spacing: .2em; }
+.urgent-calls-pin-form .error { flex-basis: 100%; margin: 0; color: var(--error); font-size: 13px; }
+.urgent-calls-remove { color: var(--error); }
+.urgent-calls-status { min-height: 1lh; margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.urgent-calls-status:empty { min-height: 0; margin: 0; }
+.urgent-calls .error[role=alert] { margin: 6px 0 0; color: var(--error); font-size: 13px; }
+@media (max-width: 420px) {
+  .urgent-calls .review-entry { flex-direction: column; align-items: stretch; }
+  .urgent-calls .review-entry > button, .urgent-calls-actions { align-self: flex-start; }
+}

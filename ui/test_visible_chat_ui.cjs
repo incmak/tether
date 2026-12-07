@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, shotsDir } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS && shotsDir('visible-chat')
@@ -44,10 +44,8 @@ async function search(page, query, result) {
   await dialog.waitFor({ state: 'hidden' })
 }
 
-const seen = (page, id) => page.evaluate(id =>
-  JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0, id)
-const waitSeen = (page, id, finish) => page.waitForFunction(({ id, finish }) =>
-  (JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0) >= finish, { id, finish })
+const seen = async (page, id) => (await prefsSettled(page)).prefs.seen?.[`%${id}`] ?? 0
+const waitSeen = (page, id, finish) => prefsSettled(page, { seenAtLeast: { [`%${id}`]: finish } })
 const visibility = (page, state) => page.evaluate(state => {
   window.fixtureVisibility = state
   document.dispatchEvent(new Event('visibilitychange'))
@@ -64,9 +62,14 @@ async function openFixture(page, width, { linkedPane, shellPane, sideChat } = {}
   await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
   await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
   await page.addInitScript(initial => {
-    localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
-    localStorage.removeItem('tmux-chat.prefs.pending')
+    // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+    if (window === window.top) {
+      indexedDB.deleteDatabase('tether-prefs')
+      localStorage.setItem('tmux-chat.prefs.synced', '1')
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
+      localStorage.removeItem('tmux-chat.prefs.pending')
+      for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
+    }
     window.fixtureVisibility = 'visible'
     Object.defineProperties(document, {
       visibilityState: { get: () => window.fixtureVisibility },

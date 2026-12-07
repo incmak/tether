@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 import attention
 import injected_prompts
+import needs
 import paths
 from notification_priority import classify
 
@@ -353,13 +354,17 @@ RISKY = re.compile(r'\brm\b|\brmdir\b|\bdelete\b|\bdrop\b|\btruncate\b|--force\b
 
 
 def quick_approval(approval):
-    """The approval id when a notification may offer Approve and Deny: a live plain prompt with a one-time Yes and a No.
-    Plan menus and folder-trust prompts need the full view, so they get no buttons."""
+    """The approval id when a notification may offer Approve and Deny: a live plain prompt where the screen parser found
+    the one-time Yes and the No rows that respond_approval answers with (its `answers`). Plan menus and folder-trust
+    prompts need the full view, so they get no buttons."""
     if not isinstance(approval, dict) or not approval.get('actionable') or not approval.get('id'):
         return None
-    texts = [str(option.get('text', '')) for option in approval.get('options') or [] if isinstance(option, dict)]
-    once = any(re.match(r'Yes\b', text, re.I) and not re.search(r'always|don.t ask|remember|auto|manually|trust', text, re.I) for text in texts)
-    deny = any(re.match(r'No\b', text, re.I) for text in texts)
+    options = [option for option in approval.get('options') or [] if isinstance(option, dict)]
+    texts = [str(option.get('text', '')) for option in options]
+    answers = approval.get('answers') if isinstance(approval.get('answers'), dict) else {}
+    label = {option.get('id'): str(option.get('text', '')) for option in options}
+    once = answers.get('approve') in label
+    deny = re.match(r'No\b', label.get(answers.get('reject'), ''), re.I) is not None  # Deny never picks Cancel or Exit.
     special = any(re.search(r'keep planning|trust|auto mode|manually approve', text, re.I) for text in texts)
     summary = ' '.join(re.sub(r'[\u2500-\u257f]', ' ', str(approval.get('text') or '')).split())
     # Risky or long requests are approved in the app, where the whole request is on screen.
@@ -409,6 +414,7 @@ class Notifier:
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
         self.seen = {}
+        self.holds = needs.AutoBlockHold()
 
     def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
@@ -418,6 +424,7 @@ class Notifier:
         if state != record['state']:
             record['state'], record['since'] = state, now
         if state == 'Working':
+            self.holds.forget(entry['id'])
             record['worked'] = record['worked'] if record['worked'] is not None else now
             record['sent'] = None
             return
@@ -432,6 +439,8 @@ class Notifier:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
+        if self.holds.holding(entry['id'], token if kind in ('approval', 'input') else None, status, now):
+            return
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)
@@ -477,6 +486,8 @@ class Notifier:
         if quick:
             # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if entry.get('agent') == 'antigravity':
+                payload['deny'] = False  # Approve and Open only: a quick Deny is not bound to the verified chooser (B967).
             if 'holdEpoch' in status:
                 payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

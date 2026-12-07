@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeft, ChevronRight, Search, X } from 'lucide-react'
 import type { Api } from './api'
-import { recentModeChoice } from './prefs'
+import { RECENT_MODES, recentModeChoice } from './prefs'
 import type { Prefs } from './prefs'
 import { useModal } from './hooks'
 import { SCHEMES, schemeById } from './schemes'
@@ -35,6 +35,7 @@ import { AppIdentitySettings } from './AppIdentity'
 import { ActivityLog } from './ActivityLog'
 import { CommandHistory } from './CommandHistory'
 import { TimeZoneSetting } from './TimeZoneSetting'
+import { UrgentCalls } from './UrgentCalls'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
 
@@ -118,7 +119,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('terms', 'workspace', 'tmux words', 'pane split tab terminology ctrl-b', <Toggle title="tmux words" note="Use pane, split and Ctrl-b in place of Tether’s terms." checked={prefs.tmuxWords} onChange={tmuxWords => update(() => ({ tmuxWords }))} />),
     item('header-swipe', 'workspace', 'Swipe on the tab bar scrolls it', 'trackpad two finger swipe gesture header tab bar stacks scroll back forward history mac', <Toggle title="Swipe on the tab bar scrolls it" note="On a trackpad, swipe with two fingers over a chat’s tabs or stacks, or just above them, to scroll that row. The swipe does not go Back or Forward anywhere in the chat’s header. Off: it goes Back or Forward, as on the rest of the page." scope="This device" checked={prefs.headerSwipe} onChange={headerSwipe => update(() => ({ headerSwipe }))} />),
     item('tab-fit', 'workspace', TAB_FIT_LABEL, 'workspace tab bar width squeeze scroll fit', <Field scope="This device"><Choice legend={TAB_FIT_LABEL} name="tab-fit" value={prefs.tabFit} options={[[ 'squeeze', 'Squeeze' ], [ 'scroll', 'Scroll' ]]} onChange={tabFit => update(() => ({ tabFit }))} /></Field>),
-    item('recent-mode', 'workspace', 'Recent tabs', 'recent history tabs dropdown strip', <Field scope="This device"><Choice legend="Recent tabs" name="recent-mode" value={prefs.recentMode} options={[[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ]]} onChange={recentMode => update(() => recentModeChoice(recentMode))} /></Field>),
+    item('recent-mode', 'workspace', 'Recent tabs', 'recent history tabs dropdown strip tab row inline', <Field scope="This device"><Choice legend="Recent tabs" name="recent-mode" value={prefs.recentMode} options={RECENT_MODES} onChange={recentMode => update(() => recentModeChoice(recentMode))} /></Field>),
     item('preview', 'workspace', 'Live reply preview', 'claude response stream messages', <Toggle title="Live reply preview" note="Show Claude’s reply as it arrives." checked={prefs.liveReplyPreview} onChange={liveReplyPreview => update(() => ({ liveReplyPreview }))} />),
     item('attention', 'workspace', 'Attention mode', 'waiting on you needs you ask oldest handled snooze remind tomorrow digest daily summary later stale automation', <>
       <Toggle title="Attention mode" note="Keep a tab in “Waiting on you” until you answer it, mark it handled or snooze it." checked={prefs.attention} onChange={attention => update(() => ({ attention }))} />
@@ -135,6 +136,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('friday-acts', 'voice', `${ASSISTANT} can act in Tether`, 'friday live assistant voice call act agency open show switch go to chat session tab panel screen window navigate', <Toggle title={`${ASSISTANT} can act in Tether`} note={`When you ask, ${ASSISTANT} opens chats, sessions and panels on your screen. Off: ${ASSISTANT} leaves your screen as it is.`} checked={prefs.fridayActs} onChange={fridayActs => update(() => ({ fridayActs }))} />),
     item('command-history', 'voice', 'Command history', 'command history friday assistant voice call said spoken typed words answers transcript delete remove erase clear forget privacy search', <CommandHistory api={api} />),
     item('notifications', 'notifications', 'Push notifications', 'alerts permissions approvals urgent important background delivery sound silent test', <section className="preferences-nested"><Notifications api={api} /></section>),
+    item('urgent-calls', 'notifications', 'Urgent calls', 'urgent call phone ring briskbot teams pin approve deny do not disturb dnd daytime hours night test call', <Field scope="This server"><UrgentCalls api={api} /></Field>),
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
     item('task-auto-close', 'agents', TASK_AUTO_CLOSE, 'done tasks auto close 24 hours tabs untouched', <TaskAutoClose api={api} />),

@@ -128,10 +128,12 @@ async function openPage(page, origin, sessions, theme, colors = COLOURS, look, r
     }
     return serveLocal(route)
   })
-  await page.addInitScript(({ theme, look }) => {
+  // A synced device: its cache holds the server copy, colours included, so the first paint has them. The server copy
+  // can arrive after the first tab shows (prefs.ts pull opens the local store first).
+  await page.addInitScript(({ theme, look, colors }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme, voiceOff: true, agentBubble: false, ...look && { look } }))
-  }, { theme, look })
+    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme, voiceOff: true, agentBubble: false, colors, ...look && { look } }))
+  }, { theme, look, colors })
   await page.goto(`${origin}/chat/?session=%251`)
   await page.locator(ready).first().waitFor()
   if (look?.custom?.theme) await page.waitForFunction(({ bg, sidebar = bg }) => {

@@ -19,7 +19,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import wave
 
 
-RATE = 16000
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
+from call_audio import RATE, make_wav, resample
 POLL_SECONDS = 0.5
 HTTP_TIMEOUT = 10
 PROMPTS = (
@@ -35,29 +36,6 @@ RECORDING_FIELDS = ('recordingLocation', 'recordingAccessToken')
 
 class GateError(Exception):
     """An error message safe for the report and the terminal."""
-
-
-def resample(samples, source_rate):
-    if source_rate == RATE or not len(samples):
-        return samples
-    last = len(samples) - 1
-    count = (len(samples) * RATE + source_rate - 1) // source_rate
-    result = []
-    for frame in range(count):
-        left, fraction = divmod(frame * source_rate, RATE)
-        a, b = samples[left], samples[min(left + 1, last)]
-        result.append(a + (b - a) * fraction / RATE)
-    return result
-
-
-def make_wav(samples, source_rate):
-    pcm = [max(-32768, min(32767, round(sample * 32768)))
-           for sample in resample(samples, source_rate)]
-    output = io.BytesIO()
-    with wave.open(output, 'wb') as wav:
-        wav.setparams((1, 2, RATE, 0, 'NONE', 'not compressed'))
-        wav.writeframes(struct.pack(f'<{len(pcm)}h', *pcm))
-    return output.getvalue()
 
 
 def audio_header(header):
@@ -335,7 +313,6 @@ class Call:
 
 def friday_speech():
     """Load only Friday's speech models, using the same local files and cache."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
     import friday_agent as friday
 
     env = os.environ

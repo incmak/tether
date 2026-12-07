@@ -1,5 +1,7 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 import hashlib
 from io import BytesIO
@@ -22,13 +24,17 @@ from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, cap
 import antigravity
 import antigravity_provider
 import approval_identity
+from approval_labels import APPROVAL_ONCE, APPROVAL_REJECT, one_time_index, reject_index
 import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
+import codex_wrap
+from codex_wrap import _codex_minimum_cells
 import detection_rules
 import fallback_recorder
 import groups
 import login_flow
+import model_picker
 import paths
 import procinfo
 import window_size
@@ -526,10 +532,12 @@ def fork_chat(entry, entries, cwd, run=subprocess.run):
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
 
 
-def capture(entry, run=subprocess.run, styled=False, *, join_wrapped=False):
-    text = run([paths.TMUX, 'capture-pane', *(['-e'] if styled else []), *(['-J'] if join_wrapped else []),
-                '-p', '-t', entry['id']],
-               check=True, capture_output=True, text=True, timeout=5).stdout
+def capture(entry, run=subprocess.run, styled=False, *, join_wrapped=False, draft_width=False):
+    command = [paths.TMUX, 'capture-pane', *(['-e'] if styled else []), *(['-J'] if join_wrapped else []),
+               '-p', '-t', entry['id']]
+    if draft_width:
+        command += [';', 'display-message', '-p', '-t', entry['id'], 'tether-width=#{pane_width}']
+    text = run(command, check=True, capture_output=True, text=True, timeout=5).stdout
     return OSC.sub('', text) if styled else text
 
 
@@ -542,10 +550,30 @@ def capture_screen(entry, lines=80, run=subprocess.run):
 
 
 COUNTDOWN = re.compile(r'(block\s+this\s+request\s+in\s+)(?:\d+[:hms.]?\s?)+', re.I)
+AUTO_BLOCK_NOTICE = detection_rules.pattern('claude', 'AUTO_BLOCK_NOTICE', groups=2)
+
+
+def claude_auto_block(screen, card=None):
+    """Read the auto-block countdown immediately above the approval question. `card`: approval(screen, True)."""
+    card = approval(screen, True) if card is None else card
+    if card is None:
+        return None
+    tail = [line.strip() for line in card['text'].rstrip().splitlines()[-3:]]
+    for count, line in enumerate(reversed(tail), 1):
+        if line.startswith('⚠ Claude Code will automatically block this request in'):
+            match = AUTO_BLOCK_NOTICE.fullmatch(' '.join(tail[-count:]))
+            if match:
+                # The card hides box rules. Check the physical rows so command text stays inside its box.
+                rows = '\n'.join(row.strip() for row in ANSI_SGR.sub('', screen).splitlines())
+                above, _, _ = rows.rpartition('\nDo you want to proceed?\n')
+                if above.rstrip().splitlines()[-count:] == tail[-count:]:
+                    return int(match[1]) * 60 + int(match[2])
+            break
+    return None
+
+
 DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
-APPROVAL_REJECT = re.compile(r'(?:No\b|Reject\b|Cancel\b|Exit\b|Don.t trust\b|Do not trust\b)', re.I)
-APPROVAL_ONCE = re.compile(r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', re.I)
 # The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
 # paths and command names (its consent-row factory); a path prints bold and may be absolute, ~/ or relative.
 CLAUDE_PERMISSION_ALLOW = re.compile(
@@ -583,7 +611,33 @@ def joined_lines(lines):
 
 
 
-def approval(screen, claude=False, *, show_unknown=False):
+AGY_COMMAND_QUESTION = 'Run this command?'
+AGY_COMMAND_ROWS = (re.compile(r'Yes, run command'),
+                    re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
+                    re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
+                    re.compile(r'No, cancel'))
+AGY_COMMAND_FOOTER = (re.compile(r'  ↑/↓ Navigate · tab Amend · ctrl\+g\b'), re.compile(r'esc to cancel\b'))
+
+
+def _agy_command_chooser(lines, start, question_end, choices, options):
+    """The Antigravity CLI 1.5.25 "Run this command?" chooser exactly as captured (fixtures/antigravity_1.5.25_approval):
+    the one-line question, then four rows in their order, each starting "> N. " or "  N. ". Row 1 and row 4 take one line;
+    rows 2 and 3 may wrap. A blank line, the two footer lines and only blank lines follow. Anything else is unknown, so
+    the one-time label behind it never gets an Approve target."""
+    if (lines[start].strip() != AGY_COMMAND_QUESTION or question_end != start + 1 or len(options) != len(AGY_COMMAND_ROWS)
+            or choices[0][0] != start + 1 or choices[1][0] != start + 2):
+        return False
+    rows = [pattern.fullmatch(option['text']) for pattern, option in zip(AGY_COMMAND_ROWS, options)]
+    if not all(rows) or rows[1][1] != rows[2][1]:
+        return False
+    if not all(re.match(rf'(?:> |  ){number}\. \S', lines[choice[0]]) for number, choice in enumerate(choices, 1)):
+        return False
+    tail = lines[choices[-1][0] + 1:]
+    return (len(tail) >= 3 and not tail[0].strip() and AGY_COMMAND_FOOTER[0].match(tail[1]) is not None
+            and AGY_COMMAND_FOOTER[1].match(tail[2]) is not None and not any(line.strip() for line in tail[3:]))
+
+
+def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Expose the native chooser; every submitted choice requires an explicit
     # user selection tied to this exact request. Never auto-accept a default.
     claude = claude or show_unknown
@@ -620,10 +674,10 @@ def approval(screen, claude=False, *, show_unknown=False):
             choices.append((i, bool(match[1]), match[2]))
             choice_numbers.append(len(choices))
             columns.append(match.start(2))
-    reject = next((i for i, c in enumerate(choices) if APPROVAL_REJECT.match(c[2])), None)
+    reject = reject_index(c[2] for c in choices)
     if not choices or (reject is None and not (
             claude and (plan or CLAUDE_PERMISSION_QUESTION.fullmatch(question)
-                        and any(APPROVAL_ONCE.fullmatch(choice[2]) for choice in choices)))):
+                        and one_time_index(choice[2] for choice in choices) is not None))):
         return None
     selected = next((i for i, c in enumerate(choices) if c[1]), None)
     # Fingerprint includes the visible tool request, independent of cursor position.
@@ -644,6 +698,7 @@ def approval(screen, claude=False, *, show_unknown=False):
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
     options = []
     numbers = []
+    gap = False
     last = choices[-1][0] + 1
     for index, (line, _, label) in enumerate(choices):
         number = choice_numbers[index]
@@ -671,6 +726,8 @@ def approval(screen, claude=False, *, show_unknown=False):
                     complete = False  # A foreign row (including a new frame) interrupts the choice list.
                 break
             if not part.strip() or RULE_LINE.match(part) or INPUT_HINT.search(part) or re.match(r'^\s*(?:Enter|Esc)\b', part, re.I):
+                if index + 1 < len(choices):
+                    gap = True  # Rows between two choices were left out of the options.
                 break
             continuation.append(part.strip())
             if index == len(choices) - 1:
@@ -689,7 +746,10 @@ def approval(screen, claude=False, *, show_unknown=False):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    once = next((i for i, option in enumerate(options) if APPROVAL_ONCE.fullmatch(option['text'])), None)
+    # Antigravity's "Yes, run command" counts only in its own command chooser, matched row for row (B967 review 3).
+    agy_command = (agent == 'antigravity' and not claude and not gap
+                   and _agy_command_chooser(lines, start, question_end, choices, options))
+    once = one_time_index((option['text'] for option in options), agy_command=agy_command)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -704,12 +764,20 @@ def approval(screen, claude=False, *, show_unknown=False):
             'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': reject,
+            '_reject': reject, '_agy_command': agy_command,
+            # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
+            # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
+            'answers': {'approve': None if once is None else numbers[once],
+                        'reject': None if reject is None else numbers[reject]},
             # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
             # trust option. The question names files the agent chose, so its words alone never decide this.
             '_trust': trust and (claude or not any(
                 NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
                 re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
+
+
+def antigravity_approval(screen):
+    return approval(screen, agent='antigravity')
 
 
 def claude_approval_request(lines, question, tops, plan):
@@ -1053,6 +1121,52 @@ class ScreenPromptChanged(RuntimeError):
         detail = (f' Claude Code {version} may have changed the screen.' if version else
                   ' A newer Claude Code version may have changed the screen. Tether knows screens through 2.1.337.')
         super().__init__('The terminal prompt changed or could not be verified. Review it before sending a key.' + detail)
+
+
+class AntigravityTrustRequired(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'Antigravity is asking whether to trust this folder. '
+                              'Answer with Yes or No in the chat; Esc and other keys close Antigravity here.')
+
+
+class AntigravityScreenUnreadable(ScreenPromptChanged):
+    def __init__(self, entry):
+        version = _agent_version(entry)
+        update = f'Antigravity {version}' if version else 'An Antigravity update'
+        RuntimeError.__init__(self, 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                              f'Open the terminal to check. {update} may have changed its screen.')
+
+
+class AntigravityPanelKeyRefused(ScreenPromptChanged):
+    def __init__(self):
+        RuntimeError.__init__(self, 'This Antigravity panel does not offer that key. Open the terminal to use it.')
+
+
+def require_antigravity_key_screen(entry, key, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    card = approval(screen)
+    if card and card.get('_trust'):
+        raise AntigravityTrustRequired()
+    rows = [row.rstrip() for row in screen.splitlines()]
+    if panel := antigravity_panel(rows):
+        if key not in panel['keys']:
+            raise AntigravityPanelKeyRefused()
+        return
+    if (box := _antigravity_composer(rows)) and not AGY_PANEL_HEADER.fullmatch(' '.join(box[2].split())):
+        # A clipped panel header can look like an indented composer footer.
+        return
+    if card and card['actionable']:
+        return
+    raise AntigravityScreenUnreadable(entry)
+
+
+def require_antigravity_type_screen(entry, run=subprocess.run):
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    if antigravity_input_box(screen.splitlines(), busy_ok=True):
+        return
+    if (approval(screen) or {}).get('_trust'):
+        raise AntigravityTrustRequired()
+    raise AntigravityScreenUnreadable(entry)
 
 
 class AntigravityStopRefused(ScreenPromptChanged):
@@ -1975,7 +2089,10 @@ def _settings_row(lines):
 
 
 def _has_input_hint(lines, agent):
-    return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
+    if not INPUT_HINT.search(joined_lines(hint_rows(lines, agent))):
+        return False
+    # A verified busy Antigravity composer uses "esc to cancel" for its running turn.
+    return agent != 'antigravity' or antigravity_stop_state('\n'.join(lines)) is not True
 
 
 def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
@@ -2377,6 +2494,14 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
                                   parse_screen=parse_screen, read_only=read_only)
             if entry['agent'] == 'claude':
                 status = ask_bridge.overlay(entry, status)
+                ask = (status.get('attention') or {}).get('askBridge')
+                if ((status['state'] == 'Approval' and status.get('approval'))
+                        or (status['state'] == 'Input needed' and ask and ask.get('kind') not in ('ask', 'plan'))):
+                    # The memoized card: a frame that holds still is parsed once (test_pane_status_memo).
+                    card = parse_screen(_claude_approval, screen)
+                    left = claude_auto_block(screen, card) if card else None
+                    if left is not None:
+                        status['autoBlock'] = {'left': left}
         text_id = (status.get('approval') or {}).get('id')
         if text_id and styled_screen is not None and entry['agent'] != 'claude':
             trust = bool((parse_screen(approval, screen) or {}).get('_trust'))
@@ -2394,6 +2519,8 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
     if text_id and entry['agent'] != 'claude':
         status['approval']['id'] = identifier
         status['approval']['text_id'] = text_id
+        if entry['agent'] == 'antigravity' and trust:
+            status['approval']['screenKeys'] = []
     if status.get('attention'):
         status['attention'] = deepcopy(status['attention'])
     if not read_only and (status.get('attention') or {}).get('reason') != 'command-center':
@@ -2519,7 +2646,7 @@ CODEX_STARTUP_ART_ROWS = 17
 CODEX_STARTUP_ART_SHA256 = 'f58a7b6c6e311096a01200ebcff7600ab22014dba05bccd9dd7258866221f49c'
 # GPT-<dotted version> and optional name words ("GPT-6.2-Sol", "GPT-6-Luna", "GPT-6.1"), then the effort and speed.
 CODEX_IDLE_MODEL = re.compile(r'GPT-\d+(?:\.\d+)*(?:-[A-Z][A-Za-z0-9]*)*'
-                              r'(?: (?:minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
+                              r'(?: (?:default|minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
 CODEX_IDLE_STATUS_FIELD = re.compile(
     r'No changes|Ask for approval|Approve for me|granular'
     r'|Context \d+(?:\.\d+)?% (?:used|left)|(?:weekly|5h|7d) \d+(?:\.\d+)?% (?:used|left)')
@@ -2785,7 +2912,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
-    pending = parse_screen(_claude_approval if entry['agent'] == 'claude' else approval, screen)
+    pending = parse_screen({'claude': _claude_approval, 'antigravity': antigravity_approval}.get(entry['agent'], approval), screen)
     if pending:
         if not read_only:
             prompt_actions.ledger.forget(entry['id'])
@@ -2813,6 +2940,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                               detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
             return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     registry = {}
+    idle_state = 'Idle'
     if entry['agent'] == 'claude':
         registry = {} if screen_only else claude_registry(entry)
         working = parse_screen(claude_screen_working, screen) is True or registry.get('status') == 'busy'
@@ -2822,12 +2950,14 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         working = not screen_only and transcript_busy(entry.get('transcript'))
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
-        # The hook report and agy's own status row on the composer (B579). Reply text can quote the row, so the
-        # reader refuses unknown screens and only an unindented spinner row on the top rule counts.
-        working = (report.get('agent_state') in BUSY_STATES
-                   or parse_screen(antigravity_screen_working, screen) is True)
+        screen_working, has_composer = parse_screen(_antigravity_screen_activity, screen)
+        working = report.get('agent_state') in BUSY_STATES or screen_working is True
+        if screen_working is None and has_composer:
+            idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
-            return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
+            text = ('Antigravity waits for tool confirmation. Check the terminal view.'
+                    if entry.get('agy_credential') == antigravity_provider.VERTEX else screen.strip())
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text, 'actionable': False}}
     else:
         working = False
     info = None
@@ -2850,8 +2980,9 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
                                dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen,
                                read_only=read_only, screen_only=screen_only)
+    state = 'Working' if working else idle_state
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
-        return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': needed}
+        return {'state': state, 'approval': None, 'attention': needed}
     if needed:
         return {'state': 'Input needed', 'approval': None, 'attention': needed}
     if waiting_approval(registry) and (_attention_seen.get(entry['id']) or {}).get('reason') != 'menu':
@@ -2860,7 +2991,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                   'worker request': 'A worker agent is waiting for your permission.'}.get(registry['waitingFor'], registry['waitingFor'])
         text = reason + '\n\n' + '\n'.join(screen.rstrip().splitlines()[-20:])
         return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
-    status = {'state': 'Working' if working else 'Idle', 'approval': None}
+    status = {'state': state, 'approval': None}
     if (not read_only and entry['agent'] == 'claude' and not working
             and (reply := suggestion(entry, run, parse_screen=parse_screen))):
         status['suggestion'] = reply
@@ -2923,7 +3054,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
                 raise ConversationChanged('The Claude conversation changed. Reload its tab.')
     elif entry['agent'] == 'antigravity':
         if not entry.get('pending_conversation'):
-            lock = AGY_ROOT / 'presence' / (entry['thread'] + '.lock')
+            lock = Path(entry.get('agy_root') or AGY_ROOT) / 'presence' / (entry['thread'] + '.lock')
             if lock.exists():
                 if not any(target == lock for target in procinfo.resolved_fds(pid, proc)):
                     raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -2983,6 +3114,28 @@ def verify_codex(entry, run):
 
 class DraftError(RuntimeError):
     """The agent input box holds text, so sending would mix it with the new message."""
+
+
+class DraftUnverified(RuntimeError):
+    def __init__(self, *, too_long=False):
+        super().__init__('This message is too long for Tether to verify in the tab. Send a shorter message.'
+                         if too_long else
+                         'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
+                         'Review it in the tab and press Enter to send.')
+
+
+class UnconfirmedDelivery(RuntimeError):
+    """The message may have been submitted. Sending it again may duplicate it."""
+
+
+class DeliveryUncertain(UnconfirmedDelivery):
+    ENTER_MESSAGE = ('Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
+                     'Check the tab before you retry.')
+    HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
+                       'Check the tab before you retry.')
+
+    def __init__(self, message=None):
+        super().__init__(message or self.ENTER_MESSAGE)
 
 
 DRAFT_QUIET = 10
@@ -3080,7 +3233,8 @@ def small_pane_reason(entry, run=subprocess.run):
 # model ("GPT-6.2-Sol max · ~/project ·") and wraps anywhere (a long folder path fills whole rows), then one hint row
 # ("← for agents · ? for shortcuts", with an optional "⚠ 4 warnings · f2 to view"). Every row must fit: a phrase
 # somewhere in the rows is not enough (R8). Codex indents every footer row by exactly two spaces, wrapped rows too.
-CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*(?:\s+(?:none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*'
+                                r'(?:\s+(?:default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
 CODEX_HINT = r'(?:\?\s+for\s+shortcuts|←\s+for\s+agents)'
@@ -3122,6 +3276,15 @@ AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+AGY_PANEL_HEADER = detection_rules.pattern('antigravity', 'AGY_PANEL_HEADER')
+AGY_PANEL_FOOTER = detection_rules.pattern('antigravity', 'AGY_PANEL_FOOTER')
+AGY_PANEL_MODEL_STATUS = detection_rules.pattern('antigravity', 'AGY_PANEL_MODEL_STATUS')
+AGY_PANEL_KEYS = {
+    'help': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape'),
+    'usage': ('Up', 'Down', 'Escape'),
+}
+
+
 AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
 # B911: the same footer as AGY_FOOTER (agy 1.5.25), with the hint captured as its own field.
 AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER)
@@ -3157,6 +3320,33 @@ def _antigravity_composer(rows):
     return index, end, footer
 
 
+def antigravity_panel(rows):
+    """Verify a captured 1.5.25 panel layout in plain, right-trimmed rows."""
+    status = len(rows) - 1
+    while status >= 0 and not rows[status]:
+        status -= 1
+    if status < 0 or not AGY_PANEL_MODEL_STATUS.fullmatch(rows[status]):
+        return None
+
+    for index in range(3, status):
+        if not (header := AGY_PANEL_HEADER.fullmatch(' '.join(rows[index].split()))):
+            continue
+        # The right-aligned status ends in the same column as the composer rules.
+        if len(rows[index - 1]) != len(rows[status]):
+            continue
+        if not (box := _antigravity_composer(rows[:index])) or box[1] != index - 1:
+            continue
+        name = header.lastgroup
+        tail = [' '.join(row.split()) for row in rows[index + 1:status] if row][-3:]
+        for start in range(len(tail)):
+            # The narrow usage footer drops a separator at the physical row break.
+            for separator in (' ', '\n'):
+                footer = AGY_PANEL_FOOTER.fullmatch(separator.join(tail[start:]))
+                if footer and footer.lastgroup == name:
+                    return {'name': name, 'keys': AGY_PANEL_KEYS[name]}
+    return None
+
+
 def _antigravity_queue_rows(rows, start):
     end = start - 1  # The rule directly above the composer.
     index = end
@@ -3165,22 +3355,45 @@ def _antigravity_queue_rows(rows, start):
     return rows[index:end]
 
 
+def _antigravity_has_queue_row(rows, start):
+    return start >= 2 and AGY_QUEUED_LAST.fullmatch(rows[start - 2]) is not None
+
+
+def _antigravity_footer_hint(footer):
+    # AGY_FOOTER can also read a changed hint as right-column text.
+    hint = AGY_STOP_FOOTER.fullmatch(footer)
+    return hint[1] if hint else None
+
+
 def _antigravity_working_above(rows, start):
     # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
     index = start - 2
-    if index >= 0 and AGY_QUEUED_LAST.match(rows[index]):
+    # A send hint or the queue footer proves a queue. agy 1.5.25 showed one only under its status row, so without
+    # that row the screen is an unverified layout, not idle (B1039 review). A bare ▸ row can be a collapsed thought.
+    footer = next((row for row in reversed(rows) if row), '')
+    queued = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
+    if _antigravity_has_queue_row(rows, start):
+        queued = True
         index -= len(_antigravity_queue_rows(rows, start))
     while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
         index -= 1
-    return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+    if index < 0 and start >= 2:
+        return None  # A queue or tip reached row zero and may hide the spinner.
+    working = index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
+    return None if queued and not working else working
+
+
+def _antigravity_screen_activity(plain_screen):
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    if box := _antigravity_composer(rows):
+        return _antigravity_working_above(rows, box[0]), True
+    return None, False
 
 
 def antigravity_screen_working(plain_screen):
-    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
-    rows = [row.rstrip() for row in plain_screen.splitlines()]
-    if box := _antigravity_composer(rows):
-        return _antigravity_working_above(rows, box[0])
-    return None
+    """Read Antigravity's status row or return None if the spinner or composer is obscured."""
+    working, _ = _antigravity_screen_activity(plain_screen)
+    return working
 
 
 def antigravity_stop_state(plain_screen):
@@ -3190,11 +3403,9 @@ def antigravity_stop_state(plain_screen):
     if not (box := _antigravity_composer(rows)):
         return None
     start, _, footer = box
-    # AGY_FOOTER also reads a changed hint as right-column text, so take the hint only as its own whole field.
-    hint = AGY_STOP_FOOTER.fullmatch(footer)
-    hint = hint[1] if hint else None
+    hint = _antigravity_footer_hint(footer)
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
-    queued = start >= 2 and AGY_QUEUED_LAST.match(rows[start - 2]) is not None
+    queued = _antigravity_has_queue_row(rows, start)
     if queued != (hint == AGY_QUEUE_FOOTER):
         return None
     working = _antigravity_working_above(rows, start)
@@ -3209,10 +3420,15 @@ def antigravity_input_box(lines, *, busy_ok=False):
     if box := _antigravity_composer(rows):
         start, end, footer = box
         working = _antigravity_working_above(rows, start)
-        if working and not busy_ok:
+        if working is not False and not busy_ok:
+            return None
+        queue_footer = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
+        if queue_footer and not _antigravity_has_queue_row(rows, start):
+            return None
+        if working is None and not queue_footer:
             return None
         if footer.startswith(AGY_BUSY_HINT):
-            if not working:
+            if working is not True:
                 return None
             footer = footer.removeprefix(AGY_BUSY_HINT)
         if not INPUT_HINT.search(footer):
@@ -3227,7 +3443,7 @@ def antigravity_input_box(lines, *, busy_ok=False):
     if (below and below[0].startswith(('> /', '  /')) and below[-1].startswith(AGY_BUSY_HINT)
             and any(row.startswith('  ↑/↓ Navigate · enter Select') for row in below[1:-1])):
         if (box := _antigravity_composer(rows[:end + 1])) and box[1] == end:
-            if not _antigravity_working_above(rows, box[0]):
+            if _antigravity_working_above(rows, box[0]) is False:
                 return box[:2]
     return None
 
@@ -3240,34 +3456,140 @@ def _unverified_restart_prompt(entry, *, action='restart the tab'):
                         f'Open the tab to check. {changed} may have changed its screen.')
 
 
+class _PickerOpen(RuntimeError):
+    """The capture showed a picker, where the draft reader expects the input box."""
+
+    def __init__(self, message, *, title=None):
+        super().__init__(message)
+        self.title = title
+
+
+# Only a picker identified by the draft reader can confirm its command.
+_CODEX_RESUME_TITLE = 'Resume a previous session'
+_COMMAND_PICKERS = {
+    'claude': {'/model': 'Select model', '/resume': 'Resume session', '/rewind': 'Rewind',
+               '/effort': 'Effort', '/mcp': 'Manage MCP servers', '/memory': 'Memory'},
+    'codex': {'/model': model_picker.CODEX_MODEL_HEADER, '/resume': _CODEX_RESUME_TITLE},
+}
+
+
+def _draft_picker_title(agent, screen, styled, lines):
+    if agent == 'claude':
+        if model_picker.picker_open(agent, screen):
+            return 'Select model'
+        import claude_dialog
+        dialog = claude_dialog.parse(styled)
+        return dialog['title'] if dialog else None
+    if model_picker.codex_kind(screen) == 'models':
+        return model_picker.CODEX_MODEL_HEADER
+    menu = menu_question(menu_lines(lines), agent) if menu_open(agent, lines) else None
+    if (menu and menu['question'] == _CODEX_RESUME_TITLE
+            and ' '.join(screen.lower().split()).endswith(model_picker.CODEX_SELECT_HINT)):
+        return _CODEX_RESUME_TITLE
+    return None
+
+
+class _DraftRows(list):
+    """Visual rows, with the bounds the same snapshot could prove."""
+
+    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False):
+        super().__init__(rows)
+        self.complete = complete
+        self.height = height
+        self.width = width
+        self.scrolled = scrolled
+        self.exact_codex_wrap = exact_codex_wrap
+
+
+_CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
+_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m(?:\?|←|tab|f2)\x1b\[')
+_CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m ')
+_CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?\s*$')
+
+
+def _codex_draft_end(lines, styled, start, *, read_only=False):
+    # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
+    last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
+    end = next((index for index in range(last - 1, start, -1) if not lines[index].strip()), start)
+    if end == start:
+        return None
+    footer = lines[last]
+    hint = CODEX_PLAN_MODE.sub(lambda m: '  ← for agents' if m.group().startswith('  ') else '', footer)
+    hint = CODEX_QUEUE_HINT.sub('  ← for agents', hint)
+    if _CODEX_WARNINGS_ONLY.fullmatch(hint):
+        hint = '  ? for shortcuts'
+    # Typed text can spell a footer hint. Codex styles the key, even while the composer is full.
+    if not read_only and ANSI_SGR.search(styled[start]) and not _CODEX_STYLED_HINT.search(styled[last]):
+        slash_menu = (lines[start][1:].lstrip().startswith('/') and start >= 2
+                      and '\x1b[1;7m' in styled[start - 2])
+        if not slash_menu:
+            return None
+        return end if codex_input_box(lines, start, end, slash_menu=True) else None
+    normalized = lines[:last] + [hint]
+    return end if codex_input_box(normalized, start, end) else None
+
+
+def _codex_margin_marks(lines, styled, start, end, width):
+    # Codex rust-v0.172.0 chat_composer.rs:4781–4799 reserves the last column for
+    # a dim ↑ on the first visible row and a dim ↓ on the last visible row.
+    positions = {(start, '↑'), (end - 1, '↓')}
+    hidden = {}
+    for index in range(start, end):
+        columns = _terminal_columns(lines[index].rstrip())
+        if columns <= width + 2:
+            continue
+        mark = _CODEX_HIDDEN_ROWS.search(styled[index])
+        if columns != width + 3 or not mark or (index, mark[1]) not in positions:
+            return {}, False
+        hidden[index] = mark
+    return hidden, True
+
+
 class UnverifiedBox(RuntimeError):
     """The Claude input box has no closing rule Tether can verify, so its last draft row is unknown."""
 
 
-DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Pasted Content [^\]\n]+|Image #\d+)\]')
+EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Pasted Content [^\]\n]+|Image #\d+)\]')
 
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
                  busy_ok=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
-    # tmux joins physical wraps so they cannot be mistaken for unframed composer rows.
-    styled = capture(entry, run, styled=True, join_wrapped=entry['agent'] == 'antigravity')
+    agent = entry['agent']
+    width = None
+    exact_codex_wrap = False
+    codex_geometry = agent == 'codex' and not read_only and entry.get('agent_version') in ('0.172.0', 'v0.172.0')
+    if codex_geometry:
+        styled = capture(entry, run, styled=True, draft_width=True)
+        if geometry := re.search(r'(?<=\n)tether-width=(\d+)\n\Z', styled):
+            styled = styled[:geometry.start()]
+            width = int(geometry[1]) - 3  # Two columns for the marker and one on the right.
+            exact_codex_wrap = width > 0
+    elif agent == 'antigravity':
+        styled = capture(entry, run, styled=True, join_wrapped=True)
+    else:
+        styled = capture(entry, run, styled=True)
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                           busy_ok=busy_ok, _size_retry=_size_retry)
+                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap)
 
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
-                    busy_ok=False, _size_retry=True, exact=False):
+                    busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False):
+    agent = entry['agent']
     screen = ANSI_SGR.sub('', styled)
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
-    agent = entry['agent']
     if agent == 'claude' and (picker := cursor_picker(screen)):
-        raise RuntimeError(f'Claude has the {picker["title"]} picker open. Choose an item or press Esc in the card.')
+        title = picker['title']
+        raise _PickerOpen(f'Claude has the {title} picker open. Choose an item or press Esc in the card.', title=title)
     markers = PROMPT_MARKERS[agent]
-    lines = screen.splitlines()
+    lines = screen.removesuffix('\n').split('\n') if agent != 'antigravity' else screen.splitlines()
     start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
     if start is None:
+        # On a fresh Claude tab, the model picker has only indented markers and no chat history.
+        if agent == 'claude' and model_picker.picker_open(agent, screen):
+            raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.',
+                              title='Select model')
         if not _size_retry:
             raise PaneTooSmall(SIZE_HELP)
         reason = small_pane_reason(entry, run)
@@ -3297,7 +3619,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                  or re.match(r'^[>❯›»]\s+\S', lines[start]) and INPUT_HINT.search(joined_lines(lines[start + 1:])))):
         # Codex marks the chosen row of a menu ("› 1. Review hooks") the same way as its input line.
         name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
-        raise RuntimeError(f'{name} is asking you to pick an option. Answer it above, then send again.')
+        raise _PickerOpen(f'{name} is asking you to pick an option. Answer it above, then send again.',
+                          title=_draft_picker_title(agent, screen, styled, lines))
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
     if verified_box and agent == 'claude' and not claude_box:
@@ -3309,24 +3632,87 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             raise _unverified_restart_prompt(entry)
         if raw_codex:
             return codex_draft_rows(entry, styled, lines, start, raw=True)
+    scrolled = scroll_margin = False
+    if read_only and agent == 'codex':
         end = _codex_composer_end(lines, start)
-    elif agent != 'antigravity':
-        end = next((i for i in range(start + 1, len(lines))
-                    if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
-    if read_only and agent == 'codex' and not codex_input_box(lines, start, end):
-        raise _unverified_restart_prompt(entry)
-    if exact and DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
-        raise DraftError('The terminal draft cannot be copied exactly.')
-    rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
-    if not exact:
+        if (not codex_input_box(lines, start, end)
+                or any(_CODEX_HIDDEN_ROWS.search(row) for row in styled.split('\n')[start:end])):
+            raise _unverified_restart_prompt(entry)
+    elif agent == 'codex':
+        styled_rows = styled.split('\n')
+        bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only)
+        if bounds is None and not read_only and claude_input_box(lines, start):
+            # Some narrow Codex screens have horizontal rules instead of a footer.
+            bounds = next(i for i in range(start + 1, len(lines)) if lines[i].startswith('─'))
+            if not exact_codex_wrap:
+                width = _terminal_columns(lines[bounds].rstrip()) - 3
+        footerless = (bounds is None and not read_only and _CODEX_STYLED_PROMPT.match(styled_rows[start])
+                      and start + 1 < len(lines) - 1 and lines[-2].strip() and lines[-1] == ''
+                      and all(not row or row.startswith('  ') for row in lines[start + 1:-1]))
+        hidden = {}
+        known_margin = True
+        if bounds is not None:
+            hidden = {index: match for index in (start, bounds - 1)
+                      if (match := _CODEX_HIDDEN_ROWS.search(styled_rows[index]))}
+        if width is not None and (footerless or hidden):
+            hidden, known_margin = _codex_margin_marks(lines, styled_rows, start,
+                                                       bounds if bounds is not None else len(lines) - 1, width)
+        # The margin must prove that rows are hidden above and that the visible rows reach the end.
+        scrolled = (not read_only and width is not None and known_margin and bool(hidden)
+                    and all(match[1] == '↑' for match in hidden.values()))
+        if footerless and scrolled:
+            bounds = len(lines) - 1
+        scroll_margin = bool(hidden) or not known_margin
+        complete = bounds is not None and not scroll_margin
+        end = bounds if bounds is not None else next((i for i in range(start + 1, len(lines))
+                                                      if not lines[i].strip() or lines[i].lstrip().startswith('─')), len(lines))
+        if not read_only:
+            for index, match in hidden.items():
+                lines[index] = ANSI_SGR.sub('', styled_rows[index][:match.start()]).rstrip()
+    elif agent == 'claude':
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith('─')), len(lines))
+        complete = claude_box
+        if complete:
+            width = _terminal_columns(lines[end].rstrip()) - 4  # Two columns on each side.
+    if exact:
+        if EXACT_DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
+            raise DraftError('The terminal draft cannot be copied exactly.')
+        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+        nonempty = [row for row in rows if row]
+        # Claude uses a nonbreaking space after the marker. Keep any whitespace after that separator.
+        separators = (' ', '\xa0') if agent == 'claude' else (' ',)
+        if nonempty and (len(nonempty) != 1 or lines[start][1:2] not in separators
+                         or lines[start][2:].rstrip() != nonempty[0]):
+            raise DraftError('The terminal draft cannot be copied exactly.')
         return rows
-    nonempty = [row for row in rows if row]
-    # Claude uses a nonbreaking space after the marker. Keep any whitespace after that separator.
-    separators = (' ', '\xa0') if agent == 'claude' else (' ',)
-    if nonempty and (len(nonempty) != 1 or lines[start][1:2] not in separators
-                     or lines[start][2:].rstrip() != nonempty[0]):
-        raise DraftError('The terminal draft cannot be copied exactly.')
-    return rows
+
+    if read_only or agent == 'antigravity':
+        return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+    return _visual_draft_rows(styled, lines, start, end, complete=complete, width=width,
+                              scrolled=scrolled, exact_codex_wrap=exact_codex_wrap,
+                              scroll_margin=scroll_margin, agent=agent)
+
+
+def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, exact_codex_wrap,
+                       scroll_margin, agent):
+    first = lines[start][1:]
+    aligned = not first or first.startswith((' ', '\xa0'))
+    first = first[1:] if first.startswith((' ', '\xa0')) else first
+    continuation = lines[start + 1:end]
+    aligned = aligned and all(not row or row.startswith('  ') for row in continuation)
+    draft = _DraftRows([first, *(row.removeprefix('  ') for row in continuation)],
+                       complete=complete and aligned, width=width, height=len(lines),
+                       scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap)
+    complete = draft.complete
+    if scroll_margin and not any(draft):
+        raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    if (any(draft) and not scroll_margin and not _collapsed_draft(draft)
+            and placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
+        return _DraftRows([], complete=complete, height=len(lines))
+    if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
+                                      or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
+        return _DraftRows([], complete=complete, height=len(lines), width=width)
+    return draft
 
 
 def codex_draft_rows(entry, styled, lines, start, *, raw=False):
@@ -3352,6 +3738,9 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
         return []
     if read_only and agent != 'claude':
         if not has_text:
+            if agent == 'antigravity' and end + 1 < len(lines) and lines[end + 1].startswith('? for shortcuts'):
+                # agy 1.5.25 draws no placeholder. Its idle footer right under the verified box proves an empty draft.
+                return []
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
@@ -3723,15 +4112,16 @@ def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
     if not read_only:
         close_agy_panel(entry, run)
     try:
-        draft = prompt_draft(entry, run, read_only=read_only, busy_ok=busy_ok)
+        draft = prompt_draft(entry, run, read_only=read_only, **({'busy_ok': True} if busy_ok else {}))
     except PaneTooSmall:
         raise
     except RuntimeError as exc:
         if read_only or 'input box' not in str(exc) or not close_info_panel(entry, run):
             raise
-        draft = prompt_draft(entry, run, busy_ok=busy_ok)
+        draft = prompt_draft(entry, run, **({'busy_ok': True} if busy_ok else {}))
     if any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    return draft
 
 
 def login_code_draft(screen):
@@ -3746,6 +4136,8 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         if entry['agent'] == 'claude':
             raise ScreenPromptChanged(entry)  # Unbound text on a Claude screen can answer a prompt (B695).
         verify(entry, run)
+        if entry['agent'] == 'antigravity':
+            require_antigravity_type_screen(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
@@ -3907,10 +4299,6 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     return text
 
 
-class UnconfirmedDelivery(RuntimeError):
-    """The message may have been submitted. Sending it again may duplicate it."""
-
-
 class DeliveryUnknown(UnconfirmedDelivery):
     def __init__(self, evidence):
         super().__init__('Delivery unknown. Check the Antigravity terminal before sending again.')
@@ -3934,6 +4322,61 @@ def _antigravity_queue_matches(row, message):
     return False
 
 
+def _antigravity_queue_advanced(before, after, clipped):
+    if clipped and before == after:
+        return False  # Identical visible rows cannot show whether the queue moved.
+    previous = before[1:] if clipped else before
+    if len(after) != len(previous) + 1 or after[:-2] != previous[:-1]:
+        return False
+    if not previous:
+        return True
+    # On narrow panes the old last row widens when the send hint moves to the new last row.
+    old_last = previous[-1].removesuffix(AGY_QUEUE_HINT)
+    widened = after[-2]
+    return (widened == old_last
+            or old_last.endswith('...') and widened.startswith(old_last[:-3]) and len(widened) > len(old_last) - 3)
+
+
+def _antigravity_history_mark(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode):
+                if info.st_size:
+                    stream.seek(info.st_size - 1)
+                at_line_start = not info.st_size or stream.read(1) == b'\n'
+                return info.st_dev, info.st_ino, info.st_size, at_line_start
+    except OSError:
+        pass
+    return None
+
+
+def _antigravity_history_matches(path, mark, thread, key):
+    from history import records
+
+    if mark is None or not thread:
+        return False
+    dev, inode, offset, at_line_start = mark
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, inode)
+                    or info.st_size <= offset):
+                return False
+            stream.seek(offset)
+            tail = BytesIO(stream.read(min(1024 * 1024, info.st_size - offset)))
+        if not at_line_start:
+            tail.readline()  # The first line started before Enter.
+        for _, record, complete, _ in records(tail, tail.tell()):
+            if (complete and isinstance(record, dict) and record.get('conversationId') == thread
+                    and isinstance(display := record.get('display'), str) and antigravity.attempt_key(display) == key):
+                current = path.stat()
+                return (current.st_dev, current.st_ino) == (dev, inode) and current.st_size >= offset + tail.tell()
+    except (OSError, RecursionError):
+        pass
+    return False
+
+
 def antigravity_submit(entry, message, run):
     """Send Enter once and look for a native user step or a matching new queue row."""
     time.sleep(.2)  # Let the bracketed paste finish before Enter.
@@ -3941,7 +4384,8 @@ def antigravity_submit(entry, message, run):
     pid = entry['owner_pid']
     thread = entry['thread']
     pending = entry.get('pending_conversation')
-    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    root = Path(entry.get('agy_root') or paths.ANTIGRAVITY)
+    live = antigravity.live_entry([pid], root=root)  # Only the process's own presence lock can prove a bound thread.
     same_process = live.get('process_start') == entry['process_start']
     if same_process and not live.get('pending_conversation') and live['thread'] != thread:
         raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -3955,41 +4399,84 @@ def antigravity_submit(entry, message, run):
     box = antigravity_input_box(lines, busy_ok=True)
     if box is None:
         raise RuntimeError(AGY_UNVERIFIED_BOX)
-    was_working = antigravity_screen_working(screen) is True
-    queued_before = len(_antigravity_queue_rows(lines, box[0])) if was_working else 0
+    rows = [row.rstrip() for row in lines]
+    # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
+    check_queue = _antigravity_working_above(rows, box[0]) is not False
+    queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
+    clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1
+    history_path = root / 'history.jsonl'
+    history_mark = _antigravity_history_mark(history_path) if check_queue else None
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-        for _ in range(8 if after is not None or was_working else 0):
+        for _ in range(8 if after is not None or check_queue else 0):
             time.sleep(.5)
-            live = antigravity.live_entry([pid])
+            live = antigravity.live_entry([pid], root=root)
             if live.get('process_start') != entry['process_start']:
                 break
             if not live.get('pending_conversation'):
                 if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
                     break
                 if after is not None:
-                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'],
+                                                                   root=live.get('agy_root') or entry.get('agy_root'),
+                                                                   **evidence)
                     if confirmed:
                         verify({**entry, **live, 'pending_conversation': False}, run)
                         return 'submitted'
-            if not was_working:
+            if not check_queue:
                 continue
             styled = capture(entry, run, styled=True, join_wrapped=True)
             lines = ANSI_SGR.sub('', styled).splitlines()
             if approval(styled) or (box := antigravity_input_box(lines, busy_ok=True)) is None:
                 continue
-            queue = _antigravity_queue_rows(lines, box[0])
-            if len(queue) != queued_before + 1:
+            queue = _antigravity_queue_rows([row.rstrip() for row in lines], box[0])
+            if not queue:
                 continue
-            last = queue[-1].rstrip()
+            last = queue[-1]
             if (AGY_QUEUED_LAST.fullmatch(last) and _antigravity_queue_matches(last, message)
-                    and not any(_prompt_draft_rows(entry, styled, lines, *box))):
+                    and not any(_prompt_draft_rows(entry, styled, lines, *box))
+                    and (_antigravity_queue_advanced(queued_before, queue, clipped_before)
+                         or _antigravity_history_matches(history_path, history_mark, thread, evidence['key']))):
                 verify(entry, run)
                 return 'queued'
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise DeliveryUnknown(evidence) from exc
     raise DeliveryUnknown(evidence)
+
+
+def antigravity_command_submit(entry, message, run):
+    """Keep the fixed waits and menu handling for Antigravity slash commands. B878: every Enter follows a fresh read
+    that shows this command (_antigravity_wait_ready); a retry reads once."""
+    time.sleep(.2)
+    sent = ''.join(message.split())
+    for attempt in range(4):
+        ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
+        if ready != 'ours':
+            if attempt:
+                return  # The earlier Enter took effect during the retry pause.
+            if ready == 'hidden':
+                raise RuntimeError(AGY_UNVERIFIED_BOX)
+            raise DraftError('The command did not reach the Antigravity input box, '
+                             'so Tether did not press Enter. Send it again.')
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+        time.sleep(.3)
+        try:
+            draft = prompt_draft(entry, run)
+        except PaneTooSmall:
+            raise
+        except RuntimeError as exc:
+            if 'approval' in str(exc):
+                raise
+            return  # The slash menu can replace the input box.
+        if not any(draft):
+            return
+        if ((entry.get('_review') or '\n' not in message.strip())
+                and not ''.join(''.join(draft).split()).startswith(sent[:30])):
+            return  # The command opened a menu.
+        if attempt < 3:
+            time.sleep(.2)
+    raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
 
 
 def leave_scrollback(entry, run=subprocess.run, *, mode=None):
@@ -4002,23 +4489,225 @@ def leave_scrollback(entry, run=subprocess.run, *, mode=None):
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-X', 'cancel'], check=True, capture_output=True, timeout=5)
 
 
-CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
+DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pastedtext#\d+(?:\+\d+lines)?|PastedContent\d+chars|Image#\d+)\]')
+IMAGE_SUFFIX = r'\.(?i:png|jpe?g|gif|webp)'
 
 
-def wait_for_draft(entry, run, *, present, budget):
-    """Wait for bracketed paste to appear, or for Enter to clear it."""
+def _collapsed_draft(draft):
+    # A placeholder can wrap across visual rows. Its label cannot identify the hidden content.
+    return DRAFT_PLACEHOLDER.search(''.join(draft).replace(' ', ''))
+
+
+def _codex_draft_matches(draft, message, *, scrolled=False):
+    try:
+        expected = codex_wrap.rows(message, draft.width)
+    except Exception as exc:
+        raise DraftUnverified() from exc
+    if scrolled:
+        if not draft or len(expected) <= len(draft):
+            return False
+        expected = expected[-len(draft):]
+    # capture-pane drops right padding, including any drawn ASCII spaces. Tabs
+    # already occupy one space in the composer. Keep empty rows and all other
+    # characters. A literal newline is indistinguishable only at an identical wrap.
+    return [row.rstrip(' ') for row in draft] == [row.rstrip(' ') for row in expected]
+
+
+def _pending_draft(draft, message):
+    if not any(draft) or _collapsed_draft(draft):
+        return False
+    if getattr(draft, 'exact_codex_wrap', False):
+        return _codex_draft_matches(draft, message)
+    width = getattr(draft, 'width', None)
+    offset = 0
+    for index, row in enumerate(draft):
+        if not message.startswith(row, offset):
+            return False
+        offset += len(row)
+        if index == len(draft) - 1:
+            return offset == len(message)
+        separator = message[offset:offset + 1]
+        # The capture cannot distinguish a newline typed where a wrap would fall from the wrap itself.
+        if separator == '\n':
+            offset += 1
+            continue
+        following = draft[index + 1]
+        if width is None or width <= 0 or not row or not following:
+            return False
+        cells = _terminal_columns(row)
+        if separator == ' ':
+            word = re.split(r'[ \n]', message[offset + 1:], maxsplit=1)[0]
+            if not word or cells + 1 + _terminal_columns(word) <= width:
+                return False
+            offset += 1
+        # A wide character that does not fit moves to the next row and leaves the last cell empty.
+        elif (not separator or row[-1].isspace() or following[0].isspace()
+              or cells > width or cells + _terminal_columns(following[0]) <= width):
+            return False
+    return False
+
+
+def _paste_too_long(agent, version, message, parts):
+    if agent == 'claude' and version == '2.1.336':
+        # The initial paste collapses at four lines or more than 800 UTF-16 code units.
+        return message.count('\n') >= 3 or len(message.encode('utf-16-le')) > 1600
+    if agent == 'codex' and version == '0.172.0':
+        return any(len(part) > 1000 for part in parts)
+    return False
+
+
+def _codex_draft_exceeds_rows(message, width, visible):
+    """Prove overflow at the composer width without assuming unverified wrap points."""
+    for line in message.split('\n'):
+        if re.fullmatch(r'[A-Za-z0-9]+(?: [A-Za-z0-9]+)*', line):
+            words = line.split(' ')
+            if all(len(word) <= width for word in words):
+                # Codex packs these words left to right. Count the text rows it needs.
+                columns = 0
+                for word in words:
+                    next_columns = columns + bool(columns) + len(word)
+                    if next_columns > width:
+                        visible -= 1
+                        next_columns = len(word)
+                    columns = next_columns
+                visible -= 1
+                continue
+        # Ignore hanging whitespace and cap every cluster at the row width to prove a minimum row count.
+        cells = _codex_minimum_cells(line, width)
+        visible -= 1 + max(0, cells - 1) // width
+    return visible < 0
+
+
+def _long_draft(agent, draft, message):
+    """Check the shape and all the text that the agent exposes for a long paste."""
+    if getattr(draft, 'scrolled', False):
+        if (_collapsed_draft(draft) or draft.width is None or draft.width <= 0
+                or not _codex_draft_exceeds_rows(message, draft.width, len(draft))):
+            return False
+        if getattr(draft, 'exact_codex_wrap', False):
+            return _codex_draft_matches(draft, message, scrolled=True)
+        offset = len(message)
+        for index in range(len(draft) - 1, -1, -1):
+            row = draft[index]
+            if not message.endswith(row, 0, offset):
+                return False
+            offset -= len(row)
+            if index and (message[offset - 1:offset] == '\n'
+                          or message[offset - 1:offset] == ' ' and not message.endswith(draft[index - 1], 0, offset)):
+                offset -= 1
+        return offset > 0 and _pending_draft(draft, message[offset:])
+    if not getattr(draft, 'complete', True):
+        return False
+    label = ''.join(draft).replace(' ', '')
+    if agent == 'claude':
+        lines = message.count('\n')
+        suffix = rf'\+{lines}lines' if lines else ''
+        return (_paste_too_long(agent, '2.1.336', message, [message])
+                and re.fullmatch(rf'\[Pastedtext#[1-9]\d*{suffix}\]', label) is not None)
+    return (agent == 'codex' and len(message) > 1000
+            and label == f'[PastedContent{len(message)}chars]')
+
+
+_pointer_pastes = ContextVar('pointer_pastes', default=None)
+
+
+@contextmanager
+def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draft=None):
+    """Bind the receipt before touching the draft, and write a long prompt only after that check."""
+    import continuations
+    import injected_prompts
+
+    full, marker = continuations.prepare(entry, text)
+    agent = entry['agent']
+    version = (_agent_version(entry) or '').removeprefix('v')
+    # Receipts append a blank line and a line with a 16-digit delivery ID.
+    probe = full + '\n\n[Tether id 0000000000000000]' if injected_prompts.keeps_receipts(entry) else full
+    path = None
+    delivery = full
+    if (probe.count('\n') >= 3 or len(probe.encode('utf-16-le')) > 1600
+            or _paste_too_long(agent, version, probe, [probe])):
+        path = (paths.CACHE / 'prompt-files' / f'{uuid.uuid4().hex}.txt').absolute()
+        delivery = f'{label} Read the full text in {shlex.quote(str(path))}'
+    created = False
+    pastes = set()
+    try:
+        with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
+            if path is not None and _paste_too_long(agent, version, wire, [wire]):
+                raise DraftUnverified(too_long=True)
+            if prepare_draft is not None:
+                prepare_draft()
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    with open(path, 'x', encoding='utf-8', newline='',
+                              opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
+                        created = True
+                        output.write(full)
+                except OSError as exc:
+                    raise RuntimeError('Could not save the full Tether message.') from exc
+            token = _pointer_pastes.set(pastes) if created else None
+            try:
+                yield wire
+            finally:
+                if token is not None:
+                    _pointer_pastes.reset(token)
+    except DeliveryUncertain:
+        raise  # The agent may already have received the pointer.
+    except Exception as exc:
+        if created and agent in ENTER_POLL and (entry['id'], wire) not in pastes:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as cleanup:
+                exc.add_note(f'Could not remove the unsent Tether message file: {cleanup}')
+        raise
+
+
+    if marker:
+        # The handoff wrapper exceeds the line limit. Its text went into the file with the message.
+        try:
+            continuations.sent(entry, marker)
+        except OSError as exc:
+            raise DeliveryUncertain(DeliveryUncertain.HANDOFF_MESSAGE) from exc
+
+
+def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False):
+    """Wait for bracketed paste to appear, or check the draft after Enter."""
     deadline = time.monotonic() + budget
     while True:
+        error = None
         try:
             draft = prompt_draft(entry, run)
-        except PaneTooSmall:
+            if not getattr(draft, 'complete', True) and not (allow_scrolled and getattr(draft, 'scrolled', False)):
+                raise RuntimeError('The full input box is not visible.')
+        except (PaneTooSmall, OSError, subprocess.SubprocessError) as exc:
+            if present:
+                raise DraftUnverified() from exc
+            raise
+        except (DraftError, DraftUnverified):
             raise
         except RuntimeError as exc:
-            if 'approval' in str(exc):
+            if submitted is not None and isinstance(exc, _PickerOpen):
+                command = submitted.split(maxsplit=1)[0] if submitted.startswith('/') else ''
+                if exc.title and _COMMAND_PICKERS[entry['agent']].get(command) == exc.title:
+                    return []  # The verified slash command opened its picker after Enter.
                 raise
+            if 'approval' in str(exc):
+                if present:
+                    raise DraftUnverified() from exc
+                raise
+            error = exc
             draft = None  # Wait through a redraw: the input box may be missing for a frame.
+        if submitted is not None and any(draft or ()):
+            if expected_restore is not None and _pending_draft(draft, expected_restore):
+                return []  # Claude restored the caller's stash after accepting the message.
+            if not _pending_draft(draft, submitted):
+                raise DraftUnverified()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
+            if error is not None:
+                if present:
+                    raise DraftUnverified() from error
+                raise error
             return draft or []
         time.sleep(min(.05, remaining))
 
@@ -4184,111 +4873,213 @@ AGY_COMMAND_BUDGET = .8
 # The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
-# waits and read once before and after each Enter.
+# waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
 
 
-def submit(entry, message, run=subprocess.run, *, proof=None):
-    """proof: a dict that gets delivered=True only on positive evidence that the agent took the message: Claude and
-    Codex showed the paste in the input box and Enter cleared it; Antigravity showed its receipt. A clean return without
-    it is still an accepted send (B1072 tracks the stricter checks)."""
+_CLAUDE_PASTE_WRAPPER = re.compile(
+    r'\n*<pasted_content id="([a-f0-9]+)">\n(.*)\n</pasted_content id="\1">\n*', re.DOTALL)
+
+
+def _transcript_prompt(agent, record):
+    from injected_prompts import codex_parts
+    from agents import person_prompt
+    from notification_priority import claude_background, text_content
+
+    if agent == 'codex':
+        if record.get('type') == 'event_msg':
+            payload = record.get('payload')
+            if isinstance(payload, dict) and payload.get('type') == 'user_message':
+                return text_content(payload.get('message')) or None
+        parts = list(codex_parts(record))
+        return '\n'.join(parts) if parts else None
+    if not person_prompt(record) or record.get('isAutoCompactSummary') or record.get('scheduledTaskId'):
+        return None
+    if record['type'] == 'attachment':
+        text = record['attachment']['prompt']
+    else:
+        if record['message'].get('role') != 'user':
+            return None
+        text = text_content(record['message']['content'])
+    if not text or claude_background(record, text):
+        return None
+    return text
+
+
+def _confirm_transcript(entry, message, anchor):
+    """Require a new user prompt in this pane's transcript within the post-Enter budget."""
+    from history import records
+    from injected_prompts import timestamp_ms
+
+    if anchor is None:
+        raise DeliveryUncertain()
+    path = entry['transcript']
+    # Codex's composer trims outer whitespace after it expands the paste placeholder.
+    expected = message.strip() if entry['agent'] == 'codex' else message
+    identity, offset = anchor['file'], anchor['offset']
+    boundary = offset == 0
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                opened = [info.st_dev, info.st_ino]
+                if not stat.S_ISREG(info.st_mode) or (identity is not None and opened != identity) or info.st_size < offset:
+                    raise DeliveryUncertain()
+                identity = opened
+                if not boundary:
+                    stream.seek(offset - 1)
+                    boundary = stream.read(1) == b'\n'
+                    if not boundary:  # Finish skipping any record that began before Enter.
+                        tail = stream.readline(info.st_size - offset)
+                        offset += len(tail)
+                        boundary = tail.endswith(b'\n')
+                if boundary:
+                    for position, record, complete, length in records(stream, offset, info.st_size):
+                        if not complete:
+                            break
+                        offset = position + length
+                        stamp = timestamp_ms(record.get('timestamp')) if isinstance(record, dict) else None
+                        if stamp is not None and stamp >= anchor['at']:
+                            text = _transcript_prompt(entry['agent'], record)
+                            if text is not None:
+                                if text == message or text == expected:
+                                    return
+                                if entry['agent'] == 'claude' and (wrapper := _CLAUDE_PASTE_WRAPPER.fullmatch(text)):
+                                    if wrapper[2] == message:
+                                        return
+                                raise DeliveryUncertain()
+        except FileNotFoundError:
+            if identity is not None:
+                raise DeliveryUncertain() from None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeliveryUncertain()
+        time.sleep(min(.05, remaining))
+
+
+def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None):
+    """Send a verified draft and record positive delivery evidence in proof when requested."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
+    agent = entry['agent']
+    if agent != 'claude':
+        expected_restore = None
     parts = [message]
-    codex_drafts = ()
-    agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
-    if entry['agent'] == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
+    agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
+    if agent == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
         raise DraftError(AGY_UNCHECKABLE)
-    if entry['agent'] == 'codex':
+    if agent == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
-        image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+\.(?i:png|jpe?g|gif|webp))(?=\s|$)'
+        image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+{IMAGE_SUFFIX})(?=\s|$)'
         separated = re.split(image, message)
         if len(separated) > 1:
             parts = [part for part in separated if part]
-            visible = ''.join(f'[Image #{index // 2 + 1}]' if index % 2 else part for index, part in enumerate(separated))
-            codex_drafts = (' '.join(message.split()), ' '.join(visible.split()))
+    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
+    draft_entry = dict(entry, agent_version=version) if agent == 'codex' and version == '0.172.0' else entry
+    same_stash = expected_restore == message
+    if same_stash:
+        expected_restore = None
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
-    enter_attempted = False
+    def confirmed():
+        if proof is not None:
+            proof['delivered'] = True
+
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=part.encode(), check=True, capture_output=True, timeout=5)
             verify(entry, run, leave_copy_mode=not index)
             if not index:
-                empty_prompt(entry, run, busy_ok=agy_prompt)
+                empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt else {}))
             elif approval(capture(entry, run)):
-                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-            run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
-            buffer_pending = False
+                raise DraftUnverified()
+            with hold() if index == 0 and hold is not None else nullcontext():
+                pastes = _pointer_pastes.get()
+                try:
+                    run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']],
+                        check=True, capture_output=True, timeout=5)
+                except subprocess.TimeoutExpired:
+                    if pastes is not None:
+                        pastes.add((entry['id'], message))  # tmux may have taken the paste before timing out.
+                    raise
+                buffer_pending = False
+                if pastes is not None:
+                    pastes.add((entry['id'], message))
         verify(entry, run)
-        if agy_prompt:
-            delivery = antigravity_submit(entry, message, run)
-            if proof is not None:
-                proof['delivered'] = True  # it returns only after its receipt; else it raises DeliveryUnknown
-            return delivery
-        # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
-        poll = entry['agent'] in ENTER_POLL
-        if poll:
-            seen = any(wait_for_draft(entry, run, present=True, budget=.2))
-        else:
-            seen = False
+        if agent == 'antigravity':
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-        # The pause runs after the checks, as in the old code (verify, approval read, then sleep).
-        if settle := ENTER_SETTLE.get(entry['agent'], .2) if poll else .2:
+            if not agy_prompt:
+                return antigravity_command_submit(entry, message, run)
+            delivery = antigravity_submit(entry, message, run)
+            if proof is not None:
+                proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
+            return delivery
+        empty_verified = getattr(empty, 'complete', True)
+        current = wait_for_draft(draft_entry, run, present=True, budget=.2, allow_scrolled=empty_verified)
+        settle = ENTER_SETTLE.get(agent, .2)
+        if settle:
             time.sleep(settle)
+            verify(entry, run)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
-        sent = ''.join(message.split())
-        for attempt in range(4):
-            if not poll:
-                # B878: every Enter follows a fresh read that shows this command; a retry reads once.
-                ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
-                if ready != 'ours':
-                    if attempt:
-                        return  # The earlier Enter took effect during the retry pause.
-                    if ready == 'hidden':
-                        raise RuntimeError(AGY_UNVERIFIED_BOX)
-                    raise DraftError('The command did not reach the Antigravity input box, '
-                                     'so Tether did not press Enter. Send it again.')
-            enter_attempted = True
-            run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            if seen and poll:
-                draft = wait_for_draft(entry, run, present=False, budget=.3)
-            else:
-                time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
-                draft = wait_for_draft(entry, run, present=False, budget=0)
-            if not any(draft):
-                if proof is not None and seen and poll:
-                    proof['delivered'] = True
-                return
-            seen = True
-            # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
-            # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
-            draft_text = ' '.join(draft)
-            if (not codex_drafts and (entry.get('_review') or '\n' not in message.strip())
-                    and not ''.join(draft_text.split()).startswith(sent[:30])
-                    and not (entry['agent'] == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(draft_text))):
-                return
-            if attempt < 3 and not poll:
-                time.sleep(.2)
-            elif attempt < 3:
+        enter_attempted = False
+        try:
+            for attempt in range(4):
+                with hold() if hold is not None else nullcontext():
+                    # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
+                    # A terminal keystroke can still land between the final capture and Enter.
+                    if attempt or settle or hold is not None:
+                        current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
+                                                 submitted=message if attempt else None, expected_restore=expected_restore,
+                                                 allow_scrolled=empty_verified and not attempt)
+                    if attempt and not any(current):
+                        return confirmed()
+                    # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
+                    # shows our paste shape. Use the transcript after Enter to confirm the full message.
+                    full_draft = getattr(current, 'complete', True) and _pending_draft(current, message)
+                    long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
+                                  and _long_draft(agent, current, message))
+                    if not full_draft and not long_draft:
+                        raise DraftUnverified()
+                    anchor = None
+                    if long_draft or same_stash:
+                        from injected_prompts import anchor as transcript_anchor
+                        try:
+                            anchor = transcript_anchor(entry)
+                        except OSError:
+                            pass  # Without a transcript, Enter can still send the draft, but cannot confirm it.
+                    enter_attempted = True  # send-keys can time out after tmux receives the key.
+                    try:
+                        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        if not (long_draft or same_stash):
+                            raise
+                        long_draft = True  # The transcript is the way to settle an ambiguous Enter.
+                if long_draft:
+                    _confirm_transcript(entry, message, anchor)
+                    return confirmed()
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
+                                       submitted=message, expected_restore=expected_restore)
+                if not any(draft):
+                    return confirmed()
+                if same_stash:
+                    _confirm_transcript(entry, message, anchor)
+                    return confirmed()
+                if attempt == 3:
+                    break
                 verify(entry, run)
-                current = wait_for_draft(entry, run, present=False, budget=.2)
-                if not any(current):
-                    if proof is not None:
-                        proof['delivered'] = True  # the box held the paste after Enter, and now it is empty
-                    return
-                if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
-                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
-        raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
-    except (DraftError, UnconfirmedDelivery):
-        raise
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        if enter_attempted and entry.get('_review'):
-            raise UnconfirmedDelivery('Could not confirm review message delivery.') from exc
-        raise
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
+                                       submitted=message, expected_restore=expected_restore)
+                if not any(draft):
+                    return confirmed()
+            raise DeliveryUncertain()
+        except Exception as exc:
+            if enter_attempted and not isinstance(exc, DeliveryUncertain):
+                raise DeliveryUncertain() from exc
+            raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
             try:
@@ -4316,6 +5107,10 @@ def rename_agent(entry, name, run=subprocess.run):
     return ''
 
 
+class OpenTabToAnswer(RuntimeError):
+    """A notification action Tether refuses on purpose: the service worker shows why and opens the tab (B967)."""
+
+
 def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
     claude = entry.get('agent') == 'claude'
 
@@ -4335,19 +5130,26 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         pending = None
         try:
             screen = capture(entry, run)
-            pending = approval(screen)
+            pending = approval(screen, agent=entry['agent'])
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
                                                  anchored=not (pending or {}).get('_trust'))
         return screen, dict(pending, id=instance) if pending else None
 
-    def look(error, *, selected=None, key=None):
+    def look(error, *, selected=None, key=None, same_as=None):
         _, current = capture_approval()
         if (not current or current['id'] != identifier or claude and not current['actionable']
                 or selected is not None and current['_selected'] != selected
+                # Before a key: the id leaves out the row marks and the footer, so the fresh screen must also pass the
+                # checks the first read passed and answer with the same rows (B967 review 4).
+                or same_as is not None and (not current['actionable'] or any(
+                    current.get(field) != same_as.get(field) for field in ('_once', '_reject', '_agy_command')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
+            if not current and entry['agent'] == 'antigravity':
+                # No chooser Tether knows: it was answered, or a renamed row hides it (B967).
+                raise RuntimeError(error + AGY_SCREEN_CHANGED)
             raise RuntimeError(error)
         return current
 
@@ -4356,7 +5158,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
             verify(entry, run)
             error = ('Could not confirm the selected approval choice. Review it in Termius.' if key == 'Enter'
                      else 'The approval changed. Review it again.')
-            look(error, selected=selected, key=key)
+            look(error, selected=selected, key=key, same_as=pending)
             try:
                 run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
             finally:
@@ -4365,6 +5167,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
 
     if choice is None and action not in ('approve', 'reject'):
         raise ValueError('Invalid approval action.')
+    if choice is None and action == 'reject' and entry.get('agent') == 'antigravity':
+        # Only an older notification sends this: Antigravity notifications offer Approve and Open (B967). Refuse before
+        # reading the screen, so no key reaches the pane; the app's Deny names its row (choice).
+        raise OpenTabToAnswer('Deny from a notification is off for Antigravity. Open the tab to answer.')
     verify(entry, run)
     pending = look('The approval changed. Reload and review it again.')
     if not pending['actionable']:
@@ -4382,6 +5188,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     if target is None:
         if claude:
             raise ScreenPromptChanged(entry)
+        if entry['agent'] == 'antigravity':
+            option = 'one-time' if action == 'approve' else 'reject'
+            raise RuntimeError(f'This approval has no {option} option Tether knows. Answer it in the app.'
+                               + AGY_SCREEN_CHANGED)
         raise RuntimeError('That approval choice is unavailable. Review it again.')
     if feedback is not None:
         if (entry.get('agent') != 'claude' or not plan_menu(pending)
@@ -4468,6 +5278,8 @@ def idle_shell_prompt(entry, run=subprocess.run):
 def antigravity_command(credential):
     if credential is None:
         return LAUNCHERS['antigravity']
+    if credential == antigravity_provider.VERTEX:
+        return f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
     if credential != antigravity_provider.GEMINI_KEY:
         raise ValueError('Choose a supported Antigravity credential.')
     script = Path(__file__).with_name('agy_gemini.sh')

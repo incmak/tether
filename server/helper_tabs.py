@@ -20,6 +20,7 @@ import threading
 import time
 import unicodedata
 
+from antigravity_provider import VERTEX
 import paths
 from agents import BOUND
 from terminal_input import UUID
@@ -67,6 +68,10 @@ COORDINATOR_IN_TASK = 'This tab is the coordinator. Release the coordinator role
 def placed(record):
     """True when the record puts its tab inside another tab's task."""
     return bool(record and record.get('kind') == 'helper')
+
+
+def is_test(record):
+    return record is not None and isinstance(record.get('test'), dict)
 
 
 def _coordinator_mark(pane, run):
@@ -239,6 +244,10 @@ def read_panes(run):
     return panes
 
 
+def test_panes(options):
+    return {pane for pane, option in options.items() if is_test(option.record)}
+
+
 def listing_fields(run, entries, *, options=None):
     """Read the helper fields for each listing row in one tmux call."""
     import task_tree
@@ -286,6 +295,10 @@ def check(caller_pane, caller, helper, record, run, *, pane=None):
     # A discovery miss has no helper entry; retain the requested pane for owner binding.
     if record is None or record['owner_pane'] != caller_pane:
         raise ValueError('That tab is not a helper of this tab.')
+    test = record.get('test')
+    if (isinstance(test, dict) and test.get('agent') == 'antigravity' and helper is not None
+            and helper.get('agent') == 'antigravity' and helper.get('agy_credential') != VERTEX):
+        raise Stale('That test tab is no longer running on Vertex AI. Start a new test tab.')
     pane = helper['id'] if helper is not None else pane
     bindings = {}
     for side, entry, subject, stale in (
@@ -323,10 +336,11 @@ def digest(text):
 
 def _helper(entries, pane):
     return next((entry for entry in entries
-                 if entry['id'] == pane and entry.get('agent') in ('claude', 'codex')), None)
+                 if entry['id'] == pane and entry.get('agent') in AGENTS), None)
 
 
-def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None):
+def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
+    """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
     message = body.get('message')
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 20000:
@@ -353,6 +367,8 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             raise RuntimeError('Messaging is unavailable for that helper.')
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
+        if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):
+            raise RuntimeError('That test tab is busy with another task. Wait for it, then start again.')
         previous = dict(record)
         record = dict(record, sent_at=time.time(), before=digest(last_reply(helper)))
         write_record(pane, previous, record, run)

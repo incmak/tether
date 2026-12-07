@@ -2,9 +2,12 @@
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
+import sys
 import threading
 import uuid
 from urllib.error import HTTPError
@@ -19,6 +22,16 @@ KEY_FILE = paths.CONFIG / 'gemini-api-key'
 CHOICES = ('google', 'gemini')
 GEMINI_KEY = 'gemini-key'
 BILLING = 'Gemini API key'
+VERTEX = 'vertex'
+VERTEX_BILLING = 'Vertex AI · Friday Google Cloud project'
+CREDENTIAL_BILLING = {GEMINI_KEY: BILLING, VERTEX: VERTEX_BILLING}
+FRIDAY_ENV = Path(os.environ.get('TETHER_FRIDAY_ENV') or paths.HOME / '.config/tether/friday.env')
+VERTEX_HOME = Path(os.environ.get('TETHER_AGY_VERTEX_HOME') or paths.HOME / '.local/state/tether/agy-vertex-home')
+VERTEX_MISSING = ('Vertex test tabs need GOOGLE_APPLICATION_CREDENTIALS and TETHER_FRIDAY_GCP_PROJECT '
+                  'in ~/.config/tether/friday.env.')
+VERTEX_TEST_ONLY = 'Agents start Antigravity only as test tabs: add --test. They run on Vertex AI (Friday project).'
+VERTEX_LAUNCHER = Path(__file__).with_name('agy_vertex.py').resolve()
+VERTEX_IDENTITY_ARG = '--tether-vertex-identity'
 MISSING_KEY = 'The Gemini API key is missing. Save it in Plan usage › Antigravity, or choose Google sign-in.'
 UNCHECKED = 'Saved, but Google could not check it now.'
 REFUSED = 'Google did not accept this key. Check it in Google AI Studio.'
@@ -73,13 +86,20 @@ def _write_choice(provider, checked):
     _write(FILE, json.dumps({'provider': provider, 'checked': checked}).encode())
 
 
+def agy_binary():
+    """Return the executable found by the provider's install check."""
+    binary = shutil.which('agy')
+    if binary:
+        return binary
+    local = paths.HOME / '.local/bin/agy'
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else None
+
+
 def _status():
     provider, checked = _choice()
     key_set = _key_set()
-    local = paths.HOME / '.local/bin/agy'
-    installed = bool(shutil.which('agy') or (local.is_file() and os.access(local, os.X_OK)))
     return {'provider': provider, 'key_set': key_set, 'key_checked': key_set and checked,
-            'agy_installed': installed, 'hint': UNCHECKED if key_set and not checked else None}
+            'agy_installed': agy_binary() is not None, 'hint': UNCHECKED if key_set and not checked else None}
 
 
 def status():
@@ -150,12 +170,70 @@ def launch(entry):
         return GEMINI_KEY
 
 
+def vertex_env():
+    values = {}
+    try:
+        for line in FRIDAY_ENV.read_text(encoding='utf-8').splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            name, sep, value = line.partition('=')
+            if sep:
+                value = value.strip()
+                if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                    value = value[1:-1]
+                values[name.strip()] = value
+        key = values.get('GOOGLE_APPLICATION_CREDENTIALS')
+        project = values.get('TETHER_FRIDAY_GCP_PROJECT')
+        if key and project and '\0' not in project and Path(key).is_file():
+            return {'AGY_ADC_AUTH': 'true', 'GOOGLE_APPLICATION_CREDENTIALS': key,
+                    'GOOGLE_CLOUD_QUOTA_PROJECT': project, 'GOOGLE_CLOUD_PROJECT': project,
+                    'GOOGLE_CLOUD_LOCATION': 'global'}
+    except (OSError, ValueError):
+        pass
+    raise RuntimeError(VERTEX_MISSING)
+
+
+def vertex_identity():
+    """Check the config in the launcher. Only the cache key leaves that process."""
+    try:
+        result = subprocess.run([sys.executable, '-I', str(VERTEX_LAUNCHER), VERTEX_IDENTITY_ARG],
+                                capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode == 0 and re.fullmatch(rb'[0-9a-f]{16}\n', result.stdout):
+        return result.stdout.rstrip().decode('ascii')
+    return None
+
+
+def vertex_ready():
+    return vertex_identity() is not None
+
+
+def _pane_env(pid):
+    if procinfo.DARWIN or not sys.platform.startswith('linux'):
+        return {}
+    proc = Path(procinfo.ROOT)
+    try:
+        if procinfo.uid(pid, proc) != os.getuid():
+            return {}
+        return {key: os.fsdecode(value) for raw in procinfo.environ(pid, proc) or ()
+                for key, _, value in (raw.partition(b'='),) if key in (b'HOME', b'AGY_ADC_AUTH')}
+    except OSError:
+        return {}
+
+
+def pane_root(pid):
+    home = Path(_pane_env(pid).get(b'HOME', ''))
+    return home / '.gemini/antigravity-cli' if home.is_absolute() else paths.ANTIGRAVITY
+
+
 def pane_credential(pid):
-    """Use argv only. A hand-typed agy with a provider in settings.json alone is not detected."""
+    """Use the running process's argv and environment to identify its launch credential."""
     try:
         args = [arg.decode(errors='replace') for arg in procinfo.argv(pid)][1:]
     except OSError:
-        return None
+        args = []
     for index, arg in enumerate(args):
         if arg == '--':
             break
@@ -171,6 +249,14 @@ def pane_credential(pid):
             continue
         if isinstance(settings, dict) and settings.get('modelProvider') == 'gemini':
             return GEMINI_KEY
+    env = _pane_env(pid)
+    home = Path(env.get(b'HOME', ''))
+    if env.get(b'AGY_ADC_AUTH') in ('true', '1') and home.is_absolute():
+        try:
+            if home.resolve() == VERTEX_HOME.resolve():
+                return VERTEX
+        except (OSError, RuntimeError):
+            pass
     return None
 
 
@@ -192,3 +278,5 @@ def post(handler, body):
         handler.respond(503, {'error': 'Could not update Antigravity sign-in on this server.'})
     else:
         handler.respond(200, result)
+        import antigravity_models
+        antigravity_models.warm()

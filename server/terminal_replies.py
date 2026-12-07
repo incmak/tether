@@ -141,6 +141,7 @@ CLAUDE_LOGO = re.compile(r'[▀▄█▌▐▛▜▝▘▙▟░▒▓]+')
 
 CLAUDE_BANNER_START = detection_rules.pattern('claude', 'BANNER_START')
 CLAUDE_BANNER_END = detection_rules.pattern('claude', 'BANNER_END')
+AGY_BANNER_START = detection_rules.pattern('antigravity', 'BANNER_START')
 AGY_BANNER_END = detection_rules.pattern('antigravity', 'BANNER_END')
 
 
@@ -157,8 +158,18 @@ def banner_text(agent, screen):
                 break
             block.append(line.strip().lstrip('>_').strip() if not block else line.strip())
     elif agent == 'antigravity':
-        begin = next((i for i, line in enumerate(lines) if 'Antigravity CLI' in line), None)
-        if begin is None:
+        previous = ''
+        for begin, line in enumerate(lines):
+            row = line.strip()
+            if (AGY_BANNER_START.fullmatch(row)
+                    and (LOGO.match(row) or (previous and not LOGO.sub('', previous).strip()))):
+                break
+            if row:
+                previous = row
+        else:
+            return ''
+        from terminal_input import approval
+        if (approval(screen) or {}).get('_trust'):
             return ''
         block, previous_boxed = [], False
         for line in lines[begin:]:
@@ -166,6 +177,8 @@ def banner_text(agent, screen):
                 break
             boxed = line.strip().startswith('┃')
             text = re.sub(r'^\s*┃\s?', '', LOGO.sub(' ', line)).strip()
+            if text.startswith(('ADC:', 'GCP Project:')):
+                return ''  # The ADC header contains account identifiers and may wrap across rows.
             if boxed and block and block[-1] and not previous_boxed:
                 block.append('')
             previous_boxed = boxed

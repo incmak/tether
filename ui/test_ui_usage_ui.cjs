@@ -122,6 +122,7 @@ async function main() {
         return fetchPage(input, init)
       }
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'light', voiceOff: true, voiceSound: false, selected: '%1' }))
     })
@@ -136,7 +137,12 @@ async function main() {
       return new URL(response.url()).pathname === '/mobile/api/' + endpoint && request.method() === 'POST'
         && match(request.postDataJSON(), request.headers()['x-usage-doc'])
     })
-    const flush = () => page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    // The usage log sends on pagehide. A page that stays in use after pagehide came back from the back/forward cache,
+    // so fire that pageshow too: prefs (prefs.ts) and Back (backNav.ts) treat a pagehide alone as the page leaving.
+    const flush = () => page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    })
     // Wait until the current document has sent an event that matches and every ui-usage POST it has sent so far is
     // answered and recorded. The page counts POSTs when it calls fetch, so a held or slow POST keeps this waiting.
     // Same 10 s deadline as the page's other waits; the error says what was missing.

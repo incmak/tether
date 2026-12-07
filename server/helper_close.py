@@ -4,8 +4,8 @@ Agents start helper tabs (advisors, reviewers, task helpers) with agent_tab_cli.
 closed them, and owners often forgot, so idle helpers piled up. The server now closes a helper when:
 - its owner tab is gone, or the owner changed conversations (the helper no longer accepts its commands);
 - it is a reviewer whose review link ended;
-- it is an advisor or reviewer that has been idle for IDLE seconds (a linked reviewer also needs a quiet worker
-  with no work pending review).
+- it is an advisor or linked reviewer that has been idle for IDLE seconds (3 hours). A linked reviewer also needs
+  a quiet worker with no work pending review. It stays open if the worker's review waits on Mak.
 A task helper stays until its owner is gone: its result can matter to the user.
 A tab that works, waits on a prompt, or that someone views stays open. Timers start fresh after a server restart.
 Each close writes a tab.close audit record with its reason.
@@ -26,7 +26,7 @@ import review_links
 import task_tree
 from terminal_input import UUID
 
-IDLE = 30 * 60          # advisors and linked reviewers
+IDLE = 3 * 60 * 60      # three hours for advisors and linked reviewers
 GRACE = 60              # owner gone, stale owner, or an ended review link
 SWEEP = 30
 QUIET = ('Idle', 'Shell')  # only a confirmed quiet state counts; Unavailable or Unknown never closes a tab
@@ -136,6 +136,12 @@ def _owner(record):
     return record.get('owner_pane'), record.get('owner_thread')
 
 
+def _idle_duration():
+    if IDLE < 60 * 60:
+        return f'{IDLE // 60} minutes'
+    return f'{IDLE // (60 * 60)} hours'
+
+
 class Closer:
     def __init__(self, now=time.time, *, scope=None):
         self.now = now
@@ -173,6 +179,10 @@ class Closer:
             return []
         by_id = {entry['id']: entry for entry in entries}
         links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
+        try:
+            waiting = review_links.escalated(entries)
+        except OSError:
+            waiting = set()
         worker_of = {}
         workers_by_reviewer = {}
         for worker, reviewers in links.items():
@@ -187,7 +197,7 @@ class Closer:
         for pane, (record, role, group_by) in panes.items():
             if record is None or pane not in by_id:
                 continue  # not a helper, or a discovery miss
-            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by)
+            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by, waiting=waiting)
             if found is None:
                 continue
             condition, reason, wait = found
@@ -275,7 +285,7 @@ class Closer:
             if lock is not None:
                 lock.release()
 
-    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by=''):
+    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by='', *, waiting=frozenset()):
         """(condition, reason, wait) when a close condition holds now, else None."""
         quiet = idle[pane]
         if record.get('kind') == 'own' and record.get('moved_by') == 'user':
@@ -291,13 +301,15 @@ class Closer:
         if role == 'reviewer' and worker is None:
             return 'unlinked', 'its review ended', GRACE
         if worker is not None:
+            if worker in waiting:
+                return None
             # A linked reviewer waits for the next turn; close it only when both tabs have been quiet a long time.
             if min(quiet, idle.get(worker, quiet)) >= IDLE:
                 worker_entry = by_id.get(worker)
                 if worker_entry is not None and review_links.unreviewed_work(worker_entry, by_id[pane], self.scope):
                     return None
-                return 'idle', 'the review has been idle for 30 minutes', 0
+                return 'idle', f'the review has been idle for {_idle_duration()}', 0
             return None
         if role in ADVISOR and quiet >= IDLE:
-            return 'idle', 'the advisor has been idle for 30 minutes', 0
+            return 'idle', f'the advisor has been idle for {_idle_duration()}', 0
         return None

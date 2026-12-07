@@ -348,20 +348,31 @@ class PushTests(unittest.TestCase):
     def test_approval_push_offers_approve_and_deny_only_for_a_plain_yes_no_prompt(self):
         options = lambda *texts: [{'id': i + 1, 'text': t} for i, t in enumerate(texts)]
         command = {'id': 'abc', 'actionable': True, 'text': '╭──╮\n│ Bash command │\n│   git push -q example-user HEAD │\n│ Push the branch │',
-                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)')}
+                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)'),
+                   'answers': {'approve': 1, 'reject': 3}}
+        # The screen parser decides which rows answer "approve" and "reject" (terminal_input.approval `answers`, B967);
+        # the notification offers buttons only when both are set and Deny lands on a "No" row.
         cases = [(command, True),
                  (dict(command, actionable=False), False),
                  (dict(command, id=None), False),
+                 ({k: v for k, v in command.items() if k != 'answers'}, False),
+                 (dict(command, answers={'approve': None, 'reject': 3}), False),
+                 (dict(command, answers={'approve': 1, 'reject': None}), False),
+                 (dict(command, answers={'approve': 4, 'reject': 3}), False),
+                 (dict(command, options=options('Yes', 'Cancel', 'No'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes', 'Exit'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes, run command', 'Yes, and always allow in this conversation', 'No, cancel'),
+                       answers={'approve': 1, 'reject': 3}), True),
                  (dict(command, options=options('Yes, auto mode', 'Yes, manually approve edits', 'No, keep planning')), False),
                  (dict(command, options=options('Yes, I trust this folder', 'No, exit')), False),
-                 (dict(command, options=options("Yes, and don't ask again", 'No')), False),
                  (dict(command, text='Bash command\n  rm -rf build/'), False),
                  (dict(command, text='Bash command\n  git push --force origin main'), False),
                  (dict(command, text='Bash command\n  git push -qf origin main'), False),
                  (dict(command, text='Bash command\n  gcloud run deploy api'), False),
                  (dict(command, text='Bash command\n  echo ' + 'x' * 200), False)]
         for approval, offered in cases:
-            with self.subTest(options=approval['options'][0]['text'], actionable=approval['actionable'], id=approval['id']):
+            with self.subTest(options=[o['text'] for o in approval['options']], answers=approval.get('answers'),
+                              actionable=approval['actionable'], id=approval['id']):
                 send = Mock()
                 notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
                 notifier.observe(dict(self.entry, thread='t1'), {'state': 'Approval', 'approval': approval})
@@ -373,6 +384,20 @@ class PushTests(unittest.TestCase):
                 else:
                     self.assertNotIn('approval', payload)
                     self.assertTrue(payload['body'].startswith('Needs approval: Bash command'))
+
+    def test_antigravity_approval_push_offers_approve_without_deny(self):
+        # B967 cut: an Antigravity notification offers Approve and Open; a quick Deny is not bound to the verified chooser.
+        approval = {'id': 'abc', 'actionable': True, 'text': 'Requesting permission for:\n   sleep 2',
+                    'options': [{'id': 1, 'text': 'Yes, run command'}, {'id': 2, 'text': 'No, cancel'}],
+                    'answers': {'approve': 1, 'reject': 2}}
+        for agent, deny in (('antigravity', False), ('claude', None), ('codex', None)):
+            with self.subTest(agent=agent):
+                send = Mock()
+                notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
+                notifier.observe(dict(self.entry, agent=agent, thread='t1'), {'state': 'Approval', 'approval': approval})
+                payload = send.call_args.args[0]
+                self.assertEqual(payload['approval'], 'abc')
+                self.assertEqual(payload.get('deny'), deny)
 
     def test_notifier_does_not_send_while_watched(self):
         self.poll(True)
@@ -408,7 +433,7 @@ class OpenedTabPushTests(unittest.TestCase):
 
     def observe(self, state, **status):
         self.status.return_value = dict(status, state=state)
-        server._observe_push([self.entry])
+        return server._observe_push([self.entry])
 
     def finish(self, duration=6, state='Idle', **status):
         self.clock.return_value += duration
@@ -461,6 +486,34 @@ class OpenedTabPushTests(unittest.TestCase):
             self.finish(state=state)
         self.assertEqual(self.deliveries(), [('urgent', True)] * 3)
         self.assertEqual(self.send.call_args.args[0]['body'], 'Needs you: Choose a branch.')
+
+    def test_test_tabs_skip_finished_approval_and_input_pushes(self):
+        helper = {'owner_pane': '%2', 'sent_at': 0, 'kind': 'helper'}
+        outcomes = (
+            ('Idle', {}),
+            ('Approval', {'approval': {'id': 'permission', 'text': 'Allow access to the folder?'}}),
+            ('Input needed', {'attention': {'id': 'question', 'text': 'Which branch?'}}),
+        )
+        for agent in ('antigravity', 'claude'):
+            for state, status in outcomes:
+                with self.subTest(agent=agent, state=state):
+                    self.entry['agent'] = agent
+                    self.send.reset_mock()
+                    server.NOTIFIER = self.notifier(reply=lambda _: 'Choose a branch.\nNeeds you: yes')
+                    self.list_panes(('%1', '', dict(helper, test={'agent': agent})))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.send.assert_not_called()
+                    sampled, tests = self.observe(state, **status)
+                    self.assertEqual(tests, {'%1'})
+                    # B895: the test tab's status is still sampled for review-link recovery; only pushes skip it.
+                    self.assertEqual(sampled['%1']['state'], state)
+                    self.send.assert_not_called()
+
+                    self.list_panes(('%1', '', helper))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.assertEqual(self.deliveries(), [('urgent', True)])
 
     def test_tmux_read_failure_clears_previous_opened_tabs(self):
         self.observe('Working')

@@ -8,7 +8,7 @@ import time
 
 from model_picker import codex_effort_id
 from choice_state import terminal_columns
-from terminal_input import ANSI_SGR, claude_input_box_bottom, dim_prompt_text
+from terminal_input import ANSI_SGR, claude_input_box_bottom, codex_composer_row, dim_prompt_text
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -34,13 +34,23 @@ CARD_KEYS = {
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
-CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
+CODEX_KEY_HINT = re.compile(r'(?:^|·)\s*esc\s+\S', re.I)
 
 
 def codex_screen(screen):
     """Only the bottom status line, never percentages quoted in conversation text."""
-    for line in reversed(ANSI_SGR.sub('', screen).splitlines()):
+    lines = ANSI_SGR.sub('', screen).splitlines()
+    if (start := codex_composer_row(lines)) is not None:
+        end = next(i for i in range(start + 1, len(lines)) if not lines[i].strip())
+        status = [line.strip() for line in lines[end + 1:] if line.strip()][:-1]
+        if len(status) > 1 and CODEX_MODEL.match(status[0]):
+            # A verified composer footer can wrap the context field onto another physical row.
+            lines = [*lines[:end], ' '.join(status)]
+    for line in reversed(lines):
+        if CODEX_KEY_HINT.search(line):
+            continue  # a menu's key row ("enter default · s session · esc back"), never the status row
         context, model = CODEX_CONTEXT.search(line), CODEX_MODEL.match(line)
         if not model and not (context and re.match(r'^\s*(?:Context\s+)?\d', line, re.I)):
             continue
@@ -48,7 +58,7 @@ def codex_screen(screen):
         if context:
             value, direction = float(context[1] or context[3]), context[2] or context[4]
             result['context'] = {'percent': max(0, min(100, 100 - value if direction.lower() == 'left' else value))}
-        if model and model[2]:
+        if model and model[2] and model[2].lower() != 'default':
             result['effort'] = codex_effort_id(model[2])
         if model and model[3]:
             result['tier'] = model[3].lower()
@@ -66,7 +76,10 @@ def codex(report):
     """Expose Codex metrics through the same status/effort strip as Claude."""
     result = {key: report[key] for key in ('model', 'effort', 'tier', 'credits') if report.get(key) not in (None, '', {})}
     if isinstance(result.get('effort'), str):
-        result['effort'] = codex_effort_id(result['effort'])
+        if result['effort'].strip().lower() == 'default':
+            result.pop('effort')
+        else:
+            result['effort'] = codex_effort_id(result['effort'])
     context = report.get('context') or {}
     if context.get('percent') is not None:
         result['context'] = context
