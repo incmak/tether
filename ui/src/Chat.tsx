@@ -1,6 +1,7 @@
 import { TaskChips } from './TaskChips'
 import { onShowTerminal, terminalPanes } from './terminalView'
 import { TaskNeeds } from './TaskNeeds'
+import { InputDraftCard } from './InputDraftCard'
 import { taskChildren, taskOf } from './taskTree'
 import { RetryButton } from './Retry'
 import type { TabPickControls } from './tabSelection'
@@ -939,6 +940,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const notes = pending.filter(item => item.terminal)
   const newestNote = notes[notes.length - 1]
   const queued = pending.filter(item => !item.terminal && item !== bangItem)
+  // B1172: the server reports text in the agent's input box only after it stays the same for 2 s. A message this box is
+  // still sending can sit there that long (a slow paste or confirmation), so it is not shown twice.
+  const inputDraft = data?.inputDraft && !queued.some(item => !item.failed && item.deliveryUnknown === undefined
+    && item.text.replace(/\s+/g, '') === data.inputDraft!.text.replace(/\s+/g, '')) ? data.inputDraft : undefined
   const notSent = queued.filter(item => item.failed).length
   const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
   const waiting = queued.length - notSent - uncertain
@@ -1173,14 +1178,15 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [followBottom, rememberReadingPosition, term, toBottom])
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
-  async function write(path: string, body: object) {
+  async function write(path: string, body: object, reply?: (value: unknown) => void) {
     setSendError(''); setDraftBlocked(false); lastFailure.current = null; cardError.current = false
     try {
-      await api(path, body)
+      const value = await api(path, body)
+      reply?.(value)
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         await refresh()
-        if (shownDraft.current === draftMount) setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+        if (shownDraft.current === draftMount) setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type', 'input-draft'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
       } else {
         lastFailure.current = error
         if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
@@ -1540,6 +1546,19 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     setActing(true)
     try { if (await write('clear-draft', { session: pane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch })) setToast('Cleared the input box in the terminal.') } finally { setActing(false) }
   }
+  // B1172: send or clear the text left in the agent's own input box. The token binds the action to the text the card
+  // shows; the server refuses when the box holds anything else.
+  async function inputDraftAction(action: 'send' | 'clear') {
+    const shown = data?.inputDraft
+    if (acting || !shown) return
+    setActing(true)
+    let already = false
+    try {
+      if (await write('input-draft', { session: pane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, action, token: shown.token },
+        value => { already = !!(value && typeof value === 'object' && (value as { already?: boolean }).already) }))
+        setToast(already ? `${agentNames[activePane.agent]}’s input box is already empty.` : action === 'send' ? `Sent the text in ${agentNames[activePane.agent]}’s input box.` : `Cleared ${agentNames[activePane.agent]}’s input box.`)
+    } finally { setActing(false) }
+  }
   // Both routes verify the cursor before sending Enter.
   async function choose(kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) {
     if (acting) return
@@ -1793,6 +1812,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} />{label}<button type="button" aria-label={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} title={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(item.id)}><X size={12} /></button></small></div>
       })}
         {otherQueued.map((entry, index) => <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />{queuedEntryLabel(entry.kind)}{(activePane.agent === 'claude' || entry === codexLast) && <button type="button" aria-label={entry === codexLast ? 'Cancel this queued message' : cancelLabel} title={entry === codexLast ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(null)}><X size={12} /></button>}</small></div>)}</> },
+      { id: 'input-draft', label: `Not sent · ${agentNames[activePane.agent]} input`, active: !!inputDraft, content: <>{inputDraft && <InputDraftCard draft={inputDraft} agent={agentNames[activePane.agent]} disabled={!writable || acting || state === 'Working'} onSend={() => void inputDraftAction('send')} onClear={() => void inputDraftAction('clear')} onOpenTerminal={openTerminal} />}</> },
       { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ran in the terminal` : `${notes.length} commands ran in the terminal`, active: notes.length > 0, content: notes.map(item => {
         const command = commandOf(item.text)
         const dismiss = () => setPending(list => list.filter(other => other.id !== item.id))

@@ -108,7 +108,7 @@ REFUSED = {
     'POST': {
         # These can type into, start, stop, or reconfigure a terminal or agent.
         'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
-        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft',
+        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'input-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
