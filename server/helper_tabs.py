@@ -20,6 +20,7 @@ import threading
 import time
 import unicodedata
 
+from antigravity_provider import VERTEX
 import paths
 from agents import BOUND
 from terminal_input import UUID
@@ -286,6 +287,10 @@ def check(caller_pane, caller, helper, record, run, *, pane=None):
     # A discovery miss has no helper entry; retain the requested pane for owner binding.
     if record is None or record['owner_pane'] != caller_pane:
         raise ValueError('That tab is not a helper of this tab.')
+    test = record.get('test')
+    if (isinstance(test, dict) and test.get('agent') == 'antigravity' and helper is not None
+            and helper.get('agent') == 'antigravity' and helper.get('agy_credential') != VERTEX):
+        raise Stale('That test tab is no longer running on Vertex AI. Start a new test tab.')
     pane = helper['id'] if helper is not None else pane
     bindings = {}
     for side, entry, subject, stale in (
@@ -323,7 +328,7 @@ def digest(text):
 
 def _helper(entries, pane):
     return next((entry for entry in entries
-                 if entry['id'] == pane and entry.get('agent') in ('claude', 'codex')), None)
+                 if entry['id'] == pane and entry.get('agent') in AGENTS), None)
 
 
 def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):

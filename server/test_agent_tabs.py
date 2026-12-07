@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 
 import agent_tab_cli as cli
 import agent_tabs
+import antigravity_provider as agy_provider
 import audit
 import auth
 import auto_resume
@@ -362,6 +363,43 @@ class AgentTabsTests(unittest.TestCase):
         prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD)
         log.assert_called_once_with('tab.reuse', 'Reused test tab Reviewer (claude)', pane='%13')
 
+    def test_vertex_test_tab_starts_reuses_sends_waits_and_lists(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        helper.update(agent='antigravity', agy_credential=None, label='Antigravity test')
+        record = self.mark_test_tab(helper)
+        with (patch.object(agy_provider, 'vertex_ready', return_value=True),
+              patch.object(agy_provider, 'status', return_value={'agy_installed': True})):
+            self.assertEqual(self.start_test_tab(agent='antigravity', credential='google')[0], 201)
+            self.assertEqual(self.test_start.call_args.args[1]['credential'], agy_provider.VERTEX)
+            self.assertEqual(self.test_start.call_args.kwargs['owner']['test'], record['test'])
+            self.test_send.assert_not_called()  # The pane with consumer credentials cannot be reused.
+            self.test_start.reset_mock()
+            helper.update(agy_credential=agy_provider.VERTEX)
+            self.assertEqual(self.start_test_tab(agent='antigravity'), (200, {
+                'pane': '%13', 'name': 'Antigravity test', 'reused': True, 'test': True, 'delivery': 'submitted'}))
+        self.test_start.assert_not_called()
+        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True)
+        self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Second task'}),
+                         (200, {'sent': True, 'pane': '%13', 'delivery': 'submitted'}))
+        self.test_send.assert_called_with(helper, 'Second task', 'Idle', held=True)
+        self.assertEqual(review_links.reviewed_by(), {})
+        with patch.object(server, 'timeline', return_value={}):
+            self.assertEqual(self.request({'action': 'wait', 'pane': '%13'}), (200, {
+                'status': 'finished', 'pane': '%13', 'reply': self.reply.return_value, 'truncated': False}))
+        self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
+            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}]}))
+
+    def test_vertex_test_send_refuses_a_pane_relaunched_with_consumer_sign_in(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        helper.update(agent='antigravity', agy_credential=None)
+        self.mark_test_tab(helper, helper_thread=None)
+        self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Task'}),
+                         (409, {'error': 'That test tab is no longer running on Vertex AI. Start a new test tab.'}))
+        self.test_save.assert_not_called()
+        self.test_send.assert_not_called()
+
     def test_start_test_starts_a_new_tab_when_no_candidate_is_free(self):
         self.mock_test_starts()
         helper = self.entries[1]
@@ -460,7 +498,7 @@ class AgentTabsTests(unittest.TestCase):
             for placement in ({}, {'worktree': 'feature/tab'}):
                 with self.subTest(placement=placement):
                     request = dict(action='start', agent='antigravity', message='Task', **placement)
-                    self.assertEqual(self.request(request), (400, {'error': 'Choose Claude or Codex for the new task.'}))
+                    self.assertEqual(self.request(request), (400, {'error': agy_provider.VERTEX_TEST_ONLY}))
             make.assert_not_called()
             start.assert_not_called()
         self.assertEqual(self.stack_calls, [])
@@ -1200,6 +1238,15 @@ class AgentTabsTests(unittest.TestCase):
             'display-message -p ' + auto_resume._OTHER]])
         self.assertEqual(review_links.reviewed_by(), {})
 
+    def test_close_by_owner_accepts_an_idle_vertex_test_tab(self):
+        self.mock_close_probes()
+        self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
+        self.entries[1].update(agent='antigravity', agy_credential=agy_provider.VERTEX)
+        record = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD,
+                  'test': {'agent': 'antigravity'}}
+        self.assertEqual(self.close(record=record)[0], (200, {'closed': '%13'}))
+        self.assertEqual(len(self.kills()), 1)
+
     def test_owner_closes_a_helper_without_a_conversation_on_either_first_run_screen(self):
         self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
@@ -1324,6 +1371,14 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_antigravity_start_requires_test_and_never_sends_a_credential(self):
+        with self.assertRaises(ValueError) as raised:
+            cli.arguments(['start', '--agent', 'antigravity', 'Task'])
+        self.assertEqual(str(raised.exception), agy_provider.VERTEX_TEST_ONLY)
+        self.assertEqual(cli.arguments(['start', '--test', '--agent', 'antigravity', '--model', 'vertex-model', 'Task']),
+                         {'action': 'start', 'test': True, 'agent': 'antigravity', 'model': 'vertex-model',
+                          'message': 'Task', 'context': False, 'review': False})
+
     def test_dismiss_only_takes_a_pane(self):
         self.assertEqual(cli.arguments(['dismiss', '--pane', '%13']), {'action': 'dismiss', 'pane': '%13'})
         for args in ([], ['--pane', '%13', '2'], ['--pane', '%13', '--choice', '2']):

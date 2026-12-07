@@ -2066,7 +2066,10 @@ def _settings_row(lines):
 
 
 def _has_input_hint(lines, agent):
-    return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
+    if not INPUT_HINT.search(joined_lines(hint_rows(lines, agent))):
+        return False
+    # A verified busy Antigravity composer uses "esc to cancel" for its running turn.
+    return agent != 'antigravity' or antigravity_stop_state('\n'.join(lines)) is not True
 
 
 def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
@@ -2921,7 +2924,9 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if screen_working is None and has_composer:
             idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
-            return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
+            text = ('Antigravity waits for tool confirmation. Check the terminal view.'
+                    if entry.get('agy_credential') == antigravity_provider.VERTEX else screen.strip())
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text, 'actionable': False}}
     else:
         working = False
     info = None
@@ -3018,7 +3023,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
                 raise ConversationChanged('The Claude conversation changed. Reload its tab.')
     elif entry['agent'] == 'antigravity':
         if not entry.get('pending_conversation'):
-            lock = AGY_ROOT / 'presence' / (entry['thread'] + '.lock')
+            lock = Path(entry.get('agy_root') or AGY_ROOT) / 'presence' / (entry['thread'] + '.lock')
             if lock.exists():
                 if not any(target == lock for target in procinfo.resolved_fds(pid, proc)):
                     raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -4344,7 +4349,8 @@ def antigravity_submit(entry, message, run):
     pid = entry['owner_pid']
     thread = entry['thread']
     pending = entry.get('pending_conversation')
-    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    root = Path(entry.get('agy_root') or paths.ANTIGRAVITY)
+    live = antigravity.live_entry([pid], root=root)  # Only the process's own presence lock can prove a bound thread.
     same_process = live.get('process_start') == entry['process_start']
     if same_process and not live.get('pending_conversation') and live['thread'] != thread:
         raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
@@ -4363,21 +4369,23 @@ def antigravity_submit(entry, message, run):
     check_queue = _antigravity_working_above(rows, box[0]) is not False
     queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
     clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1
-    history_path = paths.ANTIGRAVITY / 'history.jsonl'
+    history_path = root / 'history.jsonl'
     history_mark = _antigravity_history_mark(history_path) if check_queue else None
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         for _ in range(8 if after is not None or check_queue else 0):
             time.sleep(.5)
-            live = antigravity.live_entry([pid])
+            live = antigravity.live_entry([pid], root=root)
             if live.get('process_start') != entry['process_start']:
                 break
             if not live.get('pending_conversation'):
                 if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
                     break
                 if after is not None:
-                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                    stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'],
+                                                                   root=live.get('agy_root') or entry.get('agy_root'),
+                                                                   **evidence)
                     if confirmed:
                         verify({**entry, **live, 'pending_conversation': False}, run)
                         return 'submitted'
@@ -5067,6 +5075,8 @@ def idle_shell_prompt(entry, run=subprocess.run):
 def antigravity_command(credential):
     if credential is None:
         return LAUNCHERS['antigravity']
+    if credential == antigravity_provider.VERTEX:
+        return f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
     if credential != antigravity_provider.GEMINI_KEY:
         raise ValueError('Choose a supported Antigravity credential.')
     script = Path(__file__).with_name('agy_gemini.sh')

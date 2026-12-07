@@ -15,7 +15,7 @@ import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
 from antigravity_catalog import object_value
-from antigravity_provider import BILLING, GEMINI_KEY
+from antigravity_provider import CREDENTIAL_BILLING, VERTEX
 import paths
 import procinfo
 
@@ -67,6 +67,8 @@ def _screen_notices(screen):
 
 def capture_notices(entry, screen, *, parse_screen=None):
     """Capture native quota warnings omitted from the exported transcript."""
+    if entry.get('agy_credential') == VERTEX:
+        return  # These warnings describe the consumer quota.
     found = parse_screen(_screen_notices, screen) if parse_screen else _screen_notices(screen)
     if not found:
         return
@@ -110,6 +112,14 @@ def owner_pid(pids):
     return pids[0]
 
 
+def _presence_root(path):
+    root = path.parent.parent
+    if (path.is_absolute() and path.suffix == '.lock' and path.parent.name == 'presence'
+            and root.name == 'antigravity-cli' and root.parent.name == '.gemini'):
+        return root
+    return None
+
+
 def locked_elsewhere(pids):
     """Conversations that another running agy already holds: a fresh agy in the same folder must not borrow them."""
     mine, held = {int(pid) for pid in pids}, set()
@@ -121,7 +131,7 @@ def locked_elsewhere(pids):
             if procinfo.comm(pid, proc) not in ('agy', 'exe'):
                 continue
             for target in procinfo.resolved_fds(pid, proc):
-                if target.parent == ROOT / 'presence' and target.suffix == '.lock':
+                if _presence_root(target) is not None:
                     held.add(target.stem)
         except OSError:
             continue
@@ -132,19 +142,21 @@ def pending_thread(pid, started):
     return f'pending-{pid}-{started}'
 
 
-def live_entry(pids, cwd=None):
+def live_entry(pids, cwd=None, root=None):
+    scoped = root is not None
+    root = Path(root) if root else ROOT
     for pid in pids:
         try:
-            paths = list(procinfo.resolved_fds(pid, Path(procinfo.ROOT)))
-            conversations = {path.stem for path in paths if path.parent == ROOT / 'presence' and path.suffix == '.lock'}
+            conversations = {(path.stem, found) for path in procinfo.resolved_fds(pid, Path(procinfo.ROOT))
+                             if (found := _presence_root(path)) is not None}
             if len(conversations) != 1:
                 continue
-            conversation = conversations.pop()
+            conversation, found = conversations.pop()
             if not re.fullmatch(r'[a-zA-Z0-9-]+', conversation):
                 continue
-            transcript = ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
+            transcript = found / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
             started = process_start(pid)
-            return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': pid,
+            return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': pid, 'agy_root': str(found),
                     'writable': True, 'process_start': started, 'pending_thread': pending_thread(pid, started)}
         except OSError:
             continue
@@ -164,23 +176,28 @@ def live_entry(pids, cwd=None):
                 if path.stat().st_mtime < began:  # a report is written right after its reported_at, so an older file cannot qualify
                     continue
                 data = json.loads(path.read_text())
-                if data.get('cwd') == cwd and data.get('conversation_id') and data.get('reported_at', 0) >= began:
-                    candidates.append(data)
-            except (OSError, ValueError):
+                conversation = data.get('conversation_id') if isinstance(data, dict) else None
+                if (isinstance(conversation, str) and re.fullmatch(r'[a-zA-Z0-9-]+', conversation)
+                        and data.get('cwd') == cwd and data.get('reported_at', 0) >= began):
+                    transcript = root / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
+                    reported = data.get('transcript_path') or ''
+                    if scoped and not Path(reported).is_relative_to(root.parent):
+                        reported = ''  # A global report cannot bind a pane in a different HOME.
+                        if not transcript.is_file():
+                            continue
+                    # agy can report a legacy path under .gemini/antigravity. Prefer the current native export.
+                    candidates.append((data.get('reported_at', 0), conversation,
+                                       str(transcript) if transcript.is_file() or not reported else reported))
+            except (OSError, TypeError, ValueError):
                 continue
         if candidates:  # the /proc walk is only worth doing when there is something to borrow
             taken = locked_elsewhere(pids)
-            candidates = [data for data in candidates if data['conversation_id'] not in taken]
+            candidates = [candidate for candidate in candidates if candidate[1] not in taken]
         if candidates:
-            latest = max(candidates, key=lambda c: c.get('reported_at', 0))
-            conversation = latest['conversation_id']
-            # agy has reported transcript paths under an older folder (~/.gemini/antigravity); use the one that exists
-            transcript = next((str(path) for path in (ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl',
-                                                      Path(latest.get('transcript_path') or '/nonexistent')) if path.is_file()),
-                              latest.get('transcript_path') or str(ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'))
+            _, conversation, transcript = max(candidates, key=lambda candidate: candidate[0])
             try:
                 started = process_start(owner)
-                return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': owner,
+                return {'thread': conversation, 'transcript': transcript, 'owner_pid': owner, 'agy_root': str(root),
                         'writable': True, 'process_start': started}
             except OSError:
                 pass
@@ -188,7 +205,8 @@ def live_entry(pids, cwd=None):
         try:
             started = process_start(owner)
             pending = pending_thread(owner, started)
-            return {'thread': pending, 'transcript': str(ROOT / 'brain' / pending / '.system_generated/logs/transcript.jsonl'),
+            return {'thread': pending, 'transcript': str(root / 'brain' / pending / '.system_generated/logs/transcript.jsonl'),
+                    'agy_root': str(root),
                     'owner_pid': owner, 'process_start': started, 'writable': True, 'pending_conversation': True}
         except OSError:
             pass
@@ -345,14 +363,14 @@ def _field(blob, number, wire):
 
 
 @contextmanager
-def full_user_inputs(thread):
+def full_user_inputs(thread, root=None):
     """Open the conversation DB only for cut exports. Keep one read-only connection per scan."""
     with ExitStack() as stack:
         @cache
         def connection():
             if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
                 return None
-            uri = (ROOT / 'conversations' / (thread + '.db')).as_uri()
+            uri = ((Path(root) if root else ROOT) / 'conversations' / (thread + '.db')).as_uri()
             try:
                 return stack.enter_context(closing(sqlite3.connect(uri + '?mode=ro', uri=True, timeout=.05)))
             except sqlite3.Error:
@@ -413,7 +431,7 @@ def native_input_key(record, read_full):
         return None
 
 
-def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None):
+def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None, root=None):
     """Read a stable export. A numbered step keeps its identity even when agy rewrites it."""
     from history import records
 
@@ -422,7 +440,7 @@ def delivery_log(path, previous=None, *, after=None, since=None, key=None, threa
 
     try:
         with (os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as log,
-              full_user_inputs(thread) as read_full):
+              full_user_inputs(thread, root=root) as read_full):
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None, None, False
@@ -487,7 +505,7 @@ def transcript_message(record, index, clean):
 
 def snapshot(entry, clean, read_records, normalize_usage):
     steps = {}
-    with full_user_inputs(entry['thread']) as read_full:
+    with full_user_inputs(entry['thread'], root=entry.get('agy_root')) as read_full:
         for index, record in read_records(entry['transcript']):
             if not isinstance(record, dict):
                 continue
@@ -553,8 +571,8 @@ def context_percent(value):
 
 
 def snapshot_usage(entry, metrics, normalize_usage):
-    key_mode = entry.get('agy_credential') == GEMINI_KEY
-    quotas = {} if key_mode else object_value(metrics.get('quota')) or object_value(account_quota().get('quota'))
+    billing = CREDENTIAL_BILLING.get(entry.get('agy_credential'))
+    quotas = {} if billing else object_value(metrics.get('quota')) or object_value(account_quota().get('quota'))
     context = object_value(metrics.get('context_window'))
     windows = []
     model = object_value(metrics.get('model'))
@@ -576,8 +594,8 @@ def snapshot_usage(entry, metrics, normalize_usage):
                                   'tokens': finite_number(context.get('total_input_tokens')),
                                   'limit': finite_number(context.get('context_window_size'))},
                                  windows, finite_number(metrics.get('reported_at'))), model=next(iter(names), ''))
-    if key_mode:
-        usage['billing'] = BILLING
+    if billing:
+        usage['billing'] = billing
     return usage
 
 

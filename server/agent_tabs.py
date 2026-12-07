@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 
+import antigravity_provider
 import audit
 import auth
 import auto_resume
@@ -302,8 +303,13 @@ def _mark_done(body, tree_factory):
 
 def _start_request(body, caller):
     request = dict(body, thread=caller.get('thread'))
+    request.pop('credential', None)
     request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
-    if request['agent'] not in ('claude', 'codex'):
+    if request['agent'] == 'antigravity':
+        if body.get('test') is not True:
+            raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
+        request['credential'] = antigravity_provider.VERTEX
+    elif request['agent'] not in ('claude', 'codex'):
         raise ValueError('Choose Claude or Codex for the new task.')
     return request
 
@@ -334,7 +340,8 @@ def _test_tabs(caller, entries, run):
     for entry in entries:
         pane = entry['id']
         if (pane == caller['id'] or entry.get('tmux_session') != caller.get('tmux_session')
-                or entry.get('agent') not in ('claude', 'codex')):
+                or entry.get('agent') not in helper_tabs.AGENTS
+                or (entry['agent'] == 'antigravity' and entry.get('agy_credential') != antigravity_provider.VERTEX)):
             continue
         option = options.get(pane)
         record = option.record if option is not None else None

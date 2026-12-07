@@ -49,14 +49,16 @@ def task_models(home=None):
     return models
 
 
-def _check_model(agent, model, models):
+def _check_model(agent, model, models, *, credential=None):
     if agent == 'antigravity':
-        installed = antigravity_provider.status()['agy_installed'] if models is None else agent in models
+        vertex = credential == antigravity_provider.VERTEX
+        installed = antigravity_provider.status()['agy_installed'] if models is None or vertex else agent in models
         if not installed:
             raise ValueError('Antigravity is not installed on this server.')
         if model is None:
             return
-        rows = antigravity_models.models() if models is None else models[agent]
+        rows = (antigravity_models.models(credential) if vertex else
+                antigravity_models.models() if models is None else models[agent])
         allowed = [row['id'] for row in rows]
     else:
         if model is None:
@@ -84,8 +86,12 @@ def _check_effort(agent, model, effort):
         raise ValueError('Choose an effort from the list.')
 
 
-def _launch_credential(agent, entry):
+def _launch_credential(agent, entry, request=None):
     if agent == 'antigravity':
+        if request and request.get('credential') == antigravity_provider.VERTEX:
+            if not antigravity_provider.vertex_ready():
+                raise ValueError(antigravity_provider.VERTEX_MISSING)
+            return antigravity_provider.VERTEX
         try:
             return antigravity_provider.launch(entry)
         except RuntimeError as exc:
@@ -117,7 +123,8 @@ def validate(body, entries, models=None):
     if agent not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     _check_effort(agent, body.get('model'), body.get('effort'))
-    _check_model(agent, body.get('model'), models)
+    credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
+    _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
     if agent == 'antigravity' and review:
         raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
@@ -152,7 +159,8 @@ def validate(body, entries, models=None):
         raise ValueError('Context needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
     if review == 'source' and (not supported or not entry.get('writable')):
         raise ValueError('Review needs a writable Claude or Codex chat.')
-    _launch_credential(agent, entry)
+    if credential is None:
+        _launch_credential(agent, entry, body)
     return entry
 
 
@@ -296,7 +304,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         folder = cwd
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
-    credential = _launch_credential(agent, entry)
+    credential = _launch_credential(agent, entry, body)
     _check_launch_model(agent, body.get('model'), credential)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
@@ -356,6 +364,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
 def check_place(body):
     """The place fields of POST /mobile/api/delegate (the New tab and New stack popovers): cwd or worktree, and a stack
     id (group) or a new stack name (stack). Agent tabs use other rules: there "group" is a --stack name."""
+    if 'credential' in body:
+        raise ValueError('Antigravity sign-in for new tasks comes from Plan usage.')
     if 'cwd' in body and 'worktree' in body:
         raise ValueError('Choose a folder or a new worktree, not both.')
     if 'stack' in body and 'group' in body:

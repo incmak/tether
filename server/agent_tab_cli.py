@@ -30,7 +30,7 @@ def arguments(argv):
     parser = Parser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     start = actions.add_parser('start')
-    start.add_argument('--agent', choices=('claude', 'codex'))
+    start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
     start.add_argument('--model')
     start.add_argument('--effort')
     review = start.add_mutually_exclusive_group()
@@ -84,6 +84,8 @@ def arguments(argv):
     args = parser.parse_args(argv)
     body = {'action': args.action}
     if args.action == 'start':
+        if args.agent == 'antigravity' and not args.test:
+            parser.error('Agents start Antigravity only as test tabs: add --test. They run on Vertex AI (Friday project).')
         if args.test:
             for flag, used in (('reviews-me', args.reviews_me), ('review-it', args.review_it),
                                ('role', args.role is not None), ('worktree', args.worktree is not None),

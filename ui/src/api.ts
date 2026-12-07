@@ -308,7 +308,7 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
-  usage?: { billing?: 'Gemini API key' }
+  usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project' }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]

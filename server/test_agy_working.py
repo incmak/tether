@@ -13,6 +13,7 @@ FIXTURES = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.22_working'
 BUSY_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_busy')
 TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
 QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
+VERTEX_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_vertex')
 
 
 def capture(name, folder=FIXTURES):
@@ -24,6 +25,33 @@ def fixture_rows(name):
 
 
 class AntigravityScreenWorkingTests(unittest.TestCase):
+    def test_vertex_screen_status_before_during_and_after_a_turn(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',
+                 'owner_pid': 123, 'process_start': '42', 'writable': True}
+        for name, state in (('idle-header', 'Idle'), ('busy-b00', 'Working'), ('b10', 'Idle')):
+            with self.subTest(frame=name):
+                screen = (VERTEX_FIXTURES / (name + '.txt')).read_text()
+                run = Mock(return_value=Mock(stdout=screen))
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], state)
+
+    def test_vertex_live_busy_screen_and_model_panel(self):
+        # Live captures from the B1145 check (agy 1.5.25 on Vertex AI, ADC header).
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',
+                 'owner_pid': 123, 'process_start': '42', 'writable': True}
+        screen = (VERTEX_FIXTURES / 'busy-live.txt').read_text()
+        self.assertEqual(terminal.live_status(entry, Mock(return_value=Mock(stdout=screen)), read_only=True)['state'], 'Working')
+        import model_picker
+        panel = model_picker.parse_antigravity((VERTEX_FIXTURES / 'model-panel.txt').read_text())
+        self.assertEqual(len(panel['rows']), 13)
+        self.assertEqual([row['label'] for row in panel['rows']][:2], ['Gemini 4 Carbon', 'Gemini 4 Neon'])
+
+    def test_busy_composer_cancel_hint_does_not_ask_for_input(self):
+        screen = capture('busy_before_send', BUSY_FIXTURES)
+        rows = plain(screen).rstrip().splitlines()
+        self.assertTrue(rows[-1].startswith('esc to cancel'))
+        self.assertFalse(terminal._has_input_hint(rows, 'antigravity'))
+        self.assertTrue(terminal._has_input_hint(rows[-1:], 'antigravity'))
+
     def test_captured_screens(self):
         self.assertEqual(len(list(FIXTURES.glob('*.ansi'))), 34)
         for path in sorted(FIXTURES.iterdir()):
@@ -301,7 +329,7 @@ class AntigravityQueue1525Tests(unittest.TestCase):
         self.assertIsNone(terminal.antigravity_screen_working('\n'.join(tip_only)))
         self.assertIsNone(terminal.antigravity_input_box(tip_only, busy_ok=True))
 
-    def send(self, before, after, message, *, history_before=None, change_history=None):
+    def send(self, before, after, message, *, history_before=None, change_history=None, pane_root=False):
         with TemporaryDirectory() as directory:
             history = Path(directory) / 'history.jsonl'
             if history_before is not None:
@@ -319,13 +347,17 @@ class AntigravityQueue1525Tests(unittest.TestCase):
 
             with (patch.object(terminal, 'verify'),
                   patch.object(terminal.time, 'sleep'),
-                  patch.object(terminal.paths, 'ANTIGRAVITY', history.parent),
-                  patch.object(terminal.antigravity, 'live_entry', return_value=self.ENTRY),
+                  patch.object(terminal.paths, 'ANTIGRAVITY', history.parent / 'other' if pane_root else history.parent),
+                  patch.object(terminal.antigravity, 'live_entry', return_value=self.ENTRY) as live,
                   patch.object(terminal.antigravity, 'delivery_log', return_value=(None, -1, False))):
+                entry = dict(self.ENTRY, agy_root=str(history.parent)) if pane_root else self.ENTRY
                 try:
-                    return terminal.antigravity_submit(self.ENTRY, message, run)
+                    return terminal.antigravity_submit(entry, message, run)
                 finally:
                     self.assertEqual(enters, ['Enter'])
+                    self.assertTrue(live.call_args_list)
+                    for call in live.call_args_list:
+                        self.assertEqual(call.kwargs['root'], history.parent)
 
     def test_queue_receipt_at_and_past_the_clip(self):
         for width in (120, 50):
@@ -354,6 +386,17 @@ class AntigravityQueue1525Tests(unittest.TestCase):
 
     def history_line(self, *, thread='agy-thread', text=MESSAGE):
         return (json.dumps({'conversationId': thread, 'display': text}) + '\n').encode()
+
+    def test_queue_receipt_checks_history_in_the_panes_root(self):
+        screen = self.identical_queue()
+        baseline = self.history_line(thread='other-thread')
+
+        def append(path):
+            with path.open('ab') as stream:
+                stream.write(self.history_line())
+
+        self.assertEqual(self.send(screen, screen, self.MESSAGE, history_before=baseline,
+                                   change_history=append, pane_root=True), 'queued')
 
     def test_identical_clipped_rows_require_fresh_history(self):
         screen = self.identical_queue()

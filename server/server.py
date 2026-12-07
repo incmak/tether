@@ -2390,7 +2390,8 @@ def snapshot(config=None):
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
         return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'])
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        terminal_replies.capture_banner(config, capture)
+        if config.get('agy_credential') != antigravity_provider.VERTEX:
+            terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
         if shown:
@@ -2400,8 +2401,8 @@ def snapshot(config=None):
         return dict(data, messages=terminal_replies.merge(config, data['messages'])) if isinstance(data.get('messages'), list) else data
     if config.get('agent') in ('shell', 'antigravity') or config.get('ambiguous'):
         metrics = usage()
-        if config.get('agy_credential') == antigravity_provider.GEMINI_KEY:
-            metrics['billing'] = antigravity_provider.BILLING
+        if billing := antigravity_provider.CREDENTIAL_BILLING.get(config.get('agy_credential')):
+            metrics['billing'] = billing
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
