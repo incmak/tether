@@ -5068,8 +5068,12 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], ['Asking Claude.'])
 
     async def test_think_say_supersession_after_mint_before_dispatch_sends_the_words_once(self):
-        for first, pending in (('Please pass this to Claude.', False), ('Keep the window.', True)):
-            with self.subTest(first=first, pending=pending):
+        for first, pending, outcome in (('Please pass this to Claude.', False, 'revoked'),
+                                        ('Keep the window.', True, 'revoked'),
+                                        ('Please pass this to Claude.', False, 'pending')):
+            with self.subTest(first=first, pending=pending, outcome=outcome):
+                # B347: carry only when the minted ticket is revoked; else drop the words, never send twice.
+                carried = outcome == 'revoked'
                 grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
                 live = dict(grant, state='ready', role_ok=True)
                 to_thread = asyncio.to_thread
@@ -5091,7 +5095,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 async def after_tools(number, session, _):
                     if number == 0:
                         # The ticket never reached the browser: nothing was sent, so the words stay for run B.
-                        self.assertEqual([m['content'] for m in grant['relay_speech']], [first])
+                        self.assertEqual([m['content'] for m in grant.get('relay_speech', [])],
+                                         [first] if carried else [])
                         self.assertNotIn('relay_inflight', grant)
                         self.assertFalse(session.llm.tool_run.failed_action)
                         session.pending_proposal = None
@@ -5102,12 +5107,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                            ('', 1, [('think_say', {'text': second}, {'ok': True})])]
                 with (patch.object(friday, 'resolve_think_grant', return_value=live),
                       patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                      patch.object(friday, 'resolve_think_ticket', return_value=(outcome, None)) as resolve,
                       patch.object(asyncio, 'to_thread', side_effect=after_worker)):
                     _, frames = await self.tool_flow(first, actions, think_grant=grant, next_speech=second,
                         before_tool_calls=before_tools, after_tool_calls=after_tools)
                 self.assertEqual(mint.call_args_list, [
                     call('say', dict(id='T1', pane='%12', thread='actual-thread', text=words))
-                    for words in (first, f'{first} {second}')])
+                    for words in (first, f'{first} {second}' if carried else second)])
+                resolve.assert_called_once_with('test-ticket', 'T1')
                 first_result = next(f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
                                     and f.tool_call_id == '0-0')
                 self.assertEqual(first_result.result, {'error': friday.THINK_RELAY_SUPERSEDED, 'status': 409})

@@ -5004,7 +5004,19 @@ def runtime_types():
                     if name in ('think_start', 'think_say'):
                         try:
                             ticket = await asyncio.to_thread(mint_think_ticket, name.removeprefix('think_'), params.arguments)
-                            check_think_turn(pending_proposal=self.session.pending_proposal is not None)
+                            try:
+                                check_think_turn(pending_proposal=self.session.pending_proposal is not None)
+                            except friday_notes.NotesError as exc:
+                                if relay is not None and str(exc) == THINK_RELAY_SUPERSEDED:
+                                    # The ticket never left this process. Revoke it anyway: the carried words may be
+                                    # sent again only when no one can redeem this ticket.
+                                    try:
+                                        outcome, _ = await asyncio.to_thread(resolve_think_ticket, ticket, grant['id'])
+                                    except (friday_notes.NotesError, OSError):
+                                        outcome = None
+                                    if outcome != 'revoked' and grant is self.session.think_grant:
+                                        grant.pop('relay_speech', None)
+                                raise
                             if relay is not None:
                                 current = speech_after_boundary(run.speech_messages, grant.get('speech_boundary'))
                                 if not current:
