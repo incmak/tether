@@ -100,7 +100,9 @@ class Bot:
                 body = dict(recordingLocation='https://recording.example/wav', recordingAccessToken='token', text=script,
                             resultInfo={'subcode': 0})
             elif isinstance(script, dict):
-                body = script
+                body = dict(script)
+                for delay, sequence, key in body.pop('tones', ()):
+                    self.schedule(delay, tone(sequence, key))
             else:
                 for sequence, key in script:
                     self.schedule(.1, tone(sequence, key))
@@ -160,6 +162,10 @@ class DriverTests(unittest.TestCase):
     def keypad(self, key, seq=20):
         return [(seq, key)]
 
+    def stopped_record(self, key, text, seq=20, *, delay=.1):
+        return dict(recordingLocation='https://recording.example/wav', text=text,
+                    resultInfo={'subcode': 8514}, tones=[(delay, seq, key)])
+
     def quick(self):
         self.live['approval'] = dict(id='digest', actionable=True, text='Read private queue status',
                                      options=[{'text': 'Yes'}, {'text': 'No'}])
@@ -182,36 +188,80 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn(('hangup', None), self.bot.requests)
         self.planner.finish.assert_called_once_with('test-call-id', 'declined', told=[])
 
-    def test_gate_key_opens_the_ask_and_hash_ends(self):
+    def test_gate_key_opens_the_ask_and_zero_ends_without_transcribing(self):
         self.make()
-        self.bot.records = [self.keypad('#')]
+        self.bot.records = [self.stopped_record('0', 'Do not transcribe this')]
         heard = self.run_session()
         self.assertEqual(heard[0], 'gate')
-        self.assertEqual(heard[1], "From The tab: Fix the private queue? The queue stalled. Say your answer, or say 'more' for details.")
-        self.assertIn(('record', RECORD), self.bot.requests)
+        self.assertEqual(heard[1], 'From The tab: Fix the private queue? The queue stalled. '
+                         "Say your answer, then press hash. Or say 'more' for details.")
+        self.assertIn(('record', dict(maxSeconds=60, initialSilence=5, maxSilence=2,
+                                      stopTones=['#', '0', '1', '2', '3', '5', '9'], playBeep=True)),
+                      self.bot.requests)
+        self.assertNotIn(('download', None), self.bot.requests)
+        self.worker.transcribe.assert_not_called()
+        self.log.assert_any_call('action', call_id='test-call-id', tab='The tab', ask='ask-a', action='stop')
         self.assertEqual(heard[-2:], ['No changes.', 'bye'])
         self.planner.finish.assert_called_once_with('test-call-id', 'answered', told=['ask-a'])
         self.summary.assert_called_once_with('No changes.')
         self.assertEqual(self.bot.requests[-1], ('hangup', None))
 
+    def test_hash_transcribes_the_recording_and_acts_on_the_answer(self):
+        self.make()
+        self.decision(action='answer', text='Use the private queue name')
+        self.bot.records = [self.stopped_record('#', 'Use the queue'), self.keypad('1', 21)]
+        heard = self.run_session()
+        self.worker.transcribe.assert_called_once_with(b'Use the queue', timeout=20)
+        self.worker.decide.assert_called_once_with(
+            dict(tab='The tab', urgent=self.ask['call'], context='The queue stalled.',
+                 last_reply=self.live['last_reply'], transcript='Use the queue', phase='turn', other_asks=0),
+            timeout=10)
+        self.send.assert_called_once_with('%2', 'thread-a', 'ask-a', 'Use the private queue name')
+        self.assertEqual(heard[2:5], ['moment', "Send: 'Use the private queue name'? Say yes, or press 1.", 'Sent.'])
+        self.log.assert_any_call('recorded', call_id='test-call-id', stopped='key', key='#',
+                                 heard=True, subcode=8514, latency_ms=0)
+        self.assertNotIn('Use the queue', str(self.log.call_args_list))
+
+    def test_hash_with_empty_transcript_plays_misheard_and_listens_again(self):
+        self.make()
+        self.bot.records = [self.stopped_record('#', ''), self.keypad('0', 21)]
+        self.assertEqual(self.run_session()[2:], ['moment', 'misheard', 'No changes.', 'bye'])
+        self.assertEqual(self.bot.records, [])
+        self.worker.transcribe.assert_called_once_with(b'', timeout=20)
+        self.worker.decide.assert_not_called()
+        self.log.assert_any_call('recorded', call_id='test-call-id', stopped='key', key='#',
+                                 heard=False, subcode=8514, latency_ms=0)
+
     def test_yes_sends_once_and_no_sends_nothing(self):
-        for confirmation, sends in [('Yes!', True), ('no', False), ('yes but wait', False), (self.keypad('1'), True)]:
+        for confirmation, sends in (
+                ('Yes!', True), ('no', False), ('yes but wait', False), (self.keypad('1'), True),
+                (self.stopped_record('#', 'yes'), True), (self.keypad('#'), False)):
             with self.subTest(confirmation=confirmation):
                 self.clock.now = 0
                 self.send.reset_mock()
                 self.summary.reset_mock()
                 self.make()
                 self.decision(action='answer', text='Use the private queue name')
-                self.bot.records = ['private transcript', confirmation, self.keypad('#', 21)]
+                self.bot.records = ['private transcript', confirmation, self.keypad('0', 21)]
                 heard = self.run_session()
-                self.assertIn("Send: 'Use the private queue name'?", heard)
+                self.assertIn("Send: 'Use the private queue name'? Say yes, or press 1.", heard)
                 self.assertEqual(heard[-2], 'Sent 1 answer.' if sends else 'No changes.')
                 if sends:
                     self.send.assert_called_once_with('%2', 'thread-a', 'ask-a', 'Use the private queue name')
                 else:
+                    self.assertIn('Not sent.', heard)
                     self.send.assert_not_called()
                 self.assertNotIn('private transcript', str(self.log.call_args_list))
                 self.assertNotIn('Use the private queue name', str(self.log.call_args_list))
+
+    def test_zero_stops_at_answer_confirmation(self):
+        self.make()
+        self.decision(action='answer', text='Use the queue')
+        self.bot.records = ['private transcript', self.keypad('0'), 'unused']
+        heard = self.run_session()
+        self.assertEqual(heard[-3:], ["Send: 'Use the queue'? Say yes, or press 1.", 'No changes.', 'bye'])
+        self.assertEqual(self.bot.records, ['unused'])
+        self.send.assert_not_called()
 
     def test_unconfirmed_answer_warns_the_caller_and_does_not_count_as_sent(self):
         for result, speech, summary, outcome in (
@@ -228,7 +278,7 @@ class DriverTests(unittest.TestCase):
                 self.log.reset_mock()
                 self.send.return_value = result
                 self.decision(action='answer', text='Use the private queue name')
-                self.bot.records = ['private transcript', 'Yes!', self.keypad('#', 21)]
+                self.bot.records = ['private transcript', 'Yes!', self.keypad('0', 21)]
                 heard = self.run_session()
                 self.assertIn(speech, heard)
                 self.assertIn('Back to The tab: Fix the private queue?', heard)
@@ -260,10 +310,10 @@ class DriverTests(unittest.TestCase):
                     self.bot.play_after[b'approve'] = [(.6, tone(20, '5'))]
                     self.bot.play_after[b'pin'] = [(i / 10 + .2, tone(21 + i, digit)) for i, digit in enumerate('4167')]
                     self.worker.decide.side_effect = [dict(action='approve'), answer]
-                    self.bot.records = ['approve this', 'second answer', 'yes', self.keypad('#', 30)]
+                    self.bot.records = ['approve this', 'second answer', 'yes', self.keypad('0', 30)]
                 else:
                     self.worker.decide.side_effect = [answer, answer]
-                    self.bot.records = ['first answer', 'yes', *next_ask, 'second answer', 'yes', self.keypad('#', 30)]
+                    self.bot.records = ['first answer', 'yes', *next_ask, 'second answer', 'yes', self.keypad('0', 30)]
                 self.assertEqual(self.run_session()[-2], summary)
                 self.summary.assert_called_once_with(summary)
 
@@ -272,7 +322,7 @@ class DriverTests(unittest.TestCase):
         self.make()
         self.quick()
         self.decision(action='approve')
-        self.bot.records = ['approve this transcript', self.keypad('#', 43)]
+        self.bot.records = ['approve this transcript', self.keypad('0', 43)]
         self.bot.play_after[b'approve'] = [(0, tone(30, '5')), (0, tone(31, '9'))]
         self.run_session()
         self.pins.check.assert_not_called()
@@ -284,7 +334,7 @@ class DriverTests(unittest.TestCase):
         self.bot.gate_tones = [tone(1, '1')]
         self.quick()
         self.decision(action='approve')
-        self.bot.records = ['approve this transcript', self.keypad('#', 20)]
+        self.bot.records = ['approve this transcript', self.keypad('0', 20)]
         self.bot.play_after[b'approve'] = [(.6, tone(7, '3')), (1.2, tone(6, '5'))]
         self.run_session()
         self.pins.usable.assert_not_called()
@@ -296,7 +346,7 @@ class DriverTests(unittest.TestCase):
         self.make()
         self.quick()
         self.decision(action='approve')
-        self.bot.records = ['approve this transcript', self.keypad('#', 40)]
+        self.bot.records = ['approve this transcript', self.keypad('0', 40)]
         self.bot.play_after[b'approve'] = [(0, tone(31, '3')), (.6, tone(30, '5'))]
         self.run_session()
         self.pins.usable.assert_not_called()
@@ -317,7 +367,7 @@ class DriverTests(unittest.TestCase):
 
     def test_no_quick_approval(self):
         self.make()
-        self.bot.records = [self.keypad('5'), self.keypad('#', 21)]
+        self.bot.records = [self.keypad('5'), self.keypad('0', 21)]
         self.assertIn('This one needs the tab.', self.run_session())
         self.approve.assert_not_called()
 
@@ -325,7 +375,7 @@ class DriverTests(unittest.TestCase):
         self.make()
         self.quick()
         self.decision(action='approve')
-        self.bot.records = ['approve this transcript', self.keypad('#', 30)]
+        self.bot.records = ['approve this transcript', self.keypad('0', 30)]
         for audio in (b'approve', DENY_ONLY_PROMPT.encode()):
             self.bot.play_after[audio] = [(.6, tone(20, '5'))]
         played = self.run_session()
@@ -388,7 +438,7 @@ class DriverTests(unittest.TestCase):
     def test_changed_prompt_refuses_after_pin(self):
         self.make()
         self.quick()
-        self.bot.records = [self.keypad('5'), self.keypad('#', 32)]
+        self.bot.records = [self.keypad('5'), self.keypad('0', 32)]
         self.bot.play_after[b'approve'] = [(.6, tone(21, '5'))]
         self.bot.play_after[b'pin'] = [(.4 + i / 10, tone(22 + i, key)) for i, key in enumerate('8651')]
         self.approve.side_effect = RuntimeError('private exception')
@@ -400,7 +450,7 @@ class DriverTests(unittest.TestCase):
     def test_pin_timeout_discards_partial_digits(self):
         self.make()
         self.quick()
-        self.bot.records = [self.keypad('5'), self.keypad('#', 30)]
+        self.bot.records = [self.keypad('5'), self.keypad('0', 30)]
         self.bot.play_after[b'approve'] = [(.6, tone(21, '5'))]
         self.bot.play_after[b'pin'] = [(.8, tone(22, '8')), (.9, tone(23, '6')), (21, tone(24, '5'))]
         self.run_session()
@@ -564,13 +614,22 @@ class DriverTests(unittest.TestCase):
         self.assertIn('Review the next item?', heard[offered + 1])
         self.attention.act.assert_called_once_with('%3', 'thread-b', 'snooze', ask_id='ask-b', seconds=7200)
 
+    def test_zero_ends_at_the_other_asks_offer(self):
+        self.make()
+        other = dict(id='ask-b', pane='%3', thread='thread-b', next='Review the next item?', urgent=False)
+        self.attention.waiting.return_value = [self.ask, other]
+        self.bot.records = [self.keypad('1'), self.keypad('0', 21), 'unused']
+        self.assertEqual(self.run_session()[-3:], ["1 other ask waits. Say 'next' or press 1 to hear them, or press 0 to end.",
+                                                   'No changes.', 'bye'])
+        self.assertEqual(self.bot.records, ['unused'])
+
     def test_joins_new_live_agenda_ask(self):
         self.make()
         new = dict(self.ask, id='ask-new', pane='%3', thread='thread-new', call='New urgent question?')
         self.planner.live_agenda.return_value = [self.ask['id'], new['id']]
         self.attention.call_candidates.return_value = [self.ask, new]
         self.attention.ask.side_effect = lambda pane, thread: new if pane == '%3' else self.ask
-        self.bot.records = [self.keypad('1'), self.keypad('#', 21)]
+        self.bot.records = [self.keypad('1'), self.keypad('0', 21)]
         heard = self.run_session()
         self.assertIn('And 1 more after this.', heard[1])
         self.assertIn('New urgent question?', heard[2])
@@ -583,7 +642,7 @@ class DriverTests(unittest.TestCase):
                 self.planner.set_dnd.reset_mock()
                 self.make()
                 self.decision(action='dnd', until=until)
-                self.bot.records = ['Do not disturb until then', self.keypad('#')]
+                self.bot.records = ['Do not disturb until then', self.keypad('0')]
                 spoken = self.run_session()
                 if allowed:
                     self.planner.set_dnd.assert_called_once_with(3600)
@@ -594,7 +653,7 @@ class DriverTests(unittest.TestCase):
 
     def test_one_gate_key_cannot_be_reused_as_turn_input(self):
         self.make()
-        self.bot.records = [self.keypad('1', 1) + self.keypad('#', 30)]
+        self.bot.records = [self.keypad('1', 1) + self.keypad('0', 30)]
         self.assertIn("From The tab:", self.run_session()[1])
         self.send.assert_not_called()
         self.approve.assert_not_called()
@@ -619,7 +678,7 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(urgent_call.CallRefused):
             self.driver.test_call()
         self.planner.status.return_value = {'live': None}
-        self.bot.records = ['Hello there']
+        self.bot.records = [self.stopped_record('#', 'Hello there', delay=.8)]
         finished = threading.Event()
         session_run = self.driver._run
 
@@ -633,21 +692,22 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.driver.test_call(), 'test-call-id')
         self.assertTrue(finished.wait(2))
         self.assertEqual(self.bot.sent[1], b'From Tether: This is a test call from Tether. '
-                         b'Say a few words after the beep, and I will repeat them.')
+                         b'Say a few words, then press hash, and I will repeat them.')
         self.assertIn(b'I heard: Hello there.', self.bot.sent)
         self.planner.finish.assert_not_called()
         self.send.assert_not_called()
         self.approve.assert_not_called()
 
     def test_test_call_replies_and_logs_how_the_recording_stopped(self):
+        unheard = 'I did not hear anything. The test is done.'
         cases = (
-            ('hello there', 'I heard: hello there.', dict(stopped='speech', heard=True, latency_ms=0)),
-            ('', 'I did not hear anything. The test is done.', dict(stopped='speech', heard=False, latency_ms=0)),
-            (self.keypad('1'), 'You pressed 1. The test is done.', dict(stopped='key', key='1')),
-            (self.keypad('#'), 'You pressed hash. The test is done.', dict(stopped='key', key='#')),
-            ([], 'I did not hear anything. The test is done.', dict(stopped='key', key=None)),
-            ({'resultInfo': {'subcode': 0}}, 'I did not hear anything. The test is done.',
-             dict(stopped='silence', heard=False, latency_ms=0)),
+            ('hello there', 'I heard: hello there.', dict(stopped='speech', heard=True, latency_ms=0, subcode=0)),
+            ('', unheard, dict(stopped='speech', heard=False, latency_ms=0, subcode=0)),
+            (self.keypad('1'), 'You pressed 1. The test is done.', dict(stopped='key', key='1', subcode=8514)),
+            (self.keypad('#'), unheard, dict(stopped='key', key='#', heard=False, latency_ms=0, subcode=8514)),
+            ([], unheard, dict(stopped='key', key=None, subcode=8514)),
+            ({'resultInfo': {'subcode': 0}}, unheard, dict(stopped='silence', heard=False, latency_ms=0, subcode=0)),
+            ({'resultInfo': None}, unheard, dict(stopped='silence', heard=False, latency_ms=0, subcode=None)),
         )
         for record, reply, fields in cases:
             with self.subTest(record=record):
