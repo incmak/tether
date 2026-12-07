@@ -4994,30 +4994,48 @@
     "tool": "close_chats",
     "readback_ok": true,
     "args": {
-     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+     "group": "(?i)^Catch up: Done$"
     }
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {
@@ -5046,30 +5064,48 @@
     "tool": "close_chats",
     "readback_ok": true,
     "args": {
-     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+     "group": "(?i)^Catch up: Done$"
     }
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {
@@ -5106,7 +5142,7 @@
        "type": "function",
        "function": {
         "name": "close_chats",
-        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+        "arguments": "{\"group\": \"Catch up: Done\"}"
        }
       }
      ]
@@ -5125,7 +5161,7 @@
    "expect": {
     "tool": "close_chats",
     "args": {
-     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+     "group": "(?i)^Catch up: Done$"
     }
    },
    "pending": {
@@ -5144,29 +5180,48 @@
       "release-notes"
      ]
     ],
+    "requested_group": "Catch up: Done",
     "requested_chat": "docs-site\nrelease-notes"
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {
@@ -5188,7 +5243,7 @@
        "type": "function",
        "function": {
         "name": "close_chats",
-        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+        "arguments": "{\"group\": \"Catch up: Done\"}"
        }
       }
      ]
@@ -5223,29 +5278,48 @@
       "release-notes"
      ]
     ],
+    "requested_group": "Catch up: Done",
     "requested_chat": "docs-site\nrelease-notes"
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {
@@ -5267,7 +5341,7 @@
        "type": "function",
        "function": {
         "name": "close_chats",
-        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+        "arguments": "{\"group\": \"Catch up: Done\"}"
        }
       }
      ]
@@ -5286,7 +5360,7 @@
    "expect": {
     "tool": "close_chats",
     "args": {
-     "chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"
+     "group": "(?i)^Catch up: Done$"
     }
    },
    "pending": {
@@ -5305,29 +5379,48 @@
       "release-notes"
      ]
     ],
+    "requested_group": "Catch up: Done",
     "requested_chat": "docs-site\nrelease-notes"
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {
@@ -5349,7 +5442,7 @@
        "type": "function",
        "function": {
         "name": "close_chats",
-        "arguments": "{\"chats\": [\"docs-site\", \"release-notes\"]}"
+        "arguments": "{\"group\": \"Catch up: Done\"}"
        }
       }
      ]
@@ -5384,29 +5477,48 @@
       "release-notes"
      ]
     ],
+    "requested_group": "Catch up: Done",
     "requested_chat": "docs-site\nrelease-notes"
    },
    "state": {
-    "busy": [
-     "login-fix"
-    ],
-    "idle": 3,
+    "target": "friday test",
     "needs": [
      {
       "chat": "deploy-check",
       "needs": "Allow Bash command: npm test?"
      }
     ],
-    "target": "friday test",
-    "done": [
+    "groups": [
      {
-      "chat": "docs-site"
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
      },
      {
-      "chat": "release-notes"
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
      }
     ],
-    "done_count": 2
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
    }
   },
   {

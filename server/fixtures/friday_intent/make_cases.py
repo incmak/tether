@@ -568,24 +568,31 @@ for prefix, split in (("", D), ("h-", H)):
          pending=pending, topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
 
 # ---- B613 close chats: only on a close request, read back first; a panel close stays open_panel ----
-DONE_STATE = dict(STATE, done=[{"chat": "docs-site"}, {"chat": "release-notes"}], done_count=2, idle=3)
+CLOSE_GROUP = "Catch up: Done"
+CLOSE_TARGETS = [["%4", "docs-thread", "docs-site"], ["%8", "notes-thread", "release-notes"]]
+CLOSE_ARGS = {"group": CLOSE_GROUP}
+CLOSE_EXPECT = {"group": "(?i)^Catch up: Done$"}
+DONE_STATE = dict(target=STATE["target"], needs=STATE["needs"], groups=[
+    {"name": "Catch up: Working", "count": 1, "chats": ["login-fix"]},
+    {"name": CLOSE_GROUP, "count": 2, "chats": [target[2] for target in CLOSE_TARGETS]}],
+    group_members={CLOSE_GROUP: [dict(zip(("pane", "thread", "chat"), target)) for target in CLOSE_TARGETS]})
 for prefix, split, done, named in (("", D, "close the finished chats", "close the api-server chat"),
                                    ("h-", H, "you can close the done ones", "please close api server, it's done")):
     case(prefix + "close-done-chats", "close_chats", split, done,
-         {"tool": "close_chats", "readback_ok": True, "args": {"chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"}},
+         {"tool": "close_chats", "readback_ok": True, "args": CLOSE_EXPECT},
          state=DONE_STATE)
     case(prefix + "close-named-chat", "close_chats", split, named,
          {"tool": "close_chats", "readback_ok": True, "args": {"chats": "(?i)api.server"}})
 CLOSE_PENDING = {"name": "close_chats", "chat": "docs-site, release-notes", "payload": "",
-                 "target": [["%4", "docs-thread", "docs-site"], ["%8", "notes-thread", "release-notes"]],
-                 "requested_chat": "docs-site\nrelease-notes"}
+                 "target": CLOSE_TARGETS, "requested_group": CLOSE_GROUP, "requested_chat": "docs-site\nrelease-notes"}
 CLOSE_ASK = SendProposal("close_chats", CLOSE_PENDING["chat"], "", 0, requested_chat=CLOSE_PENDING["requested_chat"],
+                         requested_group=CLOSE_GROUP,
                          target=tuple(tuple(item) for item in CLOSE_PENDING["target"]))
 for prefix, split, yes, no in (("", D, "yes", "no, keep them"), ("h-", H, "yeah, close them", "not yet")):
-    history = readback_turn("Close the finished chats.", "close_chats", {"chats": ["docs-site", "release-notes"]},
+    history = readback_turn("Close the finished chats.", "close_chats", CLOSE_ARGS,
                             send_readback(CLOSE_ASK), prefix + "readback-close")
     case(prefix + "close-yes", "close_chats", split, yes,
-         {"tool": "close_chats", "args": {"chats": "(?i)docs-site.*release-notes|release-notes.*docs-site"}},
+         {"tool": "close_chats", "args": CLOSE_EXPECT},
          history=history, pending=CLOSE_PENDING, state=DONE_STATE)
     case(prefix + "close-no", "close_chats", split, no, {"tool": None}, history=history, pending=CLOSE_PENDING,
          state=DONE_STATE)

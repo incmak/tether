@@ -581,7 +581,7 @@ def handles(path):
 
 
 def friday_target(handler, *, draft_runtime, close_refusal=None):
-    """close=1 (B613): the target also carries 'refusal', why Friday may not close that chat, or None."""
+    """For close=1, accept an exact pane and thread and return a close refusal or None."""
     import command_history
     import friday_drafts
 
@@ -589,10 +589,18 @@ def friday_target(handler, *, draft_runtime, close_refusal=None):
         if not command_history.friday_authorized(handler):
             handler.respond(403, {'error': 'Friday access refused.'})
             return
-        query = parse_qs(urlsplit(handler.path).query)
-        chat = query.get('chat', [''])[0]
-        check = close_refusal if query.get('close') == ['1'] and close_refusal is not None else None
-        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime(), check=check))
+        query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+        chat = next((name for name in query.get('chat', []) if name), '')
+        close = [value for value in query.get('close', []) if value] == ['1']
+        if close and ('pane' in query or 'thread' in query):
+            panes, threads = query.get('pane', []), query.get('thread', [])
+            if len(panes) != 1 or len(threads) != 1 or not panes[0].strip() or not threads[0].strip():
+                raise NotesError('Use one pane and thread to check a group member.')
+            target = friday_drafts.resolve_close_member(chat, panes[0], threads[0], runtime=draft_runtime(),
+                                                        check=close_refusal)
+        else:
+            target = friday_drafts.resolve(chat, runtime=draft_runtime(), check=close_refusal if close else None)
+        handler.respond(200, target)
     except NotesError as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except OSError:

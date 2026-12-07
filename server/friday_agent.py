@@ -67,14 +67,15 @@ SYSTEM_PROMPT = (
     'When asked what needs the user, what is on them, or what needs their attention, answer from both needs and waiting. '
     'Say waiting_count first, for example "Twenty-five chats wait on you," name up to 3 chats, then offer to go one by one. '
     'Never say "nothing pending" while waiting is non-empty. '
-    'When asked what is finished or done, or which or how many tabs can be closed, answer from done. '
-    'Say done_count first, then say these chats finished a turn the user has not opened yet. '
-    'Never say "none are finished" while done is non-empty. '
-    'Never say a chat is safe to close. Offer to show each done chat with show_chat. '
+    'Match words like done, finished, waiting, working, and stack to the names in groups. '
+    'If a word fits more than one group, say each group name and its count. '
+    'Never say a group is empty when a matching group has a count greater than zero. '
+    'If the user disputes an answer about chats, call list_chats before repeating it. '
+    'Never say a chat is safe to close. '
     'A session is a tmux session: a named group of chats. Speech-to-text may mishear tmux '
     '(for example as email or tea mux) and session names; match them to the closest names from list_chats. '
     'A session may be named Tether, like the app. '
-    'Idle chats are open, not running. Say running or working only for busy chats. '
+    'Idle chats are open, not running. Use the Working group or list_chats to check what is running. '
     'To list the chats in one session, call list_chats with session. '
     'Speak about chats only from current state or tool results. Never invent a status, result, or file. '
     'Never state what a chat asked or said unless a tool result in this call holds that text. '
@@ -134,9 +135,10 @@ SYSTEM_PROMPT = (
     '"Don\'t send yet", "not yet, I want to think" or "send it after lunch" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
-    'When the user asks to close chats or tabs, call close_chats first with each chat name; for the done or '
-    'finished chats, pass the names in the state field done. Never ask "Shall I close" in your own words: '
-    'the tool reads the chats back and needs a yes. On yes, call it again with the same chats. '
+    'When the user asks to close chats or tabs, call close_chats with either the chat names or one exact group name '
+    'from groups. If several nonempty groups fit the request, ask which group. '
+    'Never ask "Shall I close" in your own words: the tool reads the chats back and needs a yes. '
+    'On yes, call it again with the same chats or the same group. '
     "make_prompt turns a topic's notes into a full prompt written by a Claude draft chat. "
     "edit_prompt changes it in the user's own words. send_prompt always reads back first and needs a yes. "
     'The tool ends the read-back with "Say yes to send it, or no." Friday may repeat that cue once. '
@@ -218,7 +220,8 @@ DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
 # B613: one read-back names every chat; six names stay short enough to hear to the end (B612).
 CLOSE_READBACK_START = 'Not closed yet. '
 CLOSE_LIMIT = 6
-CLOSE_CHATS_REQUIRED = f'Name one to {CLOSE_LIMIT} chats to close.'
+CLOSE_GROUP_LIMIT = 30
+CLOSE_CHATS_REQUIRED = f'Name one to {CLOSE_LIMIT} chats or one group to close.'
 CLOSE_UNCHECKED = 'Tether could not check those chats, so none was closed. Restart Tether, then ask again.'
 CLOSE_INTENT = re.compile(r'\b(?:close|shut)\b', re.I)
 
@@ -700,6 +703,7 @@ class SendProposal:
     ask_plain_yes: bool = False
     draft_shown: bool = False
     requested_chat: str = ''
+    requested_group: str = ''
 
     @classmethod
     def from_args(cls, name, args, turn, *, target=(), requested_chat=''):
@@ -797,7 +801,8 @@ def readback_overlapped(session):
 def send_readback(proposal):
     if proposal.name == CLOSE_TOOL:
         names = [name for _, _, name in proposal.target]
-        what = names[0] if len(names) == 1 else f'{len(names)} chats: {spoken_list(names)}'
+        titles = ', '.join(names[:3]) + f' and {len(names) - 3} more' if len(names) > 4 else spoken_list(names)
+        what = names[0] if len(names) == 1 else f'{len(names)} chats: {titles}'
         kept = f'{proposal.summary} ' if proposal.summary else ''
         return f'{CLOSE_READBACK_START}{kept}Should I close {what}? Yes or no?'
     if proposal.name == 'think_start':
@@ -878,18 +883,20 @@ def drop_readback_proposal(args, turn, topics):
 
 def close_chat_names(args):
     """The chat names of a close_chats call, or None when the call does not name 1 to CLOSE_LIMIT chats."""
-    chats = args.get('chats') if isinstance(args, dict) else None
+    chats = args.get('chats') if isinstance(args, dict) and 'group' not in args else None
     if (not isinstance(chats, list) or not 1 <= len(chats) <= CLOSE_LIMIT
             or not all(isinstance(chat, str) and chat.strip() for chat in chats)):
         return None
     return chats
 
 
-def close_proposal(chats, targets, turn):
-    """Bind the close to each chat's pane and conversation as resolved now; refused chats are only named.
+def close_group_name(args):
+    name = args.get('group') if isinstance(args, dict) and 'chats' not in args else None
+    return name.strip() if isinstance(name, str) and name.strip() else None
 
-    targets: one resolve_friday_target(chat, close=True) result per chat, in order.
-    """
+
+def close_proposal(chats, targets, turn, *, group=''):
+    """Bind the close to the eligible panes and threads and read back the reasons for skipped chats."""
     bound, kept, seen = [], [], set()
     for target in targets:
         # A target without the key comes from a server that did not check the chat: never closable.
@@ -903,11 +910,14 @@ def close_proposal(chats, targets, turn):
     if not bound:
         raise friday_notes.NotesError(' '.join(kept))
     return SendProposal(CLOSE_TOOL, ', '.join(name for _, _, name in bound), '', turn, target=tuple(bound),
-                        requested_chat='\n'.join(chats), summary=' '.join(kept))
+                        requested_chat='\n'.join(chats), requested_group=group, summary=' '.join(kept))
 
 
 def close_names_match(args, pending):
-    """A yes call names the chats the user asked for, or the names Friday read back, in any order."""
+    """A yes call repeats the group, or the original or read-back chat names in any order."""
+    if pending.requested_group:
+        group = close_group_name(args)
+        return group is not None and group.casefold() == pending.requested_group.casefold()
     chats = close_chat_names(args)
     if chats is None:
         return False
@@ -2147,7 +2157,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
     if name == CLOSE_TOOL:
         if name in used:
             return 'Only one close_chats is allowed per spoken turn.'
-        if close_chat_names(args) is None:
+        if close_chat_names(args) is None and close_group_name(args) is None:
             return CLOSE_CHATS_REQUIRED
         follows_close = live and pending.name == name and pending.follows(previous_assistant)
         if follows_close and declines(pending, last_user_text):
@@ -2330,10 +2340,12 @@ def tool_schemas():
                                                   '"more": N for the topic, its first shown note is number N+1. '
                                                   'Omit to drop the whole topic.'}}, ['topic']),
         ('close_chats', 'Close finished or idle chats, only when the user asks to close chats or tabs. '
+         'Pass exactly one of chats or group. '
          'Friday reads the chats back and needs a yes. Chats that work or need the user stay open. '
          'Not for panels (open_panel) or the draft chat (close_draft).',
          {'chats': {'type': 'array', 'minItems': 1, 'maxItems': CLOSE_LIMIT, 'items': string,
-                    'description': 'The chat names, as in state.'}}, ['chats']),
+                    'description': 'The chat names, as in state.'},
+          'group': {'type': 'string', 'description': f'An exact group name from state, up to {CLOSE_GROUP_LIMIT} chats.'}}, []),
         ('make_prompt', 'Draft a full prompt from saved topic notes.', {'topic': string}, ['topic']),
         ('edit_prompt', 'Change the latest draft in the user’s own words.',
          {'topic': string, 'change': {'type': 'string', 'minLength': 1, 'maxLength': friday_notes.EDIT_LIMIT}},
@@ -2475,6 +2487,57 @@ def resolve_close_targets(chats):
                                         and target['refusal'].strip()) for target in targets):
         raise friday_notes.NotesError(CLOSE_UNCHECKED, 503)
     return targets
+
+
+def resolve_close_members(members):
+    """Check each group member independently against the identity sent by the page."""
+    targets = []
+    for member in members:
+        chat, pane, thread = member['chat'], member['pane'], member['thread']
+        if thread is None:
+            targets.append({'refusal': f'{chat} is not confirmed yet, so it stays open.'})
+            continue
+        unavailable = f'{chat} could not be checked, so it stays open.'
+        try:
+            target = _friday_read(friday_notes.FRIDAY_TARGET,
+                                  {'pane': pane, 'thread': thread, 'close': '1', 'chat': chat}, unavailable)
+        except friday_notes.NotesError:
+            target = None
+        if (isinstance(target, dict) and target.get('pane') == pane and target.get('thread') == thread
+                and 'refusal' in target):
+            refusal = target['refusal']
+            if (isinstance(refusal, str) and refusal.strip()
+                    or refusal is None and all(isinstance(target.get(key), str) and target[key].strip()
+                                               for key in ('name', 'agent'))):
+                targets.append(target)
+                continue
+        targets.append({'refusal': unavailable})
+    return targets
+
+
+def close_group_members(name, state, members):
+    groups = state.get('groups') if isinstance(state, dict) else None
+    matches = [group for group in groups if isinstance(group, dict) and isinstance(group.get('name'), str)
+               and group['name'].casefold() == name.casefold()] if isinstance(groups, list) else []
+    if not matches:
+        raise friday_notes.NotesError(f'No chat group called {name}.', 404)
+    if len(matches) != 1:
+        raise friday_notes.NotesError(f'Several chat groups are called {name}. Choose chats by name.')
+    count = matches[0].get('count')
+    if type(count) is not int or count < 0:
+        raise friday_notes.NotesError(CLOSE_UNCHECKED, 503)
+    if count == 0:
+        raise friday_notes.NotesError(f'{name} has no chats.')
+    if count > CLOSE_GROUP_LIMIT:
+        raise friday_notes.NotesError(f'{name} has {count} chats. I can close up to {CLOSE_GROUP_LIMIT} in one group.')
+    rows = members.get(matches[0]['name']) if isinstance(members, dict) else None
+    if not isinstance(rows, list) or len(rows) != count or not all(
+            isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key].strip()
+                                          for key in ('chat', 'pane'))
+            and 'thread' in row and (row['thread'] is None or isinstance(row['thread'], str) and row['thread'].strip())
+            for row in rows):
+        raise friday_notes.NotesError(CLOSE_UNCHECKED, 503)
+    return rows
 
 
 def resolve_friday_target(chat, *, close=False):
@@ -4787,18 +4850,29 @@ def runtime_types():
                                 return
                         elif name == CLOSE_TOOL:
                             chats = close_chat_names(params.arguments)
+                            group = close_group_name(params.arguments)
+                            targets = None
                             try:
                                 if getattr(self.session, 'close_binding', False) is not True:
                                     raise friday_notes.NotesError(OUTDATED_PAGE)
-                                targets = await asyncio.to_thread(resolve_close_targets, chats)
+                                if group is not None:
+                                    members = close_group_members(group, self.session.state, self.session.group_members)
+                                    chats = [member['chat'] for member in members]
+                                    targets = await asyncio.to_thread(resolve_close_members, members)
+                                else:
+                                    targets = await asyncio.to_thread(resolve_close_targets, chats)
                                 if (run is not self.tool_run
                                         or (response and response.turn != getattr(self.session, 'turn', None))):
                                     await answer({'error': READBACK_REQUIRED})
                                     return
-                                proposal = close_proposal(chats, targets, run.user_turn)
+                                proposal = close_proposal(chats, targets, run.user_turn, group=group or '')
                             except friday_notes.NotesError as exc:
                                 run.failed_reason = failure = str(exc)
-                                await answer({'error': run.failed_reason})
+                                if group is not None and targets is not None:
+                                    await answer({'error': failure}, properties=FridaySpokenToolResult(
+                                        run_llm=False, text=failure))
+                                else:
+                                    await answer({'error': failure})
                                 return
                             if run.readback_spoken:
                                 await answer({'error': READBACK_REQUIRED}, properties=properties)
@@ -5818,6 +5892,7 @@ class Session:
             state = json.loads(json.dumps(data))
             self.send_binding = state.pop('send_binding', False) is True
             self.close_binding = state.pop('close_binding', False) is True
+            self.group_members = state.pop('group_members', None)
             self.approvals = None
             if 'approvals' in state:
                 entries = state.pop('approvals')

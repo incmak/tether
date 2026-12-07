@@ -34,9 +34,9 @@ export interface AgentThinking { id: string; title: string }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
 export interface AgentChats {
   target: string
-  busy: string[]
+  groups: { name: string; count: number; chats: string[] }[]
+  group_members: Record<string, { chat: string; pane: string; thread: string | null }[]>
   needs: { chat: string; needs: string }[]
-  idle: number
   approvals: { chat: string; pane: string; ticket: string }[]
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }

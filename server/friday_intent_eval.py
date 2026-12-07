@@ -123,7 +123,7 @@ def proposal_args(proposal):
     if proposal['name'] == 'answer_approval':
         return {'chat': proposal['chat'], 'decision': proposal['payload']}
     if proposal['name'] == friday.CLOSE_TOOL:
-        return {'chats': proposal['chats']}
+        return {'group': proposal['group']} if proposal.get('group') else {'chats': proposal['chats']}
     if proposal['name'] == 'send_prompt':
         return {'topic': proposal['topic'], 'chat': proposal['chat'], 'read_all': proposal['read_all']}
     if proposal['name'] == 'think_start':
@@ -219,7 +219,9 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
     for fragment in fragments:
         text = friday.EVENT_PREFIX + fragment if case.get('event') else friday.fix_transcript(fragment)
         messages.append({'role': 'user', 'content': text})
-    messages, _ = friday.add_state(messages, case.get('state', fixture.get('state', {})), [], None)
+    state = dict(case.get('state', fixture.get('state', {})))
+    group_members = state.pop('group_members', None)
+    messages, _ = friday.add_state(messages, state, [], None)
     message = messages[-1]
     source = 'event' if message['content'].startswith(friday.EVENT_PREFIX) else 'speech'
     if not friday.is_real_user(message):
@@ -359,10 +361,14 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                     elif name == 'answer_approval':
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
                     elif name == friday.CLOSE_TOOL:
-                        chats = friday.close_chat_names(args)
-                        proposal = friday.close_proposal(chats, [
-                            {'pane': f'%{index + 1}', 'thread': f'eval-close-{index}', 'name': chat, 'agent': 'claude',
-                             'refusal': None} for index, chat in enumerate(chats)], user_turn)
+                        group = friday.close_group_name(args)
+                        if group:
+                            members = friday.close_group_members(group, state, group_members)
+                        else:
+                            members = [{'pane': f'%{index + 1}', 'thread': f'eval-close-{index}', 'chat': chat}
+                                       for index, chat in enumerate(friday.close_chat_names(args))]
+                        proposal = friday.close_proposal([row['chat'] for row in members], [
+                            dict(row, name=row['chat'], refusal=None) for row in members], user_turn, group=group or '')
                     elif name in friday.SEND_TOOLS:
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=SEND_TARGET)
                     else:
@@ -375,6 +381,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         trace['proposal']['note'] = proposal.target[1]
                     if name == friday.CLOSE_TOOL:
                         trace['proposal']['chats'] = [chat for _, _, chat in proposal.target]
+                        if proposal.requested_group:
+                            trace['proposal']['group'] = proposal.requested_group
                     if name == 'send_prompt':
                         trace['proposal'].update(topic=proposal.topic, rev=proposal.target[1], read_all=proposal.target[4])
                     if name == 'think_start' and proposal.skill is not None:
@@ -502,6 +510,8 @@ def load_fixture(path):
             is_close = isinstance(pending, dict) and pending.get('name') == friday.CLOSE_TOOL
             if is_close:
                 keys = base | {'target', 'requested_chat'}
+                if 'requested_group' in pending:
+                    keys.add('requested_group')
             if (not isinstance(pending, dict) or pending.keys() != keys
                     or pending['name'] not in (*friday.SEND_TOOLS, 'send_prompt', 'new_chat', 'think_start',
                                                'think_resume', 'answer_approval', friday.CLOSE_TOOL)
@@ -517,6 +527,7 @@ def load_fixture(path):
             if is_close:
                 target = pending['target']
                 if (not isinstance(target, list) or not target or not isinstance(pending['requested_chat'], str)
+                        or not isinstance(pending.get('requested_group', ''), str)
                         or not all(isinstance(item, list) and len(item) == 3
                                    and all(isinstance(part, str) and part for part in item) for item in target)):
                     raise ValueError(f'{label}: invalid pending close proposal')

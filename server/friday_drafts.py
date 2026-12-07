@@ -132,6 +132,24 @@ def resolve(chat, *, runtime, check=None):
     return target
 
 
+def resolve_close_member(chat, pane, thread, *, runtime, check):
+    """Check the group's pane and thread without matching its title."""
+    target = {'pane': pane, 'thread': thread, 'name': chat, 'agent': None,
+              'refusal': f'{chat} is gone, so it stays open.'}
+    if not notes.PANE.fullmatch(pane):
+        return target
+    for entry in runtime.entries():
+        if entry['id'] != pane or entry.get('agent') not in AGENT_NAMES:
+            continue
+        name = chat_name(entry)
+        if helper_tabs.verified_thread(entry) != thread:
+            refusal = f'{name} changed or is not confirmed yet, so it stays open.'
+        else:
+            refusal = check(entry) if check is not None else f'{name} could not be checked, so it stays open.'
+        return dict(target, name=name, agent=entry['agent'], refusal=refusal)
+    return target
+
+
 def _topic(data, topic_id, *, open_only=False):
     for topic in data['topics']:
         if topic['id'] == topic_id and (not open_only or topic['state'] == 'open'):

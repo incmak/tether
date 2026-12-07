@@ -1195,13 +1195,14 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(opened, 'Release 🚀')])
 
-    def friday_target(self, chat='Work Chat', *, token='test-friday', **kwargs):
+    def friday_target(self, chat='Work Chat', *, token='test-friday', query=None, **kwargs):
         headers = kwargs.pop('extra_headers', {})
         if token is not None:
             headers[server.command_history.FRIDAY_HEADER] = token
         options = {'signed_in': False, 'origin': None, **kwargs}
         with patch.object(server.command_history, 'friday_token', return_value='test-friday'):
-            return self.request('GET', '/friday-target?' + urlencode({'chat': chat}), extra_headers=headers, **options)
+            return self.request('GET', '/friday-target?' + urlencode({'chat': chat, **(query or {})}),
+                                extra_headers=headers, **options)
 
     def test_friday_target_requires_loopback_peer(self):
         self.assertEqual(self.friday_target(peer='192.0.2.7'), (403, {'error': 'Friday access refused.'}))
@@ -1251,6 +1252,42 @@ class DraftTests(unittest.TestCase):
         self.assertEqual((status, body), (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude',
                                                 'refusal': 'Work Chat is working, so it stays open.'}))
         self.assertEqual(checked, ['%42'])
+
+    def test_friday_target_exact_close_binds_each_pane_with_the_same_title(self):
+        self.panes['%41'] = agent('%41', REUSED, 'Work Chat', kind='codex')
+        self.panes['%41']['codex_binding'] = 'resume'
+        self.panes['%43'] = agent('%43', THREAD, 'Work Chat', kind='antigravity')
+        with patch.object(server, 'friday_close_refusal', return_value=None) as check:
+            for pane, thread, kind in (('%41', REUSED, 'codex'), ('%42', TARGET, 'claude'),
+                                       ('%43', THREAD, 'antigravity')):
+                with self.subTest(pane=pane):
+                    self.assertEqual(self.friday_target('Old title', query={'pane': pane, 'thread': thread, 'close': '1'}),
+                                     (200, {'pane': pane, 'thread': thread, 'name': 'Work Chat', 'agent': kind,
+                                            'refusal': None}))
+            self.assertEqual([call.args[0]['id'] for call in check.call_args_list], ['%41', '%42', '%43'])
+            self.assertEqual(self.friday_target(query={'close': '1'})[0], 409)
+
+    def test_friday_target_exact_close_refuses_gone_changed_and_unverified_panes(self):
+        mode = {'close': '1', 'thread': TARGET}
+        with patch.object(server, 'friday_close_refusal', return_value=None) as check:
+            for pane, thread, name, kind, reason in (
+                ('%4', TARGET, 'Page title', None, 'Page title is gone, so it stays open.'),
+                ('%42', REUSED, 'Work Chat', 'claude', 'Work Chat changed or is not confirmed yet, so it stays open.'),
+            ):
+                with self.subTest(pane=pane):
+                    self.assertEqual(self.friday_target('Page title', query=dict(mode, pane=pane, thread=thread)),
+                                     (200, {'pane': pane, 'thread': thread, 'name': name, 'agent': kind,
+                                            'refusal': reason}))
+            self.target['pending_conversation'] = True
+            self.assertEqual(self.friday_target('Page title', query=dict(mode, pane='%42')),
+                             (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude',
+                                    'refusal': 'Work Chat changed or is not confirmed yet, so it stays open.'}))
+            check.assert_not_called()
+
+    def test_friday_target_exact_close_does_not_fall_back_to_the_title(self):
+        for query in ({'pane': '%42'}, {'pane': '', 'thread': ''}, {'thread': TARGET}):
+            with self.subTest(query=query):
+                self.assertEqual(self.friday_target(query=dict(query, close='1'))[0], 400)
 
     def test_target_resolve_matches_the_spoken_chat_title(self):
         self.sign_in()

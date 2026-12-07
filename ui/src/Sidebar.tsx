@@ -1,7 +1,8 @@
 import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
-import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
+import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
+import { sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
 import { Inbox, Moon, MoreHorizontal } from 'lucide-react'
 import { ASLEEP } from './sleep'
 import { BacklogButton } from './Backlog'
@@ -13,7 +14,7 @@ import { Bone, SkeletonRows, Spinner } from './Skeleton'
 import { RetryButton } from './Retry'
 import { rememberCount, rememberedCount } from './skeletonCounts'
 import { needsYou, isDone } from './paneState'
-import { groupOf, placesOf, tabFor, topState } from './groups'
+import { groupOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Orbit, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
@@ -838,20 +839,18 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
       }
       const rows = (list: Pane[]) => {
         const matchIds = new Set(tabs.map(pane => pane.id))
-        const roots = list.filter(pane => !pane.task && visibleTab(pane))
-        const branches = roots.flatMap(task => {
-          const children = taskChildren(task, list).filter(visibleTab)
+        const branches = taskBranches(list.filter(visibleTab)).flatMap(({ task, children }) => {
           const matching = children.filter(child => matchIds.has(child.id))
           if (!matchIds.has(task.id) && !matching.length) return []
           return [{ task, children: !only || matchIds.has(task.id) ? children : matching }]
         })
         const branch = ({ task, children }: typeof branches[number]) => <TaskBranch key={task.id} task={task} children={children} selected={selected} search={!!only} row={paneRow} />
-        const done = branches.filter(({ task, children }) => taskState(task, children) === 'done')
-        return <>{branches.filter(item => !done.includes(item)).map(branch)}
+        const { open, done } = splitTaskBranches(branches)
+        return <>{open.map(branch)}
           {done.length > 0 && <DoneTasks count={done.length} openForSelection={!!only || done.some(({ task }) => task.id === selected)}>{done.map(branch)}</DoneTasks>}
         </>
       }
-      const stacked = !only && session.groups?.length ? placesOf(tabs, session.groups).filter(place => place.panes.some(visibleTab)) : null
+      const stacked = !only && session.groups?.length ? sidebarPlaces(tabs, session.groups).filter(place => place.panes.some(visibleTab)) : null
       const draggedTab = carry?.session === session.id ? carry.taskSource : undefined
       return <li key={session.id} data-id={session.id} className={`${dragging.current === session.id ? 'dragging' : ''} ${dropping ? 'drop-over' : ''} ${carry && !carry.pane && carry.session === session.id ? 'carried' : ''}`} {...dropTarget(session)}>
         <div className={`swipe-row ${swiped === session.id ? 'swiped' : ''}`}

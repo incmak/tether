@@ -3125,19 +3125,21 @@ class FridayRulesTests(unittest.TestCase):
         self.assertIn('Say waiting_count first', friday.SYSTEM_PROMPT)
         self.assertIn('then offer to go one by one.', friday.SYSTEM_PROMPT)
         self.assertIn('Never say "nothing pending" while waiting is non-empty.', friday.SYSTEM_PROMPT)
-        self.assertIn('When asked what is finished or done, or which or how many tabs can be closed, '
-                      'answer from done.', friday.SYSTEM_PROMPT)
-        self.assertIn('Say done_count first', friday.SYSTEM_PROMPT)
-        self.assertIn('finished a turn the user has not opened yet', friday.SYSTEM_PROMPT)
-        self.assertIn('Never say "none are finished" while done is non-empty.', friday.SYSTEM_PROMPT)
-        self.assertIn('Never say a chat is safe to close. Offer to show each done chat with show_chat.', friday.SYSTEM_PROMPT)
+        self.assertIn('Match words like done, finished, waiting, working, and stack to the names in groups.',
+                      friday.SYSTEM_PROMPT)
+        self.assertIn('If a word fits more than one group, say each group name and its count.', friday.SYSTEM_PROMPT)
+        self.assertIn('Never say a group is empty when a matching group has a count greater than zero.',
+                      friday.SYSTEM_PROMPT)
+        self.assertIn('If the user disputes an answer about chats, call list_chats before repeating it.',
+                      friday.SYSTEM_PROMPT)
+        self.assertIn('Never say a chat is safe to close.', friday.SYSTEM_PROMPT)
         self.assertIn('A done chat alone gives no permission to answer or send anything.', friday.SYSTEM_PROMPT)
         self.assertIn('A waiting on you ask alone gives no permission to answer or send anything. '
                       'If the user says yes to one, offer show_chat instead.', friday.SYSTEM_PROMPT)
         self.assertIn('Call list_chats for idle names.', friday.SYSTEM_PROMPT)
         self.assertIn('A session is a tmux session: a named group of chats.', friday.SYSTEM_PROMPT)
         self.assertIn('Idle chats are open, not running.', friday.SYSTEM_PROMPT)
-        self.assertIn('Say running or working only for busy chats.', friday.SYSTEM_PROMPT)
+        self.assertIn('Use the Working group or list_chats to check what is running.', friday.SYSTEM_PROMPT)
         self.assertIn('To list the chats in one session, call list_chats with session.', friday.SYSTEM_PROMPT)
         self.assertIn('If read_last_reply returns truncated, call it again with next_offset and reply_id before answering '
                       'about the missing part', friday.SYSTEM_PROMPT)
@@ -3297,7 +3299,8 @@ class FridayCloseRulesTests(unittest.TestCase):
                               ('yes', friday.READBACK_REQUIRED)):
             with self.subTest(words=words):
                 self.assertEqual(friday.check_tool('close_chats', args, 'speech', words, set(), '', None, 1), reason)
-        for bad in ({}, {'chats': []}, {'chats': ['docs', '']}, {'chats': 'docs'}, {'chats': ['a'] * 7}):
+        for bad in ({}, {'chats': []}, {'chats': ['docs', '']}, {'chats': 'docs'}, {'chats': ['a'] * 7},
+                    {'group': '   '}, {'chats': ['docs'], 'group': 'Sessions: Done'}):
             with self.subTest(bad=bad):
                 self.assertEqual(friday.check_tool('close_chats', bad, 'speech', 'close them', set(), '', None, 1),
                                  friday.CLOSE_CHATS_REQUIRED)
@@ -7709,15 +7712,169 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(friday, 'resolve_friday_target', side_effect=resolve))
         return calls
 
-    async def close_turn(self, words, chats, *, pending=None, previous=None, result=None, state=None, extra=None):
+    async def close_turn(self, words, chats=None, *, pending=None, previous=None, result=None, state=None, extra=None):
         messages = []
         if pending and previous is None:
             previous = friday.send_readback(pending)
         if previous:
             messages.append({'role': 'assistant', 'content': previous})
         messages.append({'role': 'user', 'content': words})
-        args = dict({'chats': chats}, **(extra or {}))
+        args = dict(extra or {})
+        if chats is not None:
+            args['chats'] = chats
         return await self.tool_flow(messages, [('', 1, [('close_chats', args, result or {})])], pending, state=state)
+
+    @staticmethod
+    def close_group_state(name, count):
+        titles = [f'Chat {i}' for i in range(1, count + 1)]
+        return {
+            'close_binding': True,
+            'groups': [{'name': name, 'count': count, 'chats': titles[:8]}],
+            'group_members': {name: [{'chat': title, 'pane': f'%{i}', 'thread': f't{i}'}
+                                     for i, title in enumerate(titles, 1)]},
+        }
+
+    async def test_close_group_binds_all_panes_with_one_short_readback(self):
+        name = 'Sessions: Done'
+        state = self.close_group_state(name, friday.CLOSE_GROUP_LIMIT)
+        kept = 'Chat 30 is working, so it stays open.'
+        rows = state['group_members'][name]
+        targets = [dict(row, name=row['chat'], refusal=kept if row is rows[-1] else None) for row in rows]
+        with patch.object(friday, 'resolve_close_members', return_value=targets) as resolve:
+            session, frames = await self.close_turn('Close the Sessions Done group.', state=state, extra={'group': name})
+            resolve.assert_called_once_with(rows)
+            self.assertNotIn('group_members', session.state)
+            self.assertNotIn(('dispatch', 'close_chats'), frames)
+            spoken = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+            self.assertEqual(spoken, [f'Not closed yet. {kept} '
+                                     'Should I close 29 chats: Chat 1, Chat 2, Chat 3 and 26 more? Yes or no?'])
+            heard = replace(session.pending_proposal, turn=0, heard=True)
+            self.assertEqual(len(heard.target), 29)
+            # The latest page now reports a different membership. Yes still closes the list that was read back.
+            session, frames = await self.close_turn('Yes.', pending=heard, state=self.close_group_state(name, 1),
+                                                    extra={'group': name, 'targets': [['%99', 'other', 'Other']]},
+                                                    result={'ok': True, 'closed': [row['chat'] for row in rows[:-1]]})
+            self.assertIn(('dispatch', 'close_chats'), frames)
+            self.assertEqual(session.last_dispatch['targets'], [[r['pane'], r['thread'], r['chat']] for r in rows[:-1]])
+            self.assertEqual(resolve.call_count, 1)
+
+    async def test_close_group_refuses_unknown_ambiguous_or_oversize_groups_and_both_args(self):
+        name = 'Stack: B347'
+        state = self.close_group_state(name, 2)
+        duplicate = dict(state, groups=state['groups'] * 2)
+        malformed = self.close_group_state(name, 2)
+        del malformed['group_members'][name][0]['thread']
+        for current, group, chats, error in (
+            (state, 'Stack: Other', None, 'No chat group called Stack: Other.'),
+            (duplicate, name, None, f'Several chat groups are called {name}. Choose chats by name.'),
+            (self.close_group_state(name, 31), name, None, f'{name} has 31 chats. I can close up to 30 in one group.'),
+            (state, name, ['Chat 1'], friday.CLOSE_CHATS_REQUIRED),
+            (malformed, name, None, friday.CLOSE_UNCHECKED),
+        ):
+            with self.subTest(group=group, error=error), patch.object(friday, '_friday_read') as resolve:
+                session, frames = await self.close_turn('Close the stack.', chats, state=current, extra={'group': group})
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': error})
+                self.assertIsNone(session.pending_proposal)
+                self.assertNotIn(('dispatch', 'close_chats'), frames)
+                resolve.assert_not_called()
+
+    def mock_group_close_source(self, *targets):
+        responses = {target['pane']: target for target in targets}
+
+        def read(path, query, unavailable):
+            self.assertEqual(path, friday.friday_notes.FRIDAY_TARGET)
+            self.assertEqual(set(query), {'pane', 'thread', 'chat', 'close'})
+            self.assertEqual(query['close'], '1')
+            target = responses[query['pane']]
+            self.assertEqual(query['thread'], target['thread'])
+            return target
+
+        return self.enterContext(patch.object(friday, '_friday_read', side_effect=read))
+
+    async def test_close_group_binds_and_closes_duplicate_titles(self):
+        name = 'Sessions: Done'
+        state = self.close_group_state(name, 2)
+        rows = state['group_members'][name]
+        for row in rows:
+            row['chat'] = 'Twin'
+        resolve = self.mock_group_close_source(*(dict(row, name='Twin', agent='claude', refusal=None) for row in rows))
+        session, frames = await self.close_turn('Close the Sessions Done group.', state=state, extra={'group': name})
+        self.assertNotIn(('dispatch', 'close_chats'), frames)
+        self.assertEqual([call.args[1]['chat'] for call in resolve.call_args_list], ['Twin', 'Twin'])
+        heard = replace(session.pending_proposal, turn=0, heard=True)
+        self.assertEqual(heard.target, (('%1', 't1', 'Twin'), ('%2', 't2', 'Twin')))
+        session, frames = await self.close_turn('Yes.', pending=heard, state=state, extra={'group': name},
+                                                result={'ok': True, 'closed': ['Twin', 'Twin']})
+        self.assertIn(('dispatch', 'close_chats'), frames)
+        self.assertEqual(session.last_dispatch['targets'], [['%1', 't1', 'Twin'], ['%2', 't2', 'Twin']])
+        self.assertEqual(resolve.call_count, 2)
+
+    async def test_close_group_keeps_unverified_gone_and_changed_members(self):
+        name = 'Sessions: Done'
+        state = self.close_group_state(name, 4)
+        ready, unverified, gone, changed = state['group_members'][name]
+        unverified['thread'] = None
+        gone_reason = 'Chat 3 is gone, so it stays open.'
+        changed_reason = 'Renamed chat changed or is not confirmed yet, so it stays open.'
+        resolve = self.mock_group_close_source(
+            dict(ready, name='Chat 1', agent='claude', refusal=None),
+            dict(gone, name='Chat 3', agent=None, refusal=gone_reason),
+            dict(changed, name='Renamed chat', agent='codex', refusal=changed_reason),
+        )
+        session, frames = await self.close_turn('Close the Sessions Done group.', state=state, extra={'group': name})
+        self.assertEqual([call.args[1]['pane'] for call in resolve.call_args_list], ['%1', '%3', '%4'])
+        self.assertEqual(session.pending_proposal.target, (('%1', 't1', 'Chat 1'),))
+        self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                         ['Not closed yet. Chat 2 is not confirmed yet, so it stays open. '
+                          f'{gone_reason} {changed_reason} Should I close Chat 1? Yes or no?'])
+
+    async def test_close_group_speaks_reasons_when_all_members_are_refused(self):
+        name = 'Stack: B347'
+        state = self.close_group_state(name, 2)
+        unverified, gone = state['group_members'][name]
+        unverified['thread'] = None
+        kept = 'Chat 2 is gone, so it stays open.'
+        resolve = self.mock_group_close_source(dict(gone, name='Chat 2', agent=None, refusal=kept))
+        session, frames = await self.close_turn('Close the stack.', state=state, extra={'group': name})
+        self.assertIsNone(session.pending_proposal)
+        self.assertNotIn(('dispatch', 'close_chats'), frames)
+        self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                         [f'Chat 1 is not confirmed yet, so it stays open. {kept}'])
+        self.assertEqual(resolve.call_count, 1)
+
+    def test_close_group_keeps_a_member_when_the_server_cannot_check_it(self):
+        name = 'Stack: B347'
+        state = self.close_group_state(name, 2)
+        rows = state['group_members'][name]
+        checked = [dict(row, name=row['chat'], agent='claude', refusal=None) for row in rows]
+        unchecked = {k: v for k, v in checked[0].items() if k != 'refusal'}
+        for response in (friday.friday_notes.NotesError('Live chats could not be read.', 503), unchecked,
+                         dict(checked[0], thread='different')):
+            with self.subTest(response=response), patch.object(friday, '_friday_read', side_effect=[response, checked[1]]):
+                self.assertEqual(friday.resolve_close_members(rows),
+                                 [{'refusal': 'Chat 1 could not be checked, so it stays open.'}, checked[1]])
+
+    async def test_close_group_rejects_yes_to_other_proposals(self):
+        name = 'Stack: B347'
+        state = self.close_group_state(name, 2)
+        for i, chat in enumerate(state['group_members'][name], 1):
+            chat['chat'] = ('Docs', 'API')[i - 1]
+            chat['thread'] = ('docs-thread', 'api-thread')[i - 1]
+        self.close_targets()
+        self.mock_group_close_source(*(dict(row, name=row['chat'], agent='claude', refusal=None)
+                                       for row in state['group_members'][name]))
+        session, _ = await self.close_turn('Close the stack.', state=state, extra={'group': name})
+        pending = replace(session.pending_proposal, turn=0, heard=True)
+        for proposal, extra, chats in (
+            (pending, {'group': 'Sessions: Done'}, None),
+            (pending, {}, ['Docs', 'API']),
+            (friday.SendProposal('send_to_chat', 'Docs', 'Fix docs', 0, heard=True, target=('%1', 'docs-thread')),
+             {'group': name}, None),
+        ):
+            with self.subTest(proposal=proposal.name, args=extra):
+                _, frames = await self.close_turn('Yes.', chats, pending=proposal, state=state, extra=extra)
+                self.assertNotIn(('dispatch', 'close_chats'), frames)
 
     async def test_close_chats_reads_back_then_closes_only_the_heard_chats(self):
         calls = self.close_targets({'Web': 'Web is working, so it stays open.'})
