@@ -1,0 +1,11 @@
+.watch-list { display: grid; gap: 8px; }
+.watch-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.watch-intro, .watch-message { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.watch-message { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.watch-row { display: flex; align-items: center; gap: 8px; }
+.watch-row > .switch-row { flex: 1 1 auto; min-width: 0; }
+.watch-row > .switch-row > span { min-width: 0; overflow-wrap: anywhere; }
+.watch-row > .icon-button { flex: none; }
+.watch-id { color: var(--muted); font-weight: 400; }
+.watch-row[data-state="failed"] .switch-row small.watch-state, .watch-row .switch-row small.watch-error { color: var(--error); }
+.watch-cmd { display: block; margin-top: 4px; padding: 4px 6px; border-radius: 4px; background: var(--hover); font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: auto; }

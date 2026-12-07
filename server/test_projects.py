@@ -96,7 +96,8 @@ class ProjectTests(unittest.TestCase):
         real = text.replace(str(paths.TETHER), '/srv/user/.tether')
         real = real.replace(code, '/srv/user/apps/tether')
         self.assertLess(len(real), projects.BUDGET_MAX // 2)  # Keep the built-in guidance below half of the prompt cap.
-        self.assertIn('use Monitor', text)
+        self.assertIn('tether watch add --name N', text)
+        self.assertIn('Monitor: under 30 min', text)
         self.assertLess(text.index('## Claims of absence'), text.index('## Watchers'))
         self.assertLess(text.index('## Watchers'), text.index('## New tabs and reviewers'))
         self.assertIn('not evidence of absence', text)
