@@ -4840,7 +4840,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         expected_restore = None
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
-    pasted = False  # a failure after this and before Enter can leave our text in the input (B1038)
+    # B1038: a failure after the paste and before Enter can leave our text in the Antigravity input.
+    pasted = entered = False
 
     def confirmed():
         if proof is not None:
@@ -4861,6 +4862,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']],
                         check=True, capture_output=True, timeout=5)
                 except subprocess.TimeoutExpired:
+                    pasted = True  # tmux may have taken the paste before timing out; the note reads the box.
                     if pastes is not None:
                         pastes.add((entry['id'], message))  # tmux may have taken the paste before timing out.
                     raise
@@ -4873,6 +4875,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             if not agy_prompt:
+                entered = True  # it presses Enter first: a later failure may follow a sent command
                 return antigravity_command_submit(entry, message, run)
             delivery = antigravity_submit(entry, message, run)
             if proof is not None:
@@ -4944,9 +4947,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     except (DraftError, UnconfirmedDelivery):
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        # A prompt's failure after agy's Enter is DeliveryUnknown (UnconfirmedDelivery). Other failures read the box
-        # and report what is there; no key is sent (B1038).
-        if agent == 'antigravity' and pasted:
+        # After agy's Enter there is no note: a prompt's failure is DeliveryUnknown (UnconfirmedDelivery), and a
+        # command (entered) may have run. Other failures read the box and report what is there, with no key (B1038).
+        if agent == 'antigravity' and pasted and not entered:
             _note_unsent(exc, entry, run)
         raise
     finally:

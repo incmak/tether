@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -329,6 +330,46 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
         enter.assert_not_called()
         self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_UNCHECKED)
         self.assertTrue(str(caught.exception).endswith(terminal.UNSENT_UNCHECKED))
+        self.assert_keys(run)
+
+    def test_command_failure_after_its_enter_has_no_note(self):
+        # antigravity_command_submit presses Enter first: the command may have run, so the chat must not offer Clear.
+        idle = capture('idle_start')
+        for failure in (RuntimeError('An approval appeared during delivery. Check Termius before retrying.'),
+                        terminal.PaneTooSmall(terminal.SIZE_HELP), subprocess.TimeoutExpired('tmux', 5)):
+            with self.subTest(failure=type(failure).__name__):
+                run = self.pane(idle, idle, idle)
+                with patch.object(terminal, 'antigravity_command_submit', side_effect=failure), \
+                        self.assertRaises(type(failure)) as caught:
+                    terminal.submit(self.entry, '/help', run)
+                self.assertFalse(hasattr(caught.exception, 'unsent_note'))
+                self.assert_keys(run)
+
+    def test_command_failure_between_paste_and_enter_has_the_note(self):
+        idle, ask = capture('idle_start'), capture('approval_command')
+        run = self.pane(idle, idle, ask, ask)
+        with patch.object(terminal, 'antigravity_command_submit') as enter, \
+                self.assertRaisesRegex(RuntimeError, 'An approval appeared during delivery') as caught:
+            terminal.submit(self.entry, '/help', run)
+        enter.assert_not_called()
+        self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_UNCHECKED)
+        self.assert_keys(run)
+
+    def test_paste_timeout_reads_the_box(self):
+        # tmux may take a paste and still time out: the note reads the box instead of assuming either way.
+        empty, draft = capture('busy_before_send', BUSY_FIXTURES), capture('busy_draft', BUSY_FIXTURES)
+        reads = iter((empty, empty, draft, draft))
+
+        def run(argv, **_):
+            if argv[1] == 'paste-buffer':
+                raise subprocess.TimeoutExpired('tmux', 5)
+            return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+        run = Mock(side_effect=run)
+        with patch.object(terminal, 'antigravity_submit') as enter, \
+                self.assertRaises(subprocess.TimeoutExpired) as caught:
+            terminal.submit(self.entry, 'Keep working.', run)
+        enter.assert_not_called()
+        self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_KEPT)
         self.assert_keys(run)
 
     def test_failure_before_paste_or_after_enter_has_no_note(self):
