@@ -43,6 +43,7 @@ import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
+from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -3236,6 +3237,84 @@ QUEUE_STATES = ('Working', 'Approval', 'Input needed')
 # A stale entry can show again after a backend restart clears this memory.
 STALE_QUEUE = {}
 STALE_QUEUE_LOCK = threading.Lock()
+INPUT_DRAFT_AGENTS = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}
+INPUT_DRAFT_SEEN = {}
+INPUT_DRAFT_LOCK = threading.Lock()
+
+
+def _draft_idle(state):
+    return state['state'] == 'Idle' and not state.get('approval') and not state.get('attention')
+
+
+def _forget_input_draft(pane):
+    with INPUT_DRAFT_LOCK:
+        INPUT_DRAFT_SEEN.pop(pane, None)
+
+
+def _settled_input_draft(config, state, run, *, now=None):
+    pane = config['id']
+    # A Tether send pastes, checks and presses Enter under SEND_LOCK: skip a read that overlaps one. The poll never
+    # takes the lock itself, so a slow capture cannot delay a send.
+    if (config.get('sleeping') or not config.get('writable') or config['agent'] not in INPUT_DRAFT_AGENTS
+            or not _draft_idle(state) or SEND_LOCK.locked()):
+        _forget_input_draft(pane)
+        return None
+    try:
+        draft = input_draft(config, run)
+    except (OSError, subprocess.SubprocessError):
+        draft = None  # A pane can close during the capture. Keep serving its chat.
+    if draft is None or SEND_LOCK.locked():
+        _forget_input_draft(pane)
+        return None
+    token = draft['token']
+    sampled = (now or time.monotonic)()
+    with INPUT_DRAFT_LOCK:
+        previous, first = INPUT_DRAFT_SEEN.get(pane, (None, sampled))
+        if token != previous:
+            INPUT_DRAFT_SEEN.pop(pane, None)
+            INPUT_DRAFT_SEEN[pane] = (token, sampled)
+            if len(INPUT_DRAFT_SEEN) > 200:
+                del INPUT_DRAFT_SEEN[next(iter(INPUT_DRAFT_SEEN))]
+            return None
+    if sampled - first >= 2.0:
+        return dict(draft, text='\n'.join(draft['rows']))
+    return None
+
+
+def input_draft_action(config, action, token, run=subprocess.run):
+    """Read and act on a draft inside SEND_LOCK and screen_write."""
+    name = INPUT_DRAFT_AGENTS.get(config['agent'])
+    if not config.get('writable') or name is None:
+        return 409, {'error': 'This session has no writable agent input box.'}
+    if config['agent'] not in ('claude', 'codex'):
+        return 409, {'error': f"Open the terminal to send or clear the text in {name}'s input box."}
+    verify(config, run)
+    draft = input_draft(config, run, strict=True)  # An unreadable screen raises: it is never "already empty".
+    if draft is None:
+        _forget_input_draft(config['id'])
+        return 200, {'accepted': True, 'already': True}
+    changed = {'error': f"The text in {name}'s input box changed. Check it and try again.", 'changed': True}
+    if token != draft['token']:
+        return 409, changed
+    if not draft['complete']:
+        return 409, {'error': f"Tether cannot read all of the text in {name}'s input box. Open the terminal to send it."}
+    try:
+        if action == 'send':
+            if draft['command']:
+                return 409, {'error': 'Open the terminal to run a command from the input box.'}
+            if not _draft_idle(fresh_status(config)):
+                raise InputDraftNotReady(config)
+            send_input_draft(config, draft['rows'], run)
+            attention.STORE.clear(config['id'], config.get('thread'))
+        else:
+            terminal_clear_draft(config, run=run, input_token=token)
+    except DraftChanged:
+        return 409, changed
+    _forget_input_draft(config['id'])
+    verb = 'Sent' if action == 'send' else 'Cleared'
+    audit.record('input_draft.' + action, f"{verb} the text in {name}'s input box",
+                 pane=config['id'], thread=config.get('thread'))
+    return 200, {'accepted': True}
 
 
 def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
@@ -3291,6 +3370,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(sleep_state.read_entry(config)), **state)
+    if (draft := _settled_input_draft(config, state, subprocess.run)) is not None:
+        result['inputDraft'] = draft
     owner, started = config.get('owner_pid'), config.get('process_start')
     if result.get('writable') and result.get('agent') != 'shell' and owner and started:
         # The placeholder also identifies this process after its first thread id arrives.
@@ -4405,7 +4486,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -5235,6 +5316,24 @@ class Handler(BaseHTTPRequestHandler):
                 label = body.get('label')
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
+            if self.path == '/mobile/api/input-draft':
+                session, thread, action, token = (body.get(key) for key in ('session', 'thread', 'action', 'token'))
+                if (not isinstance(session, str) or not re.fullmatch(r'%[0-9]+', session) or 'thread' not in body
+                        or action not in ('send', 'clear') or not isinstance(token, str) or not token):
+                    raise ValueError('Invalid request.')
+                try:
+                    with SEND_LOCK:
+                        config = choose(session, allow_stale=False)
+                        with screen_write(config, body):
+                            _check_tab_write(config, thread)
+                            if thread != config.get('thread'):
+                                raise ConversationChanged(SEND_CONVERSATION_CHANGED)
+                            result = input_draft_action(config, action, token, subprocess.run)
+                except ConversationChanged:
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                else:
+                    self.respond(*result)
+                return
             starting = self.path == '/mobile/api/start'
             shell_mode = self.path == '/mobile/api/message' and body.get('mode') == 'shell'
             session, thread = body.get('session'), body.get('thread')

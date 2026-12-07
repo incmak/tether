@@ -38,6 +38,7 @@ KINDS = {
     'setting.urgent_calls_bot': 'settings', 'setting.urgent_calls_worker': 'settings',
     'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
+    'input_draft.send': 'tabs', 'input_draft.clear': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',
     'review.hold': 'reviews', 'review.resume': 'reviews', 'review.restart': 'reviews',
     'backlog.add': 'backlog', 'backlog.start': 'backlog', 'backlog.done': 'backlog',

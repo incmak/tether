@@ -4,13 +4,14 @@ import type { ReactNode } from 'react'
 const HEIGHT_KEY = 'tether.statusHeight'
 
 interface Item { id: string; label: string; active: boolean; content: ReactNode }
-// A fresh question takes priority; polling the same question preserves the person's choice.
+// A fresh question takes priority; polling the same question preserves the person's choice. Text stuck in the agent's
+// input box (B1172) opens too: it blocks every send until someone sends or clears it.
 export function StatusStack({ priorityKey, items, chips }: { priorityKey: string; items: Item[]; chips: ReactNode }) {
   const prefix = useId()
   const stack = useRef<HTMLElement>(null)
   const [selection, setSelection] = useState<{ priority: string; id: string | null } | null>(null)
   const available = items.filter(item => item.active)
-  const preferred = available.find(item => item.id === 'action' || item.id === 'browser-ask' || item.id === 'browser-signed-ask' || item.id === 'heads')?.id ?? null
+  const preferred = available.find(item => item.id === 'action' || item.id === 'browser-ask' || item.id === 'browser-signed-ask' || item.id === 'heads' || item.id === 'input-draft')?.id ?? null
   const selected = selection?.priority === priorityKey ? selection.id : preferred
   const open = available.find(item => item.id === selected)
   useLayoutEffect(() => { if (stack.current) stack.current.scrollTop = 0 }, [open?.id, priorityKey])
