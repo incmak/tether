@@ -3039,6 +3039,7 @@ def runtime_types():
         run: SimpleNamespace | None
         acks: dict[str, str]
         needs_followup: bool = False
+        stop_rerun: bool = False
         # Read-backs that wait for their siblings: a read-back is the last thing Friday says (B635).
         held: list = field(default_factory=list)
 
@@ -3122,7 +3123,8 @@ def runtime_types():
             batch = self.tool_batches.get(tool_call_id)
             siblings_pending = batch is not None and len(batch.pending) > 1
             last_in_turn = batch is not None and same_turn and not siblings_pending
-            run_llm = bool(last_in_turn and batch.needs_followup and not (run and run.readback_spoken))
+            run_llm = bool(last_in_turn and batch.needs_followup and not batch.stop_rerun
+                           and not (run and run.readback_spoken))
             if line is not None:
                 self.tools_in_flight.add(tool_call_id)
                 if not run_llm:
@@ -3184,6 +3186,28 @@ def runtime_types():
 
             await super().process_frame(frame, direction)
 
+        def repeat_refusal(self, run, name, reason, response):
+            if run is None:
+                return False
+            return run.refusals.setdefault((name, reason or ''), response) is not response
+
+        def repeated_refusal_properties(self, run, name, reason, response, tool_call_id, *, allow_speech=True):
+            if not self.repeat_refusal(run, name, reason, response):
+                return None
+            batch = self.tool_batches.get(tool_call_id)
+            if batch is not None:
+                batch.stop_rerun = True
+            run.rerun_stopped = True  # No context request follows: the reply ends here.
+            print(f'Friday stopped re-run after repeated refusal of {name}', file=sys.stderr, flush=True)
+            if (allow_speech and run is self.tool_run and run.source == 'speech'
+                    and (response is None or response.turn == getattr(self.session, 'turn', None))):
+                text = spoken_failure(reason)
+                if text not in run.refusals_spoken:
+                    run.refusals_spoken.add(text)
+                    run.failed_named = len(run.failed_calls)
+                    return FridaySpokenToolResult(run_llm=False, text=text)
+            return FunctionCallResultProperties(run_llm=False)
+
         def finish_browser_tool(self, frame):
             run = self.tool_run
             if not run or (isinstance(frame, FunctionCallResultFrame)
@@ -3194,10 +3218,12 @@ def runtime_types():
                 return None
             del run.pending[frame.tool_call_id]
             # A browser timeout leaves the action outcome unknown.
-            if call.name not in ACTION_TOOLS or frame.tool_call_id in self._timed_out_browser_ids:
+            if frame.tool_call_id in self._timed_out_browser_ids:
                 return None
-            result = frame.result if isinstance(frame, FunctionCallResultFrame) and not frame.error else None
-            ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count)
+            result_frame = isinstance(frame, FunctionCallResultFrame)
+            result = frame.result if result_frame and not frame.error else None
+            action = call.name in ACTION_TOOLS
+            ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count) if action else None
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
                 run.succeeded_action = True
@@ -3207,9 +3233,20 @@ def runtime_types():
                 else:
                     # A partial reminder batch: no ack says what was saved, so the reply must stay.
                     run.unacked_success = True
-            else:
+            elif action or (result_frame and (frame.error is not None
+                                              or isinstance(result, dict) and 'error' in result)):
                 reason = result.get('error') if isinstance(result, dict) else None
-                record_failure(run, call.name, reason if isinstance(reason, str) else None)
+                if not action and frame.error is not None:
+                    reason = frame.error
+                reason = reason if isinstance(reason, str) else None
+                if action:
+                    record_failure(run, call.name, reason)
+                if result_frame:
+                    unconfigured = frame.properties is None and frame.run_llm is None
+                    properties = self.repeated_refusal_properties(
+                        run, call.name, reason, call.response, frame.tool_call_id, allow_speech=unconfigured)
+                    if unconfigured and properties is not None:
+                        frame.properties = properties
             if (call.name == 'answer_approval' and run.proposal is not None
                     and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
                 # Retire the consent even if the user cuts off the browser refusal.
@@ -3260,7 +3297,8 @@ def runtime_types():
             configured = properties.run_llm if properties and properties.run_llm is not None else frame.run_llm
             readback_spoken = run is not None and run.readback_spoken
             if final and batch is not None:
-                if result and frame.result and configured is None and ident not in batch.acks and not readback_spoken:
+                if (result and frame.result and configured is None and not batch.stop_rerun
+                        and ident not in batch.acks and not readback_spoken):
                     batch.needs_followup = True
                 del self.tool_batches[ident]
                 batch.pending.remove(ident)
@@ -3270,7 +3308,7 @@ def runtime_types():
             # have yet to send their in-progress frame.
             siblings_pending = batch is not None and len(batch.pending) > (0 if final else 1)
             # The run that started the batch decides: a late result never reads a newer turn's read-back.
-            if siblings_pending or readback_spoken:
+            if siblings_pending or readback_spoken or (batch is not None and batch.stop_rerun):
                 frame.run_llm = False
 
         async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
@@ -3325,10 +3363,8 @@ def runtime_types():
                 await self.push_frame(TTSSpeakFrame(speech.text))
                 # TTS and the output transport serialize this behind the spoken result.
                 await self.push_frame(FridayToolSpeechCompleteFrame(frame.tool_call_id))
-            elif (direction == FrameDirection.DOWNSTREAM and isinstance(frame, (FunctionCallResultFrame,
-                                                                               FunctionCallCancelFrame))
-                  and batch is not None and batch.held and not batch.pending
-                  and frame.tool_call_id not in self._timed_out_browser_ids):
+            if (batch is not None and batch.held and not batch.pending and not (speech and speech.readback_id)
+                    and frame.tool_call_id not in self._timed_out_browser_ids):
                 # A timed-out sibling releases them after its own line (expire_browser_tool).
                 held, batch.held = batch.held, []
                 await self.release_readbacks(batch.run, held)
@@ -3539,8 +3575,9 @@ def runtime_types():
                             s.busy = True
                     self.tools_in_flight.discard(frame.tool_call_id)
                     if (not self.tool_work_pending and s.waiting_for_read and self.tool_run
-                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out)):
-                        # Read-back and timeout speech can end the reply without a new context request.
+                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out
+                                 or self.tool_run.rerun_stopped)):
+                        # Read-back, timeout and stopped re-run speech end the reply without a new context request.
                         s.waiting_for_read = False
                         if not (s.llm_running or s.reply_open or s.bot_speaking or s.tts.device_voice_pending()):
                             s.busy = False
@@ -3734,7 +3771,7 @@ def runtime_types():
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None, failed_calls=[],
-                    failed_named=0, succeeded_tools=set(), acks=[], acks_named=0,
+                    failed_named=0, refusals={}, refusals_spoken=set(), rerun_stopped=False, succeeded_tools=set(), acks=[], acks_named=0,
                     unacked_success=False,
                     succeeded_action=False, readback_spoken=False, browser_timed_out=False)
             else:
@@ -3925,6 +3962,10 @@ def runtime_types():
                     speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))
                     properties = (FridaySpokenToolResult(run_llm=False, text=APPROVAL_DECLINED_REPLY) if speak
                                   else FunctionCallResultProperties(run_llm=False))
+                    await params.result_callback({'error': reason}, properties=properties)
+                    return
+                properties = self.repeated_refusal_properties(run, name, reason, response, params.tool_call_id)
+                if properties is not None:
                     await params.result_callback({'error': reason}, properties=properties)
                     return
                 await params.result_callback({'error': reason})
