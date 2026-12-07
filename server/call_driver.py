@@ -440,7 +440,7 @@ class Session:
         return self.driver.worker.decide(body, timeout=self._timeout(10))
 
     def _answer(self, ask, text):
-        self._utter(f"Send: '{text}'? Say yes, or press 1.")
+        self._utter(f"Send: '{text}'? Say yes, then press hash. Or press 1.")
         key, transcript = self._listen()
         if key == '0':
             return 'stop'
@@ -474,14 +474,14 @@ class Session:
         self._utter(details)
         if PHONE_APPROVALS:
             self._fixed('approve')
-            keys = '59#'
+            keys = '590#'
         else:
-            self._utter('To approve, use Tether. Press 9 to deny, or the hash key to go on.')
-            keys = '9#'
+            self._utter('To approve, use Tether. Press 9 to deny, or press 0 to end.')
+            keys = '90#'
         approval_mark = self.last_tone
         key = self._key(keys, self.driver.monotonic() + APPROVAL_SECONDS, after=approval_mark)
-        if key in (None, '#'):
-            return 'stop' if key == '#' else None
+        if key in (None, '0', '#'):
+            return None if key is None else 'stop'
         action = 'reject'
         if key == '5':
             if not self.driver.pins.usable(self.call_id):
@@ -595,7 +595,7 @@ class Session:
 
     def _offer_other(self, waiting):
         prompt = (f'{len(waiting)} other {"ask waits" if len(waiting) == 1 else "asks wait"}. '
-                  "Say 'next' or press 1 to hear them, or press 0 to end.")
+                  'Press 1 to hear them, or press 0 to end.')
         self._prompt(prompt)
         topic = dict(tab='', urgent='', context='', last_reply='')
         while True:

@@ -15,7 +15,7 @@ from call_driver import Driver, RECORD, Session, WorkerError, speech_parts
 import urgent_call
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'urgent_call_gate'
-DENY_ONLY_PROMPT = 'To approve, use Tether. Press 9 to deny, or the hash key to go on.'
+DENY_ONLY_PROMPT = 'To approve, use Tether. Press 9 to deny, or press 0 to end.'
 
 
 def fixture(name):
@@ -217,7 +217,7 @@ class DriverTests(unittest.TestCase):
                  last_reply=self.live['last_reply'], transcript='Use the queue', phase='turn', other_asks=0),
             timeout=10)
         self.send.assert_called_once_with('%2', 'thread-a', 'ask-a', 'Use the private queue name')
-        self.assertEqual(heard[2:5], ['moment', "Send: 'Use the private queue name'? Say yes, or press 1.", 'Sent.'])
+        self.assertEqual(heard[2:5], ['moment', "Send: 'Use the private queue name'? Say yes, then press hash. Or press 1.", 'Sent.'])
         self.log.assert_any_call('recorded', call_id='test-call-id', stopped='key', key='#',
                                  heard=True, subcode=8514, latency_ms=0)
         self.assertNotIn('Use the queue', str(self.log.call_args_list))
@@ -244,7 +244,7 @@ class DriverTests(unittest.TestCase):
                 self.decision(action='answer', text='Use the private queue name')
                 self.bot.records = ['private transcript', confirmation, self.keypad('0', 21)]
                 heard = self.run_session()
-                self.assertIn("Send: 'Use the private queue name'? Say yes, or press 1.", heard)
+                self.assertIn("Send: 'Use the private queue name'? Say yes, then press hash. Or press 1.", heard)
                 self.assertEqual(heard[-2], 'Sent 1 answer.' if sends else 'No changes.')
                 if sends:
                     self.send.assert_called_once_with('%2', 'thread-a', 'ask-a', 'Use the private queue name')
@@ -259,7 +259,7 @@ class DriverTests(unittest.TestCase):
         self.decision(action='answer', text='Use the queue')
         self.bot.records = ['private transcript', self.keypad('0'), 'unused']
         heard = self.run_session()
-        self.assertEqual(heard[-3:], ["Send: 'Use the queue'? Say yes, or press 1.", 'No changes.', 'bye'])
+        self.assertEqual(heard[-3:], ["Send: 'Use the queue'? Say yes, then press hash. Or press 1.", 'No changes.', 'bye'])
         self.assertEqual(self.bot.records, ['unused'])
         self.send.assert_not_called()
 
@@ -396,15 +396,17 @@ class DriverTests(unittest.TestCase):
         self.approve.assert_called_once_with('%2', 'thread-a', 'digest', 'reject')
         self.assertEqual(self.pins.mock_calls, [])
 
-    def test_phone_approvals_off_hash_stops_the_call(self):
-        self.make()
-        self.quick()
-        self.bot.records = [self.keypad('5'), self.keypad('1', 30)]
-        self.bot.play_after[DENY_ONLY_PROMPT.encode()] = [(.6, tone(21, '#'))]
-        self.run_session()
-        self.assertEqual(self.bot.records, [self.keypad('1', 30)])
-        self.approve.assert_not_called()
-        self.assertEqual(self.pins.mock_calls, [])
+    def test_phone_approvals_off_zero_or_hash_stops_the_call(self):
+        for key in '0#':
+            with self.subTest(key=key):
+                self.make()
+                self.quick()
+                self.bot.records = [self.keypad('5'), self.keypad('1', 30)]
+                self.bot.play_after[DENY_ONLY_PROMPT.encode()] = [(.6, tone(21, key))]
+                self.run_session()
+                self.assertEqual(self.bot.records, [self.keypad('1', 30)])
+                self.approve.assert_not_called()
+                self.assertEqual(self.pins.mock_calls, [])
 
     @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_approval_requires_fresh_key_and_four_distinct_pin_tones(self):
@@ -619,7 +621,7 @@ class DriverTests(unittest.TestCase):
         other = dict(id='ask-b', pane='%3', thread='thread-b', next='Review the next item?', urgent=False)
         self.attention.waiting.return_value = [self.ask, other]
         self.bot.records = [self.keypad('1'), self.keypad('0', 21), 'unused']
-        self.assertEqual(self.run_session()[-3:], ["1 other ask waits. Say 'next' or press 1 to hear them, or press 0 to end.",
+        self.assertEqual(self.run_session()[-3:], ["1 other ask waits. Press 1 to hear them, or press 0 to end.",
                                                    'No changes.', 'bye'])
         self.assertEqual(self.bot.records, ['unused'])
 
