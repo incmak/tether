@@ -7,6 +7,7 @@ from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -41,7 +42,7 @@ import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
-from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
+from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -96,6 +97,7 @@ import attention
 import friday_notes
 import friday_drafts
 import reminders
+import watches
 import op_log
 import task_sources
 import suggest_groups
@@ -2808,7 +2810,7 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
 
 
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
-                  on_sent=None, hold=None, expected_restore=None):
+                  on_sent=None, hold=None, expected_restore=None, idle_only=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
     on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
     pane_transition.check(config['id'])
@@ -2843,6 +2845,8 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         terminal_options = {key: value for key, value in (
             ('proof', proof), ('hold', hold), ('expected_restore', expected_restore),
         ) if value is not None}
+        if idle_only:
+            terminal_options['idle_only'] = True
         with send_timing.phase('submit'), (nullcontext() if resume_check is None else sleep_state.reserve_resumes(
                 resume_check[0], pane, run=subprocess.run, pending=True)):
             delivery = terminal_submit(config, wrapped, **terminal_options)
@@ -4263,6 +4267,8 @@ class Handler(BaseHTTPRequestHandler):
                 live_mode.get(self, lambda: session_rows(sessions()))
             elif attention.handles(path):
                 attention.get(self)
+            elif watches.handles(path):
+                watches.get(self, watches.Store())
             elif reminders.handles(path):
                 reminders.get(self)
             elif friday_notes.handles(path):
@@ -4381,7 +4387,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -4501,6 +4507,9 @@ class Handler(BaseHTTPRequestHandler):
             message = body.get('message') if isinstance(body, dict) else None
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
+            if watches.handles(self.path):
+                self.watch_post(body)
+                return
             if self.path == sleep_tabs.PATH:
                 try:
                     reply = sleep_tabs.dispatch(body,
@@ -5659,8 +5668,8 @@ class Handler(BaseHTTPRequestHandler):
             self._get_without_share()
 
     def do_POST(self):
-        if self.path in (agent_tabs.PATH, coordinator.PATH):
-            # These routes set the audit actor and open an undo step only after verifying the caller pane.
+        if self.path in (agent_tabs.PATH, coordinator.PATH) or watches.handles(self.path):
+            # These routes set the audit actor only after checking the caller pane.
             self._post_without_share()
             return
         import share_api
@@ -5670,6 +5679,28 @@ class Handler(BaseHTTPRequestHandler):
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             if not share_api.dispatch(self):
                 self._post_without_share()
+
+    def watch_post(self, body):
+        headers = self.headers
+        cli = (headers.get('X-Tether-Client') == 'agent-cli' or 'X-Tether-Pane' in headers
+               or 'X-Tether-Hook' in headers)
+        tmux = None
+        if cli:
+            credential = headers.get('X-Tether-Hook', '')
+            if (not auth.is_loopback(self.client_address[0]) or not credential
+                    or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
+                self.respond(403, {'error': 'Local hook authentication required.'})
+                return
+            tmux = watch_tmux_id()
+        actor = checked_actor(self)
+        if actor is None:
+            return
+        if cli and 'pane' not in actor:
+            self.respond(403, {'error': caller_pane.NO_PANE_MESSAGE})
+            return
+        with audit.acting(**actor):
+            watches.post(self, body, actor, store=watches.Store(), tmux=tmux, tmux_id=watch_tmux_id,
+                         entries=fresh_sessions, cwd=tab_folder)
 
     _delete_plain = do_DELETE
 
@@ -5696,6 +5727,10 @@ def checked_actor(handler):
     if not (auth.signed_in(headers.get('Cookie')) or auth.tailscale_signed_in(handler)):
         return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
     return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
+
+
+def watch_tmux_id():
+    return auto_resume.server_id()[1]
 
 
 class OfficeOriginHandler(Handler):
@@ -5796,7 +5831,6 @@ if __name__ == '__main__':
     atexit.register(browser.stop_all)
     atexit.register(coordinator.FEED.parser_store.save, force=True)
     atexit.register(REVIEW_PARSERS.save, force=True)
-    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS))
     pane_view.zoom_repair_all()
     paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
     # A tmux server that this service starts takes its default-shell from $SHELL. systemd gives /bin/bash, so new panes
@@ -5817,6 +5851,13 @@ if __name__ == '__main__':
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     antigravity_models.warm()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
+    watch_runner = watches.Runner(watches.Store(), entries=current_sessions, fresh=fresh_sessions,
+                                  tmux_id=watch_tmux_id, fresh_status=fresh_status, lock=SEND_LOCK,
+                                  submit_locked=submit_locked, track=tracked_tether_delivery,
+                                  send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True))
+    atexit.register(watch_runner.stop)
+    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=watch_runner.stop)
+    watch_runner.start()
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()

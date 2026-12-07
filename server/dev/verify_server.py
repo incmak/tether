@@ -73,6 +73,8 @@ FIXTURES = {
     'reminders': lambda _pane: {'reminders': [], 'deleted': [], 'now': time.time()},
     # No task app is connected in the fixture. A recipe stubs the listing to show tasks.
     'tasks': lambda _pane: {'sources': [], 'tasks': []},
+    # No watch runs in the fixture. A recipe stubs the listing to show watches.
+    'watches': lambda _pane: {'watches': []},
     'factory': factory_fixture,
 }
 # The UI calls these routes, but the fixture server leaves them off. This list
@@ -130,6 +132,8 @@ REFUSED = {
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
         # Urgent calls can place a phone call and set the call PIN.
         'urgent-calls',
+        # Watches start and stop host scripts. A recipe stubs the listing to show watches.
+        'watches',
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',

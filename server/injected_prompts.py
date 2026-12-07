@@ -15,6 +15,7 @@ import time
 import codex_messages
 import continuations
 import paths
+import watches
 import shell_log
 
 ROOT = paths.CACHE / 'injected'
@@ -402,7 +403,9 @@ def mark(entry, messages):
         cutover = cutover_ms()
     except ReceiptsUnreadable:
         bound, cutover, unreadable = {}, None, True
-    if not unreadable and not bound and cutover is None and not any('_record_id' in message for message in messages):
+    antigravity = entry.get('agent') == 'antigravity'
+    if (not antigravity and not unreadable and not bound and cutover is None
+            and not any('_record_id' in message for message in messages)):
         return messages
     result = []
     for message in messages:
@@ -424,5 +427,7 @@ def mark(entry, messages):
                     prompt, found = _split_delivery(text)
                     if found == delivery_id:
                         message = dict(message, text=prompt, source='tether', **match['metadata'])
+            elif antigravity and watches.antigravity_prompt(entry, message['text']):
+                message = dict(message, source='tether', prompt=watches.KIND)
         result.append(message)
     return result

@@ -4,6 +4,7 @@ import re
 import codex_messages
 from antigravity import transcript_message
 import injected_prompts
+import watches
 
 from agents import task_notice, tidy_user_text
 
@@ -65,8 +66,11 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                 if identify is not None:
                     source = identify(record, text)
                 elif entry is not None:
-                    if injected_prompts.bound_receipt(entry, record) is not None:
-                        source = 'tether'
+                    receipt = injected_prompts.bound_receipt(entry, record)
+                    if receipt is not None:
+                        source = watches.KIND if receipt['metadata']['prompt'] == watches.KIND else 'tether'
+                    elif watches.antigravity_prompt(entry, text):
+                        source = watches.KIND
                     elif injected_prompts.has_delivery_id(text):
                         source = injected_prompts.UNKNOWN_RECEIPT
             except injected_prompts.ReceiptsUnreadable:
@@ -251,7 +255,7 @@ def classify(kind, agent, records, reply, *, entry=None, source_unknown=False):
             agent, records, entry=entry, require_receipts=True)
     except injected_prompts.ReceiptsUnreadable:
         source = injected_prompts.UNKNOWN_RECEIPT
-    level = 'low' if source in ('background', injected_prompts.UNKNOWN_RECEIPT) else 'important'
+    level = 'low' if source in ('background', watches.KIND, injected_prompts.UNKNOWN_RECEIPT) else 'important'
     if status is None:
         plain = re.sub(r'[*`]', '', preview).strip()
         if plain.endswith('?'):

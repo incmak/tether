@@ -7479,6 +7479,26 @@ class ReviewLinksTests(unittest.TestCase):
         else:
             self.assertEqual(server.review_turn_source(self.worker)[0], source)
 
+    def test_watch_receipt_preserves_review_allowance_and_starts_no_request(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                path, _, _ = self.paused_receipt_relay(agent, 'watch')
+                write_records(path, [])
+                with injected_prompts.track_send(self.worker, '[Tether watch] New events.', 'watch') as delivery:
+                    self.write_worker_turn(delivery)
+                self.assert_paused_relay_tick(source='watch')
+                self.assertEqual(server.task_user_prompt_at(self.worker), 0)
+
+    def test_watch_completion_does_not_start_an_active_review(self):
+        self.bind(self.NEXT)
+        self.turn_source = Mock(wraps=server.review_turn_source)
+        self.observe(**{'%13': 'Working'})
+        with injected_prompts.track_send(self.worker, '[Tether watch] New events.', 'watch') as delivery:
+            self.write_worker_turn(delivery)
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_not_called()
+        self.assertFalse(self.links()[0]['seen_working'])
+
     def test_receipt_save_refuses_review_send_and_keeps_pause(self):
         for agent, error in product(('claude', 'codex'), (OSError, injected_prompts.ReceiptsUnreadable)):
             with self.subTest(agent=agent, error=error.__name__):
