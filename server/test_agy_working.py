@@ -382,59 +382,6 @@ class AntigravityQueue1525Tests(unittest.TestCase):
                 with self.assertRaises(terminal.DraftUnverified):
                     self.send(screen, screen, self.MESSAGE, idle_only=True)
 
-    def test_idle_only_submit_clears_only_the_matching_paste(self):
-        message = 'Tether watch text.'
-        for frame, folder in (('busy_draft', BUSY_FIXTURES), ('h20_queued16_w50', QUEUE_FIXTURES)):
-            screen = plain(capture(frame, folder)).splitlines()
-            start, _ = terminal.antigravity_input_box(screen, busy_ok=True)
-            for draft in (message, f'{message} An edit.', f' {message}'):
-                with self.subTest(frame=frame, draft=draft):
-                    rows = list(screen)
-                    rows[start] = f'> {draft}'
-                    keys = []
-
-                    def run(command, **_):
-                        if command[1] == 'send-keys':
-                            keys.append(command[-1])
-                            if keys[-1] == 'C-u':
-                                rows[start] = '>'
-                            return Mock()
-                        self.assertEqual(command[1], 'capture-pane')
-                        return Mock(stdout='\n'.join(rows))
-
-                    with (patch.object(terminal, 'verify'), patch.object(terminal.time, 'sleep'),
-                          patch.object(terminal.antigravity, 'live_entry', return_value=self.ENTRY),
-                          patch.object(terminal.antigravity, 'delivery_log', return_value=(None, -1, False))):
-                        with self.assertRaises(terminal.DraftUnverified):
-                            terminal.antigravity_submit(self.ENTRY, message, run, idle_only=True)
-                    self.assertEqual(keys, ['C-e', 'C-u'] if draft == message else [])
-
-    def test_idle_only_submit_clears_a_verified_wrapped_paste(self):
-        rows = plain(capture('h20_queued16_w50', QUEUE_FIXTURES)).splitlines()
-        start, _ = terminal.antigravity_input_box(rows, busy_ok=True)
-        first = 'Do not use tools. Write a long essay of about'
-        second = '1500 words about the history of rivers and'
-        third = 'towns. Write it all in your reply.'
-        message = ' '.join((first, second, third))
-        rows[start:start + 1] = [f'> {first}', f'  {second}', f'  {third}']
-        keys = []
-
-        def run(command, **_):
-            if command[1] == 'send-keys':
-                keys.append(command[-1])
-                if keys[-1] == 'C-u':
-                    rows[start:start + 3] = ['>']
-                return Mock()
-            self.assertEqual(command[1], 'capture-pane')
-            return Mock(stdout='\n'.join(rows))
-
-        with (patch.object(terminal, 'verify'), patch.object(terminal.time, 'sleep'),
-              patch.object(terminal.antigravity, 'live_entry', return_value=self.ENTRY),
-              patch.object(terminal.antigravity, 'delivery_log', return_value=(None, -1, False))):
-            with self.assertRaises(terminal.DraftUnverified):
-                terminal.antigravity_submit(self.ENTRY, message, run, idle_only=True)
-        self.assertEqual(keys, ['C-e', 'C-u'])
-
     def test_queue_receipt_at_and_past_the_clip(self):
         for width in (120, 50):
             for number in (15, 16, 17, 18):

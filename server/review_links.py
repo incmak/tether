@@ -4075,7 +4075,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 return False
             pane = entry['id']
             if pane not in watch_reads:
-                watch_reads[pane] = watch_open(entry)
+                try:
+                    watch_reads[pane] = watch_open(entry)
+                except Exception:  # an unreadable transcript is not a watch turn: keep the review evidence
+                    watch_reads[pane] = False
             return watch_reads[pane]
 
         for original in links:

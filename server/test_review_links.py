@@ -7524,6 +7524,26 @@ class ReviewLinksTests(unittest.TestCase):
     def test_working_tick_in_watch_preserves_pending_review(self):
         self.assert_review_after_watch_overtakes_idle(watch_working=True)
 
+    def assert_unreadable_watch_check_keeps_review(self, error):
+        self.bind(self.NEXT)
+        self.turn_source = server.review_turn_source
+        self.watch_open = Mock(side_effect=error)
+        self.observe(**{'%13': 'Working'})
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.watch_open = server.review_watch_open
+        self.write_worker_turn('Please fix the bug.')
+        for _ in range(3):
+            self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0]['id'], '%12')
+
+    def test_unreadable_transcript_on_working_keeps_the_review(self):
+        self.assert_unreadable_watch_check_keeps_review(injected_prompts.ReceiptsUnreadable('transcript missing'))
+
+    def test_missing_transcript_field_on_working_keeps_the_review(self):
+        self.assert_unreadable_watch_check_keeps_review(TypeError('no transcript'))
+
     def test_working_watch_does_not_reuse_old_work(self):
         self.bind(self.NEXT)
         self.turn_source = server.review_turn_source

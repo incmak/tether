@@ -457,8 +457,10 @@ class HttpAndCliTests(unittest.TestCase):
         status, reply = self.request('GET')
         self.assertEqual(status, 200)
         self.assertEqual(reply['watches'][0]['cmd'], add['cmd'])
-        self.assertEqual(self.request('POST', dict(action='off', id='W1'))[1]['state'], 'off')
-        self.assertEqual(self.request('POST', dict(action='on', id='W1'))[1]['state'], 'backoff')
+        off = self.request('POST', dict(action='off', id='W1'))[1]
+        self.assertEqual((off['state'], off['cmd']), ('off', add['cmd']))  # the row keeps its command after a toggle
+        on = self.request('POST', dict(action='on', id='W1'))[1]
+        self.assertEqual((on['state'], on['cmd']), ('backoff', add['cmd']))
         self.assertEqual(self.request('POST', dict(action='remove', id='W1'))[1], {'id': 'W1', 'removed': True})
 
     def test_cli_pane_proof_and_changing_tmux_identity(self):

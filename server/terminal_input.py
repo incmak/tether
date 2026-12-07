@@ -3552,7 +3552,7 @@ EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Paste
 
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
-                 busy_ok=False, exact=False, _size_retry=True):
+                 busy_ok=False, _size_retry=True):
     # One styled snapshot binds text and attributes to the same screen redraw.
     agent = entry['agent']
     width = None
@@ -3569,8 +3569,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
     else:
         styled = capture(entry, run, styled=True)
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                           busy_ok=busy_ok, exact=exact, _size_retry=_size_retry, width=width,
-                           exact_codex_wrap=exact_codex_wrap)
+                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap)
 
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
@@ -3600,7 +3599,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
             return prompt_draft(entry, run, verified_box=verified_box, raw_codex=raw_codex,
-                                busy_ok=busy_ok, exact=exact, _size_retry=False)
+                                busy_ok=busy_ok, _size_retry=False)
         name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
@@ -3677,13 +3676,6 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     if exact:
         if EXACT_DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
             raise DraftError('The terminal draft cannot be copied exactly.')
-        if agent == 'antigravity' and busy_ok:
-            # The verified frame includes both composer rules. Remove only their margins and
-            # screen padding so the complete paste can be checked across visual wraps.
-            width = _terminal_columns(lines[start - 1].rstrip()) - 2
-            lines = [row.rstrip(' ') for row in lines]
-            return _visual_draft_rows(styled, lines, start, end, complete=True, width=width,
-                                      scrolled=False, exact_codex_wrap=False, scroll_margin=False, agent=agent)
         rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
         nonempty = [row for row in rows if row]
         # Claude uses a nonbreaking space after the marker. Keep any whitespace after that separator.
@@ -4219,19 +4211,16 @@ class DraftChanged(DraftError):
     """The input box no longer holds the rows that were checked, so clearing it could erase someone's edit."""
 
 
-def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None, expect_paste=None):
+def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None):
     """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
     try:
-        options = {'busy_ok': True, 'exact': True} if expect_paste is not None else {}
-        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex, **options)
+        draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex)
     except RuntimeError as exc:
-        if expect is None and expect_paste is None:
+        if expect is None:
             raise
         raise DraftChanged from exc
     if expect is not None and draft != expect:
-        raise DraftChanged
-    if expect_paste is not None and not (draft.complete and _pending_draft(draft, expect_paste)):
         raise DraftChanged
     if not draft or not any(draft):
         return
@@ -4243,10 +4232,8 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     for _ in range(40):
         keys('C-u')
         time.sleep(.05)
-        if not any(prompt_draft(entry, run, **options)):
+        if not any(prompt_draft(entry, run)):
             return
-        if expect_paste is not None:
-            raise DraftChanged  # A one-line paste clears with one Ctrl+U, even if it wrapped.
         keys('BSpace')
         if not any(prompt_draft(entry, run)):
             return
@@ -4415,11 +4402,6 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
     # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
     check_queue = _antigravity_working_above(rows, box[0]) is not False
     if idle_only and check_queue:
-        if '\n' not in message:
-            try:
-                clear_draft(entry, run, expect_paste=message)
-            except DraftChanged:
-                pass  # A different or unreadable draft must stay untouched.
         raise DraftUnverified()
     queued_before = _antigravity_queue_rows(rows, box[0]) if check_queue else []
     clipped_before = bool(queued_before) and len(queued_before) == box[0] - 1

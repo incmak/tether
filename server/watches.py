@@ -126,7 +126,7 @@ def _check_add(body, cwd):
     return {'name': name, 'cmd': cmd, 'cwd': cwd, 'min_gap': gap}
 
 
-PUBLIC = ('id', 'name', 'cwd', 'pane', 'tmux', 'agent', 'thread', 'enabled', 'created', 'min_gap', 'state',
+PUBLIC = ('id', 'name', 'cmd', 'cwd', 'pane', 'tmux', 'agent', 'thread', 'enabled', 'created', 'min_gap', 'state',
           'last_event_at', 'last_wake_at', 'delivered', 'written', 'restarts', 'last_error', 'offset',
           'previous_offset')
 
@@ -153,7 +153,7 @@ class Store:
 
     def list(self, owner=None):
         with self.locked() as data:
-            return [dict(self.public(w), cmd=w['cmd']) for w in data['watches'].values()
+            return [self.public(w) for w in data['watches'].values()
                     if owner is None or _owned(w, owner)]
 
     def add(self, body, owner, cwd, now, *, actor=None):
