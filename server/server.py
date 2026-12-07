@@ -41,7 +41,7 @@ import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
-from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
+from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -2930,12 +2930,6 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check, **options)
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
-
-
-def with_unsent_note(text, exc):
-    """Add the note that submit puts on an Antigravity failure after its paste (B1038), when the text lacks it."""
-    note = getattr(exc, 'unsent_note', '')
-    return f'{text} {note}' if note and note not in text else text
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):

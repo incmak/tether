@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import tempfile
+import subprocess
 import threading
 import time
 import unittest
@@ -138,6 +139,20 @@ class BrokerTests(unittest.TestCase):
                           ('skipped', 'The pane changed conversations. Reload and choose again.'),
                           ('skipped', 'Waits on an approval.')])
         self.assertNotIn(('send', '%2', 'x'), fake.log)
+
+    def test_io_failures_after_an_antigravity_paste_keep_the_unsent_note(self):
+        # B1038: submit puts the note on an IO error or a timeout after agy's paste; the failed row must say it.
+        from terminal_input import UNSENT_KEPT
+        failures = {}
+        for key, failure in (('%1', OSError(5, 'pipe')), ('%2', subprocess.TimeoutExpired('tmux', 5)),
+                             ('%3', OSError(5, 'pipe'))):
+            failure.unsent_note = UNSENT_KEPT if key != '%3' else ''
+            failures[key] = failure
+        fake = Fake({'%1': 'Working', '%2': 'Working', '%3': 'Idle'}, fail=failures)
+        out = fake.run('x', ['%1', '%2', '%3'], [pane('%1', 'antigravity'), pane('%2', 'antigravity'), pane('%3')])
+        plain = 'Could not confirm delivery. Check the terminal.'
+        self.assertEqual([(item['result'], item['reason']) for item in out['results']],
+                         [('failed', plain + ' ' + UNSENT_KEPT), ('failed', plain + ' ' + UNSENT_KEPT), ('failed', plain)])
 
     def test_default_targets_are_the_idle_agents_and_never_the_sender(self):
         fake = Fake({'%1': 'Idle', '%2': 'Working', '%3': 'Idle', '%4': 'Approval'})

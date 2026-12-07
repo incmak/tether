@@ -3195,6 +3195,12 @@ UNSENT_UNCHECKED = ('Tether could not check the Antigravity input box after the 
                     'Open the terminal: its text may still be there.')
 
 
+def with_unsent_note(text, exc):
+    """Add the note that submit puts on an Antigravity failure after its paste (B1038), when the text lacks it."""
+    note = getattr(exc, 'unsent_note', '')
+    return f'{text} {note}' if note and note not in text else text
+
+
 def clear_unsent(entry, message, run=subprocess.run):
     """Remove only the review message left in the box by a failed submit."""
     if entry['agent'] == 'antigravity':

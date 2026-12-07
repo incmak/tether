@@ -19,7 +19,7 @@ import sleep_state
 import task_tree
 import undo
 import undo_store
-from terminal_input import UUID
+from terminal_input import UUID, with_unsent_note
 from undo import CloseInterrupted
 
 PREFIX = '/mobile/api/task-tree/'
@@ -434,4 +434,7 @@ def post(handler, body, tree_factory, lock, answer, changed):
             changed()  # even if only part of the close reached tmux
         step = undo_store.flush()
         error = str(exc) if isinstance(exc, RuntimeError) else 'Tether could not complete the task change. Reload its tabs.'
-        handler.respond(503, {'error': error, **({'undo': step['id']} if step else {})})
+        # An Antigravity answer that failed after its paste may have left text in the input box (B1038).
+        note = getattr(exc, 'unsent_note', '')
+        handler.respond(503, {'error': with_unsent_note(error, exc), **({'unsent': note} if note else {}),
+                              **({'undo': step['id']} if step else {})})
