@@ -5809,6 +5809,53 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 rerun, = [f for f in frames if isinstance(f, self.rt.LLMContextFrame)]
                 self.assertLess(frames.index(rerun), frames.index(lookup))
 
+    async def test_stopped_batch_with_lookup_filler_leaves_friday_idle(self):
+        reason = 'The user did not ask to keep a note.'
+        requests, results = [], []
+        results_seen = asyncio.Event()
+        hold = {'name': 'hold_note', 'arguments': json.dumps({'topic': 'Docs', 'notes': ['Keep the route.']})}
+        listing = {'name': 'list_chats', 'arguments': '{}'}
+
+        def respond(number):
+            if number > 2:
+                return self.chunk(content='An unexpected follow-up.')
+            calls = [hold] if number == 1 else [hold, listing]
+            return [self.chunk(tool_calls=[{'index': i, 'id': f'{number}-{i}', 'type': 'function', 'function': f}])
+                    for i, f in enumerate(calls)]
+
+        async def exercise(session):
+            @session.aggregators.assistant().event_handler('on_after_process_frame')
+            async def collect(processor, frame):
+                if isinstance(frame, self.rt.FunctionCallResultFrame):
+                    results.append(frame)
+                    if len(results) == 3:
+                        results_seen.set()
+
+            async def dispatch(params):
+                await params.result_callback({'chats': [{'name': 'Docs'}]})
+
+            session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
+            session.rtvi.handle_function_call = dispatch
+            for name in ('hold_note', 'list_chats'):
+                session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
+            session.context.add_message({'role': 'user', 'content': 'What did Docs say?'})
+            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+            await results_seen.wait()
+
+        async def idle(session):
+            # The stopped run ends the reply: the read filler's wait must not keep Friday busy (B1096 review 2).
+            self.assertFalse(session.llm.tool_work_pending)
+            self.assertFalse(session.waiting_for_read)
+            self.assertFalse(session.busy)
+
+        from pipecat.tests.utils import SleepFrame
+        with patch('sys.stderr'):
+            _, _, _, synth = await self.voice_pipeline('server', [exercise, SleepFrame(0.5), idle],
+                                                       llm_calls=requests, respond=respond)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(synth.call_args_list,
+                         [call(friday.spoken_failure(reason)), call(friday.READ_FILLERS['list_chats'])])
+
     async def test_matching_repeated_refusal_siblings_speak_once(self):
         reason = 'The user did not ask to keep a note.'
         hold = ('hold_note', {'topic': 'Docs', 'notes': ['Keep the route.']}, None)

@@ -3190,6 +3190,7 @@ def runtime_types():
             batch = self.tool_batches.get(tool_call_id)
             if batch is not None:
                 batch.stop_rerun = True
+            run.rerun_stopped = True  # No context request follows: the reply ends here.
             print(f'Friday stopped re-run after repeated refusal of {name}', file=sys.stderr, flush=True)
             if (allow_speech and run is self.tool_run and run.source == 'speech'
                     and (response is None or response.turn == getattr(self.session, 'turn', None))):
@@ -3567,8 +3568,9 @@ def runtime_types():
                             s.busy = True
                     self.tools_in_flight.discard(frame.tool_call_id)
                     if (not self.tool_work_pending and s.waiting_for_read and self.tool_run
-                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out)):
-                        # Read-back and timeout speech can end the reply without a new context request.
+                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out
+                                 or self.tool_run.rerun_stopped)):
+                        # Read-back, timeout and stopped re-run speech end the reply without a new context request.
                         s.waiting_for_read = False
                         if not (s.llm_running or s.reply_open or s.bot_speaking or s.tts.device_voice_pending()):
                             s.busy = False
@@ -3762,7 +3764,7 @@ def runtime_types():
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None, failed_calls=[],
-                    failed_named=0, refusals={}, refusals_spoken=set(), succeeded_tools=set(), acks=[], acks_named=0,
+                    failed_named=0, refusals={}, refusals_spoken=set(), rerun_stopped=False, succeeded_tools=set(), acks=[], acks_named=0,
                     unacked_success=False,
                     succeeded_action=False, readback_spoken=False, browser_timed_out=False)
             else:
