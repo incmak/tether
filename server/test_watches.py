@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 import agent_watch_cli as cli
+import audit
 import auth
 import caller_pane
 import injected_prompts
@@ -58,6 +59,8 @@ class RunnerTests(unittest.TestCase):
         self.entry = dict(id='%12', agent='claude', thread='first', writable=True, transcript='known.jsonl')
         self.entries = [self.entry]
         self.state = 'Idle'
+        self.fresh = Mock(side_effect=lambda: self.entries)
+        self.fresh_status = Mock(side_effect=lambda _: {'state': self.state})
         self.submit = Mock()
         self.track = Mock(side_effect=self.tracked)
         self.launch = Mock(side_effect=lambda *_: FakeChild())
@@ -68,8 +71,9 @@ class RunnerTests(unittest.TestCase):
         yield text
 
     def new_runner(self, launch=None):
-        runner = watches.Runner(self.store, entries=lambda: self.entries, fresh=lambda: self.entries,
-                                tmux_id=lambda: self.tmux, fresh_status=lambda _: {'state': self.state},
+        runner = watches.Runner(self.store, entries=lambda: self.entries, fresh=self.fresh,
+                                tmux_id=lambda: self.tmux, status=lambda _: {'state': self.state},
+                                fresh_status=self.fresh_status,
                                 lock=threading.Lock(), submit_locked=self.submit, track=self.track,
                                 send_gap=6, clock=lambda: self.now, launch=launch or self.launch)
         self.addCleanup(runner.stop)
@@ -145,6 +149,35 @@ class RunnerTests(unittest.TestCase):
         self.submit.side_effect = None
         self.tick()
         self.assertEqual(self.read(watch_id)['delivered'], 1)
+
+    def test_cached_status_skips_discovery_but_cannot_authorize_send(self):
+        watch_id, child = self.run_watch()
+        child.lines = ['pending']
+        self.state = 'Working'
+        self.tick()
+        self.fresh.assert_not_called()
+        self.fresh_status.assert_not_called()
+        self.state = 'Idle'
+        self.fresh_status.return_value = {'state': 'Working'}
+        self.fresh_status.side_effect = None
+        self.tick()
+        self.fresh.assert_called_once()
+        self.fresh_status.assert_called_once_with(self.entry)
+        self.submit.assert_not_called()
+        self.assertEqual(self.read(watch_id)['delivered'], 0)
+
+    def test_confirmed_queue_advances_cursor_without_duplicate(self):
+        self.submit.return_value = 'queued'
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.entry['agent'] = agent
+                self.submit.reset_mock()
+                watch_id, child = self.run_watch()
+                child.lines = ['pending']
+                self.tick(60)
+                self.assertEqual(self.read(watch_id)['delivered'], 1)
+                self.tick(60)
+                self.submit.assert_called_once()
 
     def test_pane_gap_survives_removal_and_prevents_same_tick_wakes(self):
         first, child = self.run_watch()
@@ -245,16 +278,20 @@ class RunnerTests(unittest.TestCase):
 
     def test_rotation_continues_numbering_and_logs_read_both_files(self):
         watch_id, child = self.run_watch(gap=10)
+        child.lines = ['one']
+        self.tick()
         self.state = 'Approval'
         with patch.object(watches, 'SPOOL_LIMIT', 5):
-            child.lines = ['one', 'two']
+            child.lines = ['two']
             self.tick()
         child.lines = ['three']
         self.state = 'Idle'
-        self.tick()
+        self.tick(10)
         info = self.read(watch_id)
         self.assertEqual((info['offset'], info['written'], info['delivered']), (2, 3, 3))
-        self.assertIn('(lines 1-3)', self.submit.call_args.args[0])
+        directory = Path(info['spool']).parent
+        self.assertIn(f'{directory / "events.1.log"} (lines 2-2), '
+                      f'{directory / "events.log"} (lines 1-1)', self.submit.call_args.args[0])
         owner = watches._owner(self.entry, self.tmux)
         logs = self.store.act({'id': watch_id, 'n': 2}, 'logs', owner)
         self.assertEqual((logs['first_line'], logs['events']), (2, ['two', 'three']))
@@ -383,6 +420,7 @@ class HttpAndCliTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(paths, 'CACHE', self.root))
+        self.enterContext(patch.object(audit, '_folder', return_value=self.root / 'audit'))
         self.enterContext(patch.object(auth, 'session_value', return_value='credential'))
         self.enterContext(patch.object(auth, 'MODE', 'token'))
         self.enterContext(patch.object(auth, 'tailscale_signed_in', return_value=False))
@@ -418,7 +456,7 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertEqual(self.request('POST', dict(action='off', id='W1'), headers={'Cookie': ''})[0], 401)
         status, reply = self.request('GET')
         self.assertEqual(status, 200)
-        self.assertNotIn('cmd', reply['watches'][0])
+        self.assertEqual(reply['watches'][0]['cmd'], add['cmd'])
         self.assertEqual(self.request('POST', dict(action='off', id='W1'))[1]['state'], 'off')
         self.assertEqual(self.request('POST', dict(action='on', id='W1'))[1]['state'], 'backoff')
         self.assertEqual(self.request('POST', dict(action='remove', id='W1'))[1], {'id': 'W1', 'removed': True})
@@ -444,7 +482,8 @@ class HttpAndCliTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.request('POST', dict(add, **invalid), cli=True)[0], 400)
         self.assertEqual(self.request('POST', dict(add, name='A' * 60, cmd='c' * 4000), cli=True)[0], 200)
-        self.assertEqual(self.request('POST', {'action': 'list'}, cli=True)[1]['watches'][0]['id'], 'W1')
+        row = self.request('POST', {'action': 'list'}, cli=True)[1]['watches'][0]
+        self.assertEqual((row['id'], row['cmd']), ('W1', 'c' * 4000))
         self.entry['id'] = '%8'
         other = {'X-Tether-Pane': '%8'}
         self.assertEqual(self.request('POST', {'action': 'list'}, cli=True, headers=other)[1]['watches'], [])
@@ -452,6 +491,24 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertEqual((status, reply['watches'][0]['id']), (200, 'W1'))
         self.assertEqual(self.request('POST', {'action': 'logs', 'id': 'W1'}, cli=True, headers=other)[0], 403)
         self.assertEqual(self.request('POST', {'action': 'adopt', 'id': 'W1'}, cli=True, headers=other)[1]['pane'], '%8')
+
+    def test_successful_changes_audit_id_name_and_verified_actor(self):
+        add = dict(action='add', name='CI', cmd='echo event')
+        self.assertEqual(self.request('POST', add, cli=True)[0], 200)
+        web = {'X-Tether-Client': 'web'}
+        self.assertEqual(self.request('POST', dict(action='off', id='W1', cmd='change'), headers=web)[0], 403)
+        for action in ('off', 'on'):
+            self.assertEqual(self.request('POST', dict(action=action, id='W1'), headers=web)[0], 200)
+        self.entry['id'] = '%8'
+        self.assertEqual(self.request('POST', dict(action='adopt', id='W1'), cli=True, headers={'X-Tether-Pane': '%8'})[0], 200)
+        self.assertEqual(self.request('POST', dict(action='remove', id='W1'), headers=web)[0], 200)
+        records = sorted(audit.query()['entries'], key=lambda item: item['kind'])
+        self.assertEqual([(r['kind'], r['actor']['source'], r['actor'].get('pane')) for r in records], [
+            ('watch.add', 'agent-cli', '%3'), ('watch.adopt', 'agent-cli', '%8'),
+            ('watch.off', 'ui', None), ('watch.on', 'ui', None), ('watch.remove', 'ui', None),
+        ])
+        for record in records:
+            self.assertEqual(record['detail'], {'watch_id': 'W1', 'name': 'CI'})
 
     def test_cli_uses_http_client_and_reports_exit_codes(self):
         opener = Mock()
@@ -525,7 +582,8 @@ class LoopbackWatchTests(unittest.TestCase):
         submit = Mock()
         store = watches.Store()
         runner = watches.Runner(store, entries=current, fresh=current, tmux_id=tmux_id,
-                                fresh_status=lambda _: {'state': 'Idle'}, lock=threading.Lock(),
+                                status=lambda _: {'state': 'Idle'}, fresh_status=lambda _: {'state': 'Idle'},
+                                lock=threading.Lock(),
                                 submit_locked=submit, track=lambda entry, text, label, kind: nullcontext(text), send_gap=6)
         self.addCleanup(runner.stop)
         self.assertTrue(runner.claim())
@@ -543,9 +601,13 @@ class LoopbackWatchTests(unittest.TestCase):
 class WatchSourceTests(unittest.TestCase):
     def test_antigravity_matches_both_whole_templates_and_skips_user_turn(self):
         entry = {'agent': 'antigravity'}
-        watch = {'id': 'W3', 'name': 'CI "pull"', 'delivered': 0, 'written': 1}
+        watch = {'id': 'W3', 'name': 'CI "pull"', 'delivered': 0, 'written': 1,
+                 'offset': 0, 'previous_offset': None}
         directory = watches.Store().directory('W3')
-        for fields in ({}, {'crash_alert': True, 'last_error': 'test error'}):
+        for fields in ({}, {'crash_alert': True, 'last_error': 'test error'},
+                       {'offset': 1, 'previous_offset': 0, 'written': 2},
+                       {'offset': 1, 'previous_offset': 0},
+                       {'offset': 2, 'previous_offset': 1, 'written': 3}):
             text = watches._prompt(dict(watch, **fields), directory)
             records = [{'type': 'USER_INPUT', 'step_index': 1, 'content': f'<USER_REQUEST>{text}</USER_REQUEST>'},
                        {'type': 'AGENT_RESPONSE', 'step_index': 2, 'content': 'Handled.'}]

@@ -24,6 +24,7 @@ import threading
 import time
 import unicodedata
 
+import audit
 import file_lock
 import paths
 import procinfo
@@ -152,9 +153,10 @@ class Store:
 
     def list(self, owner=None):
         with self.locked() as data:
-            return [self.public(w) for w in data['watches'].values() if owner is None or _owned(w, owner)]
+            return [dict(self.public(w), cmd=w['cmd']) for w in data['watches'].values()
+                    if owner is None or _owned(w, owner)]
 
-    def add(self, body, owner, cwd, now):
+    def add(self, body, owner, cwd, now, *, actor=None):
         fields = _check_add(body, cwd)
         with self.locked() as data:
             watch_id = f"W{data['next']}"
@@ -169,9 +171,10 @@ class Store:
             data['next'] += 1
             data['watches'][watch_id] = watch
             self.save(data)
+            _audit_action('add', watch, actor)
             return self.public(watch)
 
-    def act(self, body, action, owner):
+    def act(self, body, action, owner, *, actor=None):
         watch_id = body.get('id')
         if not isinstance(watch_id, str) or WATCH_ID.fullmatch(watch_id) is None:
             raise Refused('Use a watch ID such as W3.')
@@ -195,6 +198,7 @@ class Store:
                 self.save(data)
                 if directory.exists():
                     shutil.rmtree(directory)
+                _audit_action(action, watch, actor)
                 return {'id': watch_id, 'removed': True}
             if action == 'on' and (not watch['enabled'] or watch.get('failed')):
                 watch.update(enabled=True, state='backoff', restarts=0, last_error='')
@@ -208,7 +212,15 @@ class Store:
                     watch['state'] = ('failed' if watch.get('failed') else
                                       'running' if (directory / 'proc.json').exists() else 'backoff')
             self.save(data)
+            _audit_action(action, watch, actor)
             return self.public(watch)
+
+
+def _audit_action(action, watch, actor):
+    if actor is not None:
+        verb = {'add': 'Added', 'on': 'Turned on', 'off': 'Turned off', 'remove': 'Removed', 'adopt': 'Adopted'}[action]
+        audit.record(f'watch.{action}', f"{verb} watch {watch['id']} ({watch['name']})",
+                     actor=actor, watch_id=watch['id'], name=watch['name'])
 
 
 def _owned(watch, owner):
@@ -233,7 +245,7 @@ def post(handler, body, actor, *, store, tmux, tmux_id, entries, cwd, now=time.t
         if pane is None:
             if action not in ('on', 'off', 'remove') or set(body) - {'action', 'id'}:
                 raise Refused('The browser can only turn a watch on or off, or remove it.', 403)
-            return handler.respond(200, store.act(body, action, None))
+            return handler.respond(200, store.act(body, action, None, actor=actor))
         if action not in ('add', 'list', 'on', 'off', 'remove', 'logs', 'adopt'):
             raise Refused('Unknown watch action.')
         entry = next((row for row in entries() if row['id'] == pane), None) if tmux else None
@@ -243,12 +255,13 @@ def post(handler, body, actor, *, store, tmux, tmux_id, entries, cwd, now=time.t
         if action == 'add':
             if body.get('pane', 'self') != 'self':
                 raise Refused('Add a watch from its owner tab.')
-            return handler.respond(200, store.add(body, owner, cwd(entry) if 'cwd' not in body else None, now()))
+            return handler.respond(200, store.add(body, owner, cwd(entry) if 'cwd' not in body else None, now(),
+                                                 actor=actor))
         if action == 'list':
             if type(body.get('all', False)) is not bool:
                 raise Refused('Use true or false for all watches.')
             return handler.respond(200, {'watches': store.list(None if body.get('all') else owner)})
-        return handler.respond(200, store.act(body, action, owner))
+        return handler.respond(200, store.act(body, action, owner, actor=actor))
     except Refused as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except (OSError, ValueError):
@@ -496,8 +509,16 @@ def _prompt(watch, directory):
         return (f"{head} stopped after 5 crashes. Last error: {watch['last_error']}. "
                 f"Fix it, then run: {cli} start {watch['id']}")
     first, last = watch['delivered'] + 1, watch['written']
-    return (f'{head} {last - first + 1} new event(s). Read them: {directory / "events.log"} '
-            f'(lines {first}-{last}). Handle them, then end your turn.')
+    offset, previous = watch['offset'], watch['previous_offset']
+    files = []
+    if previous is not None and first <= offset:
+        files.append(f'{directory / "events.1.log"} (lines {max(first - previous, 1)}-{offset - previous})')
+    if last > offset:
+        files.append(f'{directory / "events.log"} (lines {max(first - offset, 1)}-{last - offset})')
+    expired = max(0, (previous or 0) - first + 1)
+    loss = f' {expired} earlier event(s) expired from the log.' if expired else ''
+    return (f'{head} {last - first + 1} new event(s). Read them: {", ".join(files)}.'
+            f'{loss} Handle them, then end your turn.')
 
 
 def antigravity_prompt(entry, text):
@@ -508,9 +529,12 @@ def antigravity_prompt(entry, text):
     name = r'"(?:[^"\\\r\n]|\\["\\])+"'
     directory = re.escape(str((paths.CACHE / 'watches').absolute()))
     cli = re.escape(paths.agent_cli('agent_watch_cli.py'))
+    lines = r'\(lines [1-9][0-9]*-[1-9][0-9]*\)'
+    rotated = rf'{directory}/(?P=id)/events\.1\.log {lines}'
+    current = rf'{directory}/(?P=id)/events\.log {lines}'
     wake = (rf'\[Tether watch (?P<id>{watch_id}) {name}\] '
-            rf'([1-9][0-9]* new event\(s\)\. Read them: {directory}/(?P=id)/events\.log '
-            r'\(lines [1-9][0-9]*-[1-9][0-9]*\)\. Handle them, then end your turn\.'
+            rf'([1-9][0-9]* new event\(s\)\. Read them: (?:{rotated}(?:, {current})?|{current})\.'
+            r'(?: [1-9][0-9]* earlier event\(s\) expired from the log\.)? Handle them, then end your turn\.'
             rf'|stopped after 5 crashes\. Last error: [^\r\n]{{1,200}}\. Fix it, then run: {cli} start (?P=id))')
     pointer = re.escape(str((paths.CACHE / 'prompt-files').absolute()))
     return (re.fullmatch(wake, text) is not None
@@ -521,10 +545,11 @@ def antigravity_prompt(entry, text):
 class Runner:
     """Own process and send state for a single store."""
 
-    def __init__(self, store, *, entries, fresh, tmux_id, fresh_status, lock, submit_locked,
+    def __init__(self, store, *, entries, fresh, tmux_id, status, fresh_status, lock, submit_locked,
                  track, send_gap, clock=time.time, launch=_launch, draft=None):
         self.store = store
         self.entries, self.fresh, self.tmux_id = entries, fresh, tmux_id
+        self.status = status
         self.fresh_status, self.lock, self.submit_locked = fresh_status, lock, submit_locked
         self.track, self.send_gap, self.clock, self.launch, self.draft = track, send_gap, clock, launch, draft
         self.child = {}
@@ -612,8 +637,8 @@ class Runner:
             if self.stopping.is_set():
                 break
             try:
-                ready = self._observe(watch_id, tmux, entries)
-                if ready:
+                entry = self._observe(watch_id, tmux, entries)
+                if entry and self.status(entry).get('state') == 'Idle':
                     self._wake(watch_id)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 LOG.exception('Watch %s could not advance', watch_id)
@@ -663,7 +688,7 @@ class Runner:
                               'running' if watch_id in self.child else 'backoff')
             if watch != before:
                 save()
-            return present and self._due(watch, now)
+            return entries[watch['pane']] if present and self._due(watch, now) else None
 
     def _drain(self, watch, child, now, save):
         directory = self.store.directory(watch['id'])
@@ -716,9 +741,8 @@ class Runner:
                         raise Refused('The tab has a draft.')
                     text = _prompt(watch, self.store.directory(watch_id))
                     with self.track(entry, text, f"[Tether watch {watch_id}]", KIND) as wire:
-                        delivery = self.submit_locked(wire, entry, exact=True, idle_only=True)
-                        if delivery == 'queued':
-                            raise Refused('The tab began another turn.')
+                        # A confirmed queue receipt means the agent already accepted this wake.
+                        self.submit_locked(wire, entry, exact=True, idle_only=True)
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                     retries = watch.get('send_failures', 0)
                     delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']

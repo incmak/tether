@@ -8,3 +8,4 @@
 .watch-row > .icon-button { flex: none; }
 .watch-id { color: var(--muted); font-weight: 400; }
 .watch-row[data-state="failed"] .switch-row small.watch-state, .watch-row .switch-row small.watch-error { color: var(--error); }
+.watch-cmd { display: block; margin-top: 4px; padding: 4px 6px; border-radius: 4px; background: var(--hover); font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: auto; }

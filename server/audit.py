@@ -45,6 +45,8 @@ KINDS = {
     'lesson.add': 'lessons', 'lesson.remove': 'lessons', 'lesson.dispute': 'lessons',
     'advisor.ask': 'advisor', 'approval.approve': 'approvals', 'approval.deny': 'approvals',
     'auto.stale_ask': 'automation', 'auto.undo': 'automation',
+    'watch.add': 'automation', 'watch.on': 'automation', 'watch.off': 'automation',
+    'watch.remove': 'automation', 'watch.adopt': 'automation',
     'resource.action': 'resources',
 }
 MISSING = object()

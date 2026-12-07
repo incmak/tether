@@ -168,6 +168,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.work_mark = None
         self.review_reply = None
         self.turn_source = None
+        self.watch_open = None
         self.turn_reply = None
         self.request_send = None
         self.scope = None
@@ -218,6 +219,7 @@ class ReviewLinksTests(unittest.TestCase):
                              level=self.level, parent=self.parent,
                              scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
                              turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open,
+                             watch_open=self.watch_open,
                              read_stall_notice=server.review_stall_notice,
                              sampled_status={pane: {'state': state} for pane, state in self.states.items()})
 
@@ -7499,6 +7501,41 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertFalse(self.links()[0]['seen_working'])
 
+    def assert_review_after_watch_overtakes_idle(self, *, watch_working):
+        self.bind(self.NEXT)
+        self.turn_source = server.review_turn_source
+        self.watch_open = server.review_watch_open
+        self.observe(**{'%13': 'Working'})
+        self.write_worker_turn('Please fix the bug.')
+        with injected_prompts.track_send(self.worker, '[Tether watch] New events.', 'watch') as delivery:
+            self.write_worker_turn(delivery, mode='a')
+        if watch_working:
+            self.observe(**{'%13': 'Working'})
+            self.assertTrue(self.links()[0]['seen_working'])
+            self.send.assert_not_called()
+        for _ in range(4):
+            self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0]['id'], '%12')
+
+    def test_watch_before_first_idle_preserves_pending_review(self):
+        self.assert_review_after_watch_overtakes_idle(watch_working=False)
+
+    def test_working_tick_in_watch_preserves_pending_review(self):
+        self.assert_review_after_watch_overtakes_idle(watch_working=True)
+
+    def test_working_watch_does_not_reuse_old_work(self):
+        self.bind(self.NEXT)
+        self.turn_source = server.review_turn_source
+        self.watch_open = server.review_watch_open
+        self.write_worker_turn('An earlier task already finished.')
+        with injected_prompts.track_send(self.worker, '[Tether watch] New events.', 'watch') as delivery:
+            self.write_worker_turn(delivery, mode='a')
+        self.observe(**{'%13': 'Working'})
+        self.assertFalse(self.links()[0]['seen_working'])
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_not_called()
+
     def test_receipt_save_refuses_review_send_and_keeps_pause(self):
         for agent, error in product(('claude', 'codex'), (OSError, injected_prompts.ReceiptsUnreadable)):
             with self.subTest(agent=agent, error=error.__name__):
@@ -13291,6 +13328,7 @@ class ServerWatcherTests(unittest.TestCase):
                                    fresh=server.fresh_status, folder=server.review_location,
                                    request_send=send, worker_reply=server.auto_grant_worker_reply,
                                    turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                   watch_open=server.review_watch_open,
                                    read_stall_notice=server.review_stall_notice, sampled_status={'%12': status})
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
@@ -13317,6 +13355,7 @@ class ServerWatcherTests(unittest.TestCase):
                                         fresh=server.fresh_status, folder=server.review_location,
                                         request_send=send, worker_reply=server.auto_grant_worker_reply,
                                         turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
+                                        watch_open=server.review_watch_open,
                                         read_stall_notice=server.review_stall_notice, sampled_status={})
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")

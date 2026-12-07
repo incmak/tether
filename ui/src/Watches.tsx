@@ -9,6 +9,7 @@ import './Watches.css'
 export interface Watch {
   id: string
   name: string
+  cmd: string
   cwd: string
   pane: string
   agent: string
@@ -85,6 +86,7 @@ export function Watches({ api }: { api: Api }) {
               <strong>{watch.name} <span className="watch-id">{watch.id}</span></strong>
               <small className="watch-state">{STATE_TEXT[watch.state]}</small>
               <small>{watchSummary(watch, now)}</small>
+              <code className="watch-cmd" title={`Runs in ${watch.cwd}`}>{watch.cmd}</code>
               {watch.state === 'failed' && watch.last_error && <small className="watch-error">{watch.last_error}</small>}
             </span>
             <input type="checkbox" role="switch" aria-label={`Run ${watch.name}`} title={label}

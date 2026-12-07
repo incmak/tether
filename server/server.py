@@ -319,22 +319,29 @@ def review_turn_open(entry):
     return entry.get('agent') == 'codex' and isinstance(path, str) and transcript_busy(path)
 
 
-def review_turn_source(entry):
-    """Return the source and transcript times of the latest turn for the review watcher."""
+def review_turn_source(entry, *, include_open=False):
+    """Return the latest turn, with the preceding completion when a watch ends the transcript."""
     def classify(records, **options):
         identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
                                                  **options)
 
-    result = classify(notification_records(entry, with_offset=True, require_read=True))
+    result = classify(notification_records(entry, with_offset=True, require_read=True), include_open=include_open)
+    if include_open:
+        if entry.get('agent') == 'antigravity' and result[0] == watches.KIND:
+            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
+            return classify(records, include_open=True) if whole else ('unknown', *result[1:])
+        return result
     if entry.get('agent') == 'antigravity':
-        if result[0] in ('user', 'unknown', 'unknown-background'):
+        if result[0] in ('user', 'unknown', 'unknown-background', watches.KIND):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
             records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             if whole:
                 result = classify(records, latest_turn=True)
+                if result[0] == watches.KIND:
+                    return (*result, classify(records, skip_watch=True))
             elif result[0] == 'user':
                 result = ('unknown', *result[1:])
     elif result[0] in ('unknown', 'unknown-background'):
@@ -342,7 +349,17 @@ def review_turn_source(entry):
         # The wider tail must not credit an earlier turn's prompt to it.
         result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
+    if result[0] == watches.KIND and entry.get('agent') != 'antigravity':
+        records = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True)
+        result = classify(records, latest_turn=True)
+        if result[0] != watches.KIND:
+            return result
+        return (*result, classify(records, skip_watch=True))
     return result
+
+
+def review_watch_open(entry):
+    return review_turn_source(entry, include_open=True)[0] == watches.KIND
 
 
 def review_stall_notice(entry, saved_at, matches):
@@ -1088,6 +1105,7 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
+                             watch_open=review_watch_open,
                              read_stall_notice=review_stall_notice, sampled_status=sampled_status,
                              **REVIEW_GIT_CALLBACKS)
         try:
@@ -5852,7 +5870,7 @@ if __name__ == '__main__':
     antigravity_models.warm()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     watch_runner = watches.Runner(watches.Store(), entries=current_sessions, fresh=fresh_sessions,
-                                  tmux_id=watch_tmux_id, fresh_status=fresh_status, lock=SEND_LOCK,
+                                  tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
                                   submit_locked=submit_locked, track=tracked_tether_delivery,
                                   send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True))
     atexit.register(watch_runner.stop)
