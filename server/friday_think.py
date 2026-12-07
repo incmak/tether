@@ -218,12 +218,8 @@ def _turn(number, text, skill, now):
     return dict(n=number, said=text, skill=skill, at=now, reply=None, short=None, short_cut=False, replied_at=None)
 
 
-def skill_requested(skill, words):
-    phrase = 'way finder' if skill == '/wayfinder' else skill.removeprefix('/').replace('-', ' ')
-    normalized = ' ' + re.sub(r'[\W_]+', ' ', words.lower()).strip() + ' '
-    if re.search(r'\b(?:don t|dont|not|no|without|never)\b', normalized):
-        return False
-    return f' {phrase} ' in normalized or f" {phrase.replace(' ', '')} " in normalized
+def skill_installed(skill):
+    return skill in PLANNING_SKILLS and (paths.HOME / '.claude' / 'skills' / skill[1:] / 'SKILL.md').is_file()
 
 
 def _check_text(text, skill):
@@ -232,8 +228,7 @@ def _check_text(text, skill):
     drafts._check_prefix(text, error='The words start with a command character.')
     if any(ord(char) < 32 and char not in '\n\t' or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in text):
         raise notes.NotesError('Use plain text for your words.')
-    if skill is not None and (skill not in PLANNING_SKILLS
-                             or not (paths.HOME / '.claude' / 'skills' / skill[1:] / 'SKILL.md').is_file()):
+    if skill is not None and not skill_installed(skill):
         raise notes.NotesError('Choose an installed planning skill.')
 
 

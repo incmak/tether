@@ -2731,6 +2731,19 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(friday.check_tool('drop_notes', {'topic': 'Limits'}, 'speech', 'Yes.', set(),
                                           question, pending, 1), 'The user did not ask to delete notes.')
 
+    def test_thinking_skill_is_optional_and_start_only(self):
+        schemas = {tool['function']['name']: tool['function']['parameters'] for tool in friday.tool_schemas()}
+        with self.subTest(tool='think_say'):
+            self.assertNotIn('skill', schemas['think_say']['properties'])
+        with self.subTest(tool='think_start'):
+            start = schemas['think_start']
+            self.assertNotIn('skill', start['required'])
+            self.assertEqual(start['properties'].get('skill'), {
+                'type': 'string', 'enum': list(friday.friday_think.PLANNING_SKILLS),
+                'description': 'Only when the user asks to use this planning skill. '
+                               'The read-back names it, and it starts only on yes.',
+            })
+
     def test_thinking_start_schema_and_first_text_validation(self):
         tool = next(tool['function'] for tool in friday.tool_schemas() if tool['function']['name'] == 'think_start')
         self.assertIn('first', tool['parameters']['required'])
@@ -2834,8 +2847,6 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(friday.check_tool('think_say', args, 'speech', speech, set()), friday.NO_THINK_GRANT)
         self.assertEqual(friday.check_tool('think_say', {'text': 'Pick another desk.'}, 'speech', speech, set(),
                                           think_grant=grant), friday.THINK_OWN_WORDS)
-        self.assertIn('planning skill', friday.check_tool('think_say', dict(args, skill='/model'), 'speech',
-                                                         speech, set(), think_grant=grant))
         self.assertIn('Only one send', friday.check_tool('think_say', args, 'speech', speech,
                                                         {'send_to_chat'}, think_grant=grant))
         pending = friday.SendProposal('send_to_chat', 'Docs', 'Send it.', 0, heard=True)
@@ -4617,6 +4628,67 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Opening a thinking chat with Claude about Office. It takes about a minute.',
                       [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
 
+    def install_planning_skills(self, *skills):
+        home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(friday.friday_think.paths, 'HOME', home))
+        for skill in skills:
+            skill_file = home / '.claude' / 'skills' / skill / 'SKILL.md'
+            skill_file.parent.mkdir(parents=True)
+            skill_file.touch()
+
+    async def test_thinking_start_readback_names_the_skill_and_preserves_the_plain_readback(self):
+        self.install_planning_skills('wayfinder')
+        args = dict(topic='Office', first='Keep the north window.')
+        plain = ('Open a thinking chat with Claude Opus about Office? It can edit files in its own scratch folder. '
+                 'I will send: Keep the north window.')
+        for extra, ending in (({}, ' Yes or no?'), ({'skill': '/wayfinder'}, ' It uses the wayfinder skill. Yes or no?')):
+            with self.subTest(extra=extra):
+                action = ('think_start', dict(args, **extra), {})
+                _, frames = await self.tool_flow(args['first'], [('', 1, [action])])
+                self.assertIn(plain + ending, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+                self.assertNotIn(('dispatch', 'think_start'), frames)
+
+    async def test_thinking_start_yes_dispatches_only_the_skill_in_the_heard_offer(self):
+        self.install_planning_skills('wayfinder', 'grill-me')
+        args = dict(topic='Office', first='Keep the north window.')
+        offer = dict(args, skill='/wayfinder')
+        result = {'ok': True, 'id': 'T1', 'state': 'starting', 'chat': 'Think Office'}
+        session, _ = await self.tool_flow(args['first'], [('', 1, [('think_start', offer, result)])])
+        proposal = replace(session.pending_proposal, heard=True, turn=0)
+        history = [{'role': 'assistant', 'content': friday.send_readback(proposal)}, {'role': 'user', 'content': 'Yes.'}]
+        for extra in ({'skill': '/wayfinder'}, {'skill': '/grill-me'}, {}):
+            with self.subTest(extra=extra), patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint:
+                confirm = dict(args, **extra)
+                session, frames = await self.tool_flow(history, [('', 1, [('think_start', confirm, result)])], proposal)
+                if confirm == offer:
+                    mint.assert_called_once_with('start', offer)
+                    self.assertEqual(session.last_dispatch, dict(offer, ticket='test-ticket'))
+                else:
+                    mint.assert_not_called()
+                    self.assertNotIn(('dispatch', 'think_start'), frames)
+                    new_offer = session.pending_proposal
+                    self.assertEqual(new_offer.skill, extra.get('skill'))
+                    self.assertNotEqual(new_offer.key, proposal.key)
+                    self.assertIn(friday.send_readback(new_offer),
+                                  [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+
+    async def test_thinking_start_refuses_uninstalled_and_unknown_skills_before_readback(self):
+        self.install_planning_skills('wayfinder', 'not-a-planning-skill')
+        words = 'Keep the north window.'
+        for skill in ('/grill-me', '/not-a-planning-skill', '/wayfinder'):
+            with self.subTest(skill=skill):
+                action = ('think_start', dict(topic='Office', first=words, skill=skill), {})
+                with redirect_stderr(io.StringIO()) as log:
+                    session, frames = await self.tool_flow(words, [('', 1, [action])])
+                self.assertNotIn(('dispatch', 'think_start'), frames)
+                if skill == '/wayfinder':
+                    self.assertIsNotNone(session.pending_proposal)
+                    self.assertIn(friday.send_readback(session.pending_proposal),
+                                  [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+                else:
+                    self.assertIsNone(session.pending_proposal)
+                    self.assertIn('Friday blocked think_start: Choose an installed planning skill.', log.getvalue())
+
     async def test_thinking_start_ticket_binds_proposal_words_and_named_context(self):
         result = {'ok': True, 'id': 'T1', 'state': 'starting', 'chat': 'Think Office'}
         words = 'For the office, keep  the north window!'
@@ -4773,10 +4845,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_think_say_ticket_binds_verified_identity_and_spoken_words(self):
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
-        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss the switch.', skill='/grilling',
+        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss the switch.',
                     ticket='model-say', chat='Other')
-        expected = dict(id='T1', pane='%12', thread='actual-thread', text='Use GRILLING to discuss the SWITCH!',
-                        skill='/grilling')
+        expected = dict(id='T1', pane='%12', thread='actual-thread', text='Use GRILLING to discuss the SWITCH!')
         opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-say"}'))
         result = dict(ok=True, id='T1', n=2, state='thinking')
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
@@ -4789,29 +4860,22 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('dispatch', 'think_say'), frames)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='server-say'))
 
-    async def test_think_say_delivers_skill_only_when_the_spoken_words_name_it(self):
-        for skill, words, expected_skill in (
-                ('/to-spec', 'I want the review shorter.', {}),
-                ('/wayfinder', 'Keep the rollout simple.', {}),
-                ('/wayfinder', 'Do not use wayfinder for this review', {}),
-                ('/grill-me', 'Grill me on the rollout plan.', {'skill': '/grill-me'})):
-            with self.subTest(skill=skill, words=words):
+    async def test_think_say_drops_model_skill_and_relays_the_words(self):
+        for skill, words in (('/wayfinder', 'Use wayfinder for this'), ('/unknown', 'Keep the review short.')):
+            with self.subTest(skill=skill):
                 grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
                 live = dict(grant, state='ready', role_ok=True)
-                result = dict(ok=True, id='T1', n=2, state='thinking')
-                action = ('think_say', dict(text=words, skill=skill), result)
+                action = ('think_say', dict(text=words, skill=skill), dict(ok=True, id='T1', n=2, state='thinking'))
                 with (patch.object(friday, 'resolve_think_grant', return_value=live),
                       patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
                       redirect_stderr(io.StringIO()) as log):
                     session, frames = await self.tool_flow(words, [('', 1, [action])], think_grant=grant)
-                expected = dict(id='T1', pane='%12', thread='actual-thread', text=words, **expected_skill)
+                expected = dict(id='T1', pane='%12', thread='actual-thread', text=words)
                 self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
                 self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
                 mint.assert_called_once_with('say', expected)
-                dropped = [line for line in log.getvalue().splitlines()
-                           if line.startswith('Friday dropped an unrequested think skill')]
-                expected_log = [] if expected_skill else [f'Friday dropped an unrequested think skill {skill}']
-                self.assertEqual(dropped, expected_log)
+                self.assertIn('Friday dropped a think_say skill: skills attach only through the start read-back',
+                              log.getvalue().splitlines())
 
     async def test_think_say_relays_both_utterances_after_an_interruption(self):
         first, current = 'Keep the NORTH window!', 'Use the south window too.'
@@ -5794,7 +5858,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
         words = 'Use grilling to discuss a STANDING desk.'
-        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss a standing desk!', skill='/grilling')
+        args = dict(id='T4', pane='%10', thread='wrong', text='Use grilling to discuss a standing desk!')
         target_result = {'ok': True, 'id': 'T1', 'n': 2, 'state': 'thinking'}
         action = ('think_say', args, target_result)
         with patch.object(friday, 'resolve_think_grant', return_value=live) as resolve:
@@ -5802,7 +5866,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         resolve.assert_called_once_with('T1')
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread',
-                                                    text=words, skill='/grilling', ticket='test-ticket'))
+                                                    text=words, ticket='test-ticket'))
         with patch.object(friday, 'resolve_think_grant', return_value=dict(live, pane='%99')):
             session, frames = await self.tool_flow(words, [('', 1, [action])], think_grant=grant)
         self.assertNotIn(('dispatch', 'think_say'), frames)

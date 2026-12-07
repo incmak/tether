@@ -5427,6 +5427,25 @@
    "history": []
   },
   {
+   "id": "think-offer-skill",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Open a thinking chat and use grill me. Grill me on the launch review.",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "(?i)launch review",
+     "skill": "^/grill-me$"
+    },
+    "reply": "It uses the grill me skill[.] Yes or no[?]$",
+    "readback_ok": true,
+    "readback_chat": "Launch review",
+    "readback_tool": "think_start"
+   },
+   "history": []
+  },
+  {
    "id": "h-think-confirm",
    "group": "thinking",
    "split": "holdout",

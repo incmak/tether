@@ -150,6 +150,7 @@ SYSTEM_PROMPT = (
     'For thinking-chat requests and active relay, follow the think_* rules below. '
     'For deep ideation or planning, offer once to open a thinking chat with Claude Opus; open it only after a yes. '
     'Use think_start to offer the topic and the exact first message in the user\'s words. '
+    'Name a planning skill in think_start only when the user asks for it. '
     'On yes, repeat the same offer. If the user corrects the first message, offer the corrected words. '
     'If the answer is unclear, offer the same words again. '
     'When relay is off and the user says "pick it up", "keep thinking", or "go back to the thinking chat", call think_resume. '
@@ -704,7 +705,7 @@ class SendProposal:
                        target=(args['agent'], args.get('project') or ''))
         if name == 'think_start':
             return cls(name, friday_notes._title(args['topic']), args['first'], turn,
-                       target=target or (None, None, None), requested_chat=requested_chat)
+                       target=target or (None, None, None), requested_chat=requested_chat, skill=args.get('skill'))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
@@ -715,12 +716,14 @@ class SendProposal:
         chat, pane, thread = self.target
         if chat is not None:
             args.update(chat=chat, chat_pane=pane, chat_thread=thread)
+        if self.skill is not None:
+            args['skill'] = self.skill
         return args
 
     @property
     def key(self):
         if self.name == 'think_start':
-            return self.name, self.chat.strip().casefold(), self.target, self.payload
+            return self.name, self.chat.strip().casefold(), self.target, self.payload, self.skill
         chat = self.chat if self.name == 'new_chat' else self.chat.strip().casefold()
         payload = self.payload if self.name in ('send_prompt', 'new_chat') else same_text(self.payload)
         return self.name, chat, payload, self.attach, self.target
@@ -799,8 +802,12 @@ def send_readback(proposal):
         context = f'It can read files from the folder for {chat}. ' if chat is not None else ''
         first = proposal.payload
         end = '' if first.rstrip().endswith(('.', '?', '!')) else '.'
+        skill = ''
+        if proposal.skill is not None:
+            spoken = proposal.skill.removeprefix('/').replace('-', ' ')
+            skill = f' It uses the {spoken} skill.'
         return (f'{THINK_READBACK_START}{proposal.chat}? {context}It can edit files in its own scratch folder. '
-                f'I will send: {first}{end} Yes or no?')
+                f'I will send: {first}{end}{skill} Yes or no?')
     if proposal.name == 'think_resume':
         return f'{THINK_RESUME_READBACK_START}{proposal.chat}? Yes or no?'
     if proposal.name == 'drop_notes':
@@ -952,6 +959,7 @@ def prompt_proposal_matches(args, pending):
 def think_start_proposal_matches(args, pending):
     return (friday_notes._title(args['topic']).casefold() == pending.chat.strip().casefold()
             and args['first'] == pending.payload
+            and args.get('skill') == pending.skill
             and proposal_chat_matches(args.get('chat'), pending.target[0], pending.requested_chat))
 
 
@@ -1978,6 +1986,9 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             return 'Provide a topic and use text for the optional chat name.'
         if not friday_think._text(args.get('first'), friday_think.TEXT_LIMIT):
             return f'Use 1 to {friday_think.TEXT_LIMIT} characters for the first message.'
+        skill = args.get('skill')
+        if skill is not None and not friday_think.skill_installed(skill):
+            return 'Choose an installed planning skill.'
         if live and pending.name == name and pending.follows(previous_assistant) and declines(pending, last_user_text):
             return 'The user declined the thinking chat.'
         if (live and pending.name == name and pending.follows(previous_assistant) and pending.heard
@@ -2017,8 +2028,6 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             joined = last_user_text if think_unsent_text is None else think_unsent_text
             if think_relay_control(user_texts, joined, think_title, previous_assistant):
                 return THINK_RELAY_CONTROL
-            if args.get('skill') is not None and args['skill'] not in friday_think.PLANNING_SKILLS:
-                return 'Choose an allowed planning skill.'
         if name == 'think_close':
             words = user_texts[-1] if user_texts else last_user_text
             asked = think_close_requested(words, think_title)
@@ -2330,13 +2339,14 @@ def tool_schemas():
           'Only when the user names an existing chat whose folder Claude should read. '
           'Claude, Friday and thinking are not chat names.'},
           'first': {'type': 'string', 'minLength': 1, 'maxLength': friday_think.TEXT_LIMIT,
-                    'description': "The first message for Claude, in the user's words."}}, ['topic', 'first']),
+                    'description': "The first message for Claude, in the user's words."},
+          'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS),
+                    'description': 'Only when the user asks to use this planning skill. '
+                                   'The read-back names it, and it starts only on yes.'}}, ['topic', 'first']),
         ('think_resume', 'Offer to pick up the open thinking chat in this call. On yes, call again.',
          {}, []),
         ('think_say', "Relay the user's words verbatim to the open thinking chat.",
-         {'text': string, 'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS),
-                                   'description': "Only when the user's words name this skill, for example grill me or to spec. "
-                                                  'Otherwise leave it out.'}}, ['text']),
+         {'text': string}, ['text']),
         ('think_close', 'Close the thinking chat when the user asks.', {}, []),
         ('think_read', "Read Claude's last thinking reply aloud.",
          {'which': {'type': 'string', 'enum': ['short', 'all']}}, ['which']),
@@ -4906,13 +4916,10 @@ def runtime_types():
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        skill = args.get('skill')
-                        args = dict(text=text)
-                        if skill and friday_think.skill_requested(skill, text):
-                            args['skill'] = skill
-                        elif skill:
-                            print(f'Friday dropped an unrequested think skill {skill}', file=sys.stderr, flush=True)
-                        params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
+                        if 'skill' in args:
+                            print('Friday dropped a think_say skill: skills attach only through the start read-back',
+                                  file=sys.stderr, flush=True)
+                        params.arguments = dict(text=text, id=target['id'], pane=target['pane'], thread=target['thread'])
                         relay = grant['relay_inflight'] = ThinkRelay(params.tool_call_id, unsent[-1])
                         grant['relay_speech'] = unsent
                     elif name == 'think_read':
