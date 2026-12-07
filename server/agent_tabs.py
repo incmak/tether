@@ -313,6 +313,71 @@ def _before_helper_send(helper, run):
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
+def _test_start_check(body):
+    if body.get('test') is not True:
+        raise ValueError('Test must be true.')
+    for flag, used in (('reviews-me' if body.get('review') == 'new' else 'review-it', body.get('review')),
+                       ('role', 'role' in body), ('worktree', 'worktree' in body),
+                       ('context', body.get('context') is True),
+                       ('owner', 'owner' in body and body['owner'] != body.get('session'))):
+        if used:
+            raise ValueError(f'--test cannot be used with --{flag}.')
+
+
+def _test_mark(request, body):
+    return {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+
+
+def _test_tabs(caller, entries, run):
+    options = helper_tabs.read_panes(run)
+    tabs = []
+    for entry in entries:
+        pane = entry['id']
+        if (pane == caller['id'] or entry.get('tmux_session') != caller.get('tmux_session')
+                or entry.get('agent') not in ('claude', 'codex')):
+            continue
+        option = options.get(pane)
+        record = option.record if option is not None else None
+        if record is not None and record['owner_pane'] == caller['id'] and isinstance(record.get('test'), dict):
+            tabs.append((entry, record))
+    return tabs
+
+
+def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_reply, lock):
+    mark = _test_mark(_start_request(body, caller), body)
+    owner_thread = helper_tabs.verified_thread(caller)
+    free, stale_panes = [], []
+    for entry, record in _test_tabs(caller, entries, run):
+        if record['test'] != mark:
+            continue
+        thread = helper_tabs.verified_thread(entry)
+        if thread is None:
+            continue
+        if record.get('helper_thread') not in (None, thread):
+            stale_panes.append(entry['id'])
+            continue
+        if record.get('owner_thread') not in (None, owner_thread) or not entry.get('writable'):
+            continue
+        if status(entry)['state'] != 'Idle':
+            continue
+        reply = last_reply(entry)
+        if reply.strip() and helper_tabs.digest(reply) != record.get('before'):
+            free.append((entry, record))
+    if not free:
+        return None, stale_panes
+
+    entry, _ = max(free, key=lambda pair: pair[1]['sent_at'])
+    pane, name = entry['id'], helper_tabs.visible_name(entry)
+    _, result = helper_tabs.send_message(
+        {'pane': pane, 'message': body['message']}, caller, entries, run, status, send, last_reply, lock,
+        before_send=lambda helper: _before_helper_send(helper, run), answered=True)
+    review_links.agent_prompt(pane, sender=caller['id'], sender_thread=owner_thread,
+                              worker_thread=helper_tabs._thread(entry) or '')
+    audit.record('tab.reuse', f"Reused test tab {name} ({entry['agent']})", pane=pane)
+    handler.respond(200, {'pane': pane, 'name': name, 'reused': True, 'test': True, 'delivery': result['delivery']})
+    return True, stale_panes
+
+
 def _working_tabs(caller, entries, status):
     session = caller.get('tmux_session')
     working, unknown = [], []
@@ -366,6 +431,22 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             result = 409, {'error': str(exc)}
         handler.respond(*result)
         return
+    if action == 'start' and 'test' in body:
+        _test_start_check(body)
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        request = _start_request(body, caller)
+        delegate.validate(request, entries)
+        try:
+            reused, stale_tests = _reuse_test_tab(handler, body, caller, entries, run=run, status=status,
+                                                  send=send, last_reply=last_reply, lock=lock)
+        except helper_tabs.Stale as exc:
+            handler.respond(409, {'error': str(exc)})
+            return
+        if reused:
+            return
     if body.get('action') == 'start' and 'worktree' in body:
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
@@ -424,6 +505,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                 raise ValueError('Choose an absolute path to an existing directory.')  # before a stack is made
             directory = folder(caller)
             with _start_group(body, caller, run, entries) as (group, title, owner):
+                if body.get('test') is True:
+                    owner = dict(owner, test=_test_mark(request, body))
                 pane, name = delegate.start(caller, request,
                                             directory if directory and os.path.isdir(directory) else str(paths.HOME),
                                             run=run, recent=lambda: snapshot(caller).get('messages') or [],
@@ -432,6 +515,10 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
             undo.record_tab_start(pane, run)
             result = 201, {'pane': pane, 'name': name}
+            if body.get('test') is True:
+                result[1]['test'] = True
+                if stale_tests:
+                    result[1]['stale_tests'] = stale_tests
         elif action == 'link':
             if caller['id'] not in (body.get('worker'), body.get('reviewer')):
                 raise ValueError('That review link is not on this tab.')
@@ -474,7 +561,9 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             result = 200, {
                 'reviewing': [row(worker, pane in held.get(worker, ()))
                               for worker, reviewers in links.items() if pane in reviewers],
-                'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])]}
+                'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])],
+                'tests': [{'pane': entry['id'], 'name': helper_tabs.visible_name(entry), 'agent': entry['agent']}
+                          for entry, _ in _test_tabs(caller, entries, run)]}
         else:
             raise ValueError('Unknown action.')
     handler.respond(*result)
