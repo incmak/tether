@@ -3177,6 +3177,11 @@ def runtime_types():
 
             await super().process_frame(frame, direction)
 
+        def repeat_refusal(self, run, name, reason, response):
+            if run is None:
+                return False
+            return run.refusals.setdefault((name, reason or ''), response) is not response
+
         def finish_browser_tool(self, frame):
             run = self.tool_run
             if not run or (isinstance(frame, FunctionCallResultFrame)
@@ -3202,7 +3207,17 @@ def runtime_types():
                     run.unacked_success = True
             else:
                 reason = result.get('error') if isinstance(result, dict) else None
-                record_failure(run, call.name, reason if isinstance(reason, str) else None)
+                reason = reason if isinstance(reason, str) else None
+                record_failure(run, call.name, reason)
+                if (isinstance(frame, FunctionCallResultFrame)
+                        and self.repeat_refusal(run, call.name, reason, call.response)
+                        and frame.properties is None and frame.run_llm is None):
+                    if (run is self.tool_run and run.source == 'speech'
+                            and call.response.turn == getattr(self.session, 'turn', None)):
+                        frame.properties = FridaySpokenToolResult(run_llm=False, text=spoken_failure(reason))
+                        run.failed_named = len(run.failed_calls)
+                    else:
+                        frame.properties = FunctionCallResultProperties(run_llm=False)
             if (call.name == 'answer_approval' and run.proposal is not None
                     and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
                 # Retire the consent even if the user cuts off the browser refusal.
@@ -3727,7 +3742,7 @@ def runtime_types():
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None, failed_calls=[],
-                    failed_named=0, succeeded_tools=set(), acks=[], acks_named=0,
+                    failed_named=0, refusals={}, succeeded_tools=set(), acks=[], acks_named=0,
                     unacked_success=False,
                     succeeded_action=False, readback_spoken=False, browser_timed_out=False)
             else:
@@ -3917,6 +3932,17 @@ def runtime_types():
                     speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))
                     properties = (FridaySpokenToolResult(run_llm=False, text=APPROVAL_DECLINED_REPLY) if speak
                                   else FunctionCallResultProperties(run_llm=False))
+                    await params.result_callback({'error': reason}, properties=properties)
+                    return
+                if self.repeat_refusal(run, name, reason, response):
+                    speak = (run is self.tool_run and run.source == 'speech'
+                             and (not response or response.turn == getattr(self.session, 'turn', None)))
+                    if speak:
+                        properties = FridaySpokenToolResult(run_llm=False, text=spoken_failure(reason))
+                        run.failed_named = len(run.failed_calls)
+                    else:
+                        properties = FunctionCallResultProperties(run_llm=False)
+                    print(f'Friday stopped re-run after repeated refusal of {name}', file=sys.stderr, flush=True)
                     await params.result_callback({'error': reason}, properties=properties)
                     return
                 await params.result_callback({'error': reason})
