@@ -1209,10 +1209,18 @@ def _set_hold(worker, reviewer, holding):
                     if link['seen_working']:
                         link['held_work'] = True
         else:
-            changed = [link for link in links if 'held' in link or 'held_at' in link]
-            for link in changed:
+            changed = []
+            for link in links:
+                error = link.get('delivery_error')
+                legacy_error = error and error['pane'] == link['reviewer'] and 'request' not in error
+                if not (legacy_error or 'held' in link or 'held_at' in link):
+                    continue
+                changed.append(link)
                 link.pop('held', None)
                 link.pop('held_at', None)
+                if legacy_error:
+                    for field in ('delivery_error', *UNDELIVERED_FIELDS):
+                        link.pop(field, None)
         if changed:
             _write(rows)
             if not holding:
@@ -2954,7 +2962,7 @@ def _turn_ended_on_limit(worker):
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None,
-          *, recovery_status, watch_open, peer_named_retry=False):
+          *, recovery_status, watch_open, input_empty=None, peer_named_retry=False):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -2989,6 +2997,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for field in ('delivery_error', *UNDELIVERED_FIELDS):
                     link.pop(field, None)
                 # Save the request before the next step uses the normal guarded reply path.
+        elif (error['pane'] == reviewer['id'] and 'request' not in error
+              and recovery_status(reviewer).get('state') == 'Idle' and _call(input_empty, reviewer) is True):
+            # B1179: Legacy or malformed errors have no request to match to a reply. An Idle reviewer with an
+            # empty box means the old draft is gone. The normal send path still checks for a draft on the next tick.
+            for field in ('delivery_error', *UNDELIVERED_FIELDS):
+                link.pop(field, None)
         return link
     state = status(worker)['state']
     on_hold = link.get('held', False)
@@ -4009,12 +4023,12 @@ def _send_stall_alert(link, notify):
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
             worker_reply=None, turn_reply=None, turn_open=None, watch_open=None, read_stall_notice=None,
-            sampled_status=None):
+            sampled_status=None, input_empty=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     sampled_status = sampled_status or {}
 
     def recovery_status(entry):
-        # Recovery uses the monitor's existing sample and never asks for a second screen read.
+        # Recovery uses the monitor's existing status sample.
         return sampled_status.get(entry['id'], {})
 
     if turn_open is not None:
@@ -4106,7 +4120,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 delivery, work_mark, review_reply, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
-                                recovery_status=recovery_status, watch_open=worker_on_watch,
+                                recovery_status=recovery_status, watch_open=worker_on_watch, input_empty=input_empty,
                                 peer_named_retry=cap_version in unreadable_caps)
                 if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
                     if snapshot.get('unreadable'):
