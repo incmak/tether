@@ -330,6 +330,8 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
             ('help_settled_w120', '/help'), ('help_settled_w50', '/help'),
             ('args_settled_w50', '/rename b878 probe name'), ('new_settled_w120', '/new'),
             ('cs_settled_w120', '/cs'), ('exitalias_settled_w120', '/quit'),
+            # A Vertex AI test tab: the footer shows Gemini 4 Carbon.
+            ('carbon_help_settled_w120', '/help'), ('carbon_help_settled_w50', '/help'),
         ):
             with self.subTest(name=name):
                 self.submit(message, self.empty, self.slash / f'{name}.ansi', self.help_panel)
@@ -380,7 +382,9 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                         screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Hydrogen · press enter'),
                         # Review 3: arbitrary text ending in an effort label, and a model agy 1.5.25 did not show.
                         screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm · high'),
-                        screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high')):
+                        screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high'),
+                        # A model the 1.5.25 model list names, but no footer capture shows: the list stays closed.
+                        screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Neon · medium')):
             with self.subTest(changed=changed.splitlines()[-6:]):
                 with self.assertRaises(terminal.DraftError) as error:
                     self.submit('/help', self.empty, changed)

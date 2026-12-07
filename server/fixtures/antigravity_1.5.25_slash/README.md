@@ -6,6 +6,9 @@ Both replacements are padded to the original width. Menu rows for installed skil
 `/example-skill-N` and `An installed skill.`, cut or padded to the original width.
 
 - `args_settled_w50` shows `/rename b878 probe name` in the composer with no menu.
+- `carbon_help_settled_w120` and `carbon_help_settled_w50` show `/help` with `/help` highlighted on a Vertex AI test tab
+  (B1145). The footer shows `Gemini 4 Carbon · medium`. The header lines with the service account, the project and
+  the folder are replaced, and the shell command lines read `$ agy`.
 - `cs_settled_w120` shows `/cs` with `/codesearch (cs)` highlighted.
 - `exitalias_settled_w120` shows `/quit` with `/exit (quit)` highlighted.
 - `goal_settled_w50` shows a long `/goal` command whose 70-letter word agy breaks on a full row. Tether refuses it.

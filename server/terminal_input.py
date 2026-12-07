@@ -4720,7 +4720,8 @@ AGY_MENU_ROW = re.compile(r'(> |  )(/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
 AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
 # The footer under the menu: the hint alone, or the hint and agy's status column in a form the 1.5.25 captures show
 # (B878 review 3: a closed list, never free text). A new model or mode refuses with the version hint.
-AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen',)
+# Gemini 4 Carbon: the default model of the Vertex AI test tabs (B1145), captured in carbon_help_settled_w*.
+AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon')
 AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in ('', 'accept-edits · ')
                             for model in AGY_KNOWN_MODELS for effort in AGY_KNOWN_EFFORTS)
