@@ -56,7 +56,10 @@ def _file_lock(name, *, blocking=True):
 
 
 def append_launch(row):
-    with _file_lock('launches.lock'):
+    """Runs in the launcher before exec: never wait for the lock. A busy log loses one line, never a tab start."""
+    with _file_lock('launches.lock', blocking=False) as locked:
+        if not locked:
+            return
         fd = os.open(_cache('launches.jsonl'), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(json.dumps(row, separators=(',', ':')) + '\n')

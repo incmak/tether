@@ -307,13 +307,38 @@ def _compile(state, inventory):
 
 
 def compile_launch():
+    """Server start and every POST. The first start also records `created`: the defaults take effect from then, so the
+    results compare the days before it with the days after it (review B1184 round 1)."""
     import optimizations_metrics
     with _LOCK:
+        if not _state_file().exists():
+            write_json(_state_file(), dict(version=VERSION, created=iso_now(), changes=[], groups={}, optimizations={},
+                                           items={}))
         write_json(_launch_file(), _compile(_state(), _object(optimizations_metrics.snapshot().get('inventory'))))
 
 
+SERVER_NAME = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _codex_layers(options):
+    """The user config.toml and the -p profile file that this Codex launch loads (Codex 0.172.0 reads a profile from
+    $CODEX_HOME/NAME.config.toml, as project_launch._instruction_config does). None when a file is unreadable."""
+    from project_launch import _option, _toml
+
+    if '--ignore-user-config' in options:
+        return {}, {}
+    home = paths.codex_mcp_path().parent
+    user = _toml(home / 'config.toml')
+    name = (_option(options, '-p', '--profile') or [''])[-1]
+    if not name:
+        return user, {}
+    if not SERVER_NAME.fullmatch(name):
+        return None, None
+    return user, _toml(home / f'{name}.config.toml')
+
+
 def _codex_args(compiled, args):
-    from project_launch import _option, _option_locations, _override, _toml
+    from project_launch import _option_locations, _override
 
     options = args[:args.index('--')] if '--' in args else args
     locations = {}
@@ -321,28 +346,43 @@ def _codex_args(compiled, args):
         key, sep, raw = options[i][len(prefix):].partition('=')
         if sep:
             locations[key.strip()] = (i, prefix, raw)
+    user, profile = _codex_layers(options)
+    readable = user is not None and profile is not None
+    # A disabled entry for a server this launch does not define stops Codex at start ("invalid transport in
+    # mcp_servers.NAME"), after exec, where no fallback can run. Switch off only servers that its config defines.
+    servers = set(_object(user.get('mcp_servers'))) | set(_object(profile.get('mcp_servers'))) if readable else set()
 
-    overrides = [word for key, value in compiled['config']
-                 for word in ('-c', f'{key}={json.dumps(value)}')]
-    applied_keys = {key for key, _ in compiled['config'] if key not in locations}
-    applied = [id for id in compiled['applied']
-               if (id == 'codex-trim' and 'model_auto_compact_token_limit' in applied_keys)
-               or (id.startswith('connector:codex:') and f'mcp_servers.{id.split(":", 2)[2]}.enabled' in applied_keys)]
-    config = None
+    overrides, applied = [], []
+    for key, value in compiled['config']:
+        if key in locations:
+            continue
+        if key.startswith('mcp_servers.'):
+            name = key[len('mcp_servers.'):-len('.enabled')]
+            if not key.endswith('.enabled') or not SERVER_NAME.fullmatch(name) or name not in servers:
+                continue
+            item_id = f'connector:codex:{name}'
+        elif key == 'model_auto_compact_token_limit':
+            item_id = 'codex-trim'
+        else:
+            continue
+        overrides.extend(('-c', f'{key}={json.dumps(value)}'))
+        if item_id in compiled['applied']:
+            applied.append(item_id)
+    result = list(args)
     caps = (('model_reasoning_effort', 'effort_cap', 'codex-effort-cap'),
             ('plan_mode_reasoning_effort', 'plan_effort_cap', 'codex-plan-effort-cap'))
-    if '--ignore-user-config' not in options and any(compiled[cap] and key not in locations for key, cap, _ in caps):
-        config = _toml(paths.codex_mcp_path())
-    profiles = _object((config or {}).get('profiles'))
-    name = (_option(options, '-p', '--profile') or [None])[-1]
-    profile = _object(profiles.get(name))
-    result = list(args)
     for key, cap, item_id in caps:
         limit = compiled[cap]
         if not limit:
             continue
         location = locations.get(key)
-        value = _override(location[2]) if location else profile.get(key, (config or {}).get(key))
+        if location:
+            value = _override(location[2])
+        elif not readable:
+            continue  # Unreadable config: add nothing for this item.
+        else:
+            # Codex layers: the CLI, then the profile file, then config.toml.
+            value = profile[key] if key in profile else user.get(key)
         if value not in ABOVE_HIGH:
             continue
         assignment = f'{key}={json.dumps(limit)}'
@@ -453,7 +493,9 @@ def _status(state, scan, launches, now):
                 measured_connectors=dict(measured_on=MEASURED_ON, agent_version='Claude Code 2.1.337',
                                          base_tokens=43087, rows=[dict(name=name, tokens=tokens)
                                                                  for name, tokens in MEASURED.items()]),
-                launches_7d={agent: sum(row['agent'] == agent for row in launches) for agent in AGENTS},
+                # Count only launches that got an optimization: the log also has launches with none (review round 1).
+                launches_7d={agent: sum(row['agent'] == agent and bool(row['applied']) for row in launches)
+                             for agent in AGENTS},
                 scanned_at=scan.get('scanned_at'), scan_error=scan.get('scan_error'))
 
 

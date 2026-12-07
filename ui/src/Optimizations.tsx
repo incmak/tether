@@ -108,11 +108,11 @@ export function OptimizationSettings({ api, onOpenGroup }: { api: Api; onOpenGro
       <span className="preferences-scope">This server · {data.master ? `${on} of ${all.length} on` : 'All paused'}</span></span>
       <input type="checkbox" role="switch" checked={data.master} disabled={pending} onChange={event => void change({ target: 'master', on: event.target.checked })} /></label>
     <p className="setting-note optimizations-reach">{started ? `${started} tabs started with optimizations in the last 7 days: ${data.launches_7d.claude} Claude Code, ${data.launches_7d.codex} Codex.` : 'No tab has started with optimizations yet. They apply from the next tab that Tether starts.'} Not covered: Antigravity tabs, agents started outside Tether’s tmux sessions, and teammates’ containers.</p>
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && !selected && <p className="error" role="alert">{error}</p>}
     {data.scan_error && <p className="setting-note optimizations-warn">Results may be out of date: {data.scan_error}</p>}
     {data.groups.map(group => <OptimizationGroup key={group.id} group={group} master={data.master} pending={pending} onChange={change} onOpen={setOpen} />)}
     <p className="setting-note">{data.scanned_at ? `Results come from the agents’ own transcripts on this server, read ${day(data.scanned_at)}.` : 'Tether reads the agents’ transcripts within a few minutes of a restart. Results show after that.'}</p>
-    {selected && <OptimizationSheet group={selected.group} opt={selected.opt} master={data.master} connectors={data.measured_connectors} pending={pending} onChange={change}
+    {selected && <OptimizationSheet group={selected.group} opt={selected.opt} master={data.master} connectors={data.measured_connectors} pending={pending} error={error} onChange={change}
       onGo={target => { setOpen(null); onOpenGroup(target) }}
       onClose={() => { const id = open; setOpen(null); requestAnimationFrame(() => document.getElementById(`opt-row-${id}`)?.focus()) }} />}
   </section>
@@ -141,8 +141,8 @@ function OptimizationGroup({ group, master, pending, onChange, onOpen }: { group
   </div>
 }
 
-function OptimizationSheet({ group, opt, master, connectors, pending, onChange, onGo, onClose }: {
-  group: OptGroup; opt: Optimization; master: boolean; connectors: OptState['measured_connectors']; pending: boolean
+function OptimizationSheet({ group, opt, master, connectors, pending, error, onChange, onGo, onClose }: {
+  group: OptGroup; opt: Optimization; master: boolean; connectors: OptState['measured_connectors']; pending: boolean; error: string
   onChange: (change: Change) => void; onGo: (group: SettingsGroup) => void; onClose: () => void
 }) {
   const modal = useModal(true, onClose)
@@ -158,6 +158,8 @@ function OptimizationSheet({ group, opt, master, connectors, pending, onChange, 
       <label className="switch-row"><span><strong>Use {opt.name}</strong><small>{paused || effect}</small></span>
         <input type="checkbox" role="switch" checked={!!opt.switch} disabled={pending || !!paused} onChange={event => onChange({ target: 'optimization', id: opt.id, on: event.target.checked })} /></label>
     </div>}
+    {/* The page behind the modal sheet is inert, so a failed change shows its error here (review round 1). */}
+    {error && <p className="error optimization-error" role="alert">{error}</p>}
     {opt.settings_group && <button type="button" className="secondary optimization-go" onClick={() => onGo(opt.settings_group!)}>Open {SETTINGS_GROUPS.find(group => group.id === opt.settings_group)?.title ?? 'its'} settings<ChevronRight size={16} aria-hidden="true" /></button>}
     {opt.note && <p className="setting-note">{opt.note}</p>}
 

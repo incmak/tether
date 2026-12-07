@@ -154,6 +154,7 @@ class OptimizationTests(unittest.TestCase):
     def test_failed_state_save_restores_compiled_launch_and_returns_500(self):
         opts.compile_launch()
         previous = opts.read_json(opts._launch_file())
+        state_before = opts.read_json(opts._state_file())  # the first compile records `created`
         replace = os.replace
 
         def fail_state(src, dst):
@@ -166,7 +167,7 @@ class OptimizationTests(unittest.TestCase):
             opts.post(handler)
         handler.respond.assert_called_once_with(500, {'error': 'Tether could not save the optimization choice.'})
         self.assertEqual(opts.read_json(opts._launch_file()), previous)
-        self.assertFalse(opts._state_file().exists())
+        self.assertEqual(opts.read_json(opts._state_file()), state_before)
         self.assertEqual(list(paths.CONFIG.glob('*.tmp')), [])
         self.audit.assert_not_called()
 
@@ -219,6 +220,8 @@ class OptimizationTests(unittest.TestCase):
             (2, 'codex', ['connector:codex:shadcn']),
             (3, 'codex', ['connector:codex:removed']),
             (8, 'codex', ['codex-trim']),
+            (1, 'claude', []),  # master off or own --settings: logged, not counted (review round 1)
+            (1, 'codex', []),
         ]:
             metrics.append_launch(dict(at=(at - timedelta(days=days_ago)).isoformat(), agent=agent, applied=applied))
         body = self.get()
@@ -323,8 +326,9 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(metrics.recent_launches(datetime.now(timezone.utc))[0]['applied'], ['claude-effort-cap'])
 
     def test_codex_caps_cli_profile_and_config_on_every_interactive_path(self):
-        self.config('model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "ultra"\n'
-                    '[profiles.small]\nmodel_reasoning_effort = "medium"\n')
+        self.config('model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "ultra"\n')
+        # Codex 0.172.0 reads -p NAME from $CODEX_HOME/NAME.config.toml, not from [profiles.NAME].
+        (paths.codex_mcp_path().parent / 'small.config.toml').write_text('model_reasoning_effort = "medium"\n')
         opts.compile_launch()
         cases = [
             (None, ['-p', 'small', 'prompt'],
@@ -351,6 +355,46 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0]['applied'], ['codex-trim', 'codex-plan-effort-cap'])
         self.assertEqual(rows[-1]['applied'], ['codex-trim', 'codex-effort-cap', 'codex-plan-effort-cap'])
+
+    def test_first_compile_records_created_so_defaults_have_a_baseline(self):
+        # Review B1184 round 1: with no POST, `since` stayed null and every metric said no-baseline.
+        opts._state_file().unlink(missing_ok=True)
+        opts.compile_launch()
+        created = opts._state()['created']
+        self.assertTrue(opts.parse_time(created))
+        opts.compile_launch()
+        self.assertEqual(opts._state()['created'], created)
+
+    def test_codex_profile_file_decides_the_effort_cap(self):
+        home = paths.codex_mcp_path().parent
+        self.instruction.return_value = None
+        opts.compile_launch()
+        # Review B1184 round 1, probe a: a medium profile under an xhigh config stays medium.
+        self.config('model_reasoning_effort = "xhigh"\n')
+        (home / 'foundry.config.toml').write_text('model_reasoning_effort = "medium"\n')
+        self.assertNotIn('model_reasoning_effort="high"', ' '.join(launcher.codex_args(None, ['-p', 'foundry'])))
+        # Probe b: an xhigh profile under a high config is capped.
+        self.config('model_reasoning_effort = "high"\n')
+        (home / 'foundry.config.toml').write_text('model_reasoning_effort = "xhigh"\n')
+        self.assertIn('model_reasoning_effort="high"', launcher.codex_args(None, ['-p', 'foundry']))
+
+    def test_codex_connector_off_only_for_a_server_the_launch_defines(self):
+        # Review B1184 round 1: Codex 0.172.0 stops at start on mcp_servers.NAME.enabled=false for an unknown NAME.
+        home = paths.codex_mcp_path().parent
+        self.instruction.return_value = None
+        metrics.write_json(metrics._cache('metrics.json'), {'inventory': {'codex': ['shadcn', 'gone', 'profiled']}})
+        opts.write_json(opts._state_file(), dict(version=opts.VERSION, created=opts.iso_now(), changes=[], groups={},
+                                                 optimizations={}, items={f'connector:codex:{name}': True
+                                                                          for name in ('shadcn', 'gone', 'profiled')}))
+        opts.compile_launch()
+        self.config('[mcp_servers.shadcn]\ncommand = "true"\n')
+        (home / 'p.config.toml').write_text('[mcp_servers.profiled]\ncommand = "true"\n')
+        plain = ' '.join(launcher.codex_args(None, []))
+        self.assertIn('mcp_servers.shadcn.enabled=false', plain)
+        self.assertNotIn('mcp_servers.gone', plain)
+        self.assertNotIn('mcp_servers.profiled', plain)
+        self.assertIn('mcp_servers.profiled.enabled=false', ' '.join(launcher.codex_args(None, ['-p', 'p'])))
+        self.assertNotIn('mcp_servers', ' '.join(launcher.codex_args(None, ['--ignore-user-config'])))
 
     def test_unreadable_codex_config_leaves_cli_cap_and_trim_in_place(self):
         self.config('not valid TOML')

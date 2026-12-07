@@ -21,7 +21,8 @@
 .optimization-row > span { gap: 3px; }
 .optimization-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .optimization-meta > span:first-child { font-weight: 600; }
-.optimization-meta .is-good { color: var(--done); font-weight: 600; }
+/* Plain text color: --done is 4.1:1 on the light surface at this size (WCAG 1.4.3 needs 4.5:1). */
+.optimization-meta .is-good { color: var(--text); font-weight: 600; }
 .optimization-rows li.is-off .optimization-row strong { color: var(--muted); }
 
 /* The sheet */
@@ -29,14 +30,13 @@
 .optimization-place { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .optimization-sheet .helper-purpose { margin-top: 12px; }
 .optimization-switch { margin: 0 0 8px; padding: 2px 14px; border: 1px solid var(--line); border-radius: var(--radius, 10px); }
-.optimization-safety { margin: 0 0 10px; padding: 10px 12px; border-radius: var(--radius, 10px); background: var(--hover); font-size: 13px; line-height: 1.5; }
 .optimization-go { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 .optimization-section { margin-top: 22px; }
 .optimization-section > h3 { margin: 0 0 8px; font-size: 14px; font-weight: 650; }
 .optimization-section > .setting-note:first-of-type { margin-top: 0; }
 .optimization-items { list-style: none; margin: 8px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius, 10px); }
 .optimization-items li + li { border-top: 1px solid var(--line); }
-.optimization-items .switch-row { padding: 10px 14px; min-height: 56px; }
+.optimization-sheet .optimization-items .switch-row { padding: 10px 14px; min-height: 56px; }
 .optimization-items .switch-row > span { min-width: 0; }
 .optimization-items strong { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
 .optimization-sheet .optimization-items code { display: block; margin-top: 2px; padding: 0; border: 0; background: none; color: var(--muted); font: 12px/1.45 var(--shell-mono); overflow-wrap: anywhere; }
@@ -52,7 +52,7 @@
 .optimization-figure.is-waiting { color: var(--muted); font-size: 15px; font-weight: 600; letter-spacing: 0; }
 .optimization-chart { margin: 8px 0 0; }
 .optimization-chart svg { display: block; width: 100%; height: 56px; }
-.optimization-chart rect.before { fill: var(--line); }
+.optimization-chart rect.before { fill: var(--muted); }
 .optimization-chart rect.after { fill: var(--accent); }
 .optimization-chart line { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
 .optimization-chart figcaption { display: flex; justify-content: space-between; gap: 8px; margin-top: 4px; color: var(--muted); font-size: 11px; }
@@ -72,5 +72,6 @@
 @media (max-width: 799px) {
   .optimization-sheet { width: 100%; }
   .optimization-rows li > input { margin-right: 12px; }
-  .optimization-items .switch-row { padding-inline: 12px; }
+  .optimization-sheet .optimization-items .switch-row { padding-inline: 12px; }
 }
+.optimization-sheet .optimization-error { margin: 0 0 10px; font-size: 13px; line-height: 1.5; }
