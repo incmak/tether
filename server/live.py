@@ -90,9 +90,9 @@ def _iso(stamp):
 
 
 def _consume(state, record):
-    if record.get('isSidechain'):
-        return
-    if isinstance(record.get('cwd'), str) and isinstance(record.get('sessionId'), str) and re.fullmatch(r'[\w-]+', record['sessionId']):
+    # A subagent owns its shell and monitor records. Its server-side MCP calls can outlive it.
+    main = not record.get('isSidechain')
+    if main and isinstance(record.get('cwd'), str) and isinstance(record.get('sessionId'), str) and re.fullmatch(r'[\w-]+', record['sessionId']):
         state['output_dir'] = _TMP / f'claude-{os.getuid()}' / record['cwd'].replace('/', '-') / record['sessionId'] / 'tasks'
     kind = record.get('type')
     if kind == 'derived-from' and isinstance(record.get('sessions'), list):
@@ -116,7 +116,7 @@ def _consume(state, record):
             if not isinstance(part, dict) or part.get('type') != 'tool_use':
                 continue
             data = part.get('input') or {}
-            if part.get('name') in ('Monitor', 'Bash'):
+            if main and part.get('name') in ('Monitor', 'Bash'):
                 state['pending'][part['id']] = {'kind': 'monitor' if part['name'] == 'Monitor' else 'shell',
                                                 'title': data.get('description') or '', 'command': data.get('command') or '',
                                                 'started': _iso(record.get('timestamp')), 'timeout': data.get('timeout_ms') or data.get('timeoutMs'),
@@ -124,19 +124,23 @@ def _consume(state, record):
             elif isinstance(part.get('name'), str) and part['name'].startswith('mcp__') and isinstance(part.get('id'), str):
                 state['pending'][part['id']] = {'kind': 'mcp', 'title': part['name'], 'started': _iso(record.get('timestamp'))}
             elif part.get('name') in ('TaskStop', 'KillShell') and isinstance(part.get('id'), str):
-                state['stopping'][part['id']] = data.get('task_id') or data.get('shell_id') or ''
+                state['stopping'][part['id']] = (data.get('task_id') or data.get('shell_id') or '', main)
         return
     if kind != 'user':
         return
     if isinstance(content, list):
         for part in content:
-            if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('tool_use_id') in state['stopping']:
-                _stopped(state, record, part)
+            if not isinstance(part, dict) or part.get('type') != 'tool_result':
                 continue
-            if isinstance(part, dict) and part.get('type') == 'tool_result' and part.get('tool_use_id') in state['pending']:
-                task = state['pending'].pop(part['tool_use_id'])
+            tool_id = part.get('tool_use_id')
+            if tool_id in state['stopping']:
+                _stopped(state, record, part, main=main)
+                continue
+            task = state['pending'].get(tool_id)
+            if task and (main or task['kind'] == 'mcp'):
+                del state['pending'][tool_id]
                 if task['kind'] == 'mcp':
-                    _mcp_result(state, task, part['tool_use_id'], part.get('content'))
+                    _mcp_result(state, task, tool_id, part.get('content'))
                     continue
                 result = record.get('toolUseResult') if isinstance(record.get('toolUseResult'), dict) else {}
                 body = part.get('content') if isinstance(part.get('content'), str) else json.dumps(part.get('content'))
@@ -178,15 +182,15 @@ def _notices(record):
     return ''
 
 
-def _stopped(state, record, part):
+def _stopped(state, record, part, *, main):
     """A TaskStop counts only when its result confirms the stop (2.1.337 can also answer "may still be running")."""
-    requested = state['stopping'].pop(part['tool_use_id'])
+    requested, main_request = state['stopping'].pop(part['tool_use_id'])
     result = record.get('toolUseResult') if isinstance(record.get('toolUseResult'), dict) else {}
     identifier = result.get('task_id') or requested
     if not part.get('is_error') and isinstance(result.get('message'), str) and isinstance(identifier, str) and re.match(
             rf'(?:Successfully stopped task: |Successfully stopped background command |Stopped agent ){re.escape(identifier)}\b',
             result['message']):
-        state['ended'].add(identifier)
+        state['ended' if main and main_request else 'sidechain_ended'].add(identifier)
 
 
 def _mcp_result(state, task, identifier, content):
@@ -234,7 +238,7 @@ def _load(path, strict):
     stat = path.stat()
     if not state or state['inode'] != stat.st_ino or stat.st_size < state['offset']:
         state = _states[key] = {'inode': stat.st_ino, 'offset': 0, 'goal': None, 'tasks': {}, 'pending': {}, 'ended': set(),
-                                'mcp': {}, 'derived': set(), 'stopping': {}}
+                                'mcp': {}, 'sidechain_ended': set(), 'derived': set(), 'stopping': {}}
     with open(path, 'rb') as stream:
         stream.seek(state['offset'])
         chunk = stream.read()
@@ -251,10 +255,11 @@ def _load(path, strict):
             continue
         if isinstance(record, dict):
             if b'<task-notification>' in line:
+                ended = state['sidechain_ended' if record.get('isSidechain') else 'ended']
                 for block in _notices(record).split('<task-notification>')[1:]:
                     found = TASK_ID.search(block)
                     if found and ENDED.search(block):
-                        state['ended'].add(found[1])
+                        ended.add(found[1])
             _consume(state, record)
     state['offset'] += end
     return state
@@ -303,7 +308,7 @@ def mcp_calls(path, since=None):
                     raise
                 continue  # A linked or subagent transcript that does not exist (any more).
             calls.update(state['mcp'])
-            ended |= state['ended']
+            ended |= state['ended'] | state['sidechain_ended']
             if kind != 'subagent':
                 subagents = file.with_suffix('') / 'subagents'
                 if subagents.is_dir():

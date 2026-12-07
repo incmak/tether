@@ -7579,6 +7579,64 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(**{'%13': 'Idle'})
         self.send.assert_not_called()
 
+    def assert_review_after_midturn_wake(self, kind, *, working_before=False, working_after=True):
+        self.worker.update(agent='claude', registry='session-registry')
+        self.add(agent='claude', worker_thread=WORKER_THREAD)
+        self.bind(self.NEXT)
+        self.turn_source = server.review_turn_source
+        self.wake_open = server.review_wake_open
+        path = Path(self.worker['transcript'])
+        now = int(time.time())
+
+        def stamped(record, offset):
+            return dict(record, uuid=str(uuid4()), timestamp=datetime.fromtimestamp(now + offset, timezone.utc).isoformat())
+
+        def tool_call(number, offset):
+            tool = claude('assistant', [{'type': 'tool_use', 'id': f't{number}', 'name': 'Bash', 'input': {}}])
+            tool['message']['stop_reason'] = 'tool_use'
+            result = claude('user', [{'type': 'tool_result', 'tool_use_id': f't{number}', 'content': 'ok'}])
+            return [stamped(tool, offset), stamped(result, offset + 1)]
+
+        write_records(path, [stamped(claude('user', 'Please fix the bug.'), 1), *tool_call(1, 2)])
+        if working_before:
+            self.observe(**{'%13': 'Working'})
+            self.assertTrue(self.links()[0]['seen_working'])
+        if kind is not None:
+            with injected_prompts.track_send(self.worker, 'Wake message.', kind) as wire:
+                queued = {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': wire,
+                                                                 'origin': {'kind': 'human'}, 'commandMode': 'prompt'}}
+                write_records(path, [stamped(queued, 4)], 'a')
+            if kind == injected_prompts.TASK_STOP:
+                # Stopping the process also queues a native Claude task notification at a tool boundary.
+                notification = {'type': 'attachment', 'attachment': {
+                    'type': 'queued_command', 'origin': {'kind': 'task-notification', 'producer': 'session-task'},
+                    'prompt': '<task-notification><task-id>b1</task-id><status>failed</status>'
+                              '<summary>Shell exited</summary></task-notification>'}}
+                write_records(path, [stamped(notification, 4.5)], 'a')
+        if working_after:
+            self.assertFalse(server.review_wake_open(self.worker))
+            self.observe(**{'%13': 'Working'})
+            self.assertTrue(self.links()[0]['seen_working'])
+        write_records(path, [*tool_call(2, 5), stamped(claude_final('Fixed the bug. Should I deploy it?'), 7),
+                             stamped(CLAUDE_DONE, 8)], 'a')
+        self.assertEqual(server.review_turn_source(self.worker), ('user', now + 1, now + 7))
+        for _ in range(4):
+            self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0]['id'], '%12')
+
+    def test_midturn_wake_keeps_the_review_when_the_first_working_tick_is_after_delivery(self):
+        for kind in (None, *injected_prompts.WAKE_KINDS):
+            with self.subTest(kind=kind):
+                self.assert_review_after_midturn_wake(kind)
+                self.send.reset_mock()
+
+    def test_midturn_wake_keeps_the_review_when_working_already_recorded(self):
+        for kind in (None, *injected_prompts.WAKE_KINDS):
+            with self.subTest(kind=kind):
+                self.assert_review_after_midturn_wake(kind, working_before=True, working_after=False)
+                self.send.reset_mock()
+
     def assert_unreadable_watch_check_keeps_review(self, error):
         self.bind(self.NEXT)
         self.turn_source = server.review_turn_source

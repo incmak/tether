@@ -3212,14 +3212,13 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
 
 
 def clear_unsent(entry, message, run=subprocess.run):
-    """Remove only the review message left in the box by a failed submit."""
+    """Remove a failed send only if the complete draft still matches it."""
     try:
-        prefix = ''.join(message.split())[:30]
-        text = ''.join(''.join(prompt_draft(entry, run)).split())
-        if prefix and text.startswith(prefix):
-            clear_draft(entry, run)
+        draft = prompt_draft(entry, run, verified_box=True)
+        if getattr(draft, 'complete', True) and _pending_draft(draft, message):
+            clear_draft(entry, run, expect=draft)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError('Could not clear the unsent review message.') from exc
+        raise RuntimeError('Could not clear the unsent message.') from exc
 
 
 class PaneTooSmall(RuntimeError):
@@ -4312,7 +4311,7 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
             if expect is None:
                 raise
             raise DraftChanged from exc
-        if expect is not None and draft != expect:
+        if expect is not None and (draft != expect or not getattr(draft, 'complete', True)):
             raise DraftChanged
     if not draft or not any(draft):
         return

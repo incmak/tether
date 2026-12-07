@@ -3022,8 +3022,19 @@ def _task_stop_notice(config, task, body):
             if state not in ('Idle', 'Working'):
                 raise RuntimeError('Claude is not at an idle prompt or able to queue a message.')
             with tracked_tether_delivery(config, text, '[Tether task stop]', injected_prompts.TASK_STOP) as wire:
-                delivery = send_text(config, wire, state, held=True, exact=True)
+                try:
+                    delivery = send_text(config, wire, state, held=True, exact=True)
+                except UnconfirmedDelivery:
+                    raise  # Enter may have reached Claude.
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    try:
+                        clear_unsent(config, wire)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                    raise
         return {'notice': 'queued' if delivery == 'queued' else 'sent'}
+    except DraftUnverified:
+        return {'notice': 'not-sent', 'reason': 'Tether could not verify the stop notice before sending it.'}
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else 'Could not confirm delivery in the terminal.'
         return {'notice': 'not-sent', 'reason': reason}

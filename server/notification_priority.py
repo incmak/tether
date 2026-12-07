@@ -23,8 +23,16 @@ def claude_background(record, content):
     notice = task_notice(content, 0, None)
     return bool(record.get('isMeta') or record.get('isSystemInjected') or
                 record.get('source') in ('system', 'hook', 'cron', 'loop', 'monitor', 'scheduled') or
+                _claude_task_notification(record) or
                 (notice and notice.get('kind') in ('notice', 'peer')) or
                 re.match(r'^\s*<(?:system-reminder|hook-output|scheduled-task|cron-trigger|loop-prompt)\b', content))
+
+
+def _claude_task_notification(record):
+    # Claude reports the stopped shell's exit separately from Tether's Stop notice.
+    data = record.get('attachment') if record.get('type') == 'attachment' else record
+    origin = data.get('origin') if isinstance(data, dict) else None
+    return isinstance(origin, dict) and origin.get('kind') == 'task-notification'
 
 
 def _claude_compact_summary(record):
@@ -46,6 +54,7 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
     """Find the delivered prompt before the latest assistant record.
 
     Tool results and debug copies are not prompts. Claude sidechains belong to another agent.
+    A Tether wake delivered during an open turn keeps the source of the preceding prompt.
     Codex and Antigravity currently expose no reliable background-origin flag.
     With latest_turn, any prompt after the latest assistant record gives 'unknown': that turn has no
     reply yet, so the prompt before that record belongs to an earlier turn.
@@ -96,6 +105,12 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
         if source == injected_prompts.UNKNOWN_RECEIPT and not require_receipts:
             source = 'background'
         source = source or 'user'
+        continuation = source in injected_prompts.WAKE_KINDS or (
+            agent == 'claude' and source == 'background' and _claude_task_notification(record))
+        if continuation and _prompt_continues_turn(agent, records, index, text):
+            return None
+        if not assistant_seen:
+            return result('unknown')  # latest_turn: this prompt starts a turn with no reply yet.
         if skip_wakes and source in injected_prompts.WAKE_KINDS:
             # The preceding turn must have its own reply timestamp.
             assistant_seen = False
@@ -111,7 +126,8 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
             steps[step if isinstance(step, int) else index] = record
         records = [steps[step] for step in sorted(steps)]
     assistant_seen, hook_blocked = latest_user or include_open, False
-    for record in reversed(records):
+    for index in range(len(records) - 1, -1, -1):
+        record = records[index]
         kind = record.get('type')
         message = record.get('message') if isinstance(record.get('message'), dict) else {}
         payload = record.get('payload') if isinstance(record.get('payload'), dict) else {}
@@ -121,9 +137,7 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                 continue
             if kind == 'assistant' and not record.get('isMeta'):
                 is_assistant = True
-            elif not assistant_seen:
-                if latest_turn and _claude_turn_start(record, kind):
-                    return result('unknown')
+            elif not assistant_seen and not (latest_turn and _claude_turn_start(record, kind)):
                 continue
             if kind == 'user':
                 if _claude_compact_summary(record):
@@ -150,16 +164,14 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                     hook_blocked = True  # a blocked hook continues the same turn: find the prompt that started it
                     continue
                 if not latest_user and attachment.get('type') in CLAUDE_BACKGROUND_ATTACHMENTS:
-                    return result('background')
+                    return result('background' if assistant_seen else 'unknown')
             if not latest_user and kind == 'system' and record.get('subtype') in CLAUDE_BACKGROUND_SYSTEM:
-                return result('background')
+                return result('background' if assistant_seen else 'unknown')
         elif agent == 'codex':
-            if latest_turn and not assistant_seen and _codex_prompt(kind, payload):
-                return result('unknown')
             if kind == 'response_item' and payload.get('type') == 'message':
                 if payload.get('role') == 'assistant':
                     is_assistant = True
-                elif assistant_seen and payload.get('role') == 'user':
+                elif payload.get('role') == 'user' and (assistant_seen or latest_turn and _codex_prompt(kind, payload)):
                     content = text_content(payload.get('content'))
                     user_parts = [part['text'] for part in codex_messages.parts(payload) if part.get('_user')]
                     if user_parts:
@@ -172,7 +184,7 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                     if found := prompt_source(record, content, codex_messages.background(payload)):
                         return found
                     continue
-            elif assistant_seen and kind == 'event_msg' and payload.get('type') == 'user_message':
+            elif (assistant_seen or latest_turn) and kind == 'event_msg' and payload.get('type') == 'user_message':
                 if found := prompt_source(record, text_content(payload.get('message'))):
                     return found
                 continue
@@ -182,16 +194,14 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
         elif agent == 'antigravity':
             if kind in ('AGENT_RESPONSE', 'PLANNER_RESPONSE'):
                 is_assistant = True
-            elif latest_turn and not assistant_seen and kind == 'USER_INPUT':
-                return result('unknown')
-            elif assistant_seen and kind == 'USER_INPUT':
+            elif (assistant_seen or latest_turn) and kind == 'USER_INPUT':
                 if (identify is not None or entry is not None) and (prompt := transcript_message(record, 0, lambda text: text)):
                     if found := prompt_source(record, prompt['text']):
                         return found
                     continue
                 if unknown and latest_user:
                     raise injected_prompts.ProvenanceUnknown(unknown[0], _timestamp(record) or 0)
-                return result('user', record if latest_user else None)
+                return result('user' if assistant_seen else 'unknown', record if latest_user else None)
         if is_assistant:
             if with_time and not assistant_seen and finished_at is None:
                 finished_at = timestamp(record)
@@ -239,6 +249,57 @@ def _codex_prompt(kind, payload):
         return True
     content = text_content(payload.get('content'))
     return bool(content.strip()) and not content.lstrip().startswith('# AGENTS.md instructions')
+
+
+def _prompt_continues_turn(agent, records, index, text):
+    """Look back from a wake or task notification using the agent's own turn boundaries."""
+    blocked = tool_activity = False
+    for position in range(index - 1, -1, -1):
+        record = records[position]
+        kind = record.get('type')
+        if agent == 'claude':
+            if record.get('isSidechain'):
+                continue
+            if kind == 'system' and record.get('subtype') == 'turn_duration':
+                return False
+            if kind == 'user' and record.get('interruptedMessageId'):
+                return False
+            attachment = record.get('attachment')
+            if kind == 'attachment' and isinstance(attachment, dict) and attachment.get('type') == 'hook_blocking_error':
+                blocked = True
+            if kind == 'assistant' and not record.get('isMeta'):
+                message = record.get('message') if isinstance(record.get('message'), dict) else {}
+                reason = message.get('stop_reason')
+                if reason == 'tool_use':
+                    tool_activity = True
+                if reason in ('end_turn', 'stop_sequence') or (
+                        'stop_reason' not in message and isinstance(message.get('content'), str)):
+                    # Legacy text records have no stop_reason. A Stop hook can reopen the turn.
+                    if not blocked:
+                        return False
+                    blocked = False
+            if _claude_turn_start(record, kind):
+                return True
+        elif agent == 'codex':
+            payload = record.get('payload') if isinstance(record.get('payload'), dict) else {}
+            event = payload.get('type')
+            if (kind == 'event_msg' and event in ('task_started', 'task_complete', 'turn_aborted')
+                    and payload.get('root_turn_id', payload.get('turn_id')) == payload.get('turn_id')):
+                return False
+            if (kind == 'response_item' and event == 'message' and payload.get('role') == 'assistant'
+                    and payload.get('phase') in (None, 'final_answer')):
+                return False
+            if _codex_prompt(kind, payload):
+                previous = (text_content(payload.get('message')) if event == 'user_message'
+                            else '\n'.join(injected_prompts.codex_parts(record)))
+                if previous.strip() != text.strip():
+                    return True  # The matching user_message mirror is part of this same delivery.
+        elif agent == 'antigravity':
+            if kind == 'AGENT_RESPONSE' or kind == 'PLANNER_RESPONSE' and not record.get('tool_calls'):
+                return False
+            if kind == 'USER_INPUT':
+                return True
+    return tool_activity  # The bounded Claude tail can clip the prompt before a long tool run.
 
 
 def status_line(reply):

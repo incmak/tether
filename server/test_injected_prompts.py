@@ -857,8 +857,10 @@ class InjectedPromptTests(unittest.TestCase):
                     self.append(entry, 'Read again.', assistant=True)
                     self.assertEqual(server.review_turn_source(entry)[0], 'user')
 
-    def test_task_stop_receipt_is_low_priority_and_never_a_user_review_turn(self):
+    def test_task_stop_receipt_that_starts_a_turn_has_low_priority_and_needs_no_review(self):
         self.append(self.chat, 'Start the background task.')
+        self.append(self.chat, 'Started.', assistant=True)
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
         for queued in (False, True):
             with self.subTest(queued=queued):
                 text = '[Tether] The user stopped background task "Shell" (b1234567).'

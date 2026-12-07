@@ -2,18 +2,23 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 import io
 import os
+import select
 import signal
 import subprocess
+import sys
 from unittest.mock import Mock, patch
 import tempfile
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 import live
+import procinfo
 import server
 import task_process
+import terminal_input
 
 
 def rows(*records):
@@ -170,8 +175,10 @@ class LiveTests(unittest.TestCase):
         # Review 1: the start is in the subagent's transcript, the notice in the main one.
         subagent = self.path.with_suffix('') / 'subagents' / 'agent-a1.jsonl'
         subagent.parent.mkdir(parents=True)
-        subagent.write_text(rows(self.mcp_call('c1'), self.mcp_answer(
-            'c1', 'MCP tool "srv/slow" started server-side task T-1, which runs on as background task srv0009. Its result goes to the main conversation, not to you.')))
+        subagent.write_text(rows(
+            dict(self.mcp_call('c1'), isSidechain=True),
+            dict(self.mcp_answer('c1', 'MCP tool "srv/slow" started server-side task T-1, which runs on as background task srv0009. Its result goes to the main conversation, not to you.'),
+                 isSidechain=True)))
         self.write(rows({'type': 'user', 'message': {'content': 'hello'}}))
         self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'running')])
         self.write(rows(notice('srv0009')))
@@ -180,6 +187,27 @@ class LiveTests(unittest.TestCase):
             stream.write('{"type": "user"')  # a half-written record refuses the strict read
         with self.assertRaises(ValueError):
             live.mcp_calls(self.path)
+
+    def test_sidechain_shell_and_monitor_records_cannot_change_main_tasks(self):
+        monitor = bash('m1', 'sleep 600')
+        monitor['message']['content'][0]['name'] = 'Monitor'
+        self.write(rows(bash('t1', 'sleep 30'), dict(result('t1', 'wrong-task'), isSidechain=True),
+                        result('t1', 'b1'), dict(bash('t2', 'sleep 600'), isSidechain=True),
+                        dict(result('t2', 'b2'), isSidechain=True), dict(monitor, isSidechain=True),
+                        dict(result('m1', 'm2'), isSidechain=True), dict(stop('stop-1', 'b1'), isSidechain=True),
+                        dict(stop_result('stop-1', 'b1'), isSidechain=True), dict(notice('b1'), isSidechain=True)))
+        self.assertEqual([(t['id'], t['state']) for t in live.read(self.path)['tasks']], [('b1', 'running')])
+
+    def test_a_subagent_can_confirm_a_server_side_task_stop(self):
+        subagent = self.path.with_suffix('') / 'subagents' / 'agent-a1.jsonl'
+        subagent.parent.mkdir(parents=True)
+        self.write(rows(self.mcp_call('c1'), self.mcp_answer(
+            'c1', 'MCP tool "srv/slow" started server-side task T-1, running in the background as task srv0009.')))
+        subagent.write_text(rows(dict(stop('s1', 'srv0009'), isSidechain=True)))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'running')])
+        with subagent.open('a') as stream:
+            stream.write(rows(dict(stop_result('s1', 'srv0009'), isSidechain=True)))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'ended')])
 
     def test_a_background_mcp_call_outlives_clear_through_the_derived_from_link(self):
         # Captured on Claude Code 2.1.337 (B602 review 2): the start stays in the old transcript, the notice lands in
@@ -413,6 +441,38 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(submit.call_count, int(state == 'Idle'))
                 self.assertEqual(output.read_text(), live.STOP_NOTE + '\n')
 
+    def test_notice_clears_only_its_complete_draft_after_pre_enter_failure(self):
+        config, _ = self.task_entry()
+        task = {'id': 'b1', 'kind': 'shell', 'command': 'sleep 30'}
+        for case in ('ours', 'same prefix', 'changed before clear', 'partial view', 'after Enter'):
+            with self.subTest(case=case):
+                run = Mock()
+                failure = (terminal_input.DeliveryUncertain() if case == 'after Enter'
+                           else terminal_input.DraftUnverified())
+                draft = Mock()
+
+                def send(entry, wire, *_args, **_options):
+                    own = terminal_input._DraftRows(wire.splitlines(), complete=case != 'partial view', height=38)
+                    edited = wire.splitlines()
+                    edited[0] += ' edited'
+                    if case == 'same prefix':
+                        draft.return_value = edited
+                    elif case == 'changed before clear':
+                        draft.side_effect = [own, edited]
+                    else:
+                        draft.side_effect = [own, own, []]
+                    raise failure
+
+                with patch.object(server, 'fresh_status', return_value={'state': 'Working'}), \
+                        patch.object(server, 'send_text', side_effect=send), \
+                        patch.object(server, 'clear_unsent', partial(terminal_input.clear_unsent, run=run)), \
+                        patch.object(terminal_input, 'prompt_draft', draft), patch.object(terminal_input, 'verify'):
+                    self.assertEqual(server._task_stop_notice(config, task, {})['notice'], 'not-sent')
+                keys = [call.args[0][-1] for call in run.call_args_list]
+                self.assertEqual(keys, ['C-e', 'C-u'] if case == 'ours' else [])
+                if case == 'after Enter':
+                    draft.assert_not_called()
+
     def test_match_and_stop_only_our_child(self):
         config, out = self.task_entry()
         with out.open('wb') as stream:
@@ -471,6 +531,23 @@ class LiveTests(unittest.TestCase):
                 patch.object(live.os, 'killpg') as kill, self.assertRaisesRegex(ValueError, 'protected'):
             live._stop_group(process)
         kill.assert_called_once_with(process.pid, signal.SIGTERM)
+
+    def test_group_escalates_to_sigkill_when_a_child_ignores_sigterm(self):
+        script = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(60)'
+        with subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0], 'Child did not install SIGTERM handler')
+                self.assertEqual(child.stdout.readline(), b'ready\n')
+                process = task_process.Process(child.pid, procinfo.start_ticks(child.pid))
+                with self.assertRaisesRegex(ValueError, 'already ended or changed'):
+                    live._stop_group(task_process.Process(child.pid, 'stale'))
+                self.assertIsNone(child.poll())
+                live._stop_group(process)
+                self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 if __name__ == '__main__':
