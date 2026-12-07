@@ -345,7 +345,7 @@ def _test_tabs(caller, entries, run):
             continue
         option = options.get(pane)
         record = option.record if option is not None else None
-        if record is not None and record['owner_pane'] == caller['id'] and isinstance(record.get('test'), dict):
+        if helper_tabs.is_test(record) and record['owner_pane'] == caller['id']:
             tabs.append((entry, record))
     return tabs
 

@@ -924,19 +924,24 @@ def _observe_push(entries):
     try:
         options = helper_tabs.read_panes(subprocess.run)
         opened = {pane for pane, option in options.items() if option.record and option.record['owner_pane'] != pane}
+        tests = helper_tabs.test_panes(options)
     except Exception as exc:
         opened = set()
+        tests = set()
         print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
     sampled_status = {}
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
                 status = shared_status(entry)
+                # B895: review-link recovery reads this sample, also for a test tab in a link.
                 sampled_status[entry['id']] = status
-                NOTIFIER.observe(entry, status, opened_by_tab=entry['id'] in opened)
+                # B1164: a test tab reports only to its owner tab.
+                if entry['id'] not in tests:
+                    NOTIFIER.observe(entry, status, opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
-    return sampled_status
+    return sampled_status, tests
 
 
 HELPER_CLOSER = helper_close.Closer(scope=lambda entry: review_scope_of(entry, light=True))
@@ -1061,7 +1066,9 @@ def monitor_notices():
             print(f'session discovery failed: {exc!r}', file=sys.stderr)
             time.sleep(2)
             continue
-        sampled_status = _observe_push(entries)
+        sampled_status, tests = _observe_push(entries)
+        # B1164: a test tab reports only to its owner tab.
+        loud = [e for e in entries if e['id'] not in tests]
         fix = partial(start_canary_fix, entries=entries)
         try:
             claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
@@ -1088,7 +1095,7 @@ def monitor_notices():
         except Exception as exc:  # auto-merge must never stop the monitor
             print(f'auto-merge observe failed: {exc!r}', file=sys.stderr)
         try:
-            attention.STORE.observe(entries, shared_status, notification_reply_turn,
+            attention.STORE.observe(loud, shared_status, notification_reply_turn,
                                     lambda entry: timeline(entry['id'])['finished'], notification_version,
                                     followup_for=blocking_ask_owners())
             digest = attention.STORE.digest_due()
@@ -1100,8 +1107,9 @@ def monitor_notices():
             latest_outcome = coordinator.FEED.latest_outcome
             deliver = partial(coordinator.deliver, lock=SEND_LOCK, fresh=fresh_sessions, fresh_status=fresh_status,
                               latest_outcome=latest_outcome, submit_locked=submit_locked)
-            coordinator.FEED.observe(entries, shared_status, deliver, latest_outcome,
-                                     lock=SEND_LOCK, fresh=fresh_sessions)
+            # B1164: a test tab reports only to its owner tab.
+            coordinator.FEED.observe(loud, shared_status, deliver, latest_outcome,
+                                     lock=SEND_LOCK, fresh=lambda: [e for e in fresh_sessions() if e['id'] not in tests])
         except Exception as exc:  # the coordinator feed must never stop the monitor
             print(f'coordinator feed failed: {exc!r}', file=sys.stderr)
         coordinator.FEED.parser_store.save()
