@@ -14,6 +14,7 @@ import caller_pane
 import delegate
 import groups
 import helper_tabs
+import optimizations
 import paths
 import review_links
 import self_close
@@ -438,6 +439,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             result = 409, {'error': str(exc)}
         handler.respond(*result)
         return
+    stale_tests = []
     if action == 'start' and 'test' in body:
         _test_start_check(body)
         entries = sessions()
@@ -446,14 +448,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             raise ValueError('That session has ended. Select another tab.')
         request = _start_request(body, caller)
         delegate.validate(request, entries)
-        try:
-            reused, stale_tests = _reuse_test_tab(handler, body, caller, entries, run=run, status=status,
-                                                  send=send, last_reply=last_reply, lock=lock)
-        except helper_tabs.Stale as exc:
-            handler.respond(409, {'error': str(exc)})
-            return
-        if reused:
-            return
+        if optimizations.enabled('reuse-test-tabs'):
+            try:
+                reused, stale_tests = _reuse_test_tab(handler, body, caller, entries, run=run, status=status,
+                                                      send=send, last_reply=last_reply, lock=lock)
+            except helper_tabs.Stale as exc:
+                handler.respond(409, {'error': str(exc)})
+                return
+            if reused:
+                return
     if body.get('action') == 'start' and 'worktree' in body:
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)

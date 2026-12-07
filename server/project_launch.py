@@ -103,8 +103,28 @@ def own_settings(args):
     return False
 
 
+def _claude_optimizations(args):
+    try:
+        import optimizations
+        settings, applied = optimizations.optimization_args('claude', args) or ({}, [])
+        optimizations.log_launch('claude', applied)
+        return settings
+    except Exception:  # A failed optimization must leave the project settings and advisor intact.
+        return {}
+
+
+def _log_claude_own_settings(args):
+    if not any(arg in CLAUDE_PLAIN for arg in args):
+        try:
+            import optimizations
+            optimizations.log_launch('claude', [])
+        except Exception:
+            pass
+
+
 def claude_args(pid, args, group=None):
     if own_settings(args):
+        _log_claude_own_settings(args)
         return args
     import projects
     folder = projects.bundle(pid)
@@ -120,7 +140,7 @@ def claude_args(pid, args, group=None):
     # .claude/ folder, so nothing that only --add-dir loads (skills, commands, agents) is lost.
     settings['permissions'] = {'additionalDirectories': [str(folder), str(projects.bundle(group['pid']))] if group else [str(folder)]}
     settings.update(advisor)
-    return ['--settings', json.dumps(settings), *args]
+    return ['--settings', json.dumps({**_claude_optimizations(args), **settings}), *args]
 
 
 def advisor_settings(pid):
@@ -151,10 +171,11 @@ def mark_pane(value):
 
 
 def claude_plain_args(args):
-    """A Claude tab outside any project gets only the global advisor choice."""
+    """A Claude tab outside any project gets global optimizations and the advisor choice."""
     if own_settings(args):
+        _log_claude_own_settings(args)
         return args
-    entry = advisor_settings(None)
+    entry = {**_claude_optimizations(args), **advisor_settings(None)}
     return ['--settings', json.dumps(entry), *args] if entry else args
 
 
@@ -716,6 +737,17 @@ def codex_args(pid, args, group=None, cwd=None):
     options = args[:args.index('--')] if '--' in args else args
     if any(arg in CODEX_PLAIN for arg in options):
         return args
+    result = _codex_project_args(pid, args, options, group, cwd)
+    try:
+        import optimizations
+        result, applied = optimizations.optimization_args('codex', result) or (result, [])
+        optimizations.log_launch('codex', applied)
+    except Exception:  # A failed optimization must leave the project and standing rules intact.
+        pass
+    return result
+
+
+def _codex_project_args(pid, args, options, group, cwd):
     import autonomy
     import codex_level
     # Children inherit the root developer_instructions, and Codex rebuilds them after compaction. Do not set

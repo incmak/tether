@@ -37,6 +37,7 @@ import { CommandHistory } from './CommandHistory'
 import { TimeZoneSetting } from './TimeZoneSetting'
 import { UrgentCalls } from './UrgentCalls'
 import { Watches } from './Watches'
+import { OptimizationSettings } from './Optimizations'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
 
@@ -146,6 +147,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('advisor', 'helpers', 'Advisor and reviewers', 'advisor reviewers review reviewer second opinion consult never guess decide critical normal light latest model effort claude codex fable opus gpt', <Field scope="This server"><HelperSettings api={api} /></Field>),
     item('claude-advisor', 'helpers', 'Claude Code advisor', 'advisor tool advisormodel opus fable consult stronger model second opinion credits', <Field scope="This server"><GlobalClaudeAdvisor api={api} /></Field>),
     item('codex', 'helpers', 'Codex helper', 'claude delegation level model effort fast runs limits', <Field scope="This server"><GlobalCodexLevel api={api} /></Field>),
+    item('optimizations', 'optimize', 'Agent optimizations', 'optimization optimizations performance cost tokens save saving context compact compaction trim effort cap ceiling xhigh max connectors mcp tools unplug reuse test tabs reviewers warm quiet wake pings watches verification gates proof rules lean right-size toolbelt recycling', <OptimizationSettings api={api} onOpenGroup={group => choose(group)} />),
     item('commit-gate', 'gates', 'Commit gate', 'commit gate verified trailer stamp verification observe enforce block false block rate git', <Field scope="This server"><GlobalCommitGate api={api} /></Field>),
     item('auto-merge', 'gates', 'Auto-merge', 'auto merge automerge branch main worker review approved trust ladder observe enforce revert risk', <Field scope="This server"><AutoMergeSettings api={api} /></Field>),
     item('learning', 'upkeep', 'Learning from feedback', 'learn learning lessons feedback self-learning reward punishment correct mistake memory remember improve', <Field scope="This server"><LearningSettings api={api} /></Field>),

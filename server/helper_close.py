@@ -21,6 +21,7 @@ import auto_resume
 import backlog_release
 import groups
 import helper_tabs
+import optimizations
 import paths
 import review_links
 import task_tree
@@ -136,10 +137,10 @@ def _owner(record):
     return record.get('owner_pane'), record.get('owner_thread')
 
 
-def _idle_duration():
-    if IDLE < 60 * 60:
-        return f'{IDLE // 60} minutes'
-    return f'{IDLE // (60 * 60)} hours'
+def _idle_duration(limit):
+    if limit < 60 * 60:
+        return f'{limit // 60} minutes'
+    return f'{limit // (60 * 60)} hours'
 
 
 class Closer:
@@ -179,10 +180,13 @@ class Closer:
             return []
         by_id = {entry['id']: entry for entry in entries}
         links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
-        try:
-            waiting = review_links.escalated(entries)
-        except OSError:
-            waiting = set()
+        idle_limit, waiting = 30 * 60, set()
+        if optimizations.enabled('keep-helpers-open'):
+            idle_limit = IDLE
+            try:
+                waiting = review_links.escalated(entries)
+            except OSError:
+                pass
         worker_of = {}
         workers_by_reviewer = {}
         for worker, reviewers in links.items():
@@ -197,7 +201,8 @@ class Closer:
         for pane, (record, role, group_by) in panes.items():
             if record is None or pane not in by_id:
                 continue  # not a helper, or a discovery miss
-            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by, waiting=waiting)
+            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by,
+                                 waiting=waiting, idle_limit=idle_limit)
             if found is None:
                 continue
             condition, reason, wait = found
@@ -285,7 +290,8 @@ class Closer:
             if lock is not None:
                 lock.release()
 
-    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by='', *, waiting=frozenset()):
+    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by='', *,
+                waiting=frozenset(), idle_limit=IDLE):
         """(condition, reason, wait) when a close condition holds now, else None."""
         quiet = idle[pane]
         if record.get('kind') == 'own' and record.get('moved_by') == 'user':
@@ -304,12 +310,12 @@ class Closer:
             if worker in waiting:
                 return None
             # A linked reviewer waits for the next turn; close it only when both tabs have been quiet a long time.
-            if min(quiet, idle.get(worker, quiet)) >= IDLE:
+            if min(quiet, idle.get(worker, quiet)) >= idle_limit:
                 worker_entry = by_id.get(worker)
                 if worker_entry is not None and review_links.unreviewed_work(worker_entry, by_id[pane], self.scope):
                     return None
-                return 'idle', f'the review has been idle for {_idle_duration()}', 0
+                return 'idle', f'the review has been idle for {_idle_duration(idle_limit)}', 0
             return None
-        if role in ADVISOR and quiet >= IDLE:
-            return 'idle', f'the advisor has been idle for {_idle_duration()}', 0
+        if role in ADVISOR and quiet >= idle_limit:
+            return 'idle', f'the advisor has been idle for {_idle_duration(idle_limit)}', 0
         return None

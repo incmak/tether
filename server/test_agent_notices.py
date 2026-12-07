@@ -176,6 +176,13 @@ class AgentNoticeTests(unittest.TestCase):
             self.assertIs(feed.observe.call_args.args[2].keywords['fresh'], fresh_sessions)
             self.assertEqual(review.call_args.args[0], entries)
 
+            with patch.object(server.optimizations, 'enabled', return_value=False):
+                with self.assertRaises(StopIteration):
+                    server.monitor_notices()
+            self.assertEqual(attention.observe.call_args.args[0], entries)
+            self.assertEqual(feed.observe.call_args.args[0], entries)
+            self.assertEqual(feed.observe.call_args.kwargs['fresh'](), fresh_entries)
+
 
 
 class StartupBannerTests(unittest.TestCase):

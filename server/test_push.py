@@ -515,6 +515,13 @@ class OpenedTabPushTests(unittest.TestCase):
                     self.finish(state=state, **status)
                     self.assertEqual(self.deliveries(), [('urgent', True)])
 
+                    self.send.reset_mock()
+                    self.list_panes(('%1', '', dict(helper, test={'agent': agent})))
+                    with patch.object(server.optimizations, 'enabled', return_value=False):
+                        self.observe('Working')
+                        self.finish(state=state, **status)
+                    self.assertEqual(self.deliveries(), [('urgent', True)])
+
     def test_tmux_read_failure_clears_previous_opened_tabs(self):
         self.observe('Working')
         self.finish()

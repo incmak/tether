@@ -488,6 +488,19 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.sweep(tmux, after=31 * 60), [])
         self.assertEqual(tmux.killed, [])
 
+    def test_turning_off_keep_helpers_open_restores_the_thirty_minute_rule(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        self.links = {'%1': ['%2']}
+        with patch.object(helper_close.review_links, 'escalated', return_value={'%1'}) as escalated:
+            self.assertEqual(self.sweep(tmux), [])
+            self.assertEqual(self.sweep(tmux, after=30 * 60), [])
+            with patch.object(helper_close.optimizations, 'enabled', return_value=False) as enabled:
+                self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                                 [('%2', 'the review has been idle for 30 minutes'),
+                                  ('%3', 'the advisor has been idle for 30 minutes')])
+            enabled.assert_called_once_with('keep-helpers-open')
+            self.assertEqual(escalated.call_count, 2)
+
     def test_escalated_read_error_uses_the_plain_idle_rule(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
         self.links = {'%1': ['%2']}

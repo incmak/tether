@@ -95,6 +95,7 @@ FIXTURES = {
     'browser/bookmarks': lambda _pane: {'bookmarks': []},
     'codex-runs': lambda pane: {'pane': pane, 'running': 0, 'runs': []},
     'host': lambda _pane: {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False},
+    'optimizations': lambda _pane: json.loads((SERVER / 'fixtures' / 'optimizations_state.json').read_text()),
     'reminders': lambda _pane: {'reminders': [], 'deleted': [], 'now': time.time()},
     # No task app is connected in the fixture. A recipe stubs the listing to show tasks.
     'tasks': lambda _pane: {'sources': [], 'tasks': []},
@@ -170,7 +171,7 @@ REFUSED = {
         # These change state outside the small set of fixture writes in ALLOWED.
         'activity', 'activity/publish', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
         'autonomy/review', 'autonomy/setup', 'browser/bookmarks/add', 'browser/bookmarks/remove',
-        'claude-advisor', 'codex-level', 'codex-provider',
+        'claude-advisor', 'codex-level', 'codex-provider', 'optimizations',
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',

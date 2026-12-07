@@ -363,6 +363,21 @@ class AgentTabsTests(unittest.TestCase):
         prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD)
         log.assert_called_once_with('tab.reuse', 'Reused test tab Reviewer (claude)', pane='%13')
 
+    def test_start_test_with_reuse_off_starts_a_new_marked_tab(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        with patch.object(agent_tabs.optimizations, 'enabled', return_value=False) as enabled:
+            for agent in ('claude', 'codex'):
+                with self.subTest(agent=agent):
+                    helper['agent'] = agent
+                    self.mark_test_tab(helper)
+                    self.assertEqual(self.start_test_tab(agent=agent),
+                                     (201, {'pane': '%15', 'name': 'New test', 'test': True}))
+                    self.assertEqual(self.test_start.call_args.kwargs['owner']['test']['agent'], agent)
+        self.assertEqual(enabled.call_args_list, [unittest.mock.call('reuse-test-tabs')] * 2)
+        self.test_read.assert_not_called()
+        self.test_send.assert_not_called()
+
     def test_vertex_test_tab_starts_reuses_sends_waits_and_lists(self):
         self.mock_test_starts()
         helper = self.entries[1]
