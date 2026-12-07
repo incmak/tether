@@ -1107,10 +1107,7 @@ def mixed_failures(run):
     """The failed calls of a spoken run that also succeeded at an action, not yet named to the user."""
     if run is None or run.source != 'speech' or not run.succeeded_action:
         return []
-    failed = run.failed_calls[run.failed_named:]
-    if 'think_say' in run.succeeded_tools:
-        return [call for call in failed if call != ('think_resume', THINK_RESUME_NOT_RELAYED)]
-    return failed
+    return run.failed_calls[run.failed_named:]
 
 
 def after_readback_failures(run):
@@ -5105,6 +5102,7 @@ def runtime_types():
                     if close_request and not action_calls:
                         await self.push_frame(TTSSpeakFrame(THINK_CLOSE_NOT_DONE))
                         return
+                    misroute = ('think_resume', THINK_RESUME_NOT_RELAYED)
                     if response.text and response.buffered_text is not None and not response.correct_text:
                         await self.flush_response_text(response, run)
                     elif response.text and response.buffered_text is not None:
@@ -5132,9 +5130,10 @@ def runtime_types():
                             for sentence in correction:
                                 await self.push_frame(TTSSpeakFrame(sentence))
                         elif failed := mixed_failures(run):
-                            # One action succeeded and another failed or was refused (B635). The reply may not
-                            # claim the failed one; the user always hears what failed.
-                            sentences = failed_call_sentences(failed, run.succeeded_tools)
+                            # A relay can recover the user's words, but the reply still cannot claim a resume.
+                            recovered = 'think_say' in run.succeeded_tools
+                            heard = [call for call in failed if not (recovered and call == misroute)]
+                            sentences = failed_call_sentences(heard, run.succeeded_tools)
                             acks = run.acks[run.acks_named:]
                             run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
                             if not run.unacked_success and mixed_claim(spoken, {name for name, _ in failed}):
@@ -5144,11 +5143,21 @@ def runtime_types():
                                 await self.flush_response_text(response, run)
                             for sentence in sentences:
                                 await self.push_frame(TTSSpeakFrame(sentence))
+                        elif (run.source == 'speech' and not run.succeeded_action
+                              and misroute in run.failed_calls[run.failed_named:]):
+                            await self.push_frame(TTSSpeakFrame(THINK_RESUME_NOT_RELAYED))
+                            run.failed_named = len(run.failed_calls)
+                            await self.flush_response_text(response, run)
                         else:
                             await self.flush_response_text(response, run)
                     if (not response.text and not response.call_count
                             and not (run and (run.source == 'event' or getattr(run, 'queued_think_read', False)))):
-                        await self.push_frame(TTSSpeakFrame('Sorry, I lost my words. Say that again?'))
+                        if (run and run.source == 'speech' and not run.succeeded_action
+                                and misroute in run.failed_calls[run.failed_named:]):
+                            await self.push_frame(TTSSpeakFrame(THINK_RESUME_NOT_RELAYED))
+                            run.failed_named = len(run.failed_calls)
+                        else:
+                            await self.push_frame(TTSSpeakFrame('Sorry, I lost my words. Say that again?'))
             finally:
                 self._request_messages.reset(request_token)
                 if response:

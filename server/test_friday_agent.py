@@ -2891,7 +2891,7 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(friday.check_tool('think_say', {'text': 'Old idea.'}, 'speech', 'Old idea. New idea.',
             set(), think_grant=grant, user_texts=('New idea.',), think_unsent_text='New idea.'), friday.THINK_OWN_WORDS)
 
-    def test_successful_think_say_only_suppresses_the_active_resume_misroute(self):
+    def test_mixed_failures_keeps_the_active_think_resume_misroute_after_a_relay(self):
         misroute = ('think_resume', friday.THINK_RESUME_NOT_RELAYED)
         other_failures = [('think_resume', None), ('think_say', 'Could not relay the earlier words.')]
         failures = [('think_close', None), other_failures[0], misroute, other_failures[1]]
@@ -2899,7 +2899,7 @@ class FridayRulesTests(unittest.TestCase):
                               failed_calls=failures, failed_named=1)
         self.assertEqual(friday.mixed_failures(run), failures[1:])
         run.succeeded_tools.add('think_say')
-        self.assertEqual(friday.mixed_failures(run), other_failures)
+        self.assertEqual(friday.mixed_failures(run), failures[1:])
 
     def test_state_append_only_across_five_turns(self):
         messages = friday.llm_prefix()['messages']
@@ -4874,23 +4874,26 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_active_think_resume_misroute_is_silent_after_a_successful_relay(self):
         words = 'I want the review shorter.'
         history = [{'role': 'user', 'content': words}]
-        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
-        live = dict(grant, title='Office', state='ready', role_ok=True)
         resume = ('think_resume', {}, None)
         relay = ('think_say', {'text': words}, dict(ok=True, id='T1', n=2, state='thinking'))
-        with (patch.object(friday.friday_think, 'latest', return_value=live),
-              patch.object(friday, 'resolve_think_grant', return_value=live),
-              patch.object(friday, 'mint_think_ticket', return_value='test-ticket'), patch('sys.stderr')):
-            _, frames = await self.tool_flow(history, [('', 1, [resume]), ('', 1, [relay]),
-                                                       ('Claude has your words.', 1, [])], think_grant=grant)
-        self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
-        self.assertNotIn(('dispatch', 'think_resume'), frames)
-        refused, = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
-                    and f.function_name == 'think_resume']
-        self.assertEqual(refused, {'error': friday.THINK_RESUME_ACTIVE})
-        spoken = ' '.join(f.text for f in frames if isinstance(f, (self.rt.TTSSpeakFrame, self.rt.LLMTextFrame)))
-        self.assertNotIn('did not reach Claude', spoken)
-        self.assertNotIn('did not pick up', spoken)
+        for reply in ('Claude has your words.', 'I picked up the thinking chat.'):
+            grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+            live = dict(grant, title='Office', state='ready', role_ok=True)
+            with (self.subTest(reply=reply), patch.object(friday.friday_think, 'latest', return_value=live),
+                  patch.object(friday, 'resolve_think_grant', return_value=live),
+                  patch.object(friday, 'mint_think_ticket', return_value='test-ticket'), patch('sys.stderr')):
+                _, frames = await self.tool_flow(history, [('', 1, [resume]), ('', 1, [relay]),
+                                                           (reply, 1, [])], think_grant=grant)
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                self.assertNotIn(('dispatch', 'think_resume'), frames)
+                refused, = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                            and f.function_name == 'think_resume']
+                self.assertEqual(refused, {'error': friday.THINK_RESUME_ACTIVE})
+                spoken = ' '.join(f.text for f in frames
+                                  if isinstance(f, (self.rt.TTSSpeakFrame, self.rt.LLMTextFrame)))
+                self.assertIn('Asking Claude.', spoken)
+                self.assertNotIn('did not reach Claude', spoken)
+                self.assertNotIn('picked up', spoken)
 
     async def test_active_think_resume_misroute_reports_the_failed_relay_without_a_retry(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -4903,6 +4906,23 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(f, self.rt.LLMTextFrame) for f in frames))
         self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
                          ['Your words did not reach Claude.'])
+
+    async def test_active_think_resume_misroute_reports_the_failed_relay_without_a_claim(self):
+        question = 'What would you like to focus on?'
+        resume = ('think_resume', {}, None)
+        for reply in (question, ''):
+            with self.subTest(reply=reply):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, title='Office', state='ready', role_ok=True)
+                with patch.object(friday.friday_think, 'latest', return_value=live), patch('sys.stderr'):
+                    _, frames = await self.tool_flow('I want the review shorter.', [('', 1, [resume]),
+                        (reply, 1, [])], think_grant=grant)
+                self.assertNotIn(('dispatch', 'think_resume'), frames)
+                spoken = [f.text for f in frames if isinstance(f, (self.rt.TTSSpeakFrame, self.rt.LLMTextFrame))]
+                expected = ['Your words did not reach Claude.']
+                if reply:
+                    expected.append(reply)
+                self.assertEqual(spoken, expected)
 
     async def test_think_say_sends_only_unsent_speech_after_an_interrupted_acknowledgment(self):
         await self.check_thinking_say_after_interruption({'ok': True}, 'B')
