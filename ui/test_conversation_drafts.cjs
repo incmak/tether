@@ -374,6 +374,27 @@ async function main() {
         assert.equal(await page.locator('.failed-message').count(), 0)
         assert.equal(await box.inputValue(), message)
       })
+      // B1038: a 409 that opens a new conversation keeps the unsent note, without Clear for the new input. The new
+      // thread shows before the refusal (first pass) or arrives with the 409 refresh (second pass).
+      for (const before of [true, false]) {
+        await run(`unsent note survives a new conversation ${before ? 'before' : 'at'} the 409`, width, {},
+          async ({ page, box, hold, advance }) => {
+            const unsent = 'There is text in the Antigravity input box after the failed send. It may be Tether\'s message. ' +
+              'Check it in the terminal before you send again.'
+            await box.fill('Send that fails after its paste')
+            const release = hold('message')
+            await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
+            const moved = advance(second)
+            if (before) await moved
+            release({ status: 409, json: { error: 'Conversation changed. ' + unsent, unsent } })
+            await moved
+            const error = page.locator('.composer-error')
+            await error.filter({ hasText: unsent }).waitFor()
+            assert.equal(await error.textContent(), unsent)
+            assert.equal(await error.getByRole('button').count(), 0, 'Clear would clear the new conversation input')
+            assert.equal(await box.inputValue(), '')
+          })
+      }
       await run('Clear input shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
         const message = 'Keep this while clearing terminal input'
         await box.fill(message)
