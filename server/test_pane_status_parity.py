@@ -47,6 +47,9 @@ def fingerprints():
                                                    # B895's Codex 0.172.0 captures: test_terminal_input, test_footer
                                                    # and test_choice_state check them.
                                                    'codex_0.172.0_model',
+                                                   # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
+                                                   # checks them.
+                                                   'codex_0.170.0_review_pointer',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
@@ -72,6 +75,9 @@ def fingerprints():
                                                    # B812's `agy models` stdout, not a pane: test_antigravity_models checks it.
                                                    'antigravity_1.5.25_models'))
     for path in fixtures:
+        # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
+        if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
+            continue
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
             continue

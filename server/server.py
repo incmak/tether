@@ -43,7 +43,7 @@ import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
-from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
+from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
@@ -70,7 +70,7 @@ from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
-from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
+from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, tracked_tether_delivery, verify_screen_key
 import model_picker
 import prompt_actions
 import notification_priority
@@ -323,7 +323,7 @@ def review_turn_open(entry):
 
 
 def review_turn_source(entry, *, include_open=False):
-    """Return the latest turn, with the preceding completion when a watch ends the transcript."""
+    """Return the latest turn, with the preceding completion when a Tether wake ends the transcript."""
     def classify(records, **options):
         identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
@@ -332,19 +332,19 @@ def review_turn_source(entry, *, include_open=False):
 
     result = classify(notification_records(entry, with_offset=True, require_read=True), include_open=include_open)
     if include_open:
-        if entry.get('agent') == 'antigravity' and result[0] == watches.KIND:
+        if entry.get('agent') == 'antigravity' and result[0] in injected_prompts.WAKE_KINDS:
             records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             return classify(records, include_open=True) if whole else ('unknown', *result[1:])
         return result
     if entry.get('agent') == 'antigravity':
-        if result[0] in ('user', 'unknown', 'unknown-background', watches.KIND):
+        if result[0] in ('user', 'unknown', 'unknown-background', *injected_prompts.WAKE_KINDS):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
             records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             if whole:
                 result = classify(records, latest_turn=True)
-                if result[0] == watches.KIND:
-                    return (*result, classify(records, skip_watch=True))
+                if result[0] in injected_prompts.WAKE_KINDS:
+                    return (*result, classify(records, skip_wakes=True))
             elif result[0] == 'user':
                 result = ('unknown', *result[1:])
     elif result[0] in ('unknown', 'unknown-background'):
@@ -352,17 +352,17 @@ def review_turn_source(entry, *, include_open=False):
         # The wider tail must not credit an earlier turn's prompt to it.
         result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
-    if result[0] == watches.KIND and entry.get('agent') != 'antigravity':
+    if result[0] in injected_prompts.WAKE_KINDS and entry.get('agent') != 'antigravity':
         records = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True)
         result = classify(records, latest_turn=True)
-        if result[0] != watches.KIND:
+        if result[0] not in injected_prompts.WAKE_KINDS:
             return result
-        return (*result, classify(records, skip_watch=True))
+        return (*result, classify(records, skip_wakes=True))
     return result
 
 
-def review_watch_open(entry):
-    return review_turn_source(entry, include_open=True)[0] == watches.KIND
+def review_wake_open(entry):
+    return review_turn_source(entry, include_open=True)[0] in injected_prompts.WAKE_KINDS
 
 
 def review_stall_notice(entry, saved_at, matches):
@@ -1077,6 +1077,11 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
     return result
 
 
+def review_input_empty(entry):
+    """B1179: True only when a strict read shows the input box empty. An unreadable screen raises."""
+    return input_draft(entry, strict=True) is None
+
+
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
     start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
@@ -1108,8 +1113,9 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
-                             watch_open=review_watch_open,
+                             wake_open=review_wake_open,
                              read_stall_notice=review_stall_notice, sampled_status=sampled_status,
+                             input_empty=review_input_empty,
                              **REVIEW_GIT_CALLBACKS)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
@@ -3035,6 +3041,66 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
         return result
 
 
+def _task_stop_notice(config, task, body):
+    """Use the normal Claude queue without disturbing a draft or a permission prompt."""
+    title = task.get('title') or task.get('command') or task['kind']
+    title = ' '.join(''.join(char if char.isprintable() else ' ' for char in title).split())[:80].rstrip()
+    title = title.replace('"', "'") or task['kind']
+    text = (f'[Tether] The user stopped background task "{title}" ({task["id"]}). '
+            'Do not restart it or arm a new waiter for it unless the user asks.')
+    try:
+        with ask_bridge.screen_reply(config):
+            if 'holdEpoch' in body:
+                ask_bridge.pending.check_epoch(config['id'], body)
+            state = fresh_status(config).get('state')
+            if state not in ('Idle', 'Working'):
+                raise RuntimeError('Claude is not at an idle prompt or able to queue a message.')
+            with tracked_tether_delivery(config, text, '[Tether task stop]', injected_prompts.TASK_STOP) as wire:
+                try:
+                    delivery = send_text(config, wire, state, held=True, exact=True)
+                except UnconfirmedDelivery:
+                    raise  # Enter may have reached Claude.
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    try:
+                        clear_unsent(config, wire)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                    raise
+        return {'notice': 'queued' if delivery == 'queued' else 'sent'}
+    except DraftUnverified:
+        return {'notice': 'not-sent', 'reason': 'Tether could not verify the stop notice before sending it.'}
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else 'Could not confirm delivery in the terminal.'
+        return {'notice': 'not-sent', 'reason': reason}
+
+
+def _stop_background_task(body):
+    pane, thread = body.get('session'), body.get('thread')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane) or not isinstance(thread, str) or not thread:
+        raise ValueError('Select a tab and its current conversation.')
+    with SEND_LOCK:
+        config = choose(pane, allow_stale=False)
+        _check_tab_write(config, thread)
+        if config['agent'] != 'claude':
+            raise ValueError('Select a Claude conversation.')
+        if thread != helper_tabs.verified_thread(config) or config.get('ambiguous') or not config.get('transcript'):
+            raise pane_transition.Conflict(SEND_CONVERSATION_CHANGED)
+
+        def check_identity():
+            try:
+                verify(config, identity_only=True)
+            except ConversationChanged as exc:
+                raise pane_transition.Conflict(str(exc)) from exc
+
+        check_identity()
+        task = body.get('task')
+        result = live_state.stop_task(config, task, notify=partial(_task_stop_notice, config, body=body),
+                                      check_identity=check_identity)
+        audit.record('task.stop', 'Stopped a background task', pane=pane, thread=thread, task=task,
+                     notice=result['notice'])
+        return result
+
+
 @contextmanager
 def ask_hold(pane, thread, ask_id, reason, *, due=False):
     """Hold the Attention lock while the ask is current, else raise RuntimeError(reason). A Teams answer makes its
@@ -4876,11 +4942,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
                 return
             if self.path == '/mobile/api/stop-task':
-                config = choose(body.get('session'), allow_stale=False)
-                if config['agent'] != 'claude':
-                    raise ValueError('Select a Claude conversation.')
-                # No pane guard: this signals the task's own process group and sends nothing to the Claude screen.
-                self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
+                self.respond(200, _stop_background_task(body))
                 return
             if self.path == '/mobile/api/shell':
                 command = body.get('command')

@@ -1,0 +1,8 @@
+✻ Worked for 4s · 1 shell, 1 monitor still running
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ [Tether] The user stopped background task "Probe background shell" (b00000001). Do not restart it or arm a new
+  waiter for it unless the user asks.
+
+  [Tether id 0000000000000000][7m [0m
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on · 1 shell, 1 monitor

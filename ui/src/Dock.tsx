@@ -6,6 +6,7 @@ import { CommandCenterCard } from './CommandCenterCard'
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
+import { useTaskStop } from './taskStop'
 import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
@@ -400,24 +401,16 @@ function CronList({ crons, scheduled }: { crons: FooterCron[]; scheduled?: Recor
 export function LiveSheet({ api, pane, show, taskDetails, crons, scheduled, onClose, onTerminal }: { api: Api; pane: Pane; show: 'goal' | 'tasks' | 'crons'; taskDetails?: FooterTask[]; crons?: FooterCron[]; scheduled?: Record<string, ScheduledRun>; onClose: () => void; onTerminal: () => void }) {
   useTetherZone()
   const modal = useModal(true, onClose)
-  const [stopping, setStopping] = useState<string | null>(null)
-  const [stopError, setStopError] = useState('')
   const fetcher = useCallback((signal: AbortSignal) => api<LiveState>(`live?session=${encodeURIComponent(pane.id)}`, undefined, signal), [api, pane.id])
   const { data: state, error, refresh } = usePolling(fetcher, 5000)
-  const stop = async (task: string) => {
-    if (!window.confirm('Stop this shell?')) return
-    setStopping(task); setStopError('')
-    try { await api('stop-task', { session: pane.id, thread: state?.thread, holdEpoch: state?.holdEpoch, task }); await refresh() }
-    catch (error) { setStopError(error instanceof Error ? error.message : 'Could not stop this shell.') }
-    finally { setStopping(null) }
-  }
+  const { stopped, button: stopButton, messages: stopMessages } = useTaskStop(api, pane, state, refresh)
   const goal = state?.goal
   // These come from Claude's hooks with the footer, not from the live endpoint.
   const hookTasks = (show === 'tasks' && taskDetails !== undefined) || show === 'crons'
   return <dialog {...modal} className="sheet live-sheet" aria-labelledby="live-title">
     <div className="sheet-heading"><h2 id="live-title">{show === 'goal' ? 'Goal' : show === 'crons' ? 'Scheduled jobs' : 'Background tasks'}</h2><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     {!hookTasks && error && <p className="live-empty" role="alert">Could not load: {error}</p>}
-    {stopError && <p className="live-empty" role="alert">{stopError}</p>}
+    {stopMessages}
     {!hookTasks && !state && !error && <Loading className="live-empty" />}
     {state && show === 'goal' && (goal ? <div className="live-goal">
       <p className="live-label">Condition</p>
@@ -431,15 +424,16 @@ export function LiveSheet({ api, pane, show, taskDetails, crons, scheduled, onCl
     {show === 'crons' && <CronList crons={crons ?? []} scheduled={scheduled} />}
     {hookTasks && show === 'tasks' && (taskDetails?.length ? <ul className="live-tasks hook-tasks">{taskDetails.map(task => <li key={task.id}>
       <p className="live-task-title">{task.type === 'monitor' ? <Gauge size={15} /> : task.type === 'shell' ? <Terminal size={15} /> : <Layers size={15} />}<strong>{task.description || task.type || 'Task'}</strong></p>
-      <p className="live-meta">{task.type || 'Task'}{task.status ? ` · ${task.status}` : ''}{task.started != null && <> · <Elapsed since={task.started * 1000} /></>}</p>
+      <p className="live-meta">{task.type || 'Task'}{stopped.has(task.id) ? ' · stopped' : task.status ? ` · ${task.status}` : ''}{task.started != null && <> · <Elapsed since={task.started * 1000} /></>}</p>
       {task.command && <code className="live-command">{task.command}</code>}
+      {(task.type === 'shell' || task.type === 'monitor') && task.status === 'running' && !task.id.startsWith('pending:') && stopButton(task.id, task.description || task.command || task.type)}
     </li>)}</ul> : <p className="live-empty">No background tasks in this conversation.</p>)}
     {!hookTasks && state && show === 'tasks' && (state.tasks.length ? <ul className="live-tasks">{[...state.tasks.filter(task => task.state === 'running').reverse(), ...state.tasks.filter(task => task.state !== 'running').reverse().slice(0, 5)].map(task => <li key={task.id}>
       <p className="live-task-title">{task.kind === 'monitor' ? <Gauge size={15} /> : <Terminal size={15} />}<strong>{task.title || task.command}</strong></p>
-      <p className="live-meta">{task.kind === 'monitor' ? 'Monitor' : 'Shell'} · {task.state === 'running' ? 'Running' : 'Ended'} · {task.id}{task.started ? ` · started ${fmtDateTime(task.started * 1000)}` : ''}</p>
+      <p className="live-meta">{task.kind === 'monitor' ? 'Monitor' : 'Shell'} · {stopped.has(task.id) ? 'Stopped' : task.state === 'running' ? 'Running' : 'Ended'} · {task.id}{task.started ? ` · started ${fmtDateTime(task.started * 1000)}` : ''}</p>
       {task.title && <code className="live-command">{task.command}</code>}
       {task.output ? <pre className="live-output">{task.output}</pre> : <p className="live-meta">No output yet.</p>}
-      {task.kind === 'shell' && task.state === 'running' && <div className="live-actions"><button type="button" disabled={stopping !== null} onClick={() => void stop(task.id)}>{stopping === task.id ? 'Stopping…' : 'Stop'}</button></div>}
+      {(task.kind === 'shell' || task.kind === 'monitor') && task.state === 'running' && stopButton(task.id, task.title || task.command)}
     </li>)}</ul> : <p className="live-empty">No background tasks in this conversation.</p>)}
     <div className="live-actions"><button type="button" className="secondary" onClick={() => { onClose(); onTerminal() }}><SquareTerminal size={16} />Open terminal</button></div>
   </dialog>

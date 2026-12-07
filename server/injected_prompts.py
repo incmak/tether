@@ -22,6 +22,8 @@ ROOT = paths.CACHE / 'injected'
 PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 DELIVERY_LINE = re.compile(r'\r?\n\r?\n\[Tether id ([0-9a-f]{16})\][ \t\r\n]*\Z')
 UNKNOWN_RECEIPT = 'unknown-receipt'
+TASK_STOP = 'task-stop'
+WAKE_KINDS = (watches.KIND, TASK_STOP)
 _lock = threading.Lock()
 _sending = [threading.Lock() for _ in range(32)]
 

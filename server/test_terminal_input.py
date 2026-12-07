@@ -21,6 +21,7 @@ import terminal_input as terminal
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 CODEX_MODEL_CAPTURES = FIXTURES / 'codex_0.172.0_model'
+CODEX_REVIEW_POINTER_CAPTURES = FIXTURES / 'codex_0.170.0_review_pointer'
 
 
 def frame(name, suffix='txt'):
@@ -1091,6 +1092,65 @@ class SubmitTimingTests(unittest.TestCase):
                     self.entry['agent_version'] = '0.172.0'
                 terminal.submit(self.entry, message, run)
                 self.assertEqual(self.enters, [0])
+
+    def replay_codex_review_pointer(self, screen, width):
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
+                geometry = f'tether-width={width + 3}\n' if command[-1] == 'tether-width=#{pane_width}' else ''
+                return Mock(stdout=screen + geometry)
+            return self.run_tmux(command, **kwargs)
+
+        return run
+
+    def test_live_codex_0_170_review_pointer_drafts_send_once(self):
+        fixtures = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())
+        for name, case in fixtures.items():
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                screen = (CODEX_REVIEW_POINTER_CAPTURES / f'{name}.ansi').read_text()
+                terminal.submit(self.entry, case['message'], self.replay_codex_review_pointer(screen, case['width']))
+                self.assertEqual(self.enters, [0])
+
+    def test_live_codex_0_170_review_pointer_refuses_incomplete_drafts(self):
+        case = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())['live_120']
+        screen = (CODEX_REVIEW_POINTER_CAPTURES / 'live_120.ansi').read_text()
+        for name, capture, message in (
+                ('missing last row', screen.replace(f"  {case['rows'][-1]}\n", '', 1), case['message']),
+                ('truncated second row', screen.replace(case['rows'][1], 'files/9c097a99', 1), case['message']),
+                ('extra character', screen, case['message'] + '!')):
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, message, self.replay_codex_review_pointer(capture, case['width']))
+                self.assertEqual(self.enters, [])
+
+    def test_live_codex_review_pointer_refuses_when_version_is_unmodeled(self):
+        case = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())['live_120']
+        screen = (CODEX_REVIEW_POINTER_CAPTURES / 'live_120.ansi').read_text()
+        for version in ('0.169.0', None):
+            with self.subTest(version=version):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = version
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, case['message'], self.replay_codex_review_pointer(screen, case['width']))
+                self.assertEqual(self.enters, [])
+
+    def test_live_codex_0_170_review_pointer_draft_rows_and_geometry(self):
+        fixtures = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())
+        for name, case in fixtures.items():
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                screen = (CODEX_REVIEW_POINTER_CAPTURES / f'{name}.ansi').read_text()
+                width = case['width']
+                run = Mock(return_value=Mock(stdout=screen + f'tether-width={width + 3}\n'))
+                draft = terminal.prompt_draft(self.entry, run)
+                self.assertEqual(run.call_args.args[0][-1], 'tether-width=#{pane_width}')
+                self.assertEqual(draft, case['rows'])
+                self.assertIs(draft.exact_codex_wrap, True)
+                self.assertEqual(draft.width, width)
 
     def test_replayed_newline_only_matches_when_the_wrap_is_provable(self):
         for name, message, explicit in (
