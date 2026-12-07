@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import subprocess
@@ -70,6 +71,15 @@ THINK_ARGS = (
     '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
     '--append-system-prompt', THINK_RULES,
 )
+SAFE_JOB_ERRORS = frozenset((
+    str(terminal_input.DraftUnverified()),
+    str(terminal_input.DraftUnverified(too_long=True)),
+    terminal_input.DeliveryUncertain.ENTER_MESSAGE,
+    terminal_input.DeliveryUncertain.HANDOFF_MESSAGE,
+    'The draft transcript changed.',
+    'There is an unsent draft in the agent input. Clear it, then send again.',
+    'The message contains terminal control characters.',
+))
 
 
 def _locked(folder):
@@ -400,6 +410,19 @@ def _job(folder, expected, runtime, *, profile=None, context=None):
         gone = (isinstance(exc, notes.NotesError) and str(exc) == GONE
                 or isinstance(exc, terminal_input.ConversationChanged))
         error = GONE if gone else str(exc) if isinstance(exc, notes.NotesError) else failure
+        if not gone and not isinstance(exc, notes.NotesError):
+            # Exception text can contain a command, prompt, or path. Only log known messages.
+            detail = str(exc)
+            if detail not in SAFE_JOB_ERRORS:
+                if isinstance(exc, OSError) and exc.errno:
+                    detail = os.strerror(exc.errno)
+                elif isinstance(exc, subprocess.CalledProcessError):
+                    detail = f'Command exited with status {exc.returncode}.'
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    detail = 'Command timed out.'
+                else:
+                    detail = f'{failure} Exception message omitted.'
+            print(f'Friday thinking: {type(exc).__name__}: {detail}', file=sys.stderr)
         _fail(folder, expected, runtime, error, failed=launching or gone, cleanup=launching)
 
 

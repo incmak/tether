@@ -2,7 +2,7 @@
 import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
 import hashlib
 import json
 import shlex
@@ -175,6 +175,24 @@ class ThinkingTests(unittest.TestCase):
         self.assertIn('Claude does not trust', self.saved()['error'])
         self.assertEqual(self.kills, [PANE])
         self.send.assert_not_called()
+
+    def test_send_failure_logs_safe_exception_details_and_keeps_the_spoken_error(self):
+        self.start()
+        error = think.terminal_input.DraftUnverified()
+        self.send.side_effect = error
+        with patch.object(think.sys, 'stderr', new_callable=StringIO) as stderr:
+            self.jobs.pop(0)()
+        self.assertEqual(stderr.getvalue(), f'Friday thinking: DraftUnverified: {error}\n')
+        self.assertEqual(self.saved()['error'], 'The words did not reach the thinking chat.')
+
+    def test_send_failure_omits_untrusted_exception_text(self):
+        self.start()
+        self.send.side_effect = RuntimeError('Private words in /srv/example/private')
+        with patch.object(think.sys, 'stderr', new_callable=StringIO) as stderr:
+            self.jobs.pop(0)()
+        self.assertEqual(stderr.getvalue(), 'Friday thinking: RuntimeError: The words did not reach the thinking chat. '
+                                            'Exception message omitted.\n')
+        self.assertEqual(self.saved()['error'], 'The words did not reach the thinking chat.')
 
     def test_one_open_chat_turn_order_and_asked_then_close(self):
         started = self.start()

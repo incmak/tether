@@ -435,6 +435,39 @@ class SubmitTimingTests(unittest.TestCase):
             self.assert_refuses_unverified_input(
                 picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
 
+    def test_claude_skill_arguments_before_enter(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Hello.', 'Check the second option.'):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                proof = {}
+                terminal.submit(self.entry, f'/grill-me {words}', run, proof=proof)
+                self.assertEqual(proof, {'delivered': True})
+                self.assertEqual(len(self.enters), 1)
+
+    def test_claude_skill_cursor_does_not_hide_a_changed_draft(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Different words.', 'Hello. '):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, '/grill-me Hello.', run)
+                self.assertFalse(self.enters)
+
     def test_claude_model_picker_during_settle_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
 

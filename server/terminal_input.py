@@ -3673,6 +3673,10 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         complete = claude_box
         if complete:
             width = _terminal_columns(lines[end].rstrip()) - 4  # Two columns on each side.
+            # Claude 2.1.337 draws an extra reverse-video cell after some drafts, including slash skills.
+            # Remove only that cell in a verified composer. Keep any spaces the user typed before it.
+            if not read_only and not exact and styled.split('\n')[end - 1].endswith('\x1b[7m \x1b[0m'):
+                lines[end - 1] = lines[end - 1][:-1]
     if exact:
         if EXACT_DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
             raise DraftError('The terminal draft cannot be copied exactly.')
