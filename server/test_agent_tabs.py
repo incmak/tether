@@ -414,6 +414,19 @@ class AgentTabsTests(unittest.TestCase):
         self.test_send.assert_called_once_with(newer, 'Run a test.', 'Idle', held=True)
         self.test_start.assert_not_called()
 
+    def test_start_test_refuses_a_tab_that_another_start_just_gave_a_task(self):
+        # Two starts at once: both see the tab free outside the lock; under the lock the second sees the first send.
+        self.mock_test_starts()
+        record = self.mark_test_tab(self.entries[1])
+        self.test_load.side_effect = None
+        self.test_load.return_value = True, dict(record, before=agent_tabs.helper_tabs.digest(self.reply.return_value))
+        status, reply = self.start_test_tab()
+        self.assertEqual(reply['error'], 'That test tab is busy with another task. Wait for it, then start again.')
+        self.assertGreaterEqual(status, 400)
+        self.test_start.assert_not_called()
+        self.test_send.assert_not_called()
+        self.test_save.assert_not_called()
+
     def test_start_test_returns_send_conflict_without_starting_another_tab(self):
         self.mock_test_starts()
         record = self.mark_test_tab(self.entries[1])
@@ -1347,6 +1360,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(self.payload(), dict(action='start', session='%12', message='task', review=False,
                                              context=False, agent='claude', owner='%12', test=True))
         self.assertNotIn('test', cli.arguments(['start', 'task']))
+        self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 60})  # a reuse is a guarded send, like send
 
     def test_start_test_refuses_conflicting_flags_and_requires_a_task(self):
         for flag, values in (('--reviews-me', []), ('--review-it', []), ('--role', ['advisor']),

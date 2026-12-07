@@ -326,7 +326,8 @@ def _helper(entries, pane):
                  if entry['id'] == pane and entry.get('agent') in ('claude', 'codex')), None)
 
 
-def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None):
+def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
+    """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
     message = body.get('message')
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 20000:
@@ -353,6 +354,8 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             raise RuntimeError('Messaging is unavailable for that helper.')
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
+        if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):
+            raise RuntimeError('That test tab is busy with another task. Wait for it, then start again.')
         previous = dict(record)
         record = dict(record, sent_at=time.time(), before=digest(last_reply(helper)))
         write_record(pane, previous, record, run)

@@ -370,7 +370,7 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
     pane, name = entry['id'], helper_tabs.visible_name(entry)
     _, result = helper_tabs.send_message(
         {'pane': pane, 'message': body['message']}, caller, entries, run, status, send, last_reply, lock,
-        before_send=lambda helper: _before_helper_send(helper, run))
+        before_send=lambda helper: _before_helper_send(helper, run), answered=True)
     review_links.agent_prompt(pane, sender=caller['id'], sender_thread=owner_thread,
                               worker_thread=helper_tabs._thread(entry) or '')
     audit.record('tab.reuse', f"Reused test tab {name} ({entry['agent']})", pane=pane)

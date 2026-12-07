@@ -168,7 +168,7 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' else 30) as response:
+            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' or body.get('test') else 30) as response:
                 result = json.loads(response.read(262144))
             if body['action'] == 'name':
                 if result['name'] is None:

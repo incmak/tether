@@ -67,8 +67,8 @@ Mak approved these rules to cut agent usage. They stay after the test pause ends
 - A test or a one-off live probe that starts a real agent in tmux uses `private_tmux` from `server/test_tmux_isolation.py`.
   A raw `tmux -S ... kill-server` leaves the Codex app-server daemon running: it leaves the pane's process tree (B632).
 - A live check that needs a real Tether tab uses `agent_tab_cli.py start --test --agent claude|codex "TASK"`.
-  The first call starts a test tab. Each later `--test` call with the same agent sends the task to your idle test tab
-  instead of a new tab (B1149). Keep its conversation: do not `/clear` it. `list` shows your test tabs.
+  The first call starts a test tab. Each later `--test` call with the same agent, `--model`, `--effort` and `--cwd`
+  sends the task to your idle test tab instead of a new tab (B1149). Keep its conversation: do not `/clear` it. `list` shows your test tabs.
   Close them with `close --pane %N` when the item is done. A check of how Tether starts, links or closes tabs
   (first run, sign-in, review links) needs a fresh tab: start it without `--test`.
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
