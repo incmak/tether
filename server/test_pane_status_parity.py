@@ -42,6 +42,8 @@ def fingerprints():
                                                    'claude_2.1.337_dialogs',
                                                    # B695's captures: test_claude_screen_parsers checks the new keys.
                                                    'claude_2.1.337_screen_keys', 'claude_2.1.332_approvals',
+                                                   # B1125's auto-block countdowns are covered by test_auto_block.
+                                                   'claude_2.1.337_auto_block',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',

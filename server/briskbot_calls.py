@@ -3,16 +3,20 @@ from http.client import HTTPException
 import json
 import os
 from pathlib import Path
+import tempfile
+import threading
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from call_audio import MAX_RECORDING
+import paths
 from urgent_call import CallRefused
 
 HTTP_TIMEOUT = 10
 MAX_RESPONSE = 1024 * 1024
 TONE_KEYS = {f'tone{digit}': digit for digit in '0123456789'} | {'star': '*', 'pound': '#'}
+_lock = threading.Lock()
 
 
 class BotError(Exception):
@@ -39,18 +43,118 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _config():
-    url, filename = os.environ.get('BRISKBOT_URL'), os.environ.get('BRISKBOT_POST_TOKEN_FILE')
-    if not url or not filename:
-        raise CallRefused('BriskBot calls not configured')
+def _valid_token(token):
+    return isinstance(token, str) and bool(token) and all(33 <= ord(char) <= 126 for char in token)
+
+
+def _read_token(filename):
+    if not filename:
+        return 'missing', ''
     try:
-        url = https_url(url, origin=True)
         token = Path(filename).expanduser().read_text(encoding='ascii').strip()
-        if not token or not all(33 <= ord(char) <= 126 for char in token):
-            raise ValueError
-    except (OSError, ValueError, BotError, RuntimeError):
-        raise CallRefused('BriskBot calls not configured') from None
-    return url, token
+        if _valid_token(token):
+            return 'ok', token
+    except FileNotFoundError:
+        return 'missing', ''
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return 'invalid', ''
+
+
+def _read_saved():
+    path = paths.CALLS_CONFIG
+    try:
+        path.lstat()  # A broken Tether file still overrides the environment.
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {}
+    try:
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        return saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _read_config():
+    url, address = '', 'invalid'
+    env = 'BRISKBOT_URL' in os.environ or 'BRISKBOT_POST_TOKEN_FILE' in os.environ
+    saved = _read_saved()
+    if saved is None:
+        raw_url = os.environ.get('BRISKBOT_URL')
+        filename = os.environ.get('BRISKBOT_POST_TOKEN_FILE')
+        source = 'env' if raw_url or filename else None
+        if not raw_url:
+            address = 'missing'
+        token_state, token = _read_token(filename)
+    else:
+        source = 'tether'
+        raw_url = saved.get('url')
+        token = saved.get('token')
+        if _valid_token(token):
+            token_state = 'ok'
+        else:
+            token_state, token = ('invalid' if 'token' in saved else 'missing'), ''
+    try:
+        url = https_url(raw_url, origin=True)
+        address = 'ok'
+    except BotError:
+        pass
+    return dict(source=source, url=url, address=address, token=token_state, env=env), token
+
+
+def _config():
+    with _lock:
+        state, token = _read_config()
+    if state['address'] != 'ok' or state['token'] != 'ok':
+        raise CallRefused('BriskBot calls not configured')
+    return state['url'], token
+
+
+def setup_state():
+    with _lock:
+        return _read_config()[0]
+
+
+def _write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}-', delete=False) as out:
+        temp = Path(out.name)
+        try:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def connect(url, token):
+    try:
+        origin = https_url(url, origin=True)
+    except BotError:
+        raise ValueError('Enter an HTTPS address for BriskBot.') from None
+    if not isinstance(token, str):
+        raise ValueError('Paste the posting token.')
+    token = token.strip()
+    if len(token) > 4096 or (token and not _valid_token(token)):
+        raise ValueError('Enter a valid posting token.')
+    with _lock:
+        if not token:
+            token = (_read_saved() or {}).get('token')
+            if not _valid_token(token):
+                raise ValueError('Paste the posting token.')
+        config = paths.CALLS_CONFIG
+        config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.parent.chmod(0o700)
+        _write(config, json.dumps({'url': origin, 'token': token}).encode('utf-8'))
+    return origin
+
+
+def disconnect():
+    with _lock:
+        paths.CALLS_CONFIG.unlink(missing_ok=True)
 
 
 def available():

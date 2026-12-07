@@ -188,6 +188,18 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn(('hangup', None), self.bot.requests)
         self.planner.finish.assert_called_once_with('test-call-id', 'declined', told=[])
 
+    def test_end_keys_at_the_gate_hang_up_without_opening_the_ask(self):
+        for key in ('#', '0'):
+            with self.subTest(key=key):
+                self.clock.now = 0
+                self.planner.finish.reset_mock()
+                self.make()
+                self.bot.gate_tones = [tone(1, key)]
+                self.assertEqual(self.run_session(), ['gate', 'No changes.', 'bye'])
+                self.assertNotIn(('record', RECORD), self.bot.requests)
+                self.assertEqual(self.bot.requests[-1], ('hangup', None))
+                self.planner.finish.assert_called_once_with('test-call-id', 'answered', told=[])
+
     def test_gate_key_opens_the_ask_and_zero_ends_without_transcribing(self):
         self.make()
         self.bot.records = [self.stopped_record('0', 'Do not transcribe this')]
@@ -281,7 +293,7 @@ class DriverTests(unittest.TestCase):
                 self.bot.records = ['private transcript', 'Yes!', self.keypad('0', 21)]
                 heard = self.run_session()
                 self.assertIn(speech, heard)
-                self.assertIn('Back to The tab: Fix the private queue?', heard)
+                self.assertIn('Back to The tab: Fix the private queue? Say your answer, then press hash.', heard)
                 self.assertEqual(heard[-2], summary)
                 self.summary.assert_called_once_with(summary)
                 self.log.assert_any_call('ask_end', call_id='test-call-id', tab='The tab', ask='ask-a', outcome=outcome)
@@ -826,6 +838,67 @@ class CallWiringTests(unittest.TestCase):
         self.status = self.enterContext(mock.patch.object(server, 'live_status', return_value={'state': 'Idle'}))
         self.store = self.enterContext(mock.patch.object(server.attention, 'STORE'))
         self.store.ask.return_value = dict(id='ask-a', later=None, snoozed_until=None)
+
+    def test_planner_thread_starts_unconfigured_and_checks_config_on_every_tick(self):
+        s = self.server
+        with mock.patch.object(s.DRIVER, 'recover'), mock.patch.object(s.PLANNER, 'tick') as tick, \
+             mock.patch.object(s.urgent_call_api, 'configure') as configure, \
+             mock.patch.object(s.briskbot_calls, 'available', side_effect=[False, True, False]) as available, \
+             mock.patch.object(s, 'threading') as threading_module, \
+             mock.patch.object(s, 'time', wraps=s.time) as clock:
+            clock.sleep.side_effect = [None, None, StopIteration]
+            s._start_calls()
+            thread = threading_module.Thread
+            thread.return_value.start.assert_called_once_with()
+            configure.assert_called_once_with(settings=s.CALL_SETTINGS, pins=s.PINS, planner=s.PLANNER, driver=s.DRIVER,
+                                              record=mock.ANY)
+            available.assert_not_called()
+            with self.assertRaises(StopIteration):
+                thread.call_args.kwargs['target']()
+        self.assertEqual(available.call_count, 3)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(15)] * 3)
+        self.store.call_candidates.assert_called_once_with(mock.ANY)
+        now = self.store.call_candidates.call_args.args[0]
+        self.assertEqual(tick.call_count, 3)
+        self.assertEqual([call.args[0] for call in tick.call_args_list], [[], self.store.call_candidates.return_value, []])
+        self.assertEqual(tick.call_args_list[1].kwargs, {'now': now})
+
+    def test_unconfigured_tick_expires_persisted_call_so_connect_can_succeed(self):
+        s = self.server
+        now = s.time.time()
+        payload = dict(action='connect', url='https://bot.example', token='dummy-secret')
+        for age in (urgent_call.CALL_MAX + 1, urgent_call.CALL_MAX - 1):
+            with self.subTest(age=age), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'planner.json'
+                place = mock.Mock(return_value='call-id')
+                planner = urgent_call.Planner(path, clock=lambda: now, place=place)
+                ask = dict(id='ask-a', pane='%2', grace_end=now - age, opened=False, snoozed=False, later=False)
+                self.assertEqual(planner.tick([ask], now=now - age)['placed'], 'call-id')
+                saved = urgent_call.Planner(path, clock=lambda: now, place=place)
+                self.assertEqual(saved.status()['live'], 'call-id')
+                place.reset_mock()
+                config = Path(folder) / 'config/calls/briskbot.json'
+                with mock.patch.object(s, 'PLANNER', saved), mock.patch.object(s.DRIVER, 'recover'), \
+                     mock.patch.object(s, 'threading') as threads, mock.patch.object(s, 'time') as clock, \
+                     mock.patch.object(s.urgent_call_api, '_parts', {}), mock.patch.object(s.approval, 'require'), \
+                     mock.patch.object(s.urgent_call_api.call_setup, 'worker_state', return_value={'state': 'stopped'}), \
+                     mock.patch.object(s.audit, 'record'), mock.patch.dict('os.environ', {}, clear=True), \
+                     mock.patch.object(s.paths, 'CALLS_CONFIG', config, create=True):
+                    clock.time.return_value = now
+                    clock.sleep.side_effect = StopIteration
+                    s._start_calls()
+                    with self.assertRaises(StopIteration):
+                        threads.Thread.call_args.kwargs['target']()
+                    if age > urgent_call.CALL_MAX:
+                        self.assertIsNone(urgent_call.Planner(path).status()['live'])
+                        self.assertTrue(s.urgent_call_api.act(None, payload)['available'])
+                    else:
+                        with self.assertRaisesRegex(s.urgent_call_api.Refused, 'A call is live now') as error:
+                            s.urgent_call_api.act(None, payload)
+                        self.assertEqual(error.exception.status, 409)
+                        self.assertFalse(config.exists())
+                place.assert_not_called()
+        self.store.call_candidates.assert_not_called()
 
     def test_send_rechecks_ask_and_thread_before_tether_broadcast(self):
         self.store.holding.side_effect = lambda pane, thread, ask_id, due: nullcontext(ask_id == 'ask-a' and due)

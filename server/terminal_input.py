@@ -549,6 +549,28 @@ def capture_screen(entry, lines=80, run=subprocess.run):
 
 
 COUNTDOWN = re.compile(r'(block\s+this\s+request\s+in\s+)(?:\d+[:hms.]?\s?)+', re.I)
+AUTO_BLOCK_NOTICE = detection_rules.pattern('claude', 'AUTO_BLOCK_NOTICE', groups=2)
+
+
+def claude_auto_block(screen, card=None):
+    """Read the auto-block countdown immediately above the approval question. `card`: approval(screen, True)."""
+    card = approval(screen, True) if card is None else card
+    if card is None:
+        return None
+    tail = [line.strip() for line in card['text'].rstrip().splitlines()[-3:]]
+    for count, line in enumerate(reversed(tail), 1):
+        if line.startswith('⚠ Claude Code will automatically block this request in'):
+            match = AUTO_BLOCK_NOTICE.fullmatch(' '.join(tail[-count:]))
+            if match:
+                # The card hides box rules. Check the physical rows so command text stays inside its box.
+                rows = '\n'.join(row.strip() for row in ANSI_SGR.sub('', screen).splitlines())
+                above, _, _ = rows.rpartition('\nDo you want to proceed?\n')
+                if above.rstrip().splitlines()[-count:] == tail[-count:]:
+                    return int(match[1]) * 60 + int(match[2])
+            break
+    return None
+
+
 DIALOG_FRAME = detection_rules.pattern('common', 'DIALOG_FRAME')
 APPROVAL_QUESTION = detection_rules.pattern('common', 'APPROVAL_QUESTION')
 # The second and later rows of a Claude permission prompt. Claude Code 2.1.337 builds them from fixed words around
@@ -2471,6 +2493,14 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
                                   parse_screen=parse_screen, read_only=read_only)
             if entry['agent'] == 'claude':
                 status = ask_bridge.overlay(entry, status)
+                ask = (status.get('attention') or {}).get('askBridge')
+                if ((status['state'] == 'Approval' and status.get('approval'))
+                        or (status['state'] == 'Input needed' and ask and ask.get('kind') not in ('ask', 'plan'))):
+                    # The memoized card: a frame that holds still is parsed once (test_pane_status_memo).
+                    card = parse_screen(_claude_approval, screen)
+                    left = claude_auto_block(screen, card) if card else None
+                    if left is not None:
+                        status['autoBlock'] = {'left': left}
         text_id = (status.get('approval') or {}).get('id')
         if text_id and styled_screen is not None and entry['agent'] != 'claude':
             trust = bool((parse_screen(approval, screen) or {}).get('_trust'))

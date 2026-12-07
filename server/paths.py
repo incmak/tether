@@ -50,6 +50,8 @@ PARSERS = Path(os.environ.get('TETHER_PARSERS') or CACHE / 'parsers')
 TETHER = Path(os.environ.get('TETHER_HOME') or HOME / '.tether')  # session projects (projects.py)
 SHARE = Path(os.environ.get('TETHER_SHARE') or TETHER / 'share')
 CONFIG = Path(os.environ.get('MOBILE_TMUX_CONFIG') or HOME / '.config/mobile-tmux')
+# The calls feature owns this folder (0700) and its one file; no override, so it never takes over a shared folder.
+CALLS_CONFIG = CONFIG / 'calls' / 'briskbot.json'
 ATTENTION = Path(os.environ.get('TETHER_ATTENTION') or CACHE / 'attention.json')  # Attention mode asks (attention.py)
 ASK_RESERVATIONS = Path(os.environ.get('TETHER_ASK_RESERVATIONS') or CONFIG / 'ask-reservations.json')
 URGENT_CALLS = Path(os.environ.get('TETHER_URGENT_CALLS') or CACHE / 'urgent-calls.json')  # urgent call planner (urgent_call.py)

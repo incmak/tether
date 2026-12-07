@@ -5,6 +5,7 @@ Paths go in and out as ~/... where ~ is the root. Every path is resolved (symlin
 Secret paths (folders in media_files.PRIVATE, file names that match media_files.SECRET) are hidden. POST files/secrets opens a
 10-minute window, kept on the server, in which list, stat and preview show them. Downloads, zips, search and every write stay
 blocked for secret paths, window or not.
+The Calls credential folder is hidden even during that window.
 
 Writes never follow symlinks after the root check: folders are opened one component at a time from the root with O_NOFOLLOW,
 and every change uses those folder descriptors (openat-style). A symlink as the item to change is refused. Delete moves items
@@ -190,10 +191,15 @@ def lexical(text, root):
 def locate(text, root, allow_secret=False):
     """(lexical path, real path, is_dir, secret) for a read. A secret path passes only when allowed and the window is open."""
     lex = lexical(text, root)
+    calls = paths.CALLS_CONFIG.parent.resolve()
+    if inside(lex, calls):
+        raise hidden_secret()
     try:
         real = lex.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
+    if inside(real, calls):
+        raise hidden_secret()
     if not inside(real, root):
         raise outside()
     if in_copy_stage(real, root):
@@ -264,11 +270,14 @@ def exists_at(folder, name):
         return False
 
 
-def claim(name, is_dir, create):
+def claim(name, is_dir, create, *, destination=None):
     """Run create(candidate) for name, "name (2)", ... until one does not raise FileExistsError. Returns (name, result)."""
+    calls = paths.CALLS_CONFIG.parent.resolve() if destination is not None else None
     for candidate in numbered(name, is_dir):
         if len(candidate.encode()) > 255:
             break
+        if calls is not None:
+            refuse_calls_write(destination / candidate, calls)
         try:
             return candidate, create(candidate)
         except FileExistsError:
@@ -306,7 +315,7 @@ def entry_row(name, path_text, is_dir, link, st, secret):
             'git': None}
 
 
-def scan_entry(dirent, folder_lex, root, show_hidden, window):
+def scan_entry(dirent, folder_lex, root, show_hidden, window, calls):
     """One list/search row for a scandir entry, or None when it is left out."""
     name = dirent.name
     if COPY_STAGE.fullmatch(name) or (name.startswith('.') and not show_hidden):
@@ -322,6 +331,8 @@ def scan_entry(dirent, folder_lex, root, show_hidden, window):
             target = Path(dirent.path)
             st = dirent.stat(follow_symlinks=False)
     except (OSError, RuntimeError):
+        return None
+    if inside(target, calls):
         return None
     is_dir = stat.S_ISDIR(st.st_mode)
     secret = is_secret(folder_lex / name, root, is_dir) or is_secret(target, root, is_dir)
@@ -343,8 +354,10 @@ def git_info(folder, root):
         return shown(top, root), None, {}
     branch, changes = repo_panel.parse_status(out)
     states, top_parts = {}, parts_of(top, root)
+    calls = paths.CALLS_CONFIG.parent.resolve()
     for path, item in changes.items():
-        if in_copy_stage(top / path, root) or secret_parts(top_parts + Path(path).parts, path.endswith('/')):
+        if (inside(top / path, calls) or in_copy_stage(top / path, root)
+                or secret_parts(top_parts + Path(path).parts, path.endswith('/'))):
             continue  # a badge must not reveal a hidden file
         if rel:
             if not path.startswith(rel + '/'):
@@ -382,6 +395,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
     if not is_dir:
         raise invalid('That is not a folder.')
     window = window_open()
+    calls = paths.CALLS_CONFIG.parent.resolve()
     entries, leases, truncated = [], [], False
     try:
         with os.scandir(real) as items:
@@ -392,7 +406,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
                 if dirent.name.endswith(COPY_LEASE_SUFFIX) and COPY_STAGE.fullmatch(dirent.name):
                     leases.append(dirent.name)
                     continue
-                row = scan_entry(dirent, lex, root, hidden, window)
+                row = scan_entry(dirent, lex, root, hidden, window, calls)
                 if row:
                     entries.append(row)
     except OSError as exc:
@@ -491,6 +505,7 @@ def search(text='~', q='', hidden=False, root=None):
         raise invalid('That is not a folder.')
     needle, hits, truncated, timed_out = q.lower(), [], False, False
     started = time.monotonic()
+    calls = paths.CALLS_CONFIG.parent.resolve()
     queue = [(lex, real)]
     while queue and not truncated:
         folder_lex, folder_real = queue.pop(0)
@@ -503,7 +518,7 @@ def search(text='~', q='', hidden=False, root=None):
             if time.monotonic() - started > SEARCH_SECONDS:
                 timed_out = True
                 break
-            row = scan_entry(dirent, folder_lex, root, hidden, window=False)
+            row = scan_entry(dirent, folder_lex, root, hidden, False, calls)
             if not row:
                 continue
             if needle in row['name'].lower():
@@ -568,6 +583,7 @@ def zip_tops(texts, root):
 
 def walk_tree(real, root, counts, deadline=None):
     """(relative parts, is_dir, stat, folder fd, name) for everything below folder `real`. No symlinks, no secrets."""
+    calls = paths.CALLS_CONFIG.parent.resolve()
     for dirpath, dirnames, filenames, dirfd in os.fwalk(real, follow_symlinks=False):
         base = Path(dirpath)
         keep = []
@@ -587,7 +603,7 @@ def walk_tree(real, root, counts, deadline=None):
                 counts['links'] += 1
                 continue
             is_dir = stat.S_ISDIR(st.st_mode)
-            if is_secret(base / name, root, is_dir):
+            if inside(base / name, calls) or is_secret(base / name, root, is_dir):
                 counts['secret'] += 1
                 continue
             if not is_dir and not stat.S_ISREG(st.st_mode):
@@ -779,6 +795,12 @@ def refuse_share_write(path, ancestors=False):
         raise FilesError(403, 'share', 'Use Share to change files in its managed folder.')
 
 
+def refuse_calls_write(path, calls):
+    """Also protect ancestors from being moved, trashed or copied with the credentials."""
+    if inside(path, calls) or inside(calls, path):
+        raise hidden_secret()
+
+
 def write_folder(text, root):
     """(lexical path, real path, descriptor) of a folder a write puts things into. Secret folders are always refused."""
     lex, real, is_dir, _ = locate(text, root, allow_secret=False)
@@ -793,15 +815,20 @@ def write_item(text, root):
     lex = lexical(text, root)
     if lex == root:
         raise invalid('Tether does not change the home folder itself.')
+    calls = paths.CALLS_CONFIG.parent.resolve()
+    refuse_calls_write(lex, calls)
     try:
         parent = lex.parent.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
+    real = parent / lex.name
+    refuse_calls_write(real, calls)
+    refuse_calls_write(real.resolve(), calls)
     if not inside(parent, root):
         raise outside()
     if in_copy_stage(parent, root):
         raise gone()
-    refuse_share_write(parent / lex.name, ancestors=True)
+    refuse_share_write(real, ancestors=True)
     folder = open_dir(root, parent)
     try:
         st = os.stat(lex.name, dir_fd=folder, follow_symlinks=False)
@@ -812,13 +839,14 @@ def write_item(text, root):
         os.close(folder)
         raise FilesError(403, 'link', 'Tether does not change symlinks. Open the folder it points to instead.')
     is_dir = stat.S_ISDIR(st.st_mode)
-    if is_secret(lex, root, is_dir) or is_secret(parent / lex.name, root, is_dir):
+    if is_secret(lex, root, is_dir) or is_secret(real, root, is_dir):
         os.close(folder)
         raise hidden_secret()
     return Item(lex, parent, lex.name, folder, st)
 
 
 def refuse_secret_target(folder_lex, folder_real, name, is_dir, root):
+    refuse_calls_write(folder_real / name, paths.CALLS_CONFIG.parent.resolve())
     refuse_share_write(folder_real / name, ancestors=True)
     if secret_parts(parts_of(folder_lex, root) + (name,), is_dir) or secret_parts(parts_of(folder_real, root) + (name,), is_dir):
         raise hidden_secret()
@@ -942,7 +970,8 @@ def upload(rfile, length, folder_text, filename, root=None):
     lex, real, folder = write_folder(folder_text or '', root)
     try:
         refuse_secret_target(lex, real, name, False, root)
-        final, fd = claim(name, False, lambda candidate: os.open(candidate, NEW_FILE_FLAGS, 0o644, dir_fd=folder))
+        final, fd = claim(name, False, lambda candidate: os.open(candidate, NEW_FILE_FLAGS, 0o644, dir_fd=folder),
+                          destination=real)
         done = False
         try:
             left = length
@@ -973,7 +1002,7 @@ def make_folder(text, name, root=None):
     lex, real, folder = write_folder(text, root)
     try:
         refuse_secret_target(lex, real, name, True, root)
-        final, _ = claim(name, True, lambda candidate: os.mkdir(candidate, 0o755, dir_fd=folder))
+        final, _ = claim(name, True, lambda candidate: os.mkdir(candidate, 0o755, dir_fd=folder), destination=real)
     except OSError as exc:
         raise disk_error(exc) from exc
     finally:
@@ -1197,7 +1226,7 @@ def copy_lease_matches(target, lease, fd):
         return False
 
 
-def copy_item(item, target, root):
+def copy_item(item, target, destination, root):
     """Stage beside the final name so a read-only directory can keep its mode at publication."""
     stage = COPY_STAGE_PREFIX + secrets.token_hex(16)
     lease = stage + COPY_LEASE_SUFFIX
@@ -1233,7 +1262,7 @@ def copy_item(item, target, root):
         finally:
             os.close(staging)
         final, _ = claim(item.name, item.is_dir, lambda name: rename_noreplace(
-            stage, name, src_dir_fd=target, dst_dir_fd=target))
+            stage, name, src_dir_fd=target, dst_dir_fd=target), destination=destination)
         return final, counts
     finally:
         try:
@@ -1251,7 +1280,7 @@ def duplicate(text, root=None):
     root = files_root(root)
     item = write_item(text, root)
     try:
-        final, counts = copy_item(item, item.folder, root)
+        final, counts = copy_item(item, item.folder, item.parent, root)
     except OSError as exc:
         raise disk_error(exc) from exc
     finally:
@@ -1290,9 +1319,9 @@ def transfer(texts, to, move, root=None):
                     final = item.name
                 elif move:
                     final, _ = claim(item.name, item.is_dir, lambda name: rename_noreplace(
-                        item.name, name, src_dir_fd=item.folder, dst_dir_fd=target))
+                        item.name, name, src_dir_fd=item.folder, dst_dir_fd=target), destination=to_real)
                 else:
-                    final, skipped = copy_item(item, target, root)
+                    final, skipped = copy_item(item, target, to_real, root)
                     counts['secret'] += skipped['secret']
                 done.append({'from': shown(item.lex, root), 'path': shown(to_lex / final, root)})
             except (OSError, FilesError) as exc:
