@@ -603,6 +603,7 @@ class Feed:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.seen = {}      # peer pane -> state and report identities
+        self.holds = needs.AutoBlockHold()
         self.queues = {}    # coordinator pane -> chat, report mode, and delivery state
         self.outcomes = {}  # peer pane -> transcript signature and last outcome
         self.parser_store = parser_store.ParserStore('coordinator', PARSER_VERSION, clock=clock)
@@ -653,6 +654,8 @@ class Feed:
         state = info.get('state')
         record = self.seen.get(entry['id'])
         prompt = prompt_identity(info)
+        if not prompt:
+            self.holds.forget(entry['id'])
         if record is None or not _same_chat(entry, record['tmux_session'], record['transcript']):
             # First sight of this tab: a prompt that is already on screen is in the tabs list, so it is no update.
             record = self.seen[entry['id']] = {'state': state, 'prompt': prompt, 'since': now, 'worked': None,
@@ -683,6 +686,8 @@ class Feed:
             return None
         if prompt:
             if record['sent_prompt'] == prompt:
+                return None
+            if self.holds.holding(entry['id'], prompt, info, now):
                 return None
             record['sent_prompt'] = prompt
             waits = needs.summary(info)

@@ -13,6 +13,31 @@ FRAME = re.compile(r'^[\s│┃╭╮╰╯┌┐└┘─━═╌╍┄┅|]+|
 GENERIC = detection_rules.pattern('common', 'GENERIC')
 
 
+class AutoBlockHold:
+    """Hold notifications while Claude can dismiss a permission prompt on its own."""
+
+    MARGIN = 10
+
+    def __init__(self):
+        self._panes = {}
+
+    def holding(self, pane, token, status, now):
+        notice = status.get('autoBlock')
+        left = notice.get('left') if isinstance(notice, dict) else None
+        if (token is None or status.get('state') not in ('Approval', 'Input needed')
+                or type(left) is not int or left < 0):
+            self.forget(pane)
+            return False
+        previous, deadline = self._panes.get(pane, (None, None))
+        if previous != token:
+            deadline = now + left + self.MARGIN
+            self._panes[pane] = (token, deadline)
+        return now < deadline
+
+    def forget(self, pane):
+        self._panes.pop(pane, None)
+
+
 def _lines(text):
     out = []
     for line in (text or '').splitlines():

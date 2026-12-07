@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 import attention
 import injected_prompts
+import needs
 import paths
 from notification_priority import classify
 
@@ -413,6 +414,7 @@ class Notifier:
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
         self.seen = {}
+        self.holds = needs.AutoBlockHold()
 
     def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
@@ -422,6 +424,7 @@ class Notifier:
         if state != record['state']:
             record['state'], record['since'] = state, now
         if state == 'Working':
+            self.holds.forget(entry['id'])
             record['worked'] = record['worked'] if record['worked'] is not None else now
             record['sent'] = None
             return
@@ -436,6 +439,8 @@ class Notifier:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
+        if self.holds.holding(entry['id'], token if kind in ('approval', 'input') else None, status, now):
+            return
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)

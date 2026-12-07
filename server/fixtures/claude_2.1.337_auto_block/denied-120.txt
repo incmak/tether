@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Sonnet 5.5 · Claude Ultra
+ ▝▝   ▝▝   ~/project
+
+
+❯ Run exactly this one Bash command, with no changes and nothing else: echo ${(f)"$(printf 'a\nb')"}
+
+● Running the requested echo command
+  ⎿  Not run · permission denied
+     │ Reason: Permission for this command was denied by a built-in Claude Code safety check
+  ⎿  $ echo ${(f)"$(printf 'a\nb')"}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+· Synthesizing… (3s · ↓ 95 tokens)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Sonnet 5.5 | ctx 17% (67k/1000k) | 7d 75% | project | main
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
