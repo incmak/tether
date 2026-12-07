@@ -36,6 +36,7 @@ AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
 CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
+CODEX_KEY_HINT = re.compile(r'(?:^|·)\s*esc\s+\S', re.I)
 
 
 def codex_screen(screen):
@@ -48,6 +49,8 @@ def codex_screen(screen):
             # A verified composer footer can wrap the context field onto another physical row.
             lines = [*lines[:end], ' '.join(status)]
     for line in reversed(lines):
+        if CODEX_KEY_HINT.search(line):
+            continue  # a menu's key row ("enter default · s session · esc back"), never the status row
         context, model = CODEX_CONTEXT.search(line), CODEX_MODEL.match(line)
         if not model and not (context and re.match(r'^\s*(?:Context\s+)?\d', line, re.I)):
             continue

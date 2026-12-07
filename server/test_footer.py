@@ -472,6 +472,15 @@ class CodexFooterTests(unittest.TestCase):
                 self.assertNotIn('effort', result)
         self.assertNotIn('effort', footer.codex({'model': 'GPT-6.2-Sol', 'effort': 'default'}))
 
+    def test_codex_screen_skips_menu_key_rows(self):
+        # Codex 0.172.0's effort card at 60 columns: its key row reads like "MODEL EFFORT ·" with the `default` effort.
+        fixture = Path(__file__).parent / 'fixtures' / 'codex_0.172.0_model' / 'effort_wrapped_60.ansi'
+        self.assertEqual(footer.codex_screen(fixture.read_text()), {})
+        for row in ('  enter default · s session · esc back', '  enter low · esc to cancel'):
+            with self.subTest(row=row):
+                self.assertEqual(footer.codex_screen(row), {})
+        self.assertEqual(footer.codex_screen('  GPT-6-Luna default fast · ~/x · Context 0% used')['model'], 'GPT-6-Luna')
+
     def test_codex_screen_reports_canonical_effort_ids(self):
         for label, effort in (('extra high', 'xhigh'), ('XHIGH', 'xhigh'), ('Max', 'max'), ('ULTRA', 'ultra'),
                               ('minimal', 'minimal'), ('none', 'none')):

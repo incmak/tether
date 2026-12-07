@@ -2499,9 +2499,9 @@ def _send_undelivered_notice(link, error, cap, snapshot, entries, status, send, 
         return
     request_id = error.get('request', {}).get('request_id')
     subject = f'Review request {request_id}' if request_id else 'A review request'
-    # Only the first sentence: the rest of the message tells Mak what to do in the reviewer tab.
-    reason = re.split(r'(?<=\.)\s', ' '.join(error['message'].split()), maxsplit=1)[0]
-    text = f"{UNDELIVERED_HEAD}{subject} did not reach reviewer tab {link['reviewer']}: {reason} {UNDELIVERED_TAIL}"
+    # A fixed reason, never the error text: the notice is pasted into the worker's composer, and an error such as
+    # DraftUnverified says "press Enter", which the input-box reader takes for a picker hint and refuses (B895).
+    text = f"{UNDELIVERED_HEAD}{subject} did not reach reviewer tab {link['reviewer']}: {UNDELIVERED_REASON} {UNDELIVERED_TAIL}"
     marker = request_id or 'unknown'
     if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
                     kind=UNDELIVERED_SOURCE, notice=('delivery_error', error), intent=('undelivered_notice_sent', marker),
@@ -2653,6 +2653,7 @@ STALL_POINTER = '[Tether stalled review]'
 STALL_POINTER_PATTERN = re.compile(
     rf'{re.escape(STALL_POINTER)} Review id: (?P<request_id>[0-9a-f]{{8}})\. Read the full text in .+')
 UNDELIVERED_HEAD = '[Tether review] '
+UNDELIVERED_REASON = 'Tether could not confirm that the reviewer tab got it.'
 UNDELIVERED_TAIL = ('The review is not approved: do not push, deploy or merge on it. Tell Mak in one line that the '
                     'review request waits in the reviewer tab, then stop and wait. Do not type in the reviewer tab.')
 UNDELIVERED_PROMPT = re.compile(

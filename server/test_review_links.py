@@ -3028,11 +3028,13 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_called_once()
         entry, notice, state = self.send.call_args.args
         self.assertEqual((entry, state), (self.worker, 'Idle'))
-        reason = 'Tether pasted the message but could not verify the full draft, so it did not press Enter.'
-        self.assertTrue(error['message'].startswith(reason + ' '))
+        reason = 'Tether could not confirm that the reviewer tab got it.'
         self.assertIn(f'Review request {request_id} did not reach reviewer tab %12: {reason} The review is not approved',
                       notice)
-        self.assertNotIn('press Enter to send', notice)
+        # The notice is pasted into a composer: no screen hint such as "press Enter", or the reader refuses it (B895).
+        import terminal_input
+        self.assertIn('press Enter', error['message'])
+        self.assertIsNone(terminal_input.INPUT_HINT.search(notice))
         self.assertIn('Do not type in the reviewer tab.', notice)
         self.assertEqual(review_links._relay_source(notice), 'review-undelivered')
         self.assertEqual(self.links()[0]['undelivered_notice_sent'], request_id)
