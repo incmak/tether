@@ -92,6 +92,7 @@ async function main() {
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: id, voiceOff: true, voiceSound: false }))
         localStorage.removeItem('tmux-chat.prefs.pending')
+        for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
       }, { id: pane.id, text, thread, item, age })
       await page.goto(`${origin}/chat/?session=%2545${idleStream ? '&idle-stream' : ''}`)
       await composer.waitFor()

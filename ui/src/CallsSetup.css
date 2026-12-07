@@ -1,0 +1,24 @@
+/* B1143: Plan usage › Urgent calls setup (CallsSetup.tsx). Plain steps like the Antigravity switch; only the starting icon moves. */
+.calls-setup { width: 100%; margin: 4px 0 14px; }
+.calls-setup .hint, .calls-setup .error { margin: 6px 0 0; }
+.calls-setup-summary { margin: 10px 0 0; font-size: 14px; font-weight: 550; }
+.calls-setup-steps { display: grid; gap: 14px; margin: 12px 0 0; padding: 0; list-style: none; }
+.calls-setup-step { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; align-items: start; }
+.calls-setup-step h4 { margin: 0; font-size: 14px; font-weight: 550; line-height: 20px; }
+.calls-setup-icon { display: flex; padding-top: 2px; color: var(--muted); }
+.calls-setup-icon svg { width: 16px; height: 16px; }
+.calls-setup-icon .done { color: var(--done); }
+.calls-setup-icon .problem { color: var(--error); }
+.calls-setup-icon .spin { animation: spin 1.2s linear infinite; }
+.calls-setup-url { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.calls-setup-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.calls-setup-actions button { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; }
+.calls-setup-form, .calls-setup-confirm { display: grid; gap: 6px; margin-top: 8px; }
+.calls-setup-form label { margin-top: 4px; font-size: 13px; font-weight: 550; }
+.calls-setup-form .text-field { min-height: 44px; border-color: var(--muted); }
+.calls-setup-form .text-field input { min-width: 0; font-size: 16px; }
+.calls-setup-form small { color: var(--muted); font-size: 12px; }
+.calls-setup-form .error { margin: 0; font-size: 13px; }
+.calls-setup-status { min-height: 1.6em; }
+.calls-setup .error[role=alert] { scroll-margin-bottom: 24px; }
+@media (prefers-reduced-motion: reduce) { .calls-setup-icon .spin { animation: none; } }

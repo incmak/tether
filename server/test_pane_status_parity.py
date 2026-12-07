@@ -42,6 +42,11 @@ def fingerprints():
                                                    'claude_2.1.337_dialogs',
                                                    # B695's captures: test_claude_screen_parsers checks the new keys.
                                                    'claude_2.1.337_screen_keys', 'claude_2.1.332_approvals',
+                                                   # B1125's auto-block countdowns are covered by test_auto_block.
+                                                   'claude_2.1.337_auto_block',
+                                                   # B895's Codex 0.172.0 captures: test_terminal_input, test_footer
+                                                   # and test_choice_state check them.
+                                                   'codex_0.172.0_model',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
@@ -49,6 +54,10 @@ def fingerprints():
                                                    'claude_2.1.337_modes',
                                                    # B738's agy 1.5.25 busy captures: test_agy_working checks them.
                                                    'antigravity_1.5.25_busy',
+                                                   # B1039's agy 1.5.25 queue captures: test_agy_working checks them.
+                                                   'antigravity_1.5.25_queue',
+                                                   # B1145's Vertex captures: test_agy_working checks them.
+                                                   'antigravity_1.5.25_vertex',
                                                    # B811's live captures: test_agent_notices and test_terminal_input check them.
                                                    'antigravity_1.5.25_trust',
                                                    # B811's live captures: test_terminal_input checks them.
@@ -59,7 +68,9 @@ def fingerprints():
                                                    'antigravity_1.5.25_approval',
                                                    # B910's agy 1.5.25 task panel captures: test_agy_working and
                                                    # test_terminal_input check them.
-                                                   'antigravity_1.5.25_tasks'))
+                                                   'antigravity_1.5.25_tasks',
+                                                   # B812's `agy models` stdout, not a pane: test_antigravity_models checks it.
+                                                   'antigravity_1.5.25_models'))
     for path in fixtures:
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':

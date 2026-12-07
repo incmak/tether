@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.337[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/project
+
+
+[48;5;237m❯ [38;5;231mRun exactly this one Bash command, with no changes and nothing else: echo ${(f)"$(printf 'a\nb')"}[39m
+
+[38;5;246m[49m●[39m Running the requested echo command
+[38;5;246m  ⎿  Not run · permission denied[39m
+     [2m│[0m [38;5;246mReason: Permission for this command was denied by a built-in Claude Code safety check[39m
+[38;5;246m  ⎿  $ echo ${(f)"$(printf 'a\nb')"}[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;174m·[39m [38;5;180mSynthesizing…[38;5;174m [38;5;246m(3s · ↓[39m [38;5;246m95 tokens)[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;246m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mSonnet 5.5 | ctx 17% (67k/1000k) | 7d 75% | project | main[39m
+  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · esc to interrupt[39m

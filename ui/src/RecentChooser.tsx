@@ -7,6 +7,7 @@ import { anchorOf } from './hooks'
 import type { Anchor } from './hooks'
 import { matchesQuery } from './listSearch'
 import { PopMenu } from './PanelColumn'
+import { RECENT_MODES } from './prefs'
 import type { RecentMode } from './prefs'
 import { paneTitle, sessionName } from './Sidebar'
 import type { Session } from './Sidebar'
@@ -148,7 +149,7 @@ export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRe
     {popup?.kind === 'tabs' && !strip && <RecentDropdown {...items} at={popup.at} onClose={() => setPopup(null)} />}
     {popup?.kind === 'mode' && <PopMenu at={popup.at} label="Recent tabs mode" onClose={() => setPopup(null)}>
       <div className="action-list" role="menu" aria-label="Recent tabs mode">
-        <MenuRadios label="Show recent tabs as" options={[[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ]]} value={mode}
+        <MenuRadios label="Show recent tabs as" options={RECENT_MODES} value={mode}
           onChange={value => { onMode(value); setPopup(null) }} />
       </div>
     </PopMenu>}

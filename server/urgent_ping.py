@@ -108,7 +108,8 @@ def send(ask, *, clock=time.monotonic, runner=subprocess.run):
             print(f'Urgent ping rate limit: dropped pane {pane}', file=sys.stderr)
             return False
         # A BriskBot dm card in a known conversation: the answer comes back to this tab.
-        reply_key = teams_replies.open_key(pane, ask.get('thread')) if teams_replies.reader(_config()) is not None else None
+        reply_key = (teams_replies.open_key(pane, ask.get('thread'), ask_id=ask.get('id'))
+                     if teams_replies.reader(_config()) is not None else None)
         if reply_key:
             argv = argv + ['--reply-key', reply_key]
         worker = threading.Thread(target=_run, args=(argv, runner), daemon=True)

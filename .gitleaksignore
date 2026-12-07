@@ -4,3 +4,7 @@
 655a9ecc80d2eb6b4004a6994f4c786a7a5bf646:server/test_tab_brief.py:aws-access-token:102
 6340832da7d062db03127106c90a94e97c4bee95:server/test_signed_browser.py:generic-api-key:94
 2384a12ab9f4991f8c45cef219c96bc448dd5564:server/test_codex_canary.py:generic-api-key:331
+150507fb598ef0158c6f169a69eee6c7cb8352c6:server/fixtures/urgent_call_gate/run.json:generic-api-key:5
+150507fb598ef0158c6f169a69eee6c7cb8352c6:server/fixtures/urgent_call_gate/run.json:generic-api-key:17
+150507fb598ef0158c6f169a69eee6c7cb8352c6:server/fixtures/urgent_call_gate/run.json:generic-api-key:19
+150507fb598ef0158c6f169a69eee6c7cb8352c6:server/fixtures/urgent_call_gate/run.json:generic-api-key:21

@@ -484,12 +484,13 @@ def _launch(folder, topic_id, expected, launch_folder, runtime):
 
 
 def _fail_job(folder, topic_id, expected, instruction, runtime, exc, failure):
-    error = str(exc) if isinstance(exc, notes.NotesError) else failure
+    uncertain = isinstance(exc, terminal_input.DeliveryUncertain)
+    error = str(exc) if uncertain or isinstance(exc, notes.NotesError) else failure
     chat = expected['chat']
     try:
         if chat is not None:
             keep = False
-            if instruction is not None:
+            if uncertain or instruction is not None:
                 with runtime.lock:
                     try:
                         _draft_entry(chat, runtime)

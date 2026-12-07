@@ -208,6 +208,7 @@ class CodexDaemonBindingTests(unittest.TestCase):
         self.items = None
         for target, kwargs in ((procinfo, {'fd_targets': lambda pid: []}),
                                (procinfo, {'argv': lambda pid: self.argv.get(pid, [b'codex'])}),
+                               (procinfo, {'uid': lambda pid: os.geteuid()}),
                                (agents, {'started_ms': lambda ticks: int(ticks)}),
                                (agents, {'codex_title_items': lambda: self.items}),
                                (agents, {'codex_database': lambda: SimpleNamespace(execute=self.db.execute, close=lambda: None)})):
@@ -516,6 +517,61 @@ class CodexDaemonBindingTests(unittest.TestCase):
         with patch.object(procinfo, 'fd_targets', unreadable), self.assertRaisesRegex(RuntimeError, 'could not check'):
             self.send_check(entry, {'%11': (11, 500_000)}, processes=processes)
 
+    def test_an_unreadable_foreign_daemon_preserves_title_binding_and_loaded_threads(self):
+        self.titles = {'%11': 'Reply with beta | Documents'}
+        self.db.execute('UPDATE threads SET name=? WHERE id=?', ('Reply with beta', GAMMA))
+        pane = ('%11', 11, 50_000)
+        own_processes = self.daemon(DAEMON)
+        entry = self.bind(pane, processes=own_processes)['%11']
+        self.assertEqual((entry['thread'], entry['codex_binding']), (DAEMON, 'title'))
+        processes = self.unreadable_daemon(own_processes, PermissionError())
+        with patch.object(procinfo, 'uid', return_value=os.geteuid() + 1):
+            self.send_check(entry, {'%11': (11, 50_000)}, processes=processes)
+            self.assertEqual(self.bind(pane, processes=processes)['%11'], entry)
+            self.assertEqual(agents.daemon_threads(self.db, processes), {DAEMON})
+            self.assertIsNone(agents.daemon_threads(self.db, {600: processes[600]}))
+
+    def test_an_unreadable_own_daemon_refuses_a_title_bound_send(self):
+        self.titles = {'%11': 'Reply with beta | Documents'}
+        own_processes = self.daemon(DAEMON)
+        entry = self.bind(('%11', 11, 50_000), processes=own_processes)['%11']
+        self.assertEqual(entry['codex_binding'], 'title')
+        processes = self.unreadable_daemon(own_processes, PermissionError())
+        with self.assertRaisesRegex(RuntimeError, 'could not check'):
+            self.send_check(entry, {'%11': (11, 50_000)}, processes=processes)
+
+    def test_an_exited_daemon_does_not_block_a_title_bound_send(self):
+        self.titles = {'%11': 'Reply with beta | Documents'}
+        own_processes = self.daemon(DAEMON)
+        entry = self.bind(('%11', 11, 50_000), processes=own_processes)['%11']
+        processes = self.unreadable_daemon(own_processes, FileNotFoundError())
+        with patch.object(procinfo, 'uid', side_effect=FileNotFoundError):
+            self.send_check(entry, {'%11': (11, 50_000)}, processes=processes)
+
+    def test_an_unreadable_foreign_codex_argv_does_not_block_a_title_bound_send(self):
+        self.titles = {'%11': 'Reply with beta | Documents'}
+        processes = self.daemon(DAEMON)
+        entry = self.bind(('%11', 11, 50_000), processes=processes)['%11']
+        argv = procinfo.argv
+
+        def unreadable(pid):
+            if pid == 600:
+                raise PermissionError()
+            return argv(pid)
+
+        processes[600] = (1, 'codex')
+        with patch.object(procinfo, 'argv', unreadable), patch.object(procinfo, 'uid', return_value=os.geteuid() + 1):
+            self.send_check(entry, {'%11': (11, 50_000)}, processes=processes)
+
+    def test_a_failed_uid_lookup_preserves_the_original_fd_error(self):
+        error = PermissionError('cannot read descriptors')
+        processes = self.unreadable_daemon(self.daemon(DAEMON), error)
+        with patch.object(procinfo, 'uid', side_effect=PermissionError('cannot read uid')):
+            with self.assertRaises(PermissionError) as raised:
+                agents.daemon_threads(self.db, processes, strict=True)
+            self.assertIs(raised.exception, error)
+            self.assertIsNone(agents.daemon_threads(self.db, processes))
+
     def test_a_folder_guess_among_loaded_threads_reads_but_never_sends(self):
         self.db.execute("UPDATE threads SET name=NULL WHERE id IN (?,?)", (DAEMON, GAMMA))
         self.titles = {'%11': '\u2819 Documents'}
@@ -649,6 +705,18 @@ class CodexDaemonBindingTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return {500: (1, 'codex'), 11: (2, 'codex'), 12: (3, 'codex')}
+
+    def unreadable_daemon(self, processes, error):
+        self.argv[600] = self.argv[500]
+        fd_targets = procinfo.fd_targets
+
+        def unreadable(pid):
+            if pid == 600:
+                raise error
+            return fd_targets(pid)
+
+        self.enterContext(patch.object(procinfo, 'fd_targets', unreadable))
+        return {**processes, 600: (1, 'codex')}
 
     def test_read_title_follows_the_codex_format(self):
         cwd = '/srv/u/Documents'

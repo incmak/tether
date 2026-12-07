@@ -109,3 +109,8 @@ diff is ignored.
 - Text: `createElement\(['"]style['"]\)|rel="stylesheet"|body-stylesheet|:root:root`
 - Check: Run `ui/test_colour_scheme_ui.cjs` against a build, not the dev server: only the build moves the app stylesheet to the end of `<body>`. App CSS < scheme (`schemes.ts`) < layout theme (`layouts.ts`) in light, forced dark and system dark. A runtime `<style>` that must beat the app CSS needs a more specific selector; a later place in `<head>` does not win.
 - Incident: 2026-12-03, branch appearance-colours commit 42e737c0. ce075fee moved the stylesheet into `<body>` on 2026-11-11, and every colour scheme except Claude stopped showing in the built app.
+
+## R17: A deploy that touches urgent calls checks that calls can ring on the live service
+- Paths: `^server/(briskbot_calls|call_setup|call_driver|call_worker|urgent_call|urgent_call_api)\.py$|^server/deploy/tether-call\.service$`
+- Check: After the deploy, run `python3 scripts/check_calls.py` on the Tether host. It must exit 0: `available` (BriskBot connected) and `ready` (the speech worker answers) are both true on the live service. A test on a scratch store does not show this.
+- Incident: B350 (d5918d9d) shipped with calls off: the live service had no BriskBot settings and no call worker ran. The deploy check tested answers on a scratch store. Fix and in-app setup: B1143.

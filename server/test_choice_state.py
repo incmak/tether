@@ -181,6 +181,38 @@ class ChoiceStateTests(unittest.TestCase):
         self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
         self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
 
+    def test_codex_effort_card_requires_continuations_at_the_detail_column(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        screen = (fixtures / 'codex_0.172.0_model' / 'effort_wrapped_60.ansi').read_text()
+        menu = choice_state.codex_numbered_menu(screen)
+        self.assertEqual(menu['question'], 'Select Reasoning Level for GPT-6-Luna')
+        self.assertEqual([option['text'] for option in menu['options']],
+                         ['Low (current)', 'Medium (default)', 'High', 'Extra high', 'More reasoning…'])
+        self.assertEqual([option['id'] for option in menu['options'] if option['selected']], [1])
+        self.assertEqual(menu['options'][1]['detail'], 'Balances speed and reasoning depth for everyday tasks')
+        plain = terminal.ANSI_SGR.sub('', screen)
+        continuation = '\n' + ' ' * 23 + 'for everyday tasks'
+        self.assertIn(continuation, plain)
+        for indent in (22, 24):
+            with self.subTest(indent=indent):
+                shifted = plain.replace(continuation, '\n' + ' ' * indent + 'for everyday tasks')
+                self.assertIsNone(choice_state.codex_numbered_menu(shifted))
+
+    def test_existing_codex_effort_and_model_card_fixtures(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        for name, verified in (
+                ('codex_0.170.0_menus/effort-120.ansi', True),
+                ('codex_0.170.0_menus/effort-44.ansi', True),
+                ('codex_0.170.0_menus/more-120.ansi', True),
+                ('codex_0.170.0_menus/model-wide.ansi', False),
+                ('codex_0.172.0_replies/pwd_then_model_after.ansi', True),
+                # Live 2026-12-07: details on one row at 120 columns, current level More reasoning.
+                ('codex_0.172.0_model/effort_details_120.ansi', True),
+                ('codex_0.172.0_narrow_menus/model-9.ansi', False)):
+            with self.subTest(name=name):
+                screen = (fixtures / name).read_text()
+                self.assertIs(choice_state.codex_numbered_menu(screen) is not None, verified)
+
     def test_numbered_prompt_refuses_an_ellipsis_in_a_claude_question(self):
         fixture = Path(__file__).with_name('fixtures') / 'claude_2.1.332_ask_ellipsis/screen.ansi'
         screen = fixture.read_text()

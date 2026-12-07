@@ -308,7 +308,7 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
-  usage?: { billing?: 'Gemini API key' }
+  usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project' }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]
@@ -542,7 +542,9 @@ export class ApiError extends Error {
   readonly hold: boolean  // the Claude pane reservation or its epoch refused a write
   deliveryUnknown?: AntigravityDelivery | null
   unsent?: string  // an Antigravity send failed after its paste: text may still be in its input box (B1038)
-  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false) {
+  invalid?: Record<string, string[]>
+  constructor(status: number, message: string, draft = false, approval = false, code?: string, deliveryUnknown?: AntigravityDelivery | null, hold = false,
+    invalid?: Record<string, string[]>) {
     super(message)
     this.status = status
     this.draft = draft
@@ -550,6 +552,7 @@ export class ApiError extends Error {
     this.code = code
     this.hold = status === 409 && hold
     this.deliveryUnknown = deliveryUnknown
+    this.invalid = invalid
   }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
@@ -595,9 +598,12 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   }
   if (init.method !== 'GET') announceUndo(response, data, path)
   if (!response.ok) {
+    const invalid = data?.invalid
+    const valid = invalid && typeof invalid === 'object' && !Array.isArray(invalid) &&
+      Object.values(invalid).every(ids => Array.isArray(ids) && ids.every(id => typeof id === 'string'))
     const failure = new ApiError(response.status, data?.error || failed,
       data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined,
-      path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true)
+      path === 'message' && data?.delivery === 'unknown' ? readDelivery(data.evidence) : undefined, data?.hold === true, valid ? invalid : undefined)
     if (typeof data?.unsent === 'string' && data.unsent) failure.unsent = data.unsent
     throw failure
   }

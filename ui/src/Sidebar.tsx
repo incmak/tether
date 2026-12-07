@@ -30,6 +30,7 @@ import { orderAround, pickMode } from './tabSelection'
 import type { TabPickControls } from './tabSelection'
 import { CodexProviderSwitch } from './CodexProvider'
 import { AntigravityProviderSwitch } from './AntigravityProvider'
+import { CallsSetup } from './CallsSetup'
 import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
@@ -1195,6 +1196,7 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     {section('Codex', data.codex, 'No report yet. The meter fills in after the next Codex reply.', 'codex')}
     <p className="hint">For Codex's full panel, send <code>/status</code> in a Codex chat. It opens in the terminal.</p>
     <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} /></section>
+    <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>
 }
 

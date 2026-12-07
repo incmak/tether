@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Claude status area, dialogs, model picker details, and startup banner.",
   "patterns": {
+    "AUTO_BLOCK_NOTICE": {
+      "regex": "^⚠ Claude Code will automatically block this request in (\\d+):([0-5]\\d), to avoid holding up an unattended session$",
+      "flags": [],
+      "comment": "Read the auto-block countdown on a Claude permission prompt."
+    },
     "SPINNER": {
       "regex": "^[✻✶✽✢·*]\\s+[^\\W\\d_](?:[^\\W\\d_]|[-'’ ])*…(?:\\s*\\((?:\\d+(?:h|m|s)\\b|[↑↓]\\s*\\d)|\\s*$)",
       "flags": [],

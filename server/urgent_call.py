@@ -77,6 +77,8 @@ class Planner:
         self.place, self.mark_opened = place, mark_opened
         self.log = log or (lambda event, **fields: None)
         self.lock = threading.Lock()
+        self.placement_done = threading.Condition(self.lock)
+        self._placing = None
         self.broken = self._reported_broken = self._dirty = False
         self.state = dict(version=1, calls=[], asks={}, live=None, blocks=[], **dict.fromkeys(TIMES, 0))
         try:
@@ -109,6 +111,14 @@ class Planner:
             self.state = before
             raise
 
+    def is_pending(self, call_id):
+        with self.lock:
+            call = self._call(call_id)
+            if call is not None and 'pending' in call:
+                return call['pending']
+        # Step 2 wrote bare UUID4 hex reservations before it had a placement driver.
+        return bool(re.fullmatch(r'[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}', call_id))
+
     def _call(self, call_id):
         return next((call for call in self.state['calls'] if call['id'] == call_id), None)
 
@@ -116,13 +126,12 @@ class Planner:
         start = tether_zone.day_start(local.date(), tz=local.tzinfo)
         return sum(call['counted'] and call['at'] >= start for call in self.state['calls'])
 
-    def _blocked(self, now):
+    def _mode_block(self, now):
         settings = self.settings()
         settings = settings if isinstance(settings, dict) else {}
         mode = settings.get('mode', DEFAULT_SETTINGS['mode'])
         if mode == 'off':
             return 'off'
-        local = datetime.fromtimestamp(now, self.zone())
         if mode == 'daytime':
             hours = []
             for key in ('day_start', 'day_end'):
@@ -130,15 +139,28 @@ class Planner:
                 hours.append(value if isinstance(value, str) and re.fullmatch(
                     r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) else DEFAULT_SETTINGS[key])
             start, end = hours
-            at = local.strftime('%H:%M')
+            at = datetime.fromtimestamp(now, self.zone()).strftime('%H:%M')
             daytime = start <= at < end if start < end else at >= start or at < end
             if not daytime:
                 return 'night'
-        for rule in ('dnd', 'hold'):
-            if now < self.state[rule + '_until']:
-                return rule
+        return None
+
+    def _pause_block(self, now):
+        return next((rule for rule in ('dnd', 'hold') if now < self.state[rule + '_until']), None)
+
+    def may_ring(self, now, *, ignore_mode=False):
+        """Check pauses after placement preflight, with the call budget already reserved."""
+        with self.lock:
+            return (self._pause_block(now) is None
+                    and (ignore_mode or self._mode_block(now) is None))
+
+    def _blocked(self, now):
+        blocked = self._mode_block(now) or self._pause_block(now)
+        if blocked:
+            return blocked
         if sum(call['counted'] and call['at'] > now - WINDOW for call in self.state['calls']) >= WINDOW_MAX:
             return 'window'
+        local = datetime.fromtimestamp(now, self.zone())
         if self._today(local) >= DAY_MAX:
             return 'day'
         return None
@@ -242,11 +264,11 @@ class Planner:
                 result['blocked'] = rule
                 decision = rule or 'called'
                 if targets and rule is None:
-                    pending = uuid4().hex
+                    pending = 'pending:' + uuid4().hex
                     agenda = [candidate for candidate, _, _ in targets]
                     self.state['calls'].append(dict(id=pending, at=now, asks=[item['id'] for item in agenda],
                                                     panes={item['id']: item['pane'] for item in agenda},
-                                                    outcome=None, counted=True))
+                                                    outcome=None, counted=True, pending=True))
                     self.state['live'] = pending
             for candidate, ask, slots in targets:
                 if pending is not None:
@@ -261,6 +283,8 @@ class Planner:
             try:
                 if self._dirty or self.state != before:
                     self._save()
+                if pending is not None:
+                    self._placing = pending
             except OSError:
                 # Keep the slot decisions so a blocked slot never rings later (C2). Cancel only the new call.
                 if pending is not None:
@@ -299,11 +323,11 @@ class Planner:
             call = self._call(pending)
             if call is not None:
                 if reason is None:
-                    call['id'] = call_id
+                    call.update(id=call_id, pending=False)
                     if self.state['live'] == pending:
                         self.state['live'] = call_id
                 else:
-                    call.update(counted=False, outcome='refused')
+                    call.update(counted=False, outcome='refused', pending=False)
                     if self.state['live'] == pending:
                         self.state['live'] = None
                     for item in agenda:
@@ -315,6 +339,9 @@ class Planner:
                     self._save()
                 except OSError:
                     pass  # The on-disk reservation still counts. Retry the save on the next update.
+            if self._placing == pending:
+                self._placing = None
+                self.placement_done.notify_all()
         if reason is not None:
             self.log('refused', call_id=pending, reason=reason)
             return None
@@ -322,7 +349,11 @@ class Planner:
         return call_id
 
     def finish(self, call_id, outcome, told=()):
-        with self.lock:
+        with self.placement_done:
+            if call_id is not None and self._placing is not None and self.state['live'] == self._placing:
+                # The driver starts its thread before place() can return the real id.
+                pending = self._placing
+                self.placement_done.wait_for(lambda: self._placing != pending, timeout=30)
             if self.broken or call_id is None or call_id != self.state['live']:
                 return False
             before = deepcopy(self.state)

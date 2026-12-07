@@ -275,6 +275,7 @@ async function main() {
         if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
         const query = new URL(location.href).searchParams
         localStorage.clear()
+        indexedDB.deleteDatabase('tether-prefs')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light',
           voiceOff: true, voiceSound: false, sidePins: [{ pane: '%1', note: 'Overlay fixture' }],

@@ -145,6 +145,37 @@ class AgentNoticeTests(unittest.TestCase):
                     server.monitor_notices()
             self.assertEqual(len(quota_notices.saved(entry)), 1)
 
+    def test_notice_monitor_excludes_test_tabs_from_attention_and_coordinator(self):
+        test_tab = {'id': '%1', 'agent': 'claude'}
+        normal_tab = {'id': '%2', 'agent': 'codex'}
+        entries = [test_tab, normal_tab]
+        fresh_entries = [dict(entry, writable=True) for entry in entries]
+        record = {'kind': 'helper', 'test': {'agent': 'claude'}, 'owner_pane': '%2', 'sent_at': 0}
+        options = {'%1': server.helper_tabs.PaneOptions(record)}
+        attention = Mock()
+        attention.digest_due.return_value = None
+        feed = Mock()
+        with (
+            patch.multiple(server, REVIEW_PARSERS=Mock(), HELPER_CLOSER=Mock(), WORK_WATCHER=Mock(), UPKEEP=Mock()),
+            patch.object(server, 'sessions', return_value=entries),
+            patch.object(server, 'fresh_sessions', return_value=fresh_entries) as fresh_sessions,
+            patch.object(server.helper_tabs, 'read_panes', return_value=options),
+            patch.object(server.subprocess, 'run'),
+            patch.object(server.review_links, 'observe') as review,
+            patch.object(server.attention, 'STORE', attention),
+            patch.object(server.coordinator, 'FEED', feed),
+            own_time(server, sleep=Mock(side_effect=StopIteration)),
+        ):
+            with self.assertRaises(StopIteration):
+                server.monitor_notices()
+            attention.observe.assert_called_once()
+            self.assertEqual(attention.observe.call_args.args[0], [normal_tab])
+            feed.observe.assert_called_once()
+            self.assertEqual(feed.observe.call_args.args[0], [normal_tab])
+            self.assertEqual(feed.observe.call_args.kwargs['fresh'](), [fresh_entries[1]])
+            self.assertIs(feed.observe.call_args.args[2].keywords['fresh'], fresh_sessions)
+            self.assertEqual(review.call_args.args[0], entries)
+
 
 
 class StartupBannerTests(unittest.TestCase):

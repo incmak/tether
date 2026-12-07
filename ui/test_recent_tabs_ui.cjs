@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
-const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const panelEdges = {}
 runInNewContext(ts.transpileModule(readFileSync(path.join(__dirname, 'src/panelEdges.ts'), 'utf8'), {
@@ -514,7 +514,10 @@ const outsideShell = page => page.locator('.app-shell > *').evaluateAll(children
 // A valid custom column under 180 px (the manifest allows it): it must still resize when the window has room.
 const customNarrow = { ...customA, id: 'fit-narrow', name: 'Fit narrow', grid: { columns: [{ main: 'sessions', width: 220 }, { main: 'chat' }, { main: 'status', width: 160 }, { main: 'waiting', width: 170 }] } }
 const wideSizes = { sessions: 640, status: 640, waiting: 640, inbox: 640 }
-const savedPanelSizes = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)).panelSizes, prefKey)
+const savedPanelSizes = async page => {
+  await prefsSettled(page)
+  return page.evaluate(key => JSON.parse(localStorage.getItem(key)).panelSizes, prefKey)
+}
 const widthOf = panel => panel.evaluate(el => el.getBoundingClientRect().width)
 const gripFor = (page, name) => page.getByRole('separator', { name: `Resize ${name}`, exact: true })
 async function gripPoint(grip) {
@@ -805,14 +808,14 @@ async function compactTitlebar(browser) {
 }
 
 async function fitResizes(browser, check) {
-  const snapshot = (page, panel, key) => page.locator('.app-shell').evaluate((shell, { panel, key, prefKey }) => {
+  const snapshot = async (page, panel, key) => (await prefsSettled(page), page.locator('.app-shell').evaluate((shell, { panel, key, prefKey }) => {
     const size = shell.querySelector(panel).getBoundingClientRect()
     return {
       rendered: key === 'top' || key === 'bottom' ? size.height : size.width,
       inline: shell.style.getPropertyValue(`--l${key === 'top' || key === 'bottom' ? 'h' : 'w'}-${key}`),
       saved: JSON.parse(localStorage.getItem(prefKey)).panelSizes,
     }
-  }, { panel, key, prefKey })
+  }, { panel, key, prefKey }))
 
   for (const [layout, width, sizes, custom, name, key] of [
     ['custom:fit-left', 900, wideSizes, customA, 'Waiting on you', 'waiting'],
@@ -1139,6 +1142,7 @@ async function otherStates(browser) {
     const { page, errors } = await setup(migrated, { saved: { recentStrip: true, recentTabs: 'bad stored value' } })
     await page.goto(chatUrl)
     await page.locator('.recent-open[aria-current="true"]').getByText(names[0], { exact: true }).waitFor()
+    await prefsSettled(page)
     assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).recentTabs, prefKey), ['%1'])
     assert.deepEqual(errors, [])
     console.log('ok non-array recent preference recovers on first record')
