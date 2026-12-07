@@ -5015,6 +5015,314 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
 
+    async def test_think_say_carries_superseded_speech_into_the_next_run(self):
+        first = {'role': 'user', 'content': 'Please pass this to Claude.'}
+        second = 'I want the review shorter.'
+        expected = dict(id='T1', pane='%12', thread='actual-thread', text=f"{first['content']} {second}")
+        to_thread = asyncio.to_thread
+        for phase in ('resolve_think_grant', 'resolve_think_ticket'):
+            with self.subTest(phase=phase):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                if phase == 'resolve_think_ticket':
+                    prior = {'role': 'user', 'content': 'Review the plan.'}
+                    grant['relay_inflight'] = self.rt.ThinkRelay('prior', prior, ticket='prior-ticket', uncertain=True)
+
+                def before_tools(session):
+                    nonlocal active_session
+                    active_session = session
+
+                active_session = None
+
+                async def after_worker(fn, *args, **kwargs):
+                    result = await to_thread(fn, *args, **kwargs)
+                    if fn is getattr(friday, phase) and active_session.llm.user_turn == 1:
+                        active_session.new_turn()
+                    return result
+
+                async def before_next_run(number, session, finish_first):
+                    if number == 0:
+                        self.assertEqual(grant['relay_speech'], [first])
+                        self.assertIs(grant['relay_speech'][0], first)
+                        self.assertNotIn('relay_inflight', grant)
+                        self.assertFalse(session.llm.tool_run.failed_action)
+                        session.pending_proposal = None
+                        # An assistant message between finals makes run B depend on the carry.
+                        session.context.add_message({'role': 'assistant', 'content': 'Go ahead.'})
+
+                result = dict(ok=True, id='T1', n=2, state='thinking')
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'resolve_think_ticket', return_value=('failed', None)),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                      patch.object(asyncio, 'to_thread', side_effect=after_worker)):
+                    session, frames = await self.tool_flow([first], [('', 1, [('think_say', {'text': first['content']}, None)]),
+                        ('', 1, [('think_say', {'text': second}, result)])], think_grant=grant, next_speech=second,
+                        before_tool_calls=before_tools, after_tool_calls=before_next_run)
+                mint.assert_called_once_with('say', expected)
+                first_result = next(f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                                    and f.tool_call_id == '0-0')
+                self.assertEqual(first_result.result, {'error': 'A newer turn took over this relay.', 'status': 409})
+                self.assertIs(first_result.properties.run_llm, False)
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], ['Asking Claude.'])
+
+    async def test_think_say_supersession_after_mint_before_dispatch_sends_the_words_once(self):
+        for first, pending in (('Please pass this to Claude.', False), ('Keep the window.', True)):
+            with self.subTest(first=first, pending=pending):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                to_thread = asyncio.to_thread
+                session = None
+
+                def before_tools(current):
+                    nonlocal session
+                    session = current
+
+                async def after_worker(fn, *args, **kwargs):
+                    result = await to_thread(fn, *args, **kwargs)
+                    if fn is friday.mint_think_ticket and session.llm.user_turn == 1:
+                        self.assertEqual(grant['relay_inflight'].tool_call_id, '0-0')
+                        session.new_turn()
+                        if pending:
+                            session.pending_proposal = friday.SendProposal('send_prompt', 'Office', '', 1)
+                    return result
+
+                async def after_tools(number, session, _):
+                    if number == 0:
+                        # The ticket never reached the browser: nothing was sent, so the words stay for run B.
+                        self.assertEqual([m['content'] for m in grant['relay_speech']], [first])
+                        self.assertNotIn('relay_inflight', grant)
+                        self.assertFalse(session.llm.tool_run.failed_action)
+                        session.pending_proposal = None
+                        session.context.add_message({'role': 'assistant', 'content': 'Go ahead.'})
+
+                second = 'Use one reviewer.'
+                actions = [('', 1, [('think_say', {'text': first}, None)]),
+                           ('', 1, [('think_say', {'text': second}, {'ok': True})])]
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                      patch.object(asyncio, 'to_thread', side_effect=after_worker)):
+                    _, frames = await self.tool_flow(first, actions, think_grant=grant, next_speech=second,
+                        before_tool_calls=before_tools, after_tool_calls=after_tools)
+                self.assertEqual(mint.call_args_list, [
+                    call('say', dict(id='T1', pane='%12', thread='actual-thread', text=words))
+                    for words in (first, f'{first} {second}')])
+                first_result = next(f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                                    and f.tool_call_id == '0-0')
+                self.assertEqual(first_result.result, {'error': friday.THINK_RELAY_SUPERSEDED, 'status': 409})
+                self.assertIs(first_result.properties.run_llm, False)
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], ['Asking Claude.'])
+
+    def supersede_first_think_say(self, session):
+        if session.llm.user_turn != 1:
+            return
+        refresh = session.refresh_think_grant
+
+        async def refresh_then_supersede():
+            session.refresh_think_grant = refresh
+            checked = await refresh()
+            session.new_turn()
+            return checked
+
+        session.refresh_think_grant = refresh_then_supersede
+
+    async def test_think_say_drops_superseded_carry_after_a_control_or_readback_decline(self):
+        first = {'role': 'user', 'content': 'Please pass this to Claude.'}
+        later = 'Use one reviewer.'
+        for middle in ('Close the thinking chat.', 'Read all of it.', 'No.'):
+            with self.subTest(middle=middle):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                first_run = None
+
+                async def after_tools(number, session, _):
+                    nonlocal first_run
+                    if number == 0:
+                        first_run = session.llm.tool_run
+                        self.assertIs(grant['relay_speech'][0], first)
+                        if middle == 'No.':
+                            proposal = friday.SendProposal('answer_approval', 'Office', 'approve', 1, heard=True)
+                            session.pending_proposal = proposal
+                            session.context.add_message({'role': 'assistant', 'content': friday.send_readback(proposal)})
+                        else:
+                            session.context.add_message({'role': 'assistant', 'content': 'Go ahead.'})
+                    elif number == 1:
+                        if middle == 'No.':
+                            self.assertTrue(session.llm.tool_run.declined)
+                        self.assertNotIn('relay_speech', grant)
+                        session.llm.keep_superseded_speech(grant, first_run)
+                        self.assertNotIn('relay_speech', grant)
+                        session.context.add_message({'role': 'assistant', 'content': 'Okay.'})
+
+                attempt = [('think_say', {'text': middle}, None)] if middle.startswith('Close') else []
+                actions = [('', 1, [('think_say', {'text': first['content']}, None)]),
+                           ('', 1, attempt), ('', 1, [('think_say', {'text': later}, {'ok': True})])]
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint):
+                    _, frames = await self.tool_flow([first], actions, think_grant=grant, next_speech=(middle, later),
+                        before_tool_calls=self.supersede_first_think_say, after_tool_calls=after_tools)
+                mint.assert_called_once_with('say', dict(id='T1', pane='%12', thread='actual-thread', text=later))
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+
+    async def test_think_say_checks_joined_superseded_speech_for_relay_controls(self):
+        for first_text, second, control in (
+                ('Read all', 'of it.', True),
+                ('Please pass this to Claude.', "No wait, don't send that.", False)):
+            with self.subTest(second=second):
+                first = {'role': 'user', 'content': first_text}
+                joined = f'{first_text} {second}'
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+
+                async def after_tools(number, session, _):
+                    if number == 0:
+                        self.assertIs(grant['relay_speech'][0], first)
+                        session.context.add_message({'role': 'assistant', 'content': 'Go ahead.'})
+
+                actions = [('', 1, [('think_say', {'text': first_text}, None)]),
+                           ('', 1, [('think_say', {'text': second}, {'ok': True})])]
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                      patch.object(friday, 'think_relay_control', wraps=friday.think_relay_control) as check):
+                    _, frames = await self.tool_flow([first], actions, think_grant=grant, next_speech=second,
+                        before_tool_calls=self.supersede_first_think_say, after_tool_calls=after_tools)
+                check.assert_any_call((first_text, second), joined, 'Office', 'Go ahead.')
+                if control:
+                    result = next(f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                                  and f.tool_call_id == '1-0')
+                    self.assertEqual(result.result, {'error': friday.THINK_RELAY_CONTROL})
+                    self.assertNotIn(('dispatch', 'think_say'), frames)
+                    mint.assert_not_called()
+                else:
+                    # The current control vocabulary leaves this wording eligible for relay.
+                    self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+                    mint.assert_called_once_with('say', dict(id='T1', pane='%12', thread='actual-thread', text=joined))
+
+    async def test_think_say_deduplicates_superseded_speech_in_the_next_run(self):
+        first = {'role': 'user', 'content': 'Please pass this to Claude.'}
+        for context_change in ('same dict', 'rewrite', 'repeat'):
+            with self.subTest(context_change=context_change):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                second = 'Use one reviewer.'
+
+                async def after_tools(number, session, _):
+                    if number == 0:
+                        self.assertIs(grant['relay_speech'][0], first)
+                        if context_change == 'rewrite':
+                            session.context.set_messages([dict(first)])
+                        elif context_change == 'repeat':
+                            session.context.add_message(dict(first))
+
+                actions = [('', 1, [('think_say', {'text': first['content']}, None)]),
+                           ('', 1, [('think_say', {'text': second}, {'ok': True})])]
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint):
+                    _, frames = await self.tool_flow([first], actions, think_grant=grant, next_speech=second,
+                        before_tool_calls=self.supersede_first_think_say, after_tool_calls=after_tools)
+                speech = [first['content']] * (2 if context_change == 'repeat' else 1) + [second]
+                mint.assert_called_once_with('say', dict(id='T1', pane='%12', thread='actual-thread',
+                                                        text=' '.join(speech)))
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+
+    async def test_think_say_supersession_keeps_gone_for_a_changed_grant_or_close(self):
+        for change in ('replace', 'clear', 'close'):
+            with self.subTest(change=change):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                replacement = dict(grant, id='T2')
+
+                def before_tools(session):
+                    refresh = session.refresh_think_grant
+
+                    async def refresh_and_change():
+                        checked = await refresh()
+                        session.new_turn()
+                        if change == 'close':
+                            session.close_task = object()
+                        else:
+                            session.think_grant = replacement if change == 'replace' else None
+                        return checked
+
+                    session.refresh_think_grant = refresh_and_change
+
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket') as mint):
+                    _, frames = await self.tool_flow('Review the plan.',
+                        [('', 1, [('think_say', {'text': 'Review the plan.'}, None)])], think_grant=grant,
+                        before_tool_calls=before_tools)
+                result = next(f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame))
+                self.assertEqual(result, {'error': friday.friday_think.GONE, 'status': 409})
+                self.assertNotIn('relay_speech', grant)
+                self.assertNotIn('relay_speech', replacement)
+                self.assertNotIn(('dispatch', 'think_say'), frames)
+                mint.assert_not_called()
+
+    async def test_think_say_supersession_does_not_carry_sent_speech(self):
+        first = {'role': 'user', 'content': 'Review the plan.'}
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+
+        def before_tools(session):
+            refresh = session.refresh_think_grant
+
+            async def refresh_after_delivery():
+                checked = await refresh()
+                grant['speech_boundary'] = first
+                session.new_turn()
+                return checked
+
+            session.refresh_think_grant = refresh_after_delivery
+
+        with (patch.object(friday, 'resolve_think_grant', return_value=live),
+              patch.object(friday, 'mint_think_ticket') as mint):
+            _, frames = await self.tool_flow([first], [('', 1, [('think_say', {'text': first['content']}, None)])],
+                                             think_grant=grant, before_tool_calls=before_tools)
+        result = next(f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame))
+        self.assertEqual(result.result, {'error': 'A newer turn took over this relay.', 'status': 409})
+        self.assertIs(result.properties.run_llm, False)
+        self.assertNotIn('relay_speech', grant)
+        self.assertNotIn(('dispatch', 'think_say'), frames)
+        self.assertFalse(any(isinstance(f, self.rt.TTSSpeakFrame) for f in frames))
+        mint.assert_not_called()
+
+    async def test_think_say_supersession_merges_carried_speech_by_identity(self):
+        first = {'role': 'user', 'content': 'Keep the window.'}
+        repeated = dict(first)
+        last = {'role': 'user', 'content': 'Move the desk.'}
+        for inflight in (False, True):
+            with self.subTest(inflight=inflight):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+
+                def before_tools(session):
+                    refresh = session.refresh_think_grant
+
+                    async def refresh_and_prepare_next_run():
+                        checked = await refresh()
+                        grant['relay_speech'] = [repeated, last]
+                        if inflight:
+                            grant['relay_inflight'] = self.rt.ThinkRelay('next', last)
+                        session.context.add_message(last)
+                        session.llm.prepare_run(session.context.get_messages())
+                        return checked
+
+                    session.refresh_think_grant = refresh_and_prepare_next_run
+
+                with (patch.object(friday, 'resolve_think_grant', return_value=live),
+                      patch.object(friday, 'mint_think_ticket') as mint):
+                    _, frames = await self.tool_flow([first, repeated],
+                        [('', 1, [('think_say', {'text': first['content']}, None)])], think_grant=grant,
+                        before_tool_calls=before_tools)
+                result = next(f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame))
+                self.assertEqual(result, {'error': 'A newer turn took over this relay.', 'status': 409})
+                expected = [repeated, last] if inflight else [first, repeated, last]
+                self.assertEqual(list(map(id, grant['relay_speech'])), list(map(id, expected)))
+                self.assertNotIn(('dispatch', 'think_say'), frames)
+                mint.assert_not_called()
+
     async def test_think_say_relays_all_unsent_finals_when_the_model_quotes_one(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
@@ -5526,7 +5834,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                               [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
 
     async def test_think_say_checks_carried_controls_and_exits_for_stop_or_talk(self):
-        for control, exits in (('Read all of it.', False), ('Stop the thinking chat.', True), ('Talk to you.', True)):
+        for control, exits in (('Read all of it.', False), ('Stop thinking.', True),
+                               ('Stop the thinking chat.', True), ('Talk to you.', True)):
             with self.subTest(control=control):
                 grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE,
                              relay_speech=[{'role': 'user', 'content': control}])
@@ -5538,6 +5847,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 mint.assert_not_called()
                 self.assertNotIn(('dispatch', 'think_say'), frames)
                 self.assertIs(session.think_grant, None if exits else grant)
+                self.assertNotIn('relay_speech', grant)
 
     async def test_think_say_checks_the_final_join_after_the_boundary_moves(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
