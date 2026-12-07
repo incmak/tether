@@ -162,13 +162,13 @@ interface FridayChats extends AgentChats {
 const GROUP_CLOSE_LIMIT = 30 // Matches CLOSE_GROUP_LIMIT in friday_agent.py.
 
 // eslint-disable-next-line react-refresh/only-export-components -- Tests use the same groups for state and list_chats.
-export function chatGroups(home: HomeGroups, sessions: Session[]): ChatGroup[] {
+export function chatGroups(home: HomeGroups, sessions: Session[], visibleSidebarTab?: (pane: Pane) => boolean): ChatGroup[] {
   return [
     ...HOME_GROUPS.map(({ key, label }) => ({
       name: `Catch up: ${label}`,
       members: home[key].map(({ pane }) => ({ id: pane.id, title: paneTitle(pane), thread: pane.thread })),
     })),
-    ...sidebarChatGroups(sidebarModel(sessions, paneTitle)),
+    ...sidebarChatGroups(sidebarModel(sessions, paneTitle, visibleSidebarTab)),
   ]
 }
 
@@ -214,6 +214,7 @@ interface LiveProps {
   api: Api
   panes: Pane[]
   sessions: Session[]
+  visibleSidebarTab: (pane: Pane) => boolean
   home: HomeGroups
   chatsLoading?: boolean
   attention: LiveAttention
@@ -230,7 +231,7 @@ interface LiveProps {
   from?: DOMRect | null
 }
 
-export function Live({ api, panes, sessions, home, chatsLoading, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
+export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoading, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
   // The floating window refits on viewport resize; its minimum must fit the same viewport too.
   const viewport = window.visualViewport
   const { ref: attachWindow, mode, setMode, moving, bubble, windowStyle, bubbleStyle, move, resize, bubbleHandlers } = useFloatingWindow('tether.live-window.v1', { minW: Math.min(300, (viewport?.width ?? window.innerWidth) - 16), minH: Math.min(360, (viewport?.height ?? window.innerHeight) - 16), bubble: BUBBLE, initial: firstRect, initialMode: 'window' })
@@ -386,7 +387,7 @@ export function Live({ api, panes, sessions, home, chatsLoading, attention, sele
   const watches = useRef(new Map<string, Watch>())
   const announced = useRef(new Set<string>())
   const epochs = useRef<ApprovalEpochs>(new Map())
-  const groups = useMemo(() => chatGroups(home, sessions), [home, sessions])
+  const groups = useMemo(() => chatGroups(home, sessions, visibleSidebarTab), [home, sessions, visibleSidebarTab])
   const live = useRef({ agents, panes, target, attention, home, groups, chatFacts: null as FridayChats | null, chatsKey: '',
     approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog })
   useLayoutEffect(() => {

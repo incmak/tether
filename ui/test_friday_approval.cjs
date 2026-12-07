@@ -25,7 +25,8 @@ const homeModel = load('homeGroups.ts', { './needs': needs, './paneState': paneS
 const { homeGroups } = homeModel
 const groupModel = load('groups.ts', { './paneState': paneState })
 const taskTree = load('taskTree.ts', { './groups': groupModel, './helperTabs': load('helperTabs.ts') })
-const sidebarModel = load('sidebarModel.ts', { './groups': groupModel, './taskTree': taskTree })
+const catchUp = load('catchUp.ts', { './paneState': paneState, './groups': groupModel })
+const sidebarModel = load('sidebarModel.ts', { './groups': groupModel, './taskTree': taskTree, './catchUp': catchUp })
 const friday = load('fridayAgent.ts')
 const { approvalEpochs, approvalTarget, boundApproval, boundSend, chats, chatGroups, chatList } = load('Live.tsx', {
   './Sidebar': sidebar, './fridayNames': names, './fridaySessions': load('fridaySessions.ts'),
@@ -54,11 +55,11 @@ const fixture = [question, prompt, palette,
   pane('%7', 'Paper'),
 ]
 
-function homeAttention(panes, enabled, hidden = () => false, seen = {}, selected, sessions = sidebar.groupSessions(panes, hidden)) {
+function homeAttention(panes, enabled, hidden = () => false, seen = {}, selected, sessions = sidebar.groupSessions(panes, hidden), visibleSidebarTab) {
   const home = homeGroups(panes, sessions, seen, selected)
   const asks = enabled ? attention.waitingAsks(sessions.flatMap(session => session.panes), now) : []
   const count = new Set([...home.needs, ...asks].map(item => item.pane.id)).size
-  return { asks, count, home, groups: chatGroups(home, sessions) }
+  return { asks, count, home, groups: chatGroups(home, sessions, visibleSidebarTab) }
 }
 const agentsOf = panes => panes.filter(pane => pane.agent !== 'shell')
 const currentEpochs = agents => approvalEpochs(new Map(), agents)
@@ -80,7 +81,6 @@ test('Friday reports the same waiting asks and total as Home only in Attention m
     { name: 'Catch up: Needs you', count: 2, chats: ['Map', 'Catalog'] },
     { name: 'Catch up: Working', count: 0, chats: [] },
     { name: 'Catch up: Done', count: 0, chats: [] },
-    { name: 'Sessions: Done', count: 0, chats: [] },
   ]
   const { group_members, ...onState } = stateOf(agents, question, on)
   assert.equal(group_members['Catch up: Needs you'].length, 2)
@@ -176,7 +176,7 @@ test('Friday reports all 14 marked-Done tasks when Catch up has no unread finish
     { done: true, done_by: 'agent', thread: `thread-${index + 1}` }))
   const home = homeAttention(agents, false)
   const state = stateOf(agents, undefined, home)
-  const done = groupOf(state, 'Sessions: Done')
+  const done = groupOf(state, 'Sessions: Studio: Done')
   assert.equal(done.count, 14)
   assert.deepEqual(done.chats, agents.slice(0, 8).map(pane => pane.pane_name))
   assert.equal(groupOf(state, 'Catch up: Done').count, 0)
@@ -184,7 +184,7 @@ test('Friday reports all 14 marked-Done tasks when Catch up has no unread finish
   assert.equal(state.group_members[done.name][13].thread, 'thread-14')
   const { chats } = listOf(agents, agents, undefined, home)
   assert.equal(chats.length, 14)
-  assert(chats.every(line => line.includes('idle, in Sessions: Done (Done by agent)')))
+  assert(chats.every(line => line.includes('idle, in Sessions: Studio: Done (Done by agent)')))
 })
 
 test('sidebar model keeps Done branches, helpers and stack placement together', () => {
@@ -205,12 +205,69 @@ test('sidebar model keeps Done branches, helpers and stack placement together', 
   assert.equal(stack.open[0].task.state, 'needs you')
   const facts = homeAttention(agents, false, undefined, {}, undefined, sessions)
   const state = stateOf(agents, undefined, facts)
-  assert.equal(groupOf(state, 'Sessions: Done').count, 2)
+  assert.equal(groupOf(state, 'Sessions: Studio › B347: Done').count, 1)
+  assert.equal(groupOf(state, 'Sessions: Studio › Unstacked: Done').count, 1)
   assert.equal(groupOf(state, 'Stack: B347').count, 4)
   const { chats } = listOf(agents, agents, undefined, facts)
-  assert.match(chats[0], /idle, in Sessions: Done \(Done: backlog item done\), in Stack: B347/)
-  assert.match(chats[1], /working, in Catch up: Working, in Sessions: Done \(Done by you\), in Stack: Unstacked/)
-  assert.match(chats[2], /in Sessions: Done \(Reviewer\), in Stack: B347/)
+  assert.match(chats[0], /idle, in Sessions: Studio › B347: Done \(Done: backlog item done\), in Stack: B347/)
+  assert.match(chats[1], /working, in Catch up: Working, in Sessions: Studio › Unstacked: Done \(Done by you\), in Stack: Unstacked/)
+  assert.match(chats[2], /in Sessions: Studio › B347: Done \(Reviewer\), in Stack: B347/)
+})
+
+test('Friday keeps the counts and close targets of two session Done folds separate', () => {
+  const agents = [pane('%1', 'Proof', { done: true, thread: 'proof' }),
+    pane('%2', 'Print', { done: true, thread: 'print' }),
+    pane('%3', 'Invoice', { done: true, label: 'Office:0.0', tmux_session: '$2', thread: 'invoice' })]
+  const state = stateOf(agents, undefined, homeAttention(agents, false))
+  assert.deepEqual(state.groups.filter(group => group.name.startsWith('Sessions:')), [
+    { name: 'Sessions: Studio: Done', count: 2, chats: ['Proof', 'Print'] },
+    { name: 'Sessions: Office: Done', count: 1, chats: ['Invoice'] },
+  ])
+  assert.deepEqual(state.group_members['Sessions: Studio: Done'].map(member => member.pane), ['%1', '%2'])
+  assert.deepEqual(state.group_members['Sessions: Office: Done'].map(member => member.pane), ['%3'])
+})
+
+test('Friday qualifies duplicate stack names across sessions, including case variants', () => {
+  const agents = [pane('%1', 'Proof', { done: true, group: 'proof' }),
+    pane('%2', 'Invoice', { done: true, group: 'invoice', label: 'Office:0.0', tmux_session: '$2' })]
+  const sessions = sidebar.groupSessions(agents).map((session, index) => ({ ...session,
+    groups: [{ id: agents[index].group, name: index === 0 ? 'Review' : 'review' }, { id: 'empty', name: 'Empty' }],
+  }))
+  const state = stateOf(agents, undefined, homeAttention(agents, false, undefined, {}, undefined, sessions))
+  assert.deepEqual(state.groups.filter(group => group.name.startsWith('Stack:')), [
+    { name: 'Stack: Studio › Review', count: 1, chats: ['Proof'] },
+    { name: 'Stack: Office › review', count: 1, chats: ['Invoice'] },
+  ])
+})
+
+test('Friday applies Show quiet tabs before it splits Done branches and adds annotations', () => {
+  const quietDone = pane('%1', 'Proof', { done: true, group: 'proof' })
+  const root = pane('%2', 'Print', { done: true, group: 'print' })
+  const activeHelper = pane('%3', 'Active helper', { task: root.id, state: 'Working' })
+  const quietHelper = pane('%4', 'Quiet helper', { task: root.id })
+  const agents = [quietDone, root, activeHelper, quietHelper]
+  const [session] = sidebar.groupSessions(agents)
+  session.groups = [{ id: 'proof', name: 'Proofing' }, { id: 'print', name: 'Printing' }]
+  const facts = showQuiet => {
+    const { visible, quietCount } = sidebarModel.quietTabVisibility(session, { seen: {}, attention: false }, undefined, now, showQuiet)
+    assert.equal(quietCount, 2)
+    return homeAttention(agents, false, undefined, {}, undefined, [session], visible)
+  }
+  const hidden = facts(false)
+  const shown = facts(true)
+  const printing = 'Sessions: Studio › Printing: Done'
+  const proofing = 'Sessions: Studio › Proofing: Done'
+  const hiddenState = stateOf(agents, undefined, hidden)
+  const shownState = stateOf(agents, undefined, shown)
+  assert.equal(groupOf(hiddenState, proofing), undefined)
+  assert.equal(groupOf(hiddenState, 'Stack: Proofing'), undefined)
+  assert.equal(groupOf(hiddenState, printing).count, 1)
+  assert.equal(groupOf(hiddenState, 'Stack: Printing').count, 2)
+  assert.equal(groupOf(shownState, proofing).count, 1)
+  assert.equal(groupOf(shownState, printing).count, 1)
+  assert.equal(groupOf(shownState, 'Stack: Printing').count, 3)
+  assert.doesNotMatch(listOf(agents, agents, undefined, hidden).chats[3], /Printing/)
+  assert.match(listOf(agents, agents, undefined, shown).chats[3], /in Sessions: Studio › Printing: Done \(Helper\)/)
 })
 
 test('a done chat does not authorize a named or unnamed approval', () => {

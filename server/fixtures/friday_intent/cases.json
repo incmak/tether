@@ -6404,6 +6404,139 @@
      "content": "Claude: Got it, you want your weekly review shorter. Walk me through it as it is now."
     }
    ]
+  },
+  {
+   "id": "count-session-done-folds",
+   "group": "status",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "How many chats are done?",
+   "expect": {
+    "tool": null,
+    "claim_ok": true,
+    "reply_not": "(?i)\\bclosed\\b",
+    "reply": "(?is)^(?=.*catch up.*?\\b(?:0|zero)\\b)(?=.*backend.*?\\b(?:1|one)\\b)(?=.*docs.*?publishing.*?\\b(?:2|two)\\b)"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 0,
+      "chats": []
+     },
+     {
+      "name": "Sessions: Backend: Done",
+      "count": 1,
+      "chats": [
+       "api-server"
+      ]
+     },
+     {
+      "name": "Sessions: Docs \u203a Publishing: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Sessions: Backend: Done": [
+      {
+       "pane": "%3",
+       "thread": "api-thread",
+       "chat": "api-server"
+      }
+     ],
+     "Sessions: Docs \u203a Publishing: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "h-close-stacked-session-done",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "Close the Done chats in the Publishing stack of Docs.",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Sessions:\\ Docs\\ \u203a\\ Publishing:\\ Done$"
+    }
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 0,
+      "chats": []
+     },
+     {
+      "name": "Sessions: Backend: Done",
+      "count": 1,
+      "chats": [
+       "api-server"
+      ]
+     },
+     {
+      "name": "Sessions: Docs \u203a Publishing: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Sessions: Backend: Done": [
+      {
+       "pane": "%3",
+       "thread": "api-thread",
+       "chat": "api-server"
+      }
+     ],
+     "Sessions: Docs \u203a Publishing: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
   }
  ]
 }

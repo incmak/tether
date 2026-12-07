@@ -2,7 +2,7 @@ import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
-import { sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
+import { allTabsVisible, hasTabRows, quietTabVisibility, sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
 import { Inbox, Moon, MoreHorizontal } from 'lucide-react'
 import { ASLEEP } from './sleep'
 import { BacklogButton } from './Backlog'
@@ -274,6 +274,8 @@ type Moved = { session: string; name: string; pane: string; warning?: string }
 interface Props {
   onDeck?: () => void
   now?: number  // the app's clock, so Catch up and the deck agree on when a snooze ends
+  quietTabs: ReadonlyMap<string, ReturnType<typeof quietTabVisibility>>
+  onToggleQuietTabs: (session: string) => void
   review?: ReviewEntry
   /** Due reminders: a row in Needs you, and the count on the Reminders button. */
   reminder?: DueReminders
@@ -339,7 +341,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ onDeck, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -630,7 +632,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
           {compact && waits > 0 && <span className="rollup" id={`tablet-group-${group.key}-waiting`}>{waits} need you</span>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} quietTabs={quietTabs} onToggleQuietTabs={onToggleQuietTabs} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -681,7 +683,7 @@ function projectMark(mark: ProjectMark | undefined) {
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ compact, now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ compact, now, activeOnly, quietTabs, onToggleQuietTabs, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; quietTabs: Props['quietTabs']; onToggleQuietTabs: Props['onToggleQuietTabs']; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -759,8 +761,6 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
     onDrop: (event: React.DragEvent) => { event.preventDefault(); setOver(null); onDrop(session) },
   } : {}
   const words = useWords()
-  // Active only: each session's quiet tabs fold into one row until you show them.
-  const [quietShown, setQuietShown] = useState<string[]>([])
   // A tab that waits on you shows the Needs you dot, also when only its ask (not its state) says so: the same rule as the counts.
   const statusOf = (panes: Pane[]) => { const state = status(panes, prefs.seen, selected); return state.kind !== 'approval' && waitCount(panes, now, prefs.attention) ? { ...state, kind: 'approval' as const, label: 'Needs you' } : state }
   // Ctrl/Cmd+click adds or removes a chat row, Shift+click picks a range; while choosing on touch, a tap picks.
@@ -774,7 +774,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
     {/* eslint-disable-next-line react-hooks/refs -- Sample the drag marker on reorder renders; state would add visible updates on pointer down and up. */}
     {(preview ? [...items].sort((a, b) => preview.indexOf(a.id) - preview.indexOf(b.id)) : items).map((session, sessionIndex) => {
       const first = session.panes[0]
-      const multi = session.panes.length > 1 || !!session.groups?.length || !!(first.done || first.from)
+      const multi = hasTabRows(session)
       const active = session.panes.some(pane => pane.id === selected)
       const state = statusOf(session.panes)
       // During a search each session shows its matching tabs, open, and the session row opens the first match (not the last-used tab).
@@ -790,14 +790,8 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
       const foldedCount = compact && multi && !open && renaming?.session !== session.id
       const countId = foldedCount ? `${stackListId}-session-${sessionIndex}` : undefined
       const toggleOpen = () => update(current => ({ expanded: { ...current.expanded, [session.id]: !open } }))
-      const quietTabs = new Set(activeOnly && multi && !only
-        ? tabs.filter(pane => isQuiet(pane, prefs.seen, selected, now, prefs.attention)).map(pane => pane.id) : [])
-      // An active helper keeps its task row visible as context.
-      for (const pane of tabs) {
-        if (pane.task && !quietTabs.has(pane.id)) quietTabs.delete(pane.task)
-      }
-      const showQuiet = quietShown.includes(session.id)
-      const visibleTab = (pane: Pane) => showQuiet || !quietTabs.has(pane.id)
+      const { quietCount = 0, showQuiet = false, visible: visibleTab = allTabsVisible } =
+        (activeOnly && !only ? quietTabs.get(session.id) : undefined) ?? {}
 
       const dropping = (over === session.id || touchOver === session.id) && !!carry
       const tag = tagDot(prefs.colors?.[session.id] ?? (session.panes.length === 1 ? prefs.colors?.[session.panes[0].id] : undefined))
@@ -1010,7 +1004,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
               </li>
             })
           : rows(session.panes)}
-          {quietTabs.size > 0 && <li><button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietShown(list => showQuiet ? list.filter(id => id !== session.id) : [...list, session.id])}>{showQuiet ? 'Fold' : 'Show'} {quietTabs.size} quiet {quietTabs.size === 1 ? 'tab' : 'tabs'}</button></li>}</ul>}
+          {quietCount > 0 && <li><button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => onToggleQuietTabs(session.id)}>{showQuiet ? 'Fold' : 'Show'} {quietCount} quiet {quietCount === 1 ? 'tab' : 'tabs'}</button></li>}</ul>}
       </li>
     })}
   </ul>

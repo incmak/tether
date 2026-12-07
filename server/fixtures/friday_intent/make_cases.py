@@ -1,5 +1,5 @@
 """Write cases.json beside this script by default, or pass an output path."""
-import json, sys
+import json, re, sys
 from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -596,6 +596,25 @@ for prefix, split, yes, no in (("", D, "yes", "no, keep them"), ("h-", H, "yeah,
          history=history, pending=CLOSE_PENDING, state=DONE_STATE)
     case(prefix + "close-no", "close_chats", split, no, {"tool": None}, history=history, pending=CLOSE_PENDING,
          state=DONE_STATE)
+
+DOCS_DONE = "Sessions: Docs › Publishing: Done"
+BACKEND_DONE = "Sessions: Backend: Done"
+SESSION_DONE_STATE = dict(DONE_STATE, groups=[
+    {"name": "Catch up: Done", "count": 0, "chats": []},
+    {"name": BACKEND_DONE, "count": 1, "chats": ["api-server"]},
+    {"name": DOCS_DONE, "count": 2, "chats": [target[2] for target in CLOSE_TARGETS]},
+], group_members={
+    BACKEND_DONE: [{"pane": "%3", "thread": "api-thread", "chat": "api-server"}],
+    DOCS_DONE: DONE_STATE["group_members"][CLOSE_GROUP],
+})
+# The evaluator treats a clause that starts with "Done" as a claim. Here it is part of each group name.
+case("count-session-done-folds", "status", D, "How many chats are done?",
+     {"tool": None, "claim_ok": True, "reply_not": r"(?i)\bclosed\b",
+      "reply": r"(?is)^(?=.*catch up.*?\b(?:0|zero)\b)(?=.*backend.*?\b(?:1|one)\b)"
+                             r"(?=.*docs.*?publishing.*?\b(?:2|two)\b)"}, state=SESSION_DONE_STATE)
+case("h-close-stacked-session-done", "close_chats", H, "Close the Done chats in the Publishing stack of Docs.",
+     {"tool": "close_chats", "readback_ok": True, "args": {"group": rf"(?i)^{re.escape(DOCS_DONE)}$"}},
+     state=SESSION_DONE_STATE)
 
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("cases.json")
 with output.open("w", encoding="utf-8") as stream:
