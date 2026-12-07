@@ -336,7 +336,7 @@ class Session:
                 while chosen is None and (key := self._key(TONE_KEYS.values(), min(repeat, expires))):
                     choose(key)
                 if chosen is not None:
-                    return chosen != '#'
+                    return chosen not in ('#', '0')
             return False
         finally:
             self.deadline = call_deadline
@@ -591,7 +591,8 @@ class Session:
                 continue
             if outcome:
                 return outcome
-            self._prompt(f'Back to {topic["tab"]}: {sentence(topic["urgent"])}')
+            self._prompt(f'Back to {topic["tab"]}: {sentence(topic["urgent"])}'
+                         ' Say your answer, then press hash.')
 
     def _offer_other(self, waiting):
         prompt = (f'{len(waiting)} other {"ask waits" if len(waiting) == 1 else "asks wait"}. '

@@ -32,12 +32,12 @@ MAX_WAV = 1_900_000
 MAX_RECORDING = 4_000_000
 MAX_SPEECH_TEXT = 600
 FIXED = {
-    'gate': 'Tether, urgent call. Press 1 to hear it, or the hash key to end.',
+    'gate': 'Tether, urgent call. Press 1 to hear it, or 0 to end.',
     'moment': 'One moment.',
     'failure': 'Friday has a problem. Your asks are in Tether. Goodbye.',
     'approve': 'Press 5 to approve or 9 to deny.',
     'pin': 'Enter your 4 digit PIN.',
-    'misheard': 'I did not get that. Say it again, or press 3 to repeat.',
+    'misheard': 'I did not get that. Say it again, then press hash. Or press 3 to repeat.',
     'bye': 'Goodbye.',
 }
 

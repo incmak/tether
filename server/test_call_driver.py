@@ -188,6 +188,18 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn(('hangup', None), self.bot.requests)
         self.planner.finish.assert_called_once_with('test-call-id', 'declined', told=[])
 
+    def test_end_keys_at_the_gate_hang_up_without_opening_the_ask(self):
+        for key in ('#', '0'):
+            with self.subTest(key=key):
+                self.clock.now = 0
+                self.planner.finish.reset_mock()
+                self.make()
+                self.bot.gate_tones = [tone(1, key)]
+                self.assertEqual(self.run_session(), ['gate', 'No changes.', 'bye'])
+                self.assertNotIn(('record', RECORD), self.bot.requests)
+                self.assertEqual(self.bot.requests[-1], ('hangup', None))
+                self.planner.finish.assert_called_once_with('test-call-id', 'answered', told=[])
+
     def test_gate_key_opens_the_ask_and_zero_ends_without_transcribing(self):
         self.make()
         self.bot.records = [self.stopped_record('0', 'Do not transcribe this')]
@@ -281,7 +293,7 @@ class DriverTests(unittest.TestCase):
                 self.bot.records = ['private transcript', 'Yes!', self.keypad('0', 21)]
                 heard = self.run_session()
                 self.assertIn(speech, heard)
-                self.assertIn('Back to The tab: Fix the private queue?', heard)
+                self.assertIn('Back to The tab: Fix the private queue? Say your answer, then press hash.', heard)
                 self.assertEqual(heard[-2], summary)
                 self.summary.assert_called_once_with(summary)
                 self.log.assert_any_call('ask_end', call_id='test-call-id', tab='The tab', ask='ask-a', outcome=outcome)
