@@ -16,6 +16,8 @@ type UrgentState = {
   settings: CallSettings
   pin: { set: boolean; locked: boolean; wrong_24h: number }
   available: boolean
+  /** BriskBot is connected and the call speech worker answers (B1143). Missing on older servers. */
+  ready?: boolean
   /** True only when a call can approve with the PIN. Missing means off: servers from ca85d360 on omit it and approve nothing (B554). */
   phone_approvals?: boolean
   state: { dnd_until: number; hold_until: number; calls_today: number; calls_max: number; live: boolean } | null
@@ -58,7 +60,8 @@ export function UrgentCalls({ api }: { api: Api }) {
     {!view ? error ? <p className="setting-note" role="alert">{error} <button type="button" className="link-button" onClick={() => void refresh()}>Try again</button></p>
       : <SettingSkeleton label="Loading urgent call settings"><SwitchBone lines={2} phone={3} control="none" /><NoteBone lines={2} phone={3} /></SettingSkeleton> : <>
       <p className="setting-note">When an agent marks an ask urgent and you do not open the tab within 3 minutes, Tether calls your phone through BriskBot.</p>
-      {!view.available && <p className="setting-note urgent-calls-off" role="note">Calls are not set up on this server: BriskBot is not connected. You can still choose the settings below.</p>}
+      {!view.available ? <p className="setting-note urgent-calls-off" role="note">Calls are not set up on this server: BriskBot is not connected. Connect it in Plan usage › Urgent calls. You can still choose the settings below.</p>
+        : view.ready === false && <p className="setting-note urgent-calls-off" role="note">Calls cannot ring: the call speech worker does not run. Start it in Plan usage › Urgent calls.</p>}
       <Modes view={view} busy={busy} send={send} />
       {view.state && <CallState state={view.state} busy={busy} send={send} />}
       <PinSetting pin={view.pin} approvals={view.phone_approvals === true} busy={busy} send={send} />

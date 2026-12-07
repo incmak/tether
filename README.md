@@ -505,6 +505,38 @@ With `gemini`, the user's speech text and chat state go to Google.
 The browser reaches the worker's WebRTC ports directly through host candidates, such as the host's Tailscale IP.
 UDP must be open between the browser and the host. The HTTP proxy carries signaling, while WebRTC carries audio and RTVI messages.
 
+## Urgent calls
+
+When an agent marks an ask urgent and nobody opens the tab within 3 minutes, Tether can call your phone through BriskBot.
+Calls need three parts: a BriskBot posting token with the `call` permission, the call speech worker, and the Friday venv and models (see [Live mode workers](#live-mode-workers)).
+
+Set it up in the app:
+
+1. Open Plan usage, then Urgent calls.
+2. Under Connect BriskBot, enter the BriskBot address (an `https://` origin with no path) and the posting token. Approve with your passkey.
+   Tether saves the address in `briskbot-calls.json` and the token in `briskbot-call-token` (mode 0600), both in its config folder. It never shows the token again.
+3. Under Start the speech worker, press Start. Tether writes `~/.config/systemd/user/tether-call.service` and starts it with `systemctl --user`. The speech models load in up to 3 minutes.
+4. Press Test call. Answer, then press 1.
+
+Calls start within 15 seconds of the last step. Tether does not need a restart.
+Choose when Tether may call, and set the call PIN, in Settings › Notifications › Urgent calls.
+
+The user service does not get the voice CPU priority. To give it that priority, run [`server/deploy/tether-call.service`](server/deploy/tether-call.service) as a system unit in `voice.slice` instead, the same way as the Friday worker above.
+Tether then shows "As a system service" and does not start a second copy. A second copy fails with "address already in use" on port 7688.
+
+Without systemd user services (macOS, Termux), start `server/call_worker.py` with the Friday venv's Python yourself. `TETHER_CALL_WORKER_PORT` changes its port on both sides.
+
+Servers set up before the in-app step can keep `BRISKBOT_URL` and `BRISKBOT_POST_TOKEN_FILE` in the Tether service environment.
+Tether uses them when its own `briskbot-calls.json` does not exist. Plan usage then shows "by the server's service settings".
+
+After a deploy that touches calls, run this on the Tether host:
+
+```bash
+python3 scripts/check_calls.py
+```
+
+It prints each step and exits 0 only when BriskBot is connected (`available`) and the speech worker answers (`ready`).
+
 ## Host resources
 
 Enable `--resources` in the installer, or set `TETHER_RESOURCES=1` for manual startup.

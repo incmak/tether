@@ -765,6 +765,27 @@ class CallWiringTests(unittest.TestCase):
         self.store = self.enterContext(mock.patch.object(server.attention, 'STORE'))
         self.store.ask.return_value = dict(id='ask-a', later=None, snoozed_until=None)
 
+    def test_planner_thread_starts_unconfigured_and_checks_config_on_every_tick(self):
+        s = self.server
+        with mock.patch.object(s.DRIVER, 'recover'), mock.patch.object(s.PLANNER, 'tick') as tick, \
+             mock.patch.object(s.urgent_call_api, 'configure') as configure, \
+             mock.patch.object(s.briskbot_calls, 'available', side_effect=[False, True, False]) as available, \
+             mock.patch.object(s, 'threading') as threading_module, \
+             mock.patch.object(s, 'time', wraps=s.time) as clock:
+            clock.sleep.side_effect = [None, None, StopIteration]
+            s._start_calls()
+            thread = threading_module.Thread
+            thread.return_value.start.assert_called_once_with()
+            configure.assert_called_once_with(settings=s.CALL_SETTINGS, pins=s.PINS, planner=s.PLANNER, driver=s.DRIVER,
+                                              record=mock.ANY)
+            available.assert_not_called()
+            with self.assertRaises(StopIteration):
+                thread.call_args.kwargs['target']()
+        self.assertEqual(available.call_count, 3)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(15)] * 3)
+        self.store.call_candidates.assert_called_once_with(mock.ANY)
+        tick.assert_called_once_with(self.store.call_candidates.return_value, now=self.store.call_candidates.call_args.args[0])
+
     def test_send_rechecks_ask_and_thread_before_tether_broadcast(self):
         self.store.holding.side_effect = lambda pane, thread, ask_id, due: nullcontext(ask_id == 'ask-a' and due)
         with mock.patch.object(self.server, 'send_text', return_value='submitted') as send:

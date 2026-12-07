@@ -3124,18 +3124,16 @@ PLANNER.place = DRIVER.place
 
 def _start_calls():
     DRIVER.recover()
-    calls = briskbot_calls.available()
-    # Settings › Urgent calls shows calls as unavailable while BriskBot is not set up.
-    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER if calls else None,
-                              driver=DRIVER if calls else None, record=lambda kind, summary: audit.record(kind, summary))
-    if not calls:
-        return
+    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER, driver=DRIVER,
+                              record=lambda kind, summary: audit.record(kind, summary))
 
     def tick():
         while True:
             try:
-                now = time.time()
-                PLANNER.tick(attention.STORE.call_candidates(now), now=now)
+                with urgent_call_api.setup_lock:
+                    if briskbot_calls.available():
+                        now = time.time()
+                        PLANNER.tick(attention.STORE.call_candidates(now), now=now)
             except Exception as exc:
                 _call_log('tick_failed', error=type(exc).__name__)
             time.sleep(15)
