@@ -161,6 +161,28 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(last=last):
                 self.assertEqual(turn_source('codex', codex_earlier + [last], latest_turn=True), expected)
 
+    def test_watch_continuations_use_codex_and_antigravity_turn_boundaries(self):
+        def event(kind, **payload):
+            return dict(type='event_msg', payload=dict(type=kind, **payload))
+
+        watch = 'Watch event.'
+        agy_user = lambda text: dict(type='USER_INPUT', content=f'<USER_REQUEST>{text}</USER_REQUEST>')
+        for agent, started, boundary, wake, reply in (
+                ('codex', [event('task_started', turn_id='work'), codex('user', 'Fix it.'),
+                           codex('assistant', 'Working.', phase='commentary')],
+                 [event('task_complete', turn_id='work'), event('task_started', turn_id='watch'),
+                  event('user_message', message=watch)], codex('user', watch),
+                 codex('assistant', 'Done.', phase='final_answer')),
+                ('antigravity', [agy_user('Fix it.'), dict(type='PLANNER_RESPONSE', tool_calls=[{}])],
+                 [dict(type='PLANNER_RESPONSE', content='Done.')], agy_user(watch),
+                 dict(type='AGENT_RESPONSE', content='Done.'))):
+            with self.subTest(agent=agent):
+                identify = lambda _row, text: 'watch' if text == watch else None
+                for middle, expected in (([], 'user'), (boundary, 'watch')):
+                    rows = [*started, *middle, wake]
+                    self.assertEqual(turn_source(agent, rows, identify=identify, include_open=True), expected)
+                    self.assertEqual(turn_source(agent, [*rows, reply], identify=identify), expected)
+
     def test_other_agents_default_to_user(self):
         for agent, records in [('codex', [{'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'Wake'}},
                                         codex('assistant', 'Reply'), {'type': 'event_msg', 'payload': {'type': 'task_complete'}}]),
@@ -174,6 +196,52 @@ class ClassifierTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_claude_native_task_failure_continues_only_an_open_turn(self):
+        prompt = claude('user', 'Please do the work.')
+        tool = claude('assistant', [{'type': 'tool_use', 'name': 'Bash', 'id': 'tool'}])
+        tool['message']['stop_reason'] = 'tool_use'
+        origin = {'kind': 'task-notification', 'producer': 'session-task'}
+        error = '<task-notification><task-id>b1</task-id><status>failed</status><summary>Shell exited</summary></task-notification>'
+        for notification in (claude('user', error, origin=origin),
+                             dict(type='attachment', attachment=dict(type='queued_command', prompt=error, origin=origin))):
+            with self.subTest(shape=notification['type']):
+                self.assertEqual(classify('finished', 'claude', [prompt, tool, notification, ASSISTANT], 'Done.')[0],
+                                 'important')
+                complete = dict(type='system', subtype='turn_duration')
+                self.assertEqual(classify('finished', 'claude', [prompt, ASSISTANT, complete, notification, ASSISTANT],
+                                          'Done.')[0], 'low')
+
+    def test_wake_delivery_keeps_the_priority_of_an_open_user_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entry = {'id': '%7', 'agent': 'claude', 'transcript': str(Path(folder) / 'chat.jsonl')}
+            use = claude('assistant', [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}])
+            result = claude('user', [{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}])
+            starter = claude('user', 'Please fix the bug.')
+            completion = {'type': 'system', 'subtype': 'turn_duration'}
+            reply = 'Fixed the bug. Should I also deploy it?'
+            for kind in (None, *injected_prompts.WAKE_KINDS):
+                for shape in ('queued_command', 'user'):
+                    for open_turn in (True, False):
+                        with self.subTest(kind=kind, shape=shape, open_turn=open_turn):
+                            records = [starter, use, result] if open_turn else [starter, ASSISTANT, completion]
+                            path = Path(entry['transcript'])
+                            path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                            if kind is not None:
+                                with injected_prompts.track_send(entry, 'Wake message.', kind) as wire:
+                                    prompt = (claude('user', wire) if shape == 'user' else
+                                              {'type': 'attachment', 'attachment': {'type': shape, 'prompt': wire}})
+                                    prompt.update(uuid=str(uuid4()), timestamp='2026-12-07T00:00:01Z')
+                                    with path.open('a') as stream:
+                                        stream.write(json.dumps(prompt) + '\n')
+                            with path.open('a') as stream:
+                                stream.write(json.dumps(claude('assistant', reply)) + '\n')
+                            rows = server.notification_records(entry, with_offset=True)
+                            self.assertEqual(turn_source('claude', rows, entry=entry), 'user' if open_turn or kind is None else kind)
+                            expected = 'low' if not open_turn and kind == injected_prompts.TASK_STOP else 'important'
+                            self.assertEqual(classify('finished', 'claude', rows, reply, entry=entry)[0], expected)
+                            expected = 'low' if not open_turn and kind is not None else 'important'
+                            self.assertEqual(classify('finished', 'claude', rows, 'Fixed the bug.', entry=entry)[0], expected)
+
     def test_finished_notification_with_unreadable_prompt_source_is_low_not_dropped(self):
         for agent, native in (('claude', claude), ('codex', codex)):
             for failure in ('receipt', 'plain receipt', 'transcript'):

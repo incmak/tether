@@ -4,7 +4,7 @@ change work board items (item: run `tether item --help`), keep a triage ledger a
 --project P --view FILE help`), connect Jira (jira: run `tether jira --help`), connect
 Microsoft 365 for feeds (graph: run `tether graph --help`), show the feeds (feed: run `tether feed --help`),
 read Microsoft task sources (`tether tasks --help`), list agent commands (`tether tools`),
-and manage reminders (`tether remind --help`)."""
+manage reminders (`tether remind --help`), and run event watches (`tether watch --help`)."""
 import argparse
 import ast
 import contextlib
@@ -460,6 +460,9 @@ def main(argv=None):
     if argv[:1] == ['remind']:
         import agent_reminder_cli
         return agent_reminder_cli.main(argv[1:])
+    if argv[:1] == ['watch']:
+        import agent_watch_cli
+        return agent_watch_cli.main(argv[1:], prog='tether watch')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('tools', help='List Tether agent commands with their full paths and purposes.')

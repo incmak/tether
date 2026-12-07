@@ -67,9 +67,9 @@ def _group_leader(pid, *, strict=False):
 
 def _writes_to(pid, output):
     try:
-        for _, target in procinfo.fd_targets(pid):
+        for fd, target in procinfo.fd_targets(pid):
             try:
-                if os.path.realpath(target) == output:
+                if str(fd) in ('1', '2') and os.path.realpath(target) == output:
                     return True
             except (OSError, ValueError):
                 continue
@@ -90,6 +90,22 @@ def _runs(pid, command, started, *, strict=False):
         return False
     return (f'eval {quoted(command)}' in args
             and (started is None or started - START_BEFORE <= begun <= started + START_AFTER))
+
+
+def _monitor_process(pid, task, started, ticks):
+    if not _runs(pid, task['command'], started):
+        return False
+    if task.get('reported') is None:
+        return False  # The stop needs both records. The listing can use older, incomplete starts.
+    # The Monitor process starts between its tool call and its result. Allow a scheduler clock tick.
+    begun = procinfo.start_ms(ticks) / 1000
+    if not started - .05 <= begun <= task['reported'] + .05:
+        return False
+    # Bash and Monitor use the same shell wrapper. A redirected Bash has its spool file on stdout or stderr.
+    targets = {str(fd): target for fd, target in procinfo.fd_targets(pid) if str(fd) in ('1', '2')}
+    if procinfo.DARWIN:
+        return len(targets) == 2 and not any(os.path.isabs(target) for target in targets.values())
+    return len(targets) == 2 and all(target.startswith('socket:[') for target in targets.values())
 
 
 def find(owner_pid, task, output, started, pids=None):
@@ -115,7 +131,10 @@ def find(owner_pid, task, output, started, pids=None):
         command = task.get('command')
         if task.get('kind') != 'monitor' or not isinstance(command, str) or not command.strip() or started is None:
             return None
-        matched = [pid for pid in pids if _runs(pid, command, started)]
+        try:
+            matched = [pid for pid in pids if _monitor_process(pid, task, started, ticks[pid])]
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
         if len(matched) != 1:
             return None
         chosen = matched[0]

@@ -520,7 +520,8 @@ class AntigravityQueue1525Tests(unittest.TestCase):
         self.assertIsNone(terminal.antigravity_screen_working('\n'.join(tip_only)))
         self.assertIsNone(terminal.antigravity_input_box(tip_only, busy_ok=True))
 
-    def send(self, before, after, message, *, history_before=None, change_history=None, pane_root=False):
+    def send(self, before, after, message, *, history_before=None, change_history=None, pane_root=False,
+             idle_only=False):
         with TemporaryDirectory() as directory:
             history = Path(directory) / 'history.jsonl'
             if history_before is not None:
@@ -543,12 +544,19 @@ class AntigravityQueue1525Tests(unittest.TestCase):
                   patch.object(terminal.antigravity, 'delivery_log', return_value=(None, -1, False))):
                 entry = dict(self.ENTRY, agy_root=str(history.parent)) if pane_root else self.ENTRY
                 try:
-                    return terminal.antigravity_submit(entry, message, run)
+                    return terminal.antigravity_submit(entry, message, run, idle_only=idle_only)
                 finally:
-                    self.assertEqual(enters, ['Enter'])
+                    self.assertEqual(enters, [] if idle_only else ['Enter'])
                     self.assertTrue(live.call_args_list)
                     for call in live.call_args_list:
                         self.assertEqual(call.kwargs['root'], history.parent)
+
+    def test_idle_only_submit_never_presses_enter_on_a_working_or_unverified_box(self):
+        for frame in ('h20_queued14_w120', 'h20_queued16_w50'):
+            with self.subTest(frame=frame):
+                screen = capture(frame, QUEUE_FIXTURES)
+                with self.assertRaises(terminal.DraftUnverified):
+                    self.send(screen, screen, self.MESSAGE, idle_only=True)
 
     def test_queue_receipt_at_and_past_the_clip(self):
         for width in (120, 50):

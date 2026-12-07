@@ -38,6 +38,8 @@ KINDS = {
     'setting.urgent_calls_bot': 'settings', 'setting.urgent_calls_worker': 'settings',
     'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
+    'task.stop': 'tabs',
+    'input_draft.send': 'tabs', 'input_draft.clear': 'tabs',
     'review.link': 'reviews', 'review.stop': 'reviews', 'review.verdict': 'reviews', 'review.grant': 'reviews',
     'review.hold': 'reviews', 'review.resume': 'reviews', 'review.restart': 'reviews',
     'backlog.add': 'backlog', 'backlog.start': 'backlog', 'backlog.done': 'backlog',
@@ -45,6 +47,8 @@ KINDS = {
     'lesson.add': 'lessons', 'lesson.remove': 'lessons', 'lesson.dispute': 'lessons',
     'advisor.ask': 'advisor', 'approval.approve': 'approvals', 'approval.deny': 'approvals',
     'auto.stale_ask': 'automation', 'auto.undo': 'automation',
+    'watch.add': 'automation', 'watch.on': 'automation', 'watch.off': 'automation',
+    'watch.remove': 'automation', 'watch.adopt': 'automation',
     'resource.action': 'resources',
 }
 MISSING = object()
