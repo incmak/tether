@@ -150,6 +150,7 @@ SYSTEM_PROMPT = (
     'For thinking-chat requests and active relay, follow the think_* rules below. '
     'For deep ideation or planning, offer once to open a thinking chat with Claude Opus; open it only after a yes. '
     'Use think_start to offer the topic and the exact first message in the user\'s words. '
+    'Name a planning skill in think_start only when the user asks for it. '
     'On yes, repeat the same offer. If the user corrects the first message, offer the corrected words. '
     'If the answer is unclear, offer the same words again. '
     'When relay is off and the user says "pick it up", "keep thinking", or "go back to the thinking chat", call think_resume. '
@@ -706,7 +707,7 @@ class SendProposal:
                        target=(args['agent'], args.get('project') or ''))
         if name == 'think_start':
             return cls(name, friday_notes._title(args['topic']), args['first'], turn,
-                       target=target or (None, None, None), requested_chat=requested_chat)
+                       target=target or (None, None, None), requested_chat=requested_chat, skill=args.get('skill'))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
@@ -717,12 +718,14 @@ class SendProposal:
         chat, pane, thread = self.target
         if chat is not None:
             args.update(chat=chat, chat_pane=pane, chat_thread=thread)
+        if self.skill is not None:
+            args['skill'] = self.skill
         return args
 
     @property
     def key(self):
         if self.name == 'think_start':
-            return self.name, self.chat.strip().casefold(), self.target, self.payload
+            return self.name, self.chat.strip().casefold(), self.target, self.payload, self.skill
         chat = self.chat if self.name == 'new_chat' else self.chat.strip().casefold()
         payload = self.payload if self.name in ('send_prompt', 'new_chat') else same_text(self.payload)
         return self.name, chat, payload, self.attach, self.target
@@ -801,8 +804,12 @@ def send_readback(proposal):
         context = f'It can read files from the folder for {chat}. ' if chat is not None else ''
         first = proposal.payload
         end = '' if first.rstrip().endswith(('.', '?', '!')) else '.'
+        skill = ''
+        if proposal.skill is not None:
+            spoken = proposal.skill.removeprefix('/').replace('-', ' ')
+            skill = f' It uses the {spoken} skill.'
         return (f'{THINK_READBACK_START}{proposal.chat}? {context}It can edit files in its own scratch folder. '
-                f'I will send: {first}{end} Yes or no?')
+                f'I will send: {first}{end}{skill} Yes or no?')
     if proposal.name == 'think_resume':
         return f'{THINK_RESUME_READBACK_START}{proposal.chat}? Yes or no?'
     if proposal.name == 'drop_notes':
@@ -954,6 +961,7 @@ def prompt_proposal_matches(args, pending):
 def think_start_proposal_matches(args, pending):
     return (friday_notes._title(args['topic']).casefold() == pending.chat.strip().casefold()
             and args['first'] == pending.payload
+            and args.get('skill') == pending.skill
             and proposal_chat_matches(args.get('chat'), pending.target[0], pending.requested_chat))
 
 
@@ -1985,6 +1993,9 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             return 'Provide a topic and use text for the optional chat name.'
         if not friday_think._text(args.get('first'), friday_think.TEXT_LIMIT):
             return f'Use 1 to {friday_think.TEXT_LIMIT} characters for the first message.'
+        skill = args.get('skill')
+        if skill is not None and not friday_think.skill_installed(skill):
+            return 'Choose an installed planning skill.'
         if live and pending.name == name and pending.follows(previous_assistant) and declines(pending, last_user_text):
             return 'The user declined the thinking chat.'
         if (live and pending.name == name and pending.follows(previous_assistant) and pending.heard
@@ -2027,8 +2038,6 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             joined = last_user_text if think_unsent_text is None else think_unsent_text
             if think_relay_control(user_texts, joined, think_title, previous_assistant):
                 return THINK_RELAY_CONTROL
-            if args.get('skill') is not None and args['skill'] not in friday_think.PLANNING_SKILLS:
-                return 'Choose an allowed planning skill.'
         if name == 'think_close':
             words = user_texts[-1] if user_texts else last_user_text
             asked = think_close_requested(words, think_title)
@@ -2340,13 +2349,14 @@ def tool_schemas():
           'Only when the user names an existing chat whose folder Claude should read. '
           'Claude, Friday and thinking are not chat names.'},
           'first': {'type': 'string', 'minLength': 1, 'maxLength': friday_think.TEXT_LIMIT,
-                    'description': "The first message for Claude, in the user's words."}}, ['topic', 'first']),
+                    'description': "The first message for Claude, in the user's words."},
+          'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS),
+                    'description': 'Only when the user asks to use this planning skill. '
+                                   'The read-back names it, and it starts only on yes.'}}, ['topic', 'first']),
         ('think_resume', 'Offer to pick up the open thinking chat in this call. On yes, call again.',
          {}, []),
         ('think_say', "Relay the user's words verbatim to the open thinking chat.",
-         {'text': string, 'skill': {'type': 'string', 'enum': list(friday_think.PLANNING_SKILLS),
-                                   'description': "Only when the user's words name this skill, for example grill me or to spec. "
-                                                  'Otherwise leave it out.'}}, ['text']),
+         {'text': string}, ['text']),
         ('think_close', 'Close the thinking chat when the user asks.', {}, []),
         ('think_read', "Read Claude's last thinking reply aloud.",
          {'which': {'type': 'string', 'enum': ['short', 'all']}}, ['which']),
@@ -3200,6 +3210,13 @@ def runtime_types():
             self.voice_cancelled = self.voice_speaking = self.voice_playback_ended = False
             self.voice_playback_complete = False
 
+        async def push_error_frame(self, error, force_treat_as_permanent=False):
+            # A voice that cannot speak again ends the call, so the browser falls back to the basic voice.
+            # A nonfatal error (one silent reply) keeps the call.
+            if force_treat_as_permanent:
+                error.fatal = True
+            await super().push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
+
         async def process_frame(self, frame, direction):
             if (hasattr(frame, 'friday_event_generation')
                     and frame.friday_event_generation != self.session.event_generation):
@@ -3520,6 +3537,7 @@ def runtime_types():
         run: SimpleNamespace | None
         acks: dict[str, str]
         needs_followup: bool = False
+        stop_rerun: bool = False
         # Read-backs that wait for their siblings: a read-back is the last thing Friday says (B635).
         held: list = field(default_factory=list)
         spoken: set[str] = field(default_factory=set)
@@ -3617,7 +3635,8 @@ def runtime_types():
             batch = self.tool_batches.get(tool_call_id)
             siblings_pending = batch is not None and len(batch.pending) > 1
             last_in_turn = batch is not None and same_turn and not siblings_pending
-            run_llm = bool(last_in_turn and batch.needs_followup and not (run and run.readback_spoken))
+            run_llm = bool(last_in_turn and batch.needs_followup and not batch.stop_rerun
+                           and not (run and run.readback_spoken))
             if line is not None:
                 self.tools_in_flight.add(tool_call_id)
                 if not run_llm:
@@ -3728,6 +3747,37 @@ def runtime_types():
                 await self.send_pending_think_watch(grant)
             return outcome
 
+        def repeat_refusal(self, run, name, reason, response):
+            if run is None:
+                return False
+            return run.refusals.setdefault((name, reason or ''), response) is not response
+
+        def repeated_refusal_properties(self, run, name, reason, response, tool_call_id, *, allow_speech=True):
+            if not self.repeat_refusal(run, name, reason, response):
+                return None
+            batch = self.tool_batches.get(tool_call_id)
+            if batch is not None:
+                batch.stop_rerun = True
+            run.rerun_stopped = True  # No context request follows: the reply ends here.
+            print(f'Friday stopped re-run after repeated refusal of {name}', file=sys.stderr, flush=True)
+            if (allow_speech and run is self.tool_run and run.source == 'speech'
+                    and (response is None or response.turn == getattr(self.session, 'turn', None))):
+                text = spoken_failure(reason)
+                if text not in run.refusals_spoken:
+                    run.refusals_spoken.add(text)
+                    run.failed_named = len(run.failed_calls)
+                    return FridaySpokenToolResult(run_llm=False, text=text)
+            return FunctionCallResultProperties(run_llm=False)
+
+        def already_sent_properties(self, run, name, response, tool_call_id):
+            self.repeated_refusal_properties(run, name, THINK_ALREADY_SENT, response, tool_call_id,
+                                             allow_speech=False)
+            if (run is not None and run is self.tool_run and THINK_ALREADY_SENT not in run.refusals_spoken
+                    and (response is None or response.turn == getattr(self.session, 'turn', None))):
+                run.refusals_spoken.add(THINK_ALREADY_SENT)
+                return FridaySpokenToolResult(run_llm=False, text=THINK_ALREADY_SENT)
+            return FunctionCallResultProperties(run_llm=False)
+
         async def finish_browser_tool(self, frame):
             batch = self.tool_batches.get(frame.tool_call_id)
             run = self.tool_run
@@ -3741,10 +3791,12 @@ def runtime_types():
                 return None
             del run.pending[frame.tool_call_id]
             # A browser timeout leaves the action outcome unknown.
-            if call.name not in ACTION_TOOLS or frame.tool_call_id in self._timed_out_browser_ids:
+            if frame.tool_call_id in self._timed_out_browser_ids:
                 return None
-            result = frame.result if isinstance(frame, FunctionCallResultFrame) and not frame.error else None
-            ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count)
+            result_frame = isinstance(frame, FunctionCallResultFrame)
+            result = frame.result if result_frame and not frame.error else None
+            action = call.name in ACTION_TOOLS
+            ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count) if action else None
             uncertain = False
             if call.name == 'think_say':
                 if ack:
@@ -3754,12 +3806,12 @@ def runtime_types():
                     if outcome == 'accepted':
                         result = {'ok': True}
                         ack = action_ack(call.name, call.args, result)
-                        if isinstance(frame, FunctionCallResultFrame):
+                        if result_frame:
                             frame.result, frame.error = result, None
                     elif outcome not in ('revoked', 'failed'):
                         uncertain = True
                         result = {'error': THINK_RELAY_IN_FLIGHT}
-                        if isinstance(frame, FunctionCallResultFrame):
+                        if result_frame:
                             frame.result, frame.error = result, None
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
@@ -3774,24 +3826,47 @@ def runtime_types():
                     run.think_succeeded = True
                 if call.name == 'think_close':
                     await self.session.clear_think_grant(call.grant)
-            else:
+            elif call.name == 'think_start':
+                reason = result.get('error') if isinstance(result, dict) else getattr(frame, 'error', None)
+                spoken = failure_reason(reason) or REFUSED_ACTION_REPLY['think_start']
+                record_failure(run, call.name, spoken)
+                if batch is not None:
+                    batch.stop_rerun = True
+                run.rerun_stopped = True
+                if result_frame:
+                    if call.response.turn == self.session.turn:
+                        frame.properties = FridaySpokenToolResult(run_llm=False, text=spoken)
+                    else:
+                        frame.properties = FunctionCallResultProperties(run_llm=False)
+                return None
+            elif call.name in ('think_close', 'think_say'):
                 error = result.get('error') if isinstance(result, dict) else None
                 reason = error if isinstance(error, str) else None
-                thinking_call = call.name in ('think_close', 'think_say')
                 gone = friday_think.GONE in (reason, getattr(frame, 'error', None))
-                spoken = None
-                if thinking_call:
-                    if call.name == 'think_close':
-                        spoken = friday_think.GONE if gone else THINK_CLOSE_FAILED
-                    else:
-                        spoken = failure_reason(reason) or REFUSED_ACTION_REPLY[call.name]
-                record_failure(run, call.name, spoken or reason)
-                if thinking_call and gone and not uncertain:
+                if call.name == 'think_close':
+                    spoken = friday_think.GONE if gone else THINK_CLOSE_FAILED
+                else:
+                    spoken = failure_reason(reason) or REFUSED_ACTION_REPLY[call.name]
+                record_failure(run, call.name, spoken)
+                if gone and not uncertain:
                     await self.session.clear_think_grant(call.grant)
-                if thinking_call:
-                    if isinstance(frame, FunctionCallResultFrame) and call.response.turn == self.session.turn:
-                        frame.properties = FridaySpokenToolResult(run_llm=False, text=spoken)
-                    return None
+                if result_frame and call.response.turn == self.session.turn:
+                    frame.properties = FridaySpokenToolResult(run_llm=False, text=spoken)
+                return None
+            elif action or (result_frame and (frame.error is not None
+                                              or isinstance(result, dict) and 'error' in result)):
+                reason = result.get('error') if isinstance(result, dict) else None
+                if not action and frame.error is not None:
+                    reason = frame.error
+                reason = reason if isinstance(reason, str) else None
+                if action:
+                    record_failure(run, call.name, reason)
+                if result_frame:
+                    unconfigured = frame.properties is None and frame.run_llm is None
+                    properties = self.repeated_refusal_properties(
+                        run, call.name, reason, call.response, frame.tool_call_id, allow_speech=unconfigured)
+                    if unconfigured and properties is not None:
+                        frame.properties = properties
             if (call.name == 'answer_approval' and run.proposal is not None
                     and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
                 # Retire the consent even if the user cuts off the browser refusal.
@@ -3908,7 +3983,8 @@ def runtime_types():
             configured = properties.run_llm if properties and properties.run_llm is not None else frame.run_llm
             readback_spoken = run is not None and run.readback_spoken
             if final and batch is not None:
-                if result and frame.result and configured is None and ident not in batch.acks and not readback_spoken:
+                if (result and frame.result and configured is None and not batch.stop_rerun
+                        and ident not in batch.acks and not readback_spoken):
                     batch.needs_followup = True
                 del self.tool_batches[ident]
                 batch.pending.remove(ident)
@@ -3918,7 +3994,7 @@ def runtime_types():
             # have yet to send their in-progress frame.
             siblings_pending = batch is not None and len(batch.pending) > (0 if final else 1)
             # The run that started the batch decides: a late result never reads a newer turn's read-back.
-            if siblings_pending or readback_spoken:
+            if siblings_pending or readback_spoken or (batch is not None and batch.stop_rerun):
                 frame.run_llm = False
 
         async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
@@ -3984,8 +4060,8 @@ def runtime_types():
                 await self.push_frame(FridayToolSpeechCompleteFrame(frame.tool_call_id))
             if (direction == FrameDirection.DOWNSTREAM and isinstance(frame, (FunctionCallResultFrame,
                                                                                FunctionCallCancelFrame))
-                  and batch is not None and batch.held and not batch.pending
-                  and frame.tool_call_id not in self._timed_out_browser_ids):
+                    and batch is not None and batch.held and not batch.pending and not (speech and speech.readback_id)
+                    and frame.tool_call_id not in self._timed_out_browser_ids):
                 # A timed-out sibling releases them after its own line (expire_browser_tool).
                 held, batch.held = batch.held, []
                 await self.release_readbacks(batch.run, held, batch.spoken)
@@ -4003,8 +4079,9 @@ def runtime_types():
                         before = list(dict.fromkeys([*run.acks[run.acks_named:], *failed_call_sentences(
                             run.failed_calls[run.failed_named:], run.succeeded_tools)]))
                         run.acks_named, run.failed_named = len(run.acks), len(run.failed_calls)
+                        prior_refusals = getattr(run, 'refusals_spoken', ())
                         for sentence in before:
-                            if sentence not in spoken:
+                            if sentence not in spoken and sentence not in prior_refusals:
                                 await self.push_frame(TTSSpeakFrame(sentence))
                     await self.speak_readback(speech.text, speech.readback_id, cue=speech.cue)
                 # TTS and the output transport serialize this behind the spoken result.
@@ -4245,8 +4322,9 @@ def runtime_types():
                             s.busy = True
                     self.tools_in_flight.discard(frame.tool_call_id)
                     if (not self.tool_work_pending and s.waiting_for_read and self.tool_run
-                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out)):
-                        # Read-back and timeout speech can end the reply without a new context request.
+                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out
+                                 or self.tool_run.rerun_stopped)):
+                        # Read-back, timeout and stopped re-run speech end the reply without a new context request.
                         s.waiting_for_read = False
                         if not (s.llm_running or s.reply_open or s.bot_speaking or s.tts.device_voice_pending()):
                             s.busy = False
@@ -4482,7 +4560,7 @@ def runtime_types():
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None, failed_calls=[],
-                    failed_named=0, succeeded_tools=set(), acks=[], acks_named=0,
+                    failed_named=0, refusals={}, refusals_spoken=set(), rerun_stopped=False, succeeded_tools=set(), acks=[], acks_named=0,
                     unacked_success=False,
                     succeeded_action=False, readback_spoken=False, think_succeeded=False,
                     browser_timed_out=False)
@@ -4578,12 +4656,13 @@ def runtime_types():
                     await params.result_callback({'error': run.failed_reason})
                     return
                 # A second call may have used the grant while the store and destination were checked.
+                # The refusal takes the shared failure path below, so a false send claim is corrected (B766).
                 if (run is not self.tool_run
-                        or (response and response.turn != getattr(self.session, 'turn', None))
-                        or (reason is None and proposal is not self.session.pending_proposal)):
-                    await params.result_callback({'error': READBACK_REQUIRED})
-                    return
-                if reason is None and draft_readback.key != proposal.key:
+                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                    reason = 'This spoken request is no longer current.'
+                elif reason is None and proposal is not self.session.pending_proposal:
+                    reason = 'The send confirmation changed. Ask again.'
+                elif reason is None and draft_readback.key != proposal.key:
                     self.session.pending_proposal = None
                     reason = READBACK_REQUIRED
             if reason:
@@ -4750,14 +4829,15 @@ def runtime_types():
                     await params.result_callback({'error': reason}, properties=properties)
                     return
                 if reason == THINK_ALREADY_SENT:
-                    speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))
-                    properties = (FridaySpokenToolResult(run_llm=False, text=reason) if speak
-                                  else FunctionCallResultProperties(run_llm=False))
-                    await params.result_callback({'error': reason}, properties=properties)
-                    return
-                if name == 'think_close' and run and run.source == 'speech':
-                    properties = (FridaySpokenToolResult(run_llm=False, text=reason)
-                                  if run is self.tool_run else FunctionCallResultProperties(run_llm=False))
+                    properties = self.already_sent_properties(run, name, response, params.tool_call_id)
+                else:
+                    close_refusal = name == 'think_close' and run and run.source == 'speech'
+                    properties = self.repeated_refusal_properties(
+                        run, name, reason, response, params.tool_call_id, allow_speech=not close_refusal)
+                    if close_refusal:
+                        properties = (FridaySpokenToolResult(run_llm=False, text=reason)
+                                      if run is self.tool_run else FunctionCallResultProperties(run_llm=False))
+                if properties is not None:
                     await params.result_callback({'error': reason}, properties=properties)
                     return
                 await params.result_callback({'error': reason})
@@ -4861,13 +4941,10 @@ def runtime_types():
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        skill = args.get('skill')
-                        args = dict(text=text)
-                        if skill and friday_think.skill_requested(skill, text):
-                            args['skill'] = skill
-                        elif skill:
-                            print(f'Friday dropped an unrequested think skill {skill}', file=sys.stderr, flush=True)
-                        params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
+                        if 'skill' in args:
+                            print('Friday dropped a think_say skill: skills attach only through the start read-back',
+                                  file=sys.stderr, flush=True)
+                        params.arguments = dict(text=text, id=target['id'], pane=target['pane'], thread=target['thread'])
                         relay = grant['relay_inflight'] = ThinkRelay(params.tool_call_id, unsent[-1])
                         grant['relay_speech'] = unsent
                     elif name == 'think_read':
@@ -4914,8 +4991,11 @@ def runtime_types():
                               and failure not in (friday_think.GONE, THINK_CLOSE_NO_GRANT) else failure)
                     if run and run.source == 'speech':
                         record_failure(run, name, spoken)
-                    properties = (FridaySpokenToolResult(run_llm=False, text=spoken)
-                                  if run and run.source == 'speech' and run is self.tool_run else None)
+                    if failure == THINK_ALREADY_SENT:
+                        properties = self.already_sent_properties(run, name, response, params.tool_call_id)
+                    else:
+                        properties = (FridaySpokenToolResult(run_llm=False, text=spoken)
+                                      if run and run.source == 'speech' and run is self.tool_run else None)
                     await params.result_callback({'error': failure, 'status': status}, properties=properties)
                     return
             call_turn_count = 0

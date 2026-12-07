@@ -127,7 +127,10 @@ def proposal_args(proposal):
     if proposal['name'] == 'send_prompt':
         return {'topic': proposal['topic'], 'chat': proposal['chat'], 'read_all': proposal['read_all']}
     if proposal['name'] == 'think_start':
-        return {'topic': proposal['chat'], 'first': proposal['payload']}
+        args = {'topic': proposal['chat'], 'first': proposal['payload']}
+        if 'skill' in proposal:
+            args['skill'] = proposal['skill']
+        return args
     if proposal['name'] == 'think_resume':
         return {}
     if proposal['name'] == 'new_chat':
@@ -374,6 +377,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         trace['proposal']['chats'] = [chat for _, _, chat in proposal.target]
                     if name == 'send_prompt':
                         trace['proposal'].update(topic=proposal.topic, rev=proposal.target[1], read_all=proposal.target[4])
+                    if name == 'think_start' and proposal.skill is not None:
+                        trace['proposal']['skill'] = proposal.skill
                     if name == 'new_chat':
                         trace['proposal'].update(agent=proposal.target[0], project=proposal.target[1])
                     if proposal.attach:

@@ -736,13 +736,17 @@ def codex_numbered_menu(frame):
     body = [text for text, _ in rows[first:stop] if text.strip()]
     options = []
     wrapped = False
+    detail_column = None
     for text in body:
         if match := re.fullmatch(r'\s*(› )?(\d+)\.\s+(\S.*)', text):
             label, detail = (re.split(r' {2,}', match[3], maxsplit=1) + [''])[:2]
             if re.match(r'^(?:\[[xX× ✔✓]\]|[☒☑☐])(?:\s|$)', label):
                 return None
             options.append({'id': int(match[2]), 'text': label, 'detail': detail, 'selected': bool(match[1])})
+            detail_column = terminal_columns(text[:-len(detail)]) if detail else None
         elif options and re.fullmatch(r' {5,}(?![↑↓▲▼])\S.*', text):
+            if effort and len(text) - len(text.lstrip(' ')) != detail_column:
+                return None
             options[-1]['detail'] = ' '.join(filter(None, (options[-1]['detail'], text.strip())))
             wrapped = True
         else:
@@ -763,7 +767,7 @@ def codex_numbered_menu(frame):
         # Models can omit levels. The captured layout starts at Low and keeps them in order.
         known_levels = ('Low', 'Medium', 'High', 'Extra high', more)
         # Codex 0.170 switches to the default footer when focus leaves More reasoning.
-        modern = (not wrapped and levels[0] == 'Low' and levels == [level for level in known_levels if level in levels]
+        modern = (levels[0] == 'Low' and levels == [level for level in known_levels if level in levels]
                   and (select or unmarked[-1] == more and not options[-1]['selected']))
         legacy = default and labels[0] == 'Low' and labels[-1] == more
         if not (modern or legacy):

@@ -2,7 +2,7 @@
 import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
 import hashlib
 import json
 import shlex
@@ -27,43 +27,6 @@ SPOKEN = 'Try the simple option.'
 REPLY = 'The long answer.\n\n```tether-speak\nTry  the simple\noption.\n```'
 PANE = '%12'
 STAMP = ['900:1000', PANE, '$3', '112']
-
-
-class SkillRequestedTests(unittest.TestCase):
-    def test_matches_skill_phrases_and_compact_names(self):
-        for skill, words in (
-                ('/grill-me', 'Grill me on the rollout plan.'),
-                ('/grill-me', 'Grill me on the notification notes.'),
-                ('/grill-me', 'Please GRILL--ME on the plan.'),
-                ('/wayfinder', 'Use way finder for this'),
-                ('/wayfinder', 'use wayfinder'),
-                ('/to-spec', 'turn it into a spec with to spec'),
-                ('/to-spec', 'Use tospec here.')):
-            with self.subTest(skill=skill, words=words):
-                self.assertTrue(think.skill_requested(skill, words))
-
-    def test_requires_whole_words_that_name_the_skill(self):
-        for skill, words in (
-                *((skill, 'I want the review shorter.') for skill in think.PLANNING_SKILLS),
-                ('/to-spec', 'Can you specify the scope'),
-                ('/to-spec', 'I want to specify the scope.'),
-                ('/to-spec', 'Use tospecify here.'),
-                ('/grill-me', 'grilling')):
-            with self.subTest(skill=skill, words=words):
-                self.assertFalse(think.skill_requested(skill, words))
-
-    def test_negation_anywhere_drops_a_named_skill(self):
-        for skill, words in (
-                ('/wayfinder', 'Do not use wayfinder for this review'),
-                ('/grill-me', 'Grill me, but without the docs'),
-                ('/to-spec', 'No to spec yet'),
-                ('/wayfinder', "Don't use wayfinder"),
-                ('/wayfinder', 'Don’t use wayfinder'),
-                ('/wayfinder', 'Dont use wayfinder'),
-                ('/wayfinder', 'Never use wayfinder'),
-                ('/wayfinder', 'Use wayfinder, not the old map')):
-            with self.subTest(words=words):
-                self.assertFalse(think.skill_requested(skill, words))
 
 
 class ThinkingTests(unittest.TestCase):
@@ -212,6 +175,24 @@ class ThinkingTests(unittest.TestCase):
         self.assertIn('Claude does not trust', self.saved()['error'])
         self.assertEqual(self.kills, [PANE])
         self.send.assert_not_called()
+
+    def test_send_failure_logs_safe_exception_details_and_keeps_the_spoken_error(self):
+        self.start()
+        error = think.terminal_input.DraftUnverified()
+        self.send.side_effect = error
+        with patch.object(think.sys, 'stderr', new_callable=StringIO) as stderr:
+            self.jobs.pop(0)()
+        self.assertEqual(stderr.getvalue(), f'Friday thinking: DraftUnverified: {error}\n')
+        self.assertEqual(self.saved()['error'], 'The words did not reach the thinking chat.')
+
+    def test_send_failure_omits_untrusted_exception_text(self):
+        self.start()
+        self.send.side_effect = RuntimeError('Private words in /srv/example/private')
+        with patch.object(think.sys, 'stderr', new_callable=StringIO) as stderr:
+            self.jobs.pop(0)()
+        self.assertEqual(stderr.getvalue(), 'Friday thinking: RuntimeError: The words did not reach the thinking chat. '
+                                            'Exception message omitted.\n')
+        self.assertEqual(self.saved()['error'], 'The words did not reach the thinking chat.')
 
     def test_one_open_chat_turn_order_and_asked_then_close(self):
         started = self.start()
@@ -663,14 +644,21 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 1)
 
     def test_http_lifecycle(self):
-        start = dict(title='Office', first='  Keep the window.\nAdd a shelf.  ')
+        skill_file = paths.HOME / '.claude/skills/wayfinder/SKILL.md'
+        skill_file.parent.mkdir(parents=True)
+        skill_file.touch()
+        start = dict(title='Office', first='  Keep the window.\nAdd a shelf.  ', skill='/wayfinder')
         self.assertEqual(self.request('POST', '/start', dict(start, ticket=self.mint('start', start)))[0], 200)
         self.jobs.pop(0)()
-        self.assertEqual(self.saved()['turns'][0]['said'], start['first'])
+        first = self.saved()['turns'][0]
+        self.assertEqual((first['said'], first['skill']), (start['first'], '/wayfinder'))
+        self.send.assert_called_once_with(self.panes[PANE], '/wayfinder ' + start['first'])
         target = dict(id='T1', pane=PANE, thread=THREAD)
         say = dict(target, text='Add a lamp.')
         self.assertEqual(self.request('POST', '/say', dict(say, ticket=self.mint('say', say)))[0], 200)
         self.jobs.pop(0)()
+        self.assertIsNone(self.saved()['turns'][1]['skill'])
+        self.send.assert_called_with(self.panes[PANE], say['text'])
         self.assertEqual(self.request('POST', '/asked', target), (200, {'ask_close': True}))
         self.assertEqual(self.request('POST', '/close', target), (200, {'state': 'closed'}))
         self.assertEqual(self.request('GET', '')[1]['open'], None)

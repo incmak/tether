@@ -433,7 +433,7 @@ class OpenedTabPushTests(unittest.TestCase):
 
     def observe(self, state, **status):
         self.status.return_value = dict(status, state=state)
-        server._observe_push([self.entry])
+        return server._observe_push([self.entry])
 
     def finish(self, duration=6, state='Idle', **status):
         self.clock.return_value += duration
@@ -486,6 +486,34 @@ class OpenedTabPushTests(unittest.TestCase):
             self.finish(state=state)
         self.assertEqual(self.deliveries(), [('urgent', True)] * 3)
         self.assertEqual(self.send.call_args.args[0]['body'], 'Needs you: Choose a branch.')
+
+    def test_test_tabs_skip_finished_approval_and_input_pushes(self):
+        helper = {'owner_pane': '%2', 'sent_at': 0, 'kind': 'helper'}
+        outcomes = (
+            ('Idle', {}),
+            ('Approval', {'approval': {'id': 'permission', 'text': 'Allow access to the folder?'}}),
+            ('Input needed', {'attention': {'id': 'question', 'text': 'Which branch?'}}),
+        )
+        for agent in ('antigravity', 'claude'):
+            for state, status in outcomes:
+                with self.subTest(agent=agent, state=state):
+                    self.entry['agent'] = agent
+                    self.send.reset_mock()
+                    server.NOTIFIER = self.notifier(reply=lambda _: 'Choose a branch.\nNeeds you: yes')
+                    self.list_panes(('%1', '', dict(helper, test={'agent': agent})))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.send.assert_not_called()
+                    sampled, tests = self.observe(state, **status)
+                    self.assertEqual(tests, {'%1'})
+                    # B895: the test tab's status is still sampled for review-link recovery; only pushes skip it.
+                    self.assertEqual(sampled['%1']['state'], state)
+                    self.send.assert_not_called()
+
+                    self.list_panes(('%1', '', helper))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.assertEqual(self.deliveries(), [('urgent', True)])
 
     def test_tmux_read_failure_clears_previous_opened_tabs(self):
         self.observe('Working')

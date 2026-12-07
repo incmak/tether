@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import terminal_input as terminal
+import injected_prompts
 
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
@@ -64,6 +65,31 @@ class ClaudeDraftTextTests(unittest.TestCase):
         text = 'Fetch https://example.com/a/very/long/path/that/has/no/spaces/at/all/anywhere/in/it ok'
         self.write_transcript(user_prompt(text))
         self.assertEqual(self.recover('long_token.ansi'), text)
+
+    def test_claude_reverse_video_cursor_does_not_become_draft_text(self):
+        capture = FIXTURES.parent / 'claude_2.1.337_input_draft' / 'task-stop.ansi'
+        screen = capture.read_text()
+        wire = ('[Tether] The user stopped background task "Probe background shell" (b00000001). '
+                'Do not restart it or arm a new waiter for it unless the user asks.\n\n[Tether id 0000000000000000]')
+        for suffix in ('', ' '):
+            with self.subTest(suffix=suffix), patch.object(terminal, 'capture',
+                    return_value=screen.replace('\x1b[7m ', suffix + '\x1b[7m ')):
+                draft = terminal.prompt_draft(self.entry)
+                self.assertTrue(terminal._pending_draft(draft, wire + suffix))
+                self.assertFalse(terminal._pending_draft(draft, wire + (' ' if not suffix else '')))
+
+    def test_tracked_claude_queue_confirmation_requires_a_new_matching_enqueue(self):
+        stamp = '2099-01-01T12:00:00Z'
+        text = 'Task stopped.\n\n[Tether id 0000000000000000]'
+        self.write_transcript(queue_operation('enqueue', text, timestamp=stamp))
+        anchor = injected_prompts.anchor(self.entry)
+        with self.transcript.open('a') as stream:
+            for operation, content in [('enqueue', 'another message'), ('remove', text), ('enqueue', text)]:
+                stream.write(json.dumps(queue_operation(operation, content, timestamp=stamp)) + '\n')
+        self.assertEqual(terminal._confirm_transcript(self.entry, text, anchor, allow_queue=True), 'queued')
+        with patch.object(terminal.time, 'monotonic', side_effect=[0, 6]):
+            with self.assertRaises(terminal.DeliveryUncertain):
+                terminal._confirm_transcript(self.entry, text + ' edited', anchor, allow_queue=True)
 
     def test_no_matching_record_refuses_recovery(self):
         self.assertIsNone(self.recover('soft_wrap.ansi'))

@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 import agents
+import agy_vertex
 import antigravity
 import antigravity_provider as provider
 import server
@@ -31,6 +32,7 @@ from test_gemini_proxy import wait_for_port_to_close
 FAKE_KEY = 'fake-key-for-antigravity-tests'
 SECOND_KEY = 'second-fake-key-for-tests-only'
 RECEIPTS = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.21'
+VERTEX_SCREENS = RECEIPTS.with_name('antigravity_1.5.25_vertex')
 
 
 def varint(number):
@@ -199,7 +201,9 @@ class AntigravityProviderTest(unittest.TestCase):
                  ([b'--settings', b'{"modelProvider":"google"}'], None), ([b'--settings'], None),
                  ([b'--settings=', marker], None), ([b'--settings', b'[]'], None),
                  ([b'--settings', b'{'], None), ([b'--', b'--settings', marker], None))
-        with patch.object(provider.procinfo, 'argv') as argv, patch.object(provider.procinfo, 'environ') as environ:
+        with (patch.object(provider.procinfo, 'argv') as argv,
+              patch.object(provider.procinfo, 'uid', side_effect=PermissionError),
+              patch.object(provider.procinfo, 'environ') as environ):
             for args, expected in cases:
                 argv.return_value = [b'agy', *args, b'']
                 self.assertEqual(provider.pane_credential(123), expected)
@@ -207,6 +211,176 @@ class AntigravityProviderTest(unittest.TestCase):
             argv.side_effect = ProcessLookupError
             self.assertIsNone(provider.pane_credential(123))
             environ.assert_not_called()
+
+    def test_vertex_env_parses_only_assignments_and_last_value_wins(self):
+        key = self.folder / 'fake key.json'
+        key.touch()
+        config = self.folder / 'friday.env'
+        config.write_text(f'\n  # GOOGLE_APPLICATION_CREDENTIALS=ignored\n'
+                          f'GOOGLE_APPLICATION_CREDENTIALS=old\nGOOGLE_APPLICATION_CREDENTIALS = "{key}"\n'
+                          'TETHER_FRIDAY_GCP_PROJECT=old-project\nTETHER_FRIDAY_GCP_PROJECT=\'fake-project\'\n'
+                          'GOOGLE_CLOUD_LOCATION=ignored\nignored line\n')
+        with patch.object(provider, 'FRIDAY_ENV', config):
+            self.assertEqual(provider.vertex_env(), {'AGY_ADC_AUTH': 'true', 'GOOGLE_APPLICATION_CREDENTIALS': str(key),
+                                                    'GOOGLE_CLOUD_QUOTA_PROJECT': 'fake-project',
+                                                    'GOOGLE_CLOUD_PROJECT': 'fake-project', 'GOOGLE_CLOUD_LOCATION': 'global'})
+        self.assertNotIn(provider.VERTEX, provider.CHOICES)
+
+    def test_vertex_env_uses_one_fixed_error_for_missing_file_key_or_project(self):
+        config = self.folder / 'friday.env'
+        key = self.folder / 'fake key.json'
+        with patch.object(provider, 'FRIDAY_ENV', config):
+            for content in (None, f'GOOGLE_APPLICATION_CREDENTIALS={key}\nTETHER_FRIDAY_GCP_PROJECT=fake-project',
+                            f'GOOGLE_APPLICATION_CREDENTIALS={key}'):
+                if content:
+                    if 'PROJECT' not in content:
+                        key.touch()
+                    config.write_text(content)
+                with self.assertRaises(RuntimeError) as raised:
+                    provider.vertex_env()
+                self.assertEqual(str(raised.exception), provider.VERTEX_MISSING)
+
+    def test_isolated_vertex_launcher_checks_fake_config_without_starting_agy(self):
+        config = self.folder / 'friday.env'
+        home = self.folder / 'vertex'
+        env = dict(os.environ, TETHER_FRIDAY_ENV=str(config), TETHER_AGY_VERTEX_HOME=str(home))
+        command = [sys.executable, '-I', str(provider.VERTEX_LAUNCHER)]
+        missing = subprocess.run(command + ['models'], env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual((missing.returncode, missing.stdout, missing.stderr), (1, '', provider.VERTEX_MISSING + '\n'))
+        key = self.folder / 'fake key.json'
+        key.touch()
+        config.write_text(f'GOOGLE_APPLICATION_CREDENTIALS={key}\nTETHER_FRIDAY_GCP_PROJECT=fake-project\n')
+        with patch.dict(os.environ, env):
+            self.assertTrue(provider.vertex_ready())
+            self.assertRegex(provider.vertex_identity(), r'^[0-9a-f]{16}$')
+            config.unlink()
+            self.assertFalse(provider.vertex_ready())
+        self.assertFalse(home.exists())
+
+    def test_vertex_launcher_exec_uses_private_home_and_keeps_tether_pane(self):
+        home = self.folder / 'vertex'
+        config, key = self.folder / 'friday.env', self.folder / 'fake-key'
+        key.touch()
+        config.write_text(f'GOOGLE_APPLICATION_CREDENTIALS={key}\nTETHER_FRIDAY_GCP_PROJECT=fake-project\n')
+        dropped = ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'DBUS_SESSION_BUS_ADDRESS', 'AGY_OTHER')
+        env = dict.fromkeys(dropped, 'ignored') | {'HOME': str(self.folder), 'TETHER_PANE': '%17'}
+        with (patch.dict(os.environ, env, clear=True), patch.multiple(provider, VERTEX_HOME=home, FRIDAY_ENV=config),
+              patch.object(provider, 'agy_binary', return_value='/bin/fake-agy'), patch.object(os, 'execve') as execute):
+            agy_vertex.main(['-i', 'Task'])
+        binary, argv, launched = execute.call_args.args
+        self.assertEqual((binary, argv), ('/bin/fake-agy', ['agy', '-i', 'Task']))
+        self.assertFalse(set(launched).intersection(dropped))
+        self.assertEqual(launched['TETHER_PANE'], '%17')
+        self.assertEqual(launched['HOME'], str(home))
+        self.assertEqual(launched['AGY_ADC_AUTH'], 'true')
+        self.assertEqual(launched['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'], '1')
+        self.assertEqual(launched['AGY_CLI_DISABLE_AUTO_UPDATE'], '1')
+        for folder in [home, *(Path(launched[f'XDG_{kind}_HOME']) for kind in ('CONFIG', 'CACHE', 'DATA', 'STATE'))]:
+            self.assertTrue(folder.is_relative_to(home))
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+
+    def test_vertex_pane_credential_requires_adc_and_the_vertex_home(self):
+        vertex = self.folder / 'vertex'
+        alias = self.folder / 'home-alias'
+        alias.symlink_to(vertex)
+        proc = self.folder / 'proc'
+        pane = proc / '123'
+        pane.mkdir(parents=True)
+        with (patch.object(provider, 'VERTEX_HOME', vertex), patch.object(provider.procinfo, 'ROOT', str(proc)),
+              patch.object(provider.procinfo, 'argv', return_value=[b'agy'])):
+            for home, adc, expected in ((alias, b'true', provider.VERTEX), (vertex, b'1', provider.VERTEX),
+                                        (self.folder / 'other', b'true', None), (vertex, b'false', None),
+                                        (Path('relative'), b'true', None)):
+                with self.subTest(home=home.name, adc=adc):
+                    (pane / 'environ').write_bytes(b'HOME=' + os.fsencode(home) + b'\0AGY_ADC_AUTH=' + adc + b'\0')
+                    self.assertEqual(provider.pane_credential(123), expected)
+                    root = home / '.gemini/antigravity-cli' if home.is_absolute() else provider.paths.ANTIGRAVITY
+                    self.assertEqual(provider.pane_root(123), root)
+
+    def test_pane_environment_falls_back_when_missing_unreadable_or_on_darwin(self):
+        with (patch.object(provider.procinfo, 'argv', return_value=[b'agy']),
+              patch.object(provider.procinfo, 'uid', return_value=os.getuid()),
+              patch.object(provider.procinfo, 'environ') as environ):
+            for error in (FileNotFoundError, PermissionError):
+                environ.side_effect = error
+                self.assertIsNone(provider.pane_credential(123))
+                self.assertEqual(provider.pane_root(123), provider.paths.ANTIGRAVITY)
+            environ.reset_mock()
+            with patch.object(provider.procinfo, 'DARWIN', True):
+                self.assertIsNone(provider.pane_credential(123))
+                self.assertEqual(provider.pane_root(123), provider.paths.ANTIGRAVITY)
+            with patch.object(provider.procinfo, 'uid', return_value=os.getuid() + 1):
+                self.assertIsNone(provider.pane_credential(123))
+                self.assertEqual(provider.pane_root(123), provider.paths.ANTIGRAVITY)
+            environ.assert_not_called()
+
+    def test_presence_lock_proves_the_root_for_more_than_one_home(self):
+        pid, other = 123, 456
+        for name in ('vertex', 'other'):
+            root = self.folder / name / '.gemini/antigravity-cli'
+            actual = root / 'presence/thread-1.lock'
+            unrelated = self.folder / name / 'antigravity-cli/presence/ignored.lock'
+            with (patch.object(provider.procinfo, 'resolved_fds', return_value=[unrelated, actual]),
+                  patch.object(provider.procinfo, 'pids', return_value=[pid, other]),
+                  patch.object(provider.procinfo, 'comm', return_value='agy'),
+                  patch.object(antigravity, 'process_start', return_value='42')):
+                live = antigravity.live_entry([pid], root=self.folder)
+                self.assertEqual((live['agy_root'], live['thread']), (str(root), 'thread-1'))
+                self.assertEqual(Path(live['transcript']), root / 'brain/thread-1/.system_generated/logs/transcript.jsonl')
+                self.assertEqual(antigravity.locked_elsewhere([pid]), {'thread-1'})
+        with (patch.object(provider.procinfo, 'resolved_fds', return_value=[unrelated]),
+              patch.object(antigravity, 'process_start', return_value='42')):
+            live = antigravity.live_entry([pid], root=root)
+            self.assertEqual(live['agy_root'], str(root))
+            self.assertTrue(live['pending_conversation'])
+
+    def test_presence_fallback_uses_reports_from_the_same_home(self):
+        cwd = str(self.folder / 'work')
+        root = self.folder / 'vertex/.gemini/antigravity-cli'
+        other = self.folder / 'other/.gemini/antigravity-cli'
+        reports = self.folder / 'reports'
+        reports.mkdir()
+        for thread, folder, at in (('vertex-thread', root, 100), ('consumer-thread', other, 200)):
+            (reports / (thread + '.json')).write_text(json.dumps({
+                'cwd': cwd, 'conversation_id': thread, 'reported_at': at,
+                'transcript_path': str(folder / 'brain' / thread / '.system_generated/logs/transcript.jsonl'),
+            }))
+        with (patch.object(antigravity, 'CACHE', reports), patch.object(antigravity, 'process_start', return_value='42'),
+              patch.object(provider.procinfo, 'start_ms', return_value=0),
+              patch.object(provider.procinfo, 'resolved_fds', return_value=[]),
+              patch.object(antigravity, 'locked_elsewhere', return_value=set())):
+            self.assertEqual(antigravity.live_entry([123], cwd=cwd, root=root)['thread'], 'vertex-thread')
+            self.assertEqual(antigravity.live_entry([456], cwd=cwd, root=other)['thread'], 'consumer-thread')
+
+    def test_vertex_start_command_quotes_the_launcher(self):
+        launcher = self.folder / "script folder/it's agy.py"
+        with patch.object(provider, 'VERTEX_LAUNCHER', launcher):
+            command = terminal_input.antigravity_command(provider.VERTEX)
+        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher)])
+
+    def test_vertex_snapshot_has_billing_without_consumer_quota_or_banner(self):
+        entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'thread-1', 'process_start': '42',
+                 'agy_credential': provider.VERTEX, 'writable': True}
+        with (patch.object(antigravity, 'account_quota') as account,
+              patch.object(antigravity, 'CACHE', self.folder),
+              patch.object(server.terminal_replies, 'capture_banner') as banner):
+            (self.folder / 'thread-1.json').write_text(json.dumps({'quota': {'weekly': {'remaining_fraction': 0.5}}}))
+            for transcript in (None, str(self.folder / 'transcript.jsonl')):
+                usage = server.snapshot(dict(entry, transcript=transcript))['usage']
+                self.assertEqual((usage['billing'], usage['windows']), (provider.VERTEX_BILLING, []))
+            banner.assert_not_called()
+            account.assert_not_called()
+
+    def test_vertex_banner_and_quota_notices_are_not_cached(self):
+        screen = (VERTEX_SCREENS / 'idle-header.txt').read_text()
+        entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'thread-1', 'process_start': '42',
+                 'agy_credential': provider.VERTEX}
+        with patch.object(server.terminal_replies, 'CACHE', self.folder):
+            self.assertEqual(server.terminal_replies.banner_text('antigravity', screen), '')
+            server.terminal_replies.capture_banner(entry, lambda _: screen)
+        with patch.object(antigravity, 'CACHE', self.folder):
+            antigravity.capture_notices(entry, '⚠ Individual quota reached\n' + screen)
+        self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_terminal_command_quotes_paths_and_never_contains_the_key(self):
         provider.save_key(FAKE_KEY)
@@ -338,7 +512,7 @@ sys.stdin.readline()
             patch.object(terminal_input, 'verify'),
             patch.object(terminal_input.time, 'sleep'),
             patch.object(terminal_input.time, 'time', return_value=now),
-            patch.object(antigravity, 'live_entry', side_effect=lambda _: bound if keys and bound else entry),
+            patch.object(antigravity, 'live_entry', side_effect=lambda _, **__: bound if keys and bound else entry),
             patch.object(server, 'choose', return_value=entry),
             patch.object(server, 'live_status', return_value={'state': state}),
             patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=run)),
@@ -496,6 +670,17 @@ sys.stdin.readline()
                     self.assertEqual((status, body.get('delivery')), (200, 'submitted'))
                     snapshot = server.snapshot(entry)
                     self.assertEqual(snapshot['messages'][0]['agy_input'], antigravity.attempt_key(prompt))
+
+    def test_cut_native_input_is_read_from_the_panes_root_for_chat_and_delivery(self):
+        records = json.loads((RECEIPTS / 'receipt_records.json').read_text())
+        prompts = json.loads((RECEIPTS / 'receipt_prompts.json').read_text())
+        case = 'review-long'
+        entry = dict(self.agy_entry(), agy_root=str(self.folder), agy_credential=provider.VERTEX)
+        self.native_conversation(entry['thread'], {case: records[case]}, prompts)
+        at = int(datetime.fromisoformat(records[case]['created_at']).timestamp())
+        status, reply = self.agy_send(prompts[case], after=[records[case]], now=at, entry=entry)
+        self.assertEqual((status, reply['delivery']), (200, 'submitted'))
+        self.assertEqual(server.snapshot(entry)['messages'][0]['agy_input'], antigravity.attempt_key(prompts[case]))
 
     def test_truncated_receipt_requires_the_full_native_input_for_that_step(self):
         records = json.loads((RECEIPTS / 'receipt_records.json').read_text())

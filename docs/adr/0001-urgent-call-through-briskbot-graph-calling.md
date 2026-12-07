@@ -15,7 +15,7 @@ When an agent hits a critical blocker, Tether rings the user on Teams. BriskBot 
 
 ## Consequences
 
-- The call works in turns, not as a live talk: Tether plays a WAV in Friday's voice, records up to 120 seconds, and reads keypad tones. Each turn has a few seconds of delay.
+- The call works in turns, not as a live talk: Tether plays a WAV in Friday's voice, records up to 60 seconds, and reads keypad tones. Graph ignores the record silence timeouts (Microsoft Q&A 363437), so the caller presses # to finish an answer; 0 ends the call. Each turn has a few seconds of delay.
 - Blocker text leaves the private network as audio, because Microsoft fetches each prompt WAV by URL. The WAV URLs are unguessable, expire after 10 minutes, and are deleted when the call ends. Recordings are deleted after transcription.
 - BriskBot must validate the bearer token on every calling webhook request before it acts, so a forged event never reaches a tab.
 - The tenant needs admin consent for `Calls.Initiate.All` and `Calls.AccessMedia.All`.

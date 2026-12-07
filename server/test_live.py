@@ -2,15 +2,23 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 import io
 import os
+import select
 import signal
 import subprocess
-from unittest.mock import patch
+import sys
+from unittest.mock import Mock, patch
 import tempfile
 import time
 import unittest
+from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import live
+import procinfo
+import server
+import task_process
+import terminal_input
 
 
 def rows(*records):
@@ -167,8 +175,10 @@ class LiveTests(unittest.TestCase):
         # Review 1: the start is in the subagent's transcript, the notice in the main one.
         subagent = self.path.with_suffix('') / 'subagents' / 'agent-a1.jsonl'
         subagent.parent.mkdir(parents=True)
-        subagent.write_text(rows(self.mcp_call('c1'), self.mcp_answer(
-            'c1', 'MCP tool "srv/slow" started server-side task T-1, which runs on as background task srv0009. Its result goes to the main conversation, not to you.')))
+        subagent.write_text(rows(
+            dict(self.mcp_call('c1'), isSidechain=True),
+            dict(self.mcp_answer('c1', 'MCP tool "srv/slow" started server-side task T-1, which runs on as background task srv0009. Its result goes to the main conversation, not to you.'),
+                 isSidechain=True)))
         self.write(rows({'type': 'user', 'message': {'content': 'hello'}}))
         self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'running')])
         self.write(rows(notice('srv0009')))
@@ -177,6 +187,27 @@ class LiveTests(unittest.TestCase):
             stream.write('{"type": "user"')  # a half-written record refuses the strict read
         with self.assertRaises(ValueError):
             live.mcp_calls(self.path)
+
+    def test_sidechain_shell_and_monitor_records_cannot_change_main_tasks(self):
+        monitor = bash('m1', 'sleep 600')
+        monitor['message']['content'][0]['name'] = 'Monitor'
+        self.write(rows(bash('t1', 'sleep 30'), dict(result('t1', 'wrong-task'), isSidechain=True),
+                        result('t1', 'b1'), dict(bash('t2', 'sleep 600'), isSidechain=True),
+                        dict(result('t2', 'b2'), isSidechain=True), dict(monitor, isSidechain=True),
+                        dict(result('m1', 'm2'), isSidechain=True), dict(stop('stop-1', 'b1'), isSidechain=True),
+                        dict(stop_result('stop-1', 'b1'), isSidechain=True), dict(notice('b1'), isSidechain=True)))
+        self.assertEqual([(t['id'], t['state']) for t in live.read(self.path)['tasks']], [('b1', 'running')])
+
+    def test_a_subagent_can_confirm_a_server_side_task_stop(self):
+        subagent = self.path.with_suffix('') / 'subagents' / 'agent-a1.jsonl'
+        subagent.parent.mkdir(parents=True)
+        self.write(rows(self.mcp_call('c1'), self.mcp_answer(
+            'c1', 'MCP tool "srv/slow" started server-side task T-1, running in the background as task srv0009.')))
+        subagent.write_text(rows(dict(stop('s1', 'srv0009'), isSidechain=True)))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'running')])
+        with subagent.open('a') as stream:
+            stream.write(rows(dict(stop_result('s1', 'srv0009'), isSidechain=True)))
+        self.assertEqual([(call['id'], call['state']) for call in live.mcp_calls(self.path)], [('srv0009', 'ended')])
 
     def test_a_background_mcp_call_outlives_clear_through_the_derived_from_link(self):
         # Captured on Claude Code 2.1.337 (B602 review 2): the start stays in the old transcript, the notice lands in
@@ -273,7 +304,6 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(live._states[self.path]['tasks']['b1']['output'], f'/tmp/claude-{os.getuid()}/-work-app/chat-id/tasks/b1.output')
 
     def test_routes_bind_tasks_to_the_selected_pane(self):
-        import server
         handler = object.__new__(server.Handler)
         handler.deny = lambda: False
         handler.respond = unittest.mock.Mock()
@@ -283,30 +313,175 @@ class LiveTests(unittest.TestCase):
             choose.assert_called_once_with('%1')
             output.assert_called_once_with('chat', 'b1')
             handler.respond.assert_called_with(200, {'output': 'ok'})
-        body = json.dumps({'session': '%1', 'task': 'b1'}).encode()
         handler.path = '/mobile/api/stop-task'
-        handler.headers = {'Content-Length': str(len(body)), 'Origin': 'http://localhost', 'Host': 'localhost', 'X-Codex-Mobile': '1'}
-        handler.rfile = io.BytesIO(body)
-        with patch.object(server, 'choose', return_value={'agent': 'claude', 'thread': 'chat'}), patch.object(live, 'stop_task', return_value={'accepted': True}) as stop:
-            handler.do_POST()
-            stop.assert_called_once_with('chat', 'b1')
-            handler.respond.assert_called_with(200, {'accepted': True})
-        handler.rfile = io.BytesIO(body)
+        self.post(handler, {'session': '%1', 'task': 'b1'}, expected=400)
         handler.headers['X-Codex-Mobile'] = ''
         with patch.object(live, 'stop_task') as stop:
+            handler.rfile.seek(0)
             handler.do_POST()
             self.assertEqual(handler.respond.call_args.args[0], 403)
             stop.assert_not_called()
 
+    def post(self, handler, body, expected=200):
+        payload = json.dumps(body).encode()
+        handler.headers = {'Content-Length': str(len(payload)), 'Origin': 'http://localhost',
+                           'Host': 'localhost', 'X-Codex-Mobile': '1', 'X-Tether-Client': 'web'}
+        handler.rfile = io.BytesIO(payload)
+        handler.do_POST()
+        status, result = handler.respond.call_args.args
+        self.assertEqual(status, expected, result)
+        return result
+
+    def task_entry(self, owner_pid=None):
+        thread = str(uuid4())
+        root = Path(self.folder.name)
+        self.enterContext(patch.object(live, '_TMP', root))
+        config = {'id': '%1', 'thread': thread, 'agent': 'claude', 'transcript': self.path,
+                  'owner_pid': owner_pid or os.getpid(), 'registry': 'session-registry', 'writable': True}
+        out = root / f'claude-{os.getuid()}' / '-project' / thread / 'tasks' / 'b1.output'
+        out.parent.mkdir(parents=True)
+        return config, out
+
+    def test_hook_ids_stop_shell_and_monitor_and_send_tracked_notices(self):
+        config, out = self.task_entry()
+        out.write_text('shell output without a newline')
+        shell = result('t1', 'b1')
+        shell['toolUseResult']['backgroundOutputPath'] = str(out)
+        monitor = bash('t2', 'sleep 11', stamp='2026-10-31T10:00:00.125Z')
+        monitor['message']['content'][0]['name'] = 'Monitor'
+        finished_start = result('t2', 'b2') | {'toolUseResult': {'taskId': 'b2'},
+            'timestamp': '2026-10-31T10:00:00.150Z',
+            'cwd': '/project', 'sessionId': config['thread']}
+        finished_start['message']['content'][0]['content'] = 'Monitor started (task b2)'
+        title = 'Run\x1b  \n "' + 'x' * 100
+        monitor['message']['content'][0]['input']['description'] = title
+        self.write(rows(bash('t1', 'sleep 30'), shell, monitor, finished_start))
+        hook = {'background_tasks': {'b1': {'type': 'shell'}, 'b2': {'type': 'monitor'}, 'agent1': {'type': 'subagent'}}}
+        process = task_process.Process(4321, '1')
+        procedure = Mock()
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/stop-task'
+        handler.deny = lambda: False
+        handler.respond = Mock()
+        body = {'session': '%1', 'thread': config['thread']}
+        patches = {
+            'choose': Mock(return_value=config),
+            'verify': Mock(),
+            'fresh_status': Mock(),
+            'submit_locked': Mock(),
+        }
+        self.enterContext(patch.multiple(server, **patches))
+        self.enterContext(patch.object(server.claude_hooks, 'read_state', return_value=hook))
+        self.enterContext(patch.object(task_process, 'find', procedure.find))
+        self.enterContext(patch.object(task_process, 'same', return_value=True))
+        self.enterContext(patch.object(live, '_safe_group'))
+        self.enterContext(patch.object(live, '_processes', return_value={}))
+        self.enterContext(patch.object(live, '_stop_group', procedure.signal))
+        track = self.enterContext(patch.object(server, 'tracked_tether_delivery'))
+        track.return_value.__enter__.return_value = 'tracked wire'
+        procedure.find.return_value = process
+        self.assertIn('changed conversations', self.post(handler, body | {'thread': str(uuid4()), 'task': 'b1'},
+                                                         expected=409)['error'])
+        self.assertIn('shells and monitors', self.post(handler, body | {'task': 'agent1'}, expected=400)['error'])
+        self.assertIn('assigned', self.post(handler, body | {'task': 'pending:t1'}, expected=400)['error'])
+        procedure.find.assert_not_called()
+        patches['submit_locked'].assert_not_called()
+        for task, kind, output, state, notice_state in (
+                ('b1', 'shell', out, 'Idle', 'sent'),
+                ('b2', 'monitor', out.with_name('b2.output'), 'Working', 'queued')):
+            with self.subTest(kind=kind):
+                patches['fresh_status'].return_value = {'state': state}
+
+                def submit(wire, entry, *, user=False, exact=False, **kwargs):
+                    procedure.notice()
+                    self.assertEqual((wire, entry, user, exact), ('tracked wire', config, False, True))
+                    if kind == 'shell':
+                        self.assertEqual(out.read_text(), f'shell output without a newline\n{live.STOP_NOTE}\n')
+
+                patches['submit_locked'].side_effect = submit
+                self.assertEqual(self.post(handler, body | {'task': task}), {'accepted': True, 'notice': notice_state})
+                owner, bound, target, started = procedure.find.call_args.args
+                self.assertEqual((owner, bound['kind'], target), (config['owner_pid'], kind, output))
+                self.assertIsNotNone(started)
+                if kind == 'monitor':
+                    self.assertAlmostEqual(bound['reported'] - started, .025, places=5)
+                self.assertEqual(procedure.mock_calls[-2:], [unittest.mock.call.notice(), unittest.mock.call.signal(process)])
+                text = track.call_args.args[1]
+                self.assertEqual(track.call_args.args[3], 'task-stop')
+                self.assertIn(f'({task}). Do not restart it', text)
+                title = text.split('"')[1]
+                self.assertLessEqual(len(title), 80)
+                self.assertTrue(title.isprintable())
+                event = next(entry for entry in server.audit.query(kinds=['task.stop'])['entries']
+                             if entry['detail']['task'] == task)
+                self.assertEqual(event['actor']['source'], 'ui')
+                self.assertEqual(event['detail'], dict(pane='%1', thread=config['thread'], task=task, notice=notice_state))
+        self.assertFalse(out.with_name('b2.output').exists())
+
+    def test_draft_or_dialog_does_not_prevent_the_stop(self):
+        config, out = self.task_entry()
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/stop-task'
+        handler.deny = lambda: False
+        handler.respond = Mock()
+        for task, state, reason in (('b1', 'Idle', 'Draft in the terminal.'),
+                                    ('b2', 'Input needed', 'Claude is not at an idle prompt or able to queue a message.')):
+            with self.subTest(state=state), patch.object(server, 'choose', return_value=config), \
+                    patch.object(server, 'verify'), patch.object(server, 'fresh_status', return_value={'state': state}), \
+                    patch.object(server, 'submit_locked', side_effect=server.DraftError(reason)) as submit, \
+                    patch.object(task_process, 'find', return_value=task_process.Process(4321, '1')), \
+                    patch.object(task_process, 'same', return_value=True), patch.object(live, '_safe_group'), \
+                    patch.object(live, '_processes', return_value={}), patch.object(live, '_stop_group') as stop:
+                output = out.with_name(task + '.output')
+                output.touch()
+                self.write(rows(bash('t' + task, 'sleep 30'), result('t' + task, task, str(output))))
+                self.assertEqual(self.post(handler, {'session': '%1', 'thread': config['thread'], 'task': task}),
+                                 {'accepted': True, 'notice': 'not-sent', 'reason': reason})
+                stop.assert_called_once()
+                self.assertEqual(submit.call_count, int(state == 'Idle'))
+                self.assertEqual(output.read_text(), live.STOP_NOTE + '\n')
+
+    def test_notice_clears_only_its_complete_draft_after_pre_enter_failure(self):
+        config, _ = self.task_entry()
+        task = {'id': 'b1', 'kind': 'shell', 'command': 'sleep 30'}
+        for case in ('ours', 'same prefix', 'changed before clear', 'partial view', 'after Enter'):
+            with self.subTest(case=case):
+                run = Mock()
+                failure = (terminal_input.DeliveryUncertain() if case == 'after Enter'
+                           else terminal_input.DraftUnverified())
+                draft = Mock()
+
+                def send(entry, wire, *_args, **_options):
+                    own = terminal_input._DraftRows(wire.splitlines(), complete=case != 'partial view', height=38)
+                    edited = wire.splitlines()
+                    edited[0] += ' edited'
+                    if case == 'same prefix':
+                        draft.return_value = edited
+                    elif case == 'changed before clear':
+                        draft.side_effect = [own, edited]
+                    else:
+                        draft.side_effect = [own, own, []]
+                    raise failure
+
+                with patch.object(server, 'fresh_status', return_value={'state': 'Working'}), \
+                        patch.object(server, 'send_text', side_effect=send), \
+                        patch.object(server, 'clear_unsent', partial(terminal_input.clear_unsent, run=run)), \
+                        patch.object(terminal_input, 'prompt_draft', draft), patch.object(terminal_input, 'verify'):
+                    self.assertEqual(server._task_stop_notice(config, task, {})['notice'], 'not-sent')
+                keys = [call.args[0][-1] for call in run.call_args_list]
+                self.assertEqual(keys, ['C-e', 'C-u'] if case == 'ours' else [])
+                if case == 'after Enter':
+                    draft.assert_not_called()
+
     def test_match_and_stop_only_our_child(self):
-        out = Path(self.folder.name) / 'b1.output'
+        config, out = self.task_entry()
         with out.open('wb') as stream:
             child = subprocess.Popen(['sleep', '30'], stdout=stream, stderr=stream, start_new_session=True)
         try:
-            self.assertEqual(live._groups(str(out)), {child.pid})
             self.assertEqual(live._safe_group(child.pid, live._processes()).keys(), {child.pid})
             with self.task_thread(out):
-                self.assertEqual(live.stop_task('thread', 'b1'), {'accepted': True})
+                result = live.stop_task(config, 'b1', notify=lambda task: {'notice': 'sent'}, check_identity=lambda: None)
+            self.assertEqual(result, {'accepted': True, 'notice': 'sent'})
             child.wait(timeout=5)
             self.assertEqual(child.returncode, -signal.SIGTERM)
             self.assertEqual(live.read(self.path)['tasks'][0]['state'], 'ended')
@@ -315,13 +490,14 @@ class LiveTests(unittest.TestCase):
                 child.kill(); child.wait()
 
     def test_stop_refusals_never_signal(self):
-        out = Path(self.folder.name) / 'b1.output'
+        config, out = self.task_entry()
         out.touch()
+        options = {'notify': Mock(), 'check_identity': Mock()}
         with patch.object(live.os, 'killpg') as kill:
             with self.task_thread(out), self.assertRaises(ValueError):
-                live.stop_task('thread', 'b1')
-            with self.task_thread(out), self.assertRaises(ValueError):
-                live.stop_task('thread', 'foreign')
+                live.stop_task(config, 'b1', **options)
+            with self.assertRaises(ValueError):
+                live.stop_task(config, 'foreign', **options)
             base = {'uid': os.getuid(), 'group': 4321, 'start': '1', 'parent': 1, 'args': ['sleep', '30']}
             for pid, extra in ((1, {}), (os.getpid(), {}), (4321, {'args': ['claude']}), (4321, {'args': ['tmux']}), (4321, {'args': ['python3', '/app/server.py']}), (4321, {'uid': os.getuid() + 1})):
                 with self.subTest(pid=pid, extra=extra), self.assertRaises(ValueError):
@@ -331,35 +507,47 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live._safe_group(4321, {})
             kill.assert_not_called()
+            options['notify'].assert_not_called()
 
-    def test_stderr_match_and_shared_group_refusal(self):
-        out = Path(self.folder.name) / 'b1.output'
+    def test_shared_process_group_is_refused(self):
+        config, out = self.task_entry()
         with out.open('wb') as stream:
             child = subprocess.Popen(['sleep', '30'], stderr=stream)
         try:
-            self.assertIn(os.getpgid(child.pid), live._groups(str(out)))
             with self.task_thread(out), patch.object(live.os, 'killpg') as kill, self.assertRaises(ValueError):
-                live.stop_task('thread', 'b1')
+                live.stop_task(config, 'b1', notify=Mock(), check_identity=Mock())
             kill.assert_not_called()
         finally:
             child.terminate(); child.wait(timeout=5)
 
     def test_kill_escalation_rechecks_group(self):
-        out = Path(self.folder.name) / 'b1.output'
-        with out.open('wb') as stream:
-            child = subprocess.Popen(['python3', '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready",flush=True); time.sleep(30)'], stdout=stream, stderr=stream, start_new_session=True)
-        try:
-            deadline = time.monotonic() + 5
-            while 'ready' not in out.read_text() and time.monotonic() < deadline:
-                time.sleep(.01)
-            self.assertIn('ready', out.read_text())
-            with self.task_thread(out):
-                live.stop_task('thread', 'b1')
-            child.wait(timeout=5)
-            self.assertEqual(child.returncode, -signal.SIGKILL)
-        finally:
-            if child.poll() is None:
-                child.kill(); child.wait()
+        process = task_process.Process(4321, '1')
+        members = {4321: {'uid': os.getuid(), 'group': 4321, 'start': '1', 'parent': 2, 'state': 'S',
+                          'args': ['sleep', '30']}}
+        unsafe = members | {4322: members[4321] | {'args': ['claude']}}
+        with patch.object(live, '_processes', side_effect=[members, unsafe]), \
+                patch.object(task_process, 'same', return_value=True), \
+                patch.object(live.time, 'monotonic', side_effect=[0, 4]), \
+                patch.object(live.os, 'killpg') as kill, self.assertRaisesRegex(ValueError, 'protected'):
+            live._stop_group(process)
+        kill.assert_called_once_with(process.pid, signal.SIGTERM)
+
+    def test_group_escalates_to_sigkill_when_a_child_ignores_sigterm(self):
+        script = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(60)'
+        with subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0], 'Child did not install SIGTERM handler')
+                self.assertEqual(child.stdout.readline(), b'ready\n')
+                process = task_process.Process(child.pid, procinfo.start_ticks(child.pid))
+                with self.assertRaisesRegex(ValueError, 'already ended or changed'):
+                    live._stop_group(task_process.Process(child.pid, 'stale'))
+                self.assertIsNone(child.poll())
+                live._stop_group(process)
+                self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import subprocess
@@ -70,6 +71,15 @@ THINK_ARGS = (
     '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
     '--append-system-prompt', THINK_RULES,
 )
+SAFE_JOB_ERRORS = frozenset((
+    str(terminal_input.DraftUnverified()),
+    str(terminal_input.DraftUnverified(too_long=True)),
+    terminal_input.DeliveryUncertain.ENTER_MESSAGE,
+    terminal_input.DeliveryUncertain.HANDOFF_MESSAGE,
+    'The draft transcript changed.',
+    'There is an unsent draft in the agent input. Clear it, then send again.',
+    'The message contains terminal control characters.',
+))
 
 
 def _locked(folder):
@@ -218,12 +228,8 @@ def _turn(number, text, skill, now):
     return dict(n=number, said=text, skill=skill, at=now, reply=None, short=None, short_cut=False, replied_at=None)
 
 
-def skill_requested(skill, words):
-    phrase = 'way finder' if skill == '/wayfinder' else skill.removeprefix('/').replace('-', ' ')
-    normalized = ' ' + re.sub(r'[\W_]+', ' ', words.lower()).strip() + ' '
-    if re.search(r'\b(?:don t|dont|not|no|without|never)\b', normalized):
-        return False
-    return f' {phrase} ' in normalized or f" {phrase.replace(' ', '')} " in normalized
+def skill_installed(skill):
+    return skill in PLANNING_SKILLS and (paths.HOME / '.claude' / 'skills' / skill[1:] / 'SKILL.md').is_file()
 
 
 def _check_text(text, skill):
@@ -232,8 +238,7 @@ def _check_text(text, skill):
     drafts._check_prefix(text, error='The words start with a command character.')
     if any(ord(char) < 32 and char not in '\n\t' or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in text):
         raise notes.NotesError('Use plain text for your words.')
-    if skill is not None and (skill not in PLANNING_SKILLS
-                             or not (paths.HOME / '.claude' / 'skills' / skill[1:] / 'SKILL.md').is_file()):
+    if skill is not None and not skill_installed(skill):
         raise notes.NotesError('Choose an installed planning skill.')
 
 
@@ -405,6 +410,19 @@ def _job(folder, expected, runtime, *, profile=None, context=None):
         gone = (isinstance(exc, notes.NotesError) and str(exc) == GONE
                 or isinstance(exc, terminal_input.ConversationChanged))
         error = GONE if gone else str(exc) if isinstance(exc, notes.NotesError) else failure
+        if not gone and not isinstance(exc, notes.NotesError):
+            # Exception text can contain a command, prompt, or path. Only log known messages.
+            detail = str(exc)
+            if detail not in SAFE_JOB_ERRORS:
+                if isinstance(exc, OSError) and exc.errno:
+                    detail = os.strerror(exc.errno)
+                elif isinstance(exc, subprocess.CalledProcessError):
+                    detail = f'Command exited with status {exc.returncode}.'
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    detail = 'Command timed out.'
+                else:
+                    detail = f'{failure} Exception message omitted.'
+            print(f'Friday thinking: {type(exc).__name__}: {detail}', file=sys.stderr)
         _fail(folder, expected, runtime, error, failed=launching or gone, cleanup=launching)
 
 

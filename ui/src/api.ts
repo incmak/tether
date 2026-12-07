@@ -284,6 +284,10 @@ export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined)
   const messages = chatMessages(data)
   return messages === data.messages ? data : { ...data, messages }
 }
+/** The rows as the terminal shows them. `complete` is false when part of the text is scrolled away or collapsed;
+ * `command` is true when the text starts with / or !, where Enter would run a command. Actions send `token` back. */
+// `keys` is false when Tether does not send or clear from the chat for this agent yet (Antigravity): Open terminal only.
+export interface InputDraft { text: string; rows: string[]; complete: boolean; command: boolean; keys: boolean; token: string }
 export interface ChatData {
   holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
@@ -308,10 +312,12 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
-  usage?: { billing?: 'Gemini API key' }
+  usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project' }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]
+  // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
+  inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.

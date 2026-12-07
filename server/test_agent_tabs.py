@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 
 import agent_tab_cli as cli
 import agent_tabs
+import antigravity_provider as agy_provider
 import audit
 import auth
 import auto_resume
@@ -260,6 +261,7 @@ class AgentTabsTests(unittest.TestCase):
                     ('send', 'wait', 'start', 'done', 'link', 'stop', 'hold', 'resume', 'escalate', 'close', 'list',
                      'working', 'name')]
         requests.append(dict(action='start', worktree='feature/other'))
+        requests.append(dict(action='start', test=True))
         with contextlib.ExitStack() as stack:
             effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
                        (server, 'live_task_tree'), (agent_tabs.worktrees, 'from_body'),
@@ -301,6 +303,194 @@ class AgentTabsTests(unittest.TestCase):
                                            'thread': 'ignored', 'name': 'New tab', 'cwd': str(self.root)}),
                              (201, {'pane': '%15', 'name': 'New tab'}))
 
+    def mock_test_starts(self):
+        for entry in self.entries:
+            entry['tmux_session'] = '$1'
+        self.test_options = {}
+        self.test_read = self.enterContext(patch.object(agent_tabs.helper_tabs, 'read_panes', return_value=self.test_options))
+        self.test_status = self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Idle'}))
+        self.test_send = self.enterContext(patch.object(server, 'review_send', return_value='submitted'))
+        self.test_start = self.enterContext(patch.object(delegate, 'start', return_value=('%15', 'New test')))
+
+        def load(pane, run):
+            return True, dict(self.test_options[pane].record)
+
+        self.test_load = self.enterContext(patch.object(agent_tabs.helper_tabs, 'load', side_effect=load))
+        self.test_save = self.enterContext(patch.object(agent_tabs.helper_tabs, 'write_record'))
+
+    def mark_test_tab(self, entry, **changes):
+        record = dict(owner_pane='%12', owner_thread=THREAD, helper_thread=entry['thread'], sent_at=10,
+                      before=agent_tabs.helper_tabs.digest('Earlier reply.'),
+                      test=dict(agent=entry['agent'], model=None, effort=None, cwd=None))
+        record.update(changes)
+        self.test_options[entry['id']] = agent_tabs.helper_tabs.PaneOptions(record)
+        return record
+
+    def start_test_tab(self, **body):
+        return self.request(dict({'action': 'start', 'test': True, 'agent': 'claude', 'message': 'Run a test.'}, **body))
+
+    def test_start_test_marks_a_new_tab(self):
+        self.mock_test_starts()
+        mark = dict(agent='claude', model='opus', effort='high', cwd=str(self.root))
+        self.assertEqual(self.start_test_tab(owner='%12', **mark), (201, {'pane': '%15', 'name': 'New test', 'test': True}))
+        self.assertEqual(self.test_start.call_args.kwargs['owner']['test'], mark)
+        self.test_read.assert_called_once_with(self.run)
+        self.test_send.assert_not_called()
+
+    def test_start_test_reuses_an_idle_tab_through_guarded_send(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        record = self.mark_test_tab(helper)
+
+        def deliver(entry, message, state, *, held):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(held)
+            return 'submitted'
+
+        self.test_send.side_effect = deliver
+        with patch.object(audit, 'record') as log, patch.object(review_links, 'agent_prompt') as prompt:
+            self.assertEqual(self.start_test_tab(), (200, {'pane': '%13', 'name': 'Reviewer', 'reused': True,
+                                                          'test': True, 'delivery': 'submitted'}))
+        self.test_read.assert_called_once_with(self.run)
+        self.test_start.assert_not_called()
+        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True)
+        self.test_save.assert_called_once()
+        pane, previous, updated, run = self.test_save.call_args.args
+        self.assertEqual((pane, previous, run), ('%13', record, self.run))
+        self.assertEqual(updated['test'], record['test'])
+        self.assertEqual(updated['before'], agent_tabs.helper_tabs.digest(self.reply.return_value))
+        self.assertGreater(updated['sent_at'], record['sent_at'])
+        prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD)
+        log.assert_called_once_with('tab.reuse', 'Reused test tab Reviewer (claude)', pane='%13')
+
+    def test_vertex_test_tab_starts_reuses_sends_waits_and_lists(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        helper.update(agent='antigravity', agy_credential=None, label='Antigravity test')
+        record = self.mark_test_tab(helper)
+        with (patch.object(agy_provider, 'vertex_ready', return_value=True),
+              patch.object(agy_provider, 'status', return_value={'agy_installed': True})):
+            self.assertEqual(self.start_test_tab(agent='antigravity', credential='google')[0], 201)
+            self.assertEqual(self.test_start.call_args.args[1]['credential'], agy_provider.VERTEX)
+            self.assertEqual(self.test_start.call_args.kwargs['owner']['test'], record['test'])
+            self.test_send.assert_not_called()  # The pane with consumer credentials cannot be reused.
+            self.test_start.reset_mock()
+            helper.update(agy_credential=agy_provider.VERTEX)
+            self.assertEqual(self.start_test_tab(agent='antigravity'), (200, {
+                'pane': '%13', 'name': 'Antigravity test', 'reused': True, 'test': True, 'delivery': 'submitted'}))
+        self.test_start.assert_not_called()
+        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True)
+        self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Second task'}),
+                         (200, {'sent': True, 'pane': '%13', 'delivery': 'submitted'}))
+        self.test_send.assert_called_with(helper, 'Second task', 'Idle', held=True)
+        self.assertEqual(review_links.reviewed_by(), {})
+        with patch.object(server, 'timeline', return_value={}):
+            self.assertEqual(self.request({'action': 'wait', 'pane': '%13'}), (200, {
+                'status': 'finished', 'pane': '%13', 'reply': self.reply.return_value, 'truncated': False}))
+        self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
+            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}]}))
+
+    def test_vertex_test_send_refuses_a_pane_relaunched_with_consumer_sign_in(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        helper.update(agent='antigravity', agy_credential=None)
+        self.mark_test_tab(helper, helper_thread=None)
+        self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Task'}),
+                         (409, {'error': 'That test tab is no longer running on Vertex AI. Start a new test tab.'}))
+        self.test_save.assert_not_called()
+        self.test_send.assert_not_called()
+
+    def test_start_test_starts_a_new_tab_when_no_candidate_is_free(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        reply = self.reply.return_value
+        for state, last_reply, changes in (
+                ('Working', reply, {}), ('Idle', reply, {'before': agent_tabs.helper_tabs.digest(reply)}),
+                ('Idle', ' \n', {}), ('Approval', reply, {}), ('Input needed', reply, {})):
+            with self.subTest(state=state, reply=last_reply, changes=changes):
+                self.mark_test_tab(helper, **changes)
+                self.test_status.return_value = {'state': state}
+                self.reply.return_value = last_reply
+                self.test_start.reset_mock()
+                self.assertEqual(self.start_test_tab(), (201, {'pane': '%15', 'name': 'New test', 'test': True}))
+                self.test_start.assert_called_once()
+        self.test_send.assert_not_called()
+
+    def test_start_test_checks_owner_session_and_all_mark_fields(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        mark = dict(agent='claude', model=None, effort=None, cwd=None)
+        for changes in (dict(owner_pane='%14'), dict(test=None), dict(owner_thread='2' + THREAD[1:]),
+                        dict(test=dict(mark, agent='codex')), dict(test=dict(mark, model='opus')),
+                        dict(test=dict(mark, effort='high')), dict(test=dict(mark, cwd=str(self.root)))):
+            with self.subTest(changes=changes):
+                self.mark_test_tab(helper, **changes)
+                self.assertEqual(self.start_test_tab()[0], 201)
+        self.mark_test_tab(helper)
+        for key, value in (('tmux_session', '$2'), ('writable', False), ('registry', None)):
+            with self.subTest(key=key), patch.dict(helper, {key: value}):
+                self.assertEqual(self.start_test_tab(), (201, {'pane': '%15', 'name': 'New test', 'test': True}))
+        self.test_send.assert_not_called()
+
+    def test_start_test_reports_a_changed_helper_thread_when_starting_a_new_tab(self):
+        self.mock_test_starts()
+        self.mark_test_tab(self.entries[1], helper_thread='2' + THREAD[1:])
+        self.assertEqual(self.start_test_tab(), (201, {'pane': '%15', 'name': 'New test', 'test': True,
+                                                      'stale_tests': ['%13']}))
+        self.test_start.assert_called_once()
+        self.test_send.assert_not_called()
+
+    def test_start_test_reuses_the_most_recent_free_tab(self):
+        self.mock_test_starts()
+        older, newer = self.entries[1:]
+        older.update(agent='codex', codex_binding='open')
+        newer.update(agent='codex', codex_binding='open', thread='2' + THREAD[1:], writable=True)
+        mark = dict(agent='codex', model=None, effort='medium', cwd=str(self.root))
+        self.mark_test_tab(older, test=mark)
+        self.mark_test_tab(newer, test=mark, sent_at=20, helper_thread=None)
+        self.assertEqual(self.start_test_tab(**mark)[1]['pane'], '%14')
+        self.test_send.assert_called_once_with(newer, 'Run a test.', 'Idle', held=True)
+        self.test_start.assert_not_called()
+
+    def test_start_test_refuses_a_tab_that_another_start_just_gave_a_task(self):
+        # Two starts at once: both see the tab free outside the lock; under the lock the second sees the first send.
+        self.mock_test_starts()
+        record = self.mark_test_tab(self.entries[1])
+        self.test_load.side_effect = None
+        self.test_load.return_value = True, dict(record, before=agent_tabs.helper_tabs.digest(self.reply.return_value))
+        status, reply = self.start_test_tab()
+        self.assertEqual(reply['error'], 'That test tab is busy with another task. Wait for it, then start again.')
+        self.assertGreaterEqual(status, 400)
+        self.test_start.assert_not_called()
+        self.test_send.assert_not_called()
+        self.test_save.assert_not_called()
+
+    def test_start_test_returns_send_conflict_without_starting_another_tab(self):
+        self.mock_test_starts()
+        record = self.mark_test_tab(self.entries[1])
+        self.test_load.side_effect = None
+        self.test_load.return_value = True, dict(record, helper_thread='2' + THREAD[1:])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.start_test_tab(), (409, {'error': 'That helper changed conversations. Start a new helper.'}))
+        self.test_start.assert_not_called()
+        self.test_send.assert_not_called()
+
+    def test_start_test_refuses_incompatible_requests_before_any_helper_lookup(self):
+        self.mock_test_starts()
+        for flag, extra in (('reviews-me', dict(review='new')), ('review-it', dict(review='source')),
+                            ('role', dict(role='advisor')), ('worktree', dict(worktree='feature/tab')),
+                            ('context', dict(context=True)), ('owner', dict(owner='%13')), ('owner', dict(owner='self'))):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.start_test_tab(**extra), (400, {'error': f'--test cannot be used with --{flag}.'}))
+        for test in (False, None, 1, 'true'):
+            with self.subTest(test=test):
+                self.assertEqual(self.start_test_tab(test=test), (400, {'error': 'Test must be true.'}))
+        self.assertEqual(self.start_test_tab(session='%99'), (400, {'error': 'That session has ended. Select another tab.'}))
+        self.assertEqual(self.start_test_tab(message=' '), (400, {'error': 'Enter a task with 1 to 20000 characters.'}))
+        self.test_read.assert_not_called()
+        self.test_start.assert_not_called()
+        self.test_send.assert_not_called()
+
     def test_agent_tab_start_refuses_antigravity_with_or_without_worktree(self):
         with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
                 patch.object(delegate.antigravity_provider, 'launch', return_value=None), \
@@ -308,7 +498,7 @@ class AgentTabsTests(unittest.TestCase):
             for placement in ({}, {'worktree': 'feature/tab'}):
                 with self.subTest(placement=placement):
                     request = dict(action='start', agent='antigravity', message='Task', **placement)
-                    self.assertEqual(self.request(request), (400, {'error': 'Choose Claude or Codex for the new task.'}))
+                    self.assertEqual(self.request(request), (400, {'error': agy_provider.VERTEX_TEST_ONLY}))
             make.assert_not_called()
             start.assert_not_called()
         self.assertEqual(self.stack_calls, [])
@@ -865,28 +1055,48 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(current['escalate'], THREAD)
         self.assertEqual(other['parent_stage'], caps[1]['parent_stage'])
 
-    def test_list_reports_both_sides_with_names_in_store_order(self):
+    @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
+    def test_list_reports_both_sides_with_names_in_store_order(self, read_panes):
         self.link()
         self.link(reviewer='%14')
         self.link(worker='%13', reviewer='%12')
         self.assertEqual(self.request({'action': 'list'}), (200, {
             'reviewing': [{'pane': '%13', 'name': 'Reviewer', 'held': False}],
             'reviewers': [{'pane': '%13', 'name': 'Reviewer', 'held': False},
-                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}]}))
+                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': False}],
-            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}]}))
+            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}], 'tests': []}))
+        self.assertEqual(read_panes.call_count, 2)
         self.run.assert_not_called()
 
-    def test_list_shows_hold_to_both_participants(self):
+    @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
+    def test_list_shows_hold_to_both_participants(self, _read_panes):
         self.link()
         self.link(reviewer='%14')
         self.assertEqual(self.request(dict(action='hold', worker='%12', reviewer='%13')), (200, {'held': True}))
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [
             {'pane': '%13', 'name': 'Reviewer', 'held': True},
-            {'pane': '%14', 'name': 'Second reviewer', 'held': False}]}))
+            {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
-            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': []}))
+            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': [], 'tests': []}))
+
+    def test_list_shows_only_live_owned_test_tabs_for_all_marks(self):
+        self.mock_test_starts()
+        caller, claude, codex = self.entries
+        codex.update(agent='codex', pane_name='Codex test')
+        for entry in self.entries:
+            self.mark_test_tab(entry)
+        for pane, changes in (('%15', dict(tmux_session='$2')), ('%16', dict(agent='shell')), ('%17', {}), ('%18', {})):
+            entry = dict(claude, id=pane) | changes
+            if pane != '%18':  # only the record remains for the closed pane
+                self.entries.append(entry)
+            self.mark_test_tab(entry, owner_pane='%13' if pane == '%17' else caller['id'])
+        self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
+            {'pane': '%13', 'name': 'Reviewer', 'agent': 'claude'},
+            {'pane': '%14', 'name': 'Codex test', 'agent': 'codex'}]}))
+        self.test_read.assert_called_once_with(self.run)
+        self.test_status.assert_not_called()
 
     def mock_close_probes(self):
         self.enterContext(patch.object(tab_tidy, '_recent_closes', {}))
@@ -1028,6 +1238,15 @@ class AgentTabsTests(unittest.TestCase):
             'display-message -p ' + auto_resume._OTHER]])
         self.assertEqual(review_links.reviewed_by(), {})
 
+    def test_close_by_owner_accepts_an_idle_vertex_test_tab(self):
+        self.mock_close_probes()
+        self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
+        self.entries[1].update(agent='antigravity', agy_credential=agy_provider.VERTEX)
+        record = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD,
+                  'test': {'agent': 'antigravity'}}
+        self.assertEqual(self.close(record=record)[0], (200, {'closed': '%13'}))
+        self.assertEqual(len(self.kills()), 1)
+
     def test_owner_closes_a_helper_without_a_conversation_on_either_first_run_screen(self):
         self.mock_close_probes()
         self.status_shared = self.enterContext(patch.object(server, 'shared_status'))
@@ -1152,6 +1371,14 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_antigravity_start_requires_test_and_never_sends_a_credential(self):
+        with self.assertRaises(ValueError) as raised:
+            cli.arguments(['start', '--agent', 'antigravity', 'Task'])
+        self.assertEqual(str(raised.exception), agy_provider.VERTEX_TEST_ONLY)
+        self.assertEqual(cli.arguments(['start', '--test', '--agent', 'antigravity', '--model', 'vertex-model', 'Task']),
+                         {'action': 'start', 'test': True, 'agent': 'antigravity', 'model': 'vertex-model',
+                          'message': 'Task', 'context': False, 'review': False})
+
     def test_dismiss_only_takes_a_pane(self):
         self.assertEqual(cli.arguments(['dismiss', '--pane', '%13']), {'action': 'dismiss', 'pane': '%13'})
         for args in ([], ['--pane', '%13', '2'], ['--pane', '%13', '--choice', '2']):
@@ -1182,6 +1409,23 @@ class CLITests(unittest.TestCase):
             with self.subTest(owner=owner):
                 self.assertEqual(cli.arguments(['start', '--owner', owner, 'Task'])['owner'], owner)
         self.assertNotIn('owner', cli.arguments(['start', 'Task']))
+
+    def test_start_passes_test_and_accepts_this_tab_as_explicit_owner(self):
+        self.assertEqual(cli.main(['start', '--test', '--agent', 'claude', '--owner', '%12', 'task']), 0)
+        self.assertEqual(self.payload(), dict(action='start', session='%12', message='task', review=False,
+                                             context=False, agent='claude', owner='%12', test=True))
+        self.assertNotIn('test', cli.arguments(['start', 'task']))
+        self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 60})  # a reuse is a guarded send, like send
+
+    def test_start_test_refuses_conflicting_flags_and_requires_a_task(self):
+        for flag, values in (('--reviews-me', []), ('--review-it', []), ('--role', ['advisor']),
+                             ('--worktree', ['']), ('--context', []), ('--owner', ['%13']), ('--owner', ['self'])):
+            with self.subTest(flag=flag, values=values), self.assertRaises(ValueError) as error:
+                cli.arguments(['start', '--test', flag, *values, 'task'])
+            self.assertEqual(str(error.exception), f'--test cannot be used with {flag}.')
+        with self.assertRaisesRegex(ValueError, 'a task is required'):
+            cli.arguments(['start', '--test'])
+        self.opener.open.assert_not_called()
 
     def test_worktree_body_is_unchanged_and_uses_long_timeout(self):
         for branch in ('feature/foo', ' feature/foo ', ''):

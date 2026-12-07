@@ -20,10 +20,32 @@ import terminal_input as terminal
 
 
 FIXTURES = Path(__file__).parent / 'fixtures'
+CODEX_MODEL_CAPTURES = FIXTURES / 'codex_0.172.0_model'
+CODEX_REVIEW_POINTER_CAPTURES = FIXTURES / 'codex_0.170.0_review_pointer'
 
 
 def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
+
+
+class CodexComposerTests(unittest.TestCase):
+    def test_fresh_default_composer_is_ready_at_both_widths(self):
+        for width in (60, 120):
+            with self.subTest(width=width):
+                screen = (CODEX_MODEL_CAPTURES / f'fresh_default_{width}.ansi').read_text()
+                self.assertTrue(terminal.codex_composer_ready(terminal.ANSI_SGR.sub('', screen)))
+
+    def test_model_switch_redraw_is_not_a_verified_composer(self):
+        screen = (CODEX_MODEL_CAPTURES / 'redraw_after_switch_60.ansi').read_text()
+        self.assertFalse(terminal.codex_composer_ready(terminal.ANSI_SGR.sub('', screen)))
+
+    def test_default_effort_must_be_a_single_complete_word(self):
+        for effort, ready in (('default', True), ('defaulted', False), ('default default', False)):
+            with self.subTest(effort=effort):
+                screen = ('  Worked for 5s • 12:00\n\n› Ask Codex to do anything\n\n'
+                          f'  GPT-6.2-Sol {effort} · ~/x · Context 0% used\n  ? for shortcuts\n')
+                self.assertIs(terminal.codex_composer_ready(screen), ready)
+                self.assertIs(terminal._idle_status_rows('codex', screen, {'~/x'}, '', '', 120), ready)
 
 
 class AntigravityStopTests(unittest.TestCase):
@@ -413,6 +435,39 @@ class SubmitTimingTests(unittest.TestCase):
         with patch.object(self, 'message', '/model'):
             self.assert_refuses_unverified_input(
                 picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
+
+    def test_claude_skill_arguments_before_enter(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Hello.', 'Check the second option.'):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                proof = {}
+                terminal.submit(self.entry, f'/grill-me {words}', run, proof=proof)
+                self.assertEqual(proof, {'delivered': True})
+                self.assertEqual(len(self.enters), 1)
+
+    def test_claude_skill_cursor_does_not_hide_a_changed_draft(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Different words.', 'Hello. '):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, '/grill-me Hello.', run)
+                self.assertFalse(self.enters)
 
     def test_claude_model_picker_during_settle_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
@@ -1038,6 +1093,65 @@ class SubmitTimingTests(unittest.TestCase):
                 terminal.submit(self.entry, message, run)
                 self.assertEqual(self.enters, [0])
 
+    def replay_codex_review_pointer(self, screen, width):
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
+                geometry = f'tether-width={width + 3}\n' if command[-1] == 'tether-width=#{pane_width}' else ''
+                return Mock(stdout=screen + geometry)
+            return self.run_tmux(command, **kwargs)
+
+        return run
+
+    def test_live_codex_0_170_review_pointer_drafts_send_once(self):
+        fixtures = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())
+        for name, case in fixtures.items():
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                screen = (CODEX_REVIEW_POINTER_CAPTURES / f'{name}.ansi').read_text()
+                terminal.submit(self.entry, case['message'], self.replay_codex_review_pointer(screen, case['width']))
+                self.assertEqual(self.enters, [0])
+
+    def test_live_codex_0_170_review_pointer_refuses_incomplete_drafts(self):
+        case = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())['live_120']
+        screen = (CODEX_REVIEW_POINTER_CAPTURES / 'live_120.ansi').read_text()
+        for name, capture, message in (
+                ('missing last row', screen.replace(f"  {case['rows'][-1]}\n", '', 1), case['message']),
+                ('truncated second row', screen.replace(case['rows'][1], 'files/9c097a99', 1), case['message']),
+                ('extra character', screen, case['message'] + '!')):
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, message, self.replay_codex_review_pointer(capture, case['width']))
+                self.assertEqual(self.enters, [])
+
+    def test_live_codex_review_pointer_refuses_when_version_is_unmodeled(self):
+        case = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())['live_120']
+        screen = (CODEX_REVIEW_POINTER_CAPTURES / 'live_120.ansi').read_text()
+        for version in ('0.169.0', None):
+            with self.subTest(version=version):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = version
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, case['message'], self.replay_codex_review_pointer(screen, case['width']))
+                self.assertEqual(self.enters, [])
+
+    def test_live_codex_0_170_review_pointer_draft_rows_and_geometry(self):
+        fixtures = json.loads((CODEX_REVIEW_POINTER_CAPTURES / 'messages.json').read_text())
+        for name, case in fixtures.items():
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.170.0'
+                screen = (CODEX_REVIEW_POINTER_CAPTURES / f'{name}.ansi').read_text()
+                width = case['width']
+                run = Mock(return_value=Mock(stdout=screen + f'tether-width={width + 3}\n'))
+                draft = terminal.prompt_draft(self.entry, run)
+                self.assertEqual(run.call_args.args[0][-1], 'tether-width=#{pane_width}')
+                self.assertEqual(draft, case['rows'])
+                self.assertIs(draft.exact_codex_wrap, True)
+                self.assertEqual(draft.width, width)
+
     def test_replayed_newline_only_matches_when_the_wrap_is_provable(self):
         for name, message, explicit in (
                 ('hard', 'A' * 90 + 'END', 'A' * 77 + '\n' + 'A' * 13 + 'END'),
@@ -1138,6 +1252,20 @@ class SubmitTimingTests(unittest.TestCase):
         entry = {'agent': 'codex', 'id': '%45'}
         self.assertEqual(terminal.prompt_draft(entry, Mock(return_value=Mock(stdout=blank))),
                          ['START  double   triple', '', '  indent END'])
+
+    def test_codex_review_pointer_draft_matches_the_complete_message(self):
+        screen = (CODEX_MODEL_CAPTURES / 'review_pointer_draft_120.ansi').read_text()
+        entry = {'agent': 'codex', 'id': '%45', 'agent_version': '0.172.0'}
+        run = Mock(return_value=Mock(stdout=screen + 'tether-width=120\n'))
+        message = ('[Tether review request] Review id: 3a0b6a74. Read the full text in '
+                   '/srv/tet1/.cache/mobile-tmux/prompt-files/2d34140621ca4f68865a1f7a63916b64.txt'
+                   '\n\n[Tether id 9058548ccb13b52a]')
+
+        draft = terminal.prompt_draft(entry, run)
+
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, message))
+        self.assertFalse(terminal._pending_draft(draft, message.replace('/tet1/', '/tet2/')))
 
     def test_scrolled_codex_composer_cannot_prove_a_match_even_for_its_visible_suffix(self):
         scrolled = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll.ansi').read_text()

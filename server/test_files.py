@@ -190,6 +190,34 @@ class FilesTests(unittest.TestCase):
         self.assertCode('secret', files.preview, '~/proj/.env')
         self.assertCode('invalid', files.set_secrets, 'yes')
 
+    def test_calls_config_stays_hidden_when_the_secret_window_is_open(self):
+        folder = self.root / 'config/calls'
+        folder.mkdir(parents=True)
+        config = folder / 'briskbot.json'
+        config.write_text('{"url":"https://bot.example","token":"dummy-secret"}')
+        (self.root / 'alias').symlink_to(folder)
+        (self.root / 'config-link.json').symlink_to(config)
+        files.set_secrets(True)
+        with mock.patch.object(files.paths, 'CALLS_CONFIG', config, create=True):
+            for path in ('~/config/calls', '~/config/calls/briskbot.json', '~/alias', '~/alias/briskbot.json',
+                         '~/config-link.json'):
+                for read in (files.list_folder, files.stat_path, files.preview):
+                    with self.subTest(path=path, read=read.__name__):
+                        self.assertCode('secret', read, path)
+            self.assertNotIn('calls', self.names('~/config', hidden=True))
+            self.assertNotIn('config-link.json', self.names('~', hidden=True))
+            self.assertNotIn('alias', self.names('~', hidden=True))
+            self.assertEqual(files.search('~', 'briskbot', hidden=True)['hits'], [])
+            self.assertCode('secret', files.search, '~/alias', 'briskbot')
+            self.assertCode('secret', files.send_raw, FakeHandler(), '~/alias/briskbot.json', True, self.root)
+            self.assertCode('secret', files.zip_tops, ['~/alias'], self.root)
+            self.assertEqual(files.size_of(['~/config'])['files'], 0)
+            self.assertCode('secret', files.make_folder, '~/alias', 'new')
+            self.assertCode('secret', files.rename, '~/config/calls/briskbot.json', 'new.json')
+            self.assertCode('secret', files.rename, '~/config-link.json', 'new.json')
+            self.assertCode('secret', files.rename, '~/config', 'new')
+            self.assertCode('secret', files.duplicate, '~/config')
+
     def test_secret_paths_stay_blocked_for_raw_zip_and_writes_inside_the_window(self):
         files.set_secrets(True)
         handler = FakeHandler()

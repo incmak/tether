@@ -239,32 +239,47 @@ def is_codex_daemon_command(arguments):
     return b'app-server' in arguments and b'--listen' in arguments
 
 
+def _holds_no_threads(pid):
+    """True when the process has exited or runs as another user."""
+    try:
+        return procinfo.uid(pid) != os.geteuid()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+
+
 def daemon_threads(connection, processes, strict=False):
     """The threads that a Codex app-server holds loaded (their rollouts open), or None when no app-server runs.
     Plain `codex` 0.169 is a client of the shared daemon (`codex app-server --listen`): the daemon, not the client,
     holds the rollout, and it unloads a thread within about a minute after its last client leaves (/clear, /new,
-    exit). So a client's conversation is always one of these."""
+    exit). So a client's conversation is always one of these.
+    Skip unreadable processes that have exited or run as another user."""
     servers = []
     for pid, (_, name) in processes.items():
         if name == 'codex':
             try:
                 arguments = procinfo.argv(pid)
             except OSError:
+                if _holds_no_threads(pid):
+                    continue
                 if strict:
                     raise
                 continue
             if is_codex_daemon_command(arguments):
                 servers.append(pid)
-    if not servers:
-        return None
-    loaded = set()
+    loaded = None
     for pid in servers:
         try:
             targets = [target for _, target in procinfo.fd_targets(pid)]
         except OSError:
+            if _holds_no_threads(pid):
+                continue
             if strict:  # a send check must not widen the set it checked last time
                 raise
             return None  # an unreadable daemon says nothing: no filter rather than a wrong one
+        if loaded is None:
+            loaded = set()
         rollouts = [target for target in targets if Path(target).name.startswith('rollout-') and target.endswith('.jsonl')]
         for index in range(0, len(rollouts), 500):
             batch = rollouts[index:index + 500]
@@ -834,10 +849,12 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
             elif agent in ('agy', 'exe'):
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
+                agy_root = antigravity_provider.pane_root(owner)
+                entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.
                 pids = [owner] + sorted(p for p in _descendants(owner, children)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
-                entry.update(antigravity_entry(pids, cwd=cwd))
+                entry.update(antigravity_entry(pids, cwd=cwd, root=agy_root))
             entries.append(entry)
         if pane_id:
             bind_codex(connection, entries, run, processes, strict=True, pane_id=pane_id)

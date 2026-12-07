@@ -8,6 +8,7 @@ from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -43,6 +44,7 @@ import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
+from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -68,7 +70,7 @@ from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
-from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, verify_screen_key
+from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, tracked_tether_delivery, verify_screen_key
 import model_picker
 import prompt_actions
 import notification_priority
@@ -98,6 +100,7 @@ import friday_notes
 import friday_drafts
 import friday_think
 import reminders
+import watches
 import op_log
 import task_sources
 import suggest_groups
@@ -319,22 +322,29 @@ def review_turn_open(entry):
     return entry.get('agent') == 'codex' and isinstance(path, str) and transcript_busy(path)
 
 
-def review_turn_source(entry):
-    """Return the source and transcript times of the latest turn for the review watcher."""
+def review_turn_source(entry, *, include_open=False):
+    """Return the latest turn, with the preceding completion when a Tether wake ends the transcript."""
     def classify(records, **options):
         identify = partial(review_links.prompt_source, entry)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
                                                  **options)
 
-    result = classify(notification_records(entry, with_offset=True, require_read=True))
+    result = classify(notification_records(entry, with_offset=True, require_read=True), include_open=include_open)
+    if include_open:
+        if entry.get('agent') == 'antigravity' and result[0] in injected_prompts.WAKE_KINDS:
+            records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
+            return classify(records, include_open=True) if whole else ('unknown', *result[1:])
+        return result
     if entry.get('agent') == 'antigravity':
-        if result[0] in ('user', 'unknown', 'unknown-background'):
+        if result[0] in ('user', 'unknown', 'unknown-background', *injected_prompts.WAKE_KINDS):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
             records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             if whole:
                 result = classify(records, latest_turn=True)
+                if result[0] in injected_prompts.WAKE_KINDS:
+                    return (*result, classify(records, skip_wakes=True))
             elif result[0] == 'user':
                 result = ('unknown', *result[1:])
     elif result[0] in ('unknown', 'unknown-background'):
@@ -342,7 +352,17 @@ def review_turn_source(entry):
         # The wider tail must not credit an earlier turn's prompt to it.
         result = classify(_transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True),
                           latest_turn=True)
+    if result[0] in injected_prompts.WAKE_KINDS and entry.get('agent') != 'antigravity':
+        records = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, with_offset=True, require_read=True)
+        result = classify(records, latest_turn=True)
+        if result[0] not in injected_prompts.WAKE_KINDS:
+            return result
+        return (*result, classify(records, skip_wakes=True))
     return result
+
+
+def review_wake_open(entry):
+    return review_turn_source(entry, include_open=True)[0] in injected_prompts.WAKE_KINDS
 
 
 def review_stall_notice(entry, saved_at, matches):
@@ -926,15 +946,24 @@ def _observe_push(entries):
     try:
         options = helper_tabs.read_panes(subprocess.run)
         opened = {pane for pane, option in options.items() if option.record and option.record['owner_pane'] != pane}
+        tests = helper_tabs.test_panes(options)
     except Exception as exc:
         opened = set()
+        tests = set()
         print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
+    sampled_status = {}
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
-                NOTIFIER.observe(entry, shared_status(entry), opened_by_tab=entry['id'] in opened)
+                status = shared_status(entry)
+                # B895: review-link recovery reads this sample, also for a test tab in a link.
+                sampled_status[entry['id']] = status
+                # B1164: a test tab reports only to its owner tab.
+                if entry['id'] not in tests:
+                    NOTIFIER.observe(entry, status, opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
+    return sampled_status, tests
 
 
 HELPER_CLOSER = helper_close.Closer(scope=lambda entry: review_scope_of(entry, light=True))
@@ -1048,6 +1077,11 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
     return result
 
 
+def review_input_empty(entry):
+    """B1179: True only when a strict read shows the input box empty. An unreadable screen raises."""
+    return input_draft(entry, strict=True) is None
+
+
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
     start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
@@ -1059,7 +1093,9 @@ def monitor_notices():
             print(f'session discovery failed: {exc!r}', file=sys.stderr)
             time.sleep(2)
             continue
-        _observe_push(entries)
+        sampled_status, tests = _observe_push(entries)
+        # B1164: a test tab reports only to its owner tab.
+        loud = [e for e in entries if e['id'] not in tests]
         fix = partial(start_canary_fix, entries=entries)
         try:
             claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False), fix=fix)
@@ -1077,7 +1113,10 @@ def monitor_notices():
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
-                             read_stall_notice=review_stall_notice, **REVIEW_GIT_CALLBACKS)
+                             wake_open=review_wake_open,
+                             read_stall_notice=review_stall_notice, sampled_status=sampled_status,
+                             input_empty=review_input_empty,
+                             **REVIEW_GIT_CALLBACKS)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -1085,7 +1124,7 @@ def monitor_notices():
         except Exception as exc:  # auto-merge must never stop the monitor
             print(f'auto-merge observe failed: {exc!r}', file=sys.stderr)
         try:
-            attention.STORE.observe(entries, shared_status, notification_reply_turn,
+            attention.STORE.observe(loud, shared_status, notification_reply_turn,
                                     lambda entry: timeline(entry['id'])['finished'], notification_version,
                                     followup_for=blocking_ask_owners())
             digest = attention.STORE.digest_due()
@@ -1097,8 +1136,9 @@ def monitor_notices():
             latest_outcome = coordinator.FEED.latest_outcome
             deliver = partial(coordinator.deliver, lock=SEND_LOCK, fresh=fresh_sessions, fresh_status=fresh_status,
                               latest_outcome=latest_outcome, submit_locked=submit_locked)
-            coordinator.FEED.observe(entries, shared_status, deliver, latest_outcome,
-                                     lock=SEND_LOCK, fresh=fresh_sessions)
+            # B1164: a test tab reports only to its owner tab.
+            coordinator.FEED.observe(loud, shared_status, deliver, latest_outcome,
+                                     lock=SEND_LOCK, fresh=lambda: [e for e in fresh_sessions() if e['id'] not in tests])
         except Exception as exc:  # the coordinator feed must never stop the monitor
             print(f'coordinator feed failed: {exc!r}', file=sys.stderr)
         coordinator.FEED.parser_store.save()
@@ -2392,7 +2432,8 @@ def snapshot(config=None):
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
         return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'])
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        terminal_replies.capture_banner(config, capture)
+        if config.get('agy_credential') != antigravity_provider.VERTEX:
+            terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
         if shown:
@@ -2402,8 +2443,8 @@ def snapshot(config=None):
         return dict(data, messages=terminal_replies.merge(config, data['messages'])) if isinstance(data.get('messages'), list) else data
     if config.get('agent') in ('shell', 'antigravity') or config.get('ambiguous'):
         metrics = usage()
-        if config.get('agy_credential') == antigravity_provider.GEMINI_KEY:
-            metrics['billing'] = antigravity_provider.BILLING
+        if billing := antigravity_provider.CREDENTIAL_BILLING.get(config.get('agy_credential')):
+            metrics['billing'] = billing
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
@@ -2822,7 +2863,7 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
 
 
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
-                  on_sent=None, hold=None, expected_restore=None):
+                  on_sent=None, hold=None, expected_restore=None, idle_only=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
     on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
     pane_transition.check(config['id'])
@@ -2857,6 +2898,8 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
         terminal_options = {key: value for key, value in (
             ('proof', proof), ('hold', hold), ('expected_restore', expected_restore),
         ) if value is not None}
+        if idle_only:
+            terminal_options['idle_only'] = True
         with send_timing.phase('submit'), (nullcontext() if resume_check is None else sleep_state.reserve_resumes(
                 resume_check[0], pane, run=subprocess.run, pending=True)):
             delivery = terminal_submit(config, wrapped, **terminal_options)
@@ -2995,6 +3038,66 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
             raise
         if stashed:
             restore_check(config, stashed)
+        return result
+
+
+def _task_stop_notice(config, task, body):
+    """Use the normal Claude queue without disturbing a draft or a permission prompt."""
+    title = task.get('title') or task.get('command') or task['kind']
+    title = ' '.join(''.join(char if char.isprintable() else ' ' for char in title).split())[:80].rstrip()
+    title = title.replace('"', "'") or task['kind']
+    text = (f'[Tether] The user stopped background task "{title}" ({task["id"]}). '
+            'Do not restart it or arm a new waiter for it unless the user asks.')
+    try:
+        with ask_bridge.screen_reply(config):
+            if 'holdEpoch' in body:
+                ask_bridge.pending.check_epoch(config['id'], body)
+            state = fresh_status(config).get('state')
+            if state not in ('Idle', 'Working'):
+                raise RuntimeError('Claude is not at an idle prompt or able to queue a message.')
+            with tracked_tether_delivery(config, text, '[Tether task stop]', injected_prompts.TASK_STOP) as wire:
+                try:
+                    delivery = send_text(config, wire, state, held=True, exact=True)
+                except UnconfirmedDelivery:
+                    raise  # Enter may have reached Claude.
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    try:
+                        clear_unsent(config, wire)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                    raise
+        return {'notice': 'queued' if delivery == 'queued' else 'sent'}
+    except DraftUnverified:
+        return {'notice': 'not-sent', 'reason': 'Tether could not verify the stop notice before sending it.'}
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else 'Could not confirm delivery in the terminal.'
+        return {'notice': 'not-sent', 'reason': reason}
+
+
+def _stop_background_task(body):
+    pane, thread = body.get('session'), body.get('thread')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane) or not isinstance(thread, str) or not thread:
+        raise ValueError('Select a tab and its current conversation.')
+    with SEND_LOCK:
+        config = choose(pane, allow_stale=False)
+        _check_tab_write(config, thread)
+        if config['agent'] != 'claude':
+            raise ValueError('Select a Claude conversation.')
+        if thread != helper_tabs.verified_thread(config) or config.get('ambiguous') or not config.get('transcript'):
+            raise pane_transition.Conflict(SEND_CONVERSATION_CHANGED)
+
+        def check_identity():
+            try:
+                verify(config, identity_only=True)
+            except ConversationChanged as exc:
+                raise pane_transition.Conflict(str(exc)) from exc
+
+        check_identity()
+        task = body.get('task')
+        result = live_state.stop_task(config, task, notify=partial(_task_stop_notice, config, body=body),
+                                      check_identity=check_identity)
+        audit.record('task.stop', 'Stopped a background task', pane=pane, thread=thread, task=task,
+                     notice=result['notice'])
         return result
 
 
@@ -3152,18 +3255,16 @@ PLANNER.place = DRIVER.place
 
 def _start_calls():
     DRIVER.recover()
-    calls = briskbot_calls.available()
-    # Settings › Urgent calls shows calls as unavailable while BriskBot is not set up.
-    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER if calls else None,
-                              driver=DRIVER if calls else None, record=lambda kind, summary: audit.record(kind, summary))
-    if not calls:
-        return
+    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER, driver=DRIVER,
+                              record=lambda kind, summary: audit.record(kind, summary))
 
     def tick():
         while True:
             try:
-                now = time.time()
-                PLANNER.tick(attention.STORE.call_candidates(now), now=now)
+                with urgent_call_api.setup_lock:
+                    now = time.time()
+                    candidates = attention.STORE.call_candidates(now) if briskbot_calls.available() else []
+                    PLANNER.tick(candidates, now=now)
             except Exception as exc:
                 _call_log('tick_failed', error=type(exc).__name__)
             time.sleep(15)
@@ -3230,6 +3331,84 @@ QUEUE_STATES = ('Working', 'Approval', 'Input needed')
 # A stale entry can show again after a backend restart clears this memory.
 STALE_QUEUE = {}
 STALE_QUEUE_LOCK = threading.Lock()
+INPUT_DRAFT_AGENTS = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}
+INPUT_DRAFT_SEEN = {}
+INPUT_DRAFT_LOCK = threading.Lock()
+
+
+def _draft_idle(state):
+    return state['state'] == 'Idle' and not state.get('approval') and not state.get('attention')
+
+
+def _forget_input_draft(pane):
+    with INPUT_DRAFT_LOCK:
+        INPUT_DRAFT_SEEN.pop(pane, None)
+
+
+def _settled_input_draft(config, state, run, *, now=None):
+    pane = config['id']
+    # A Tether send pastes, checks and presses Enter under SEND_LOCK: skip a read that overlaps one. The poll never
+    # takes the lock itself, so a slow capture cannot delay a send.
+    if (config.get('sleeping') or not config.get('writable') or config['agent'] not in INPUT_DRAFT_AGENTS
+            or not _draft_idle(state) or SEND_LOCK.locked()):
+        _forget_input_draft(pane)
+        return None
+    try:
+        draft = input_draft(config, run)
+    except (OSError, subprocess.SubprocessError):
+        draft = None  # A pane can close during the capture. Keep serving its chat.
+    if draft is None or SEND_LOCK.locked():
+        _forget_input_draft(pane)
+        return None
+    token = draft['token']
+    sampled = (now or time.monotonic)()
+    with INPUT_DRAFT_LOCK:
+        previous, first = INPUT_DRAFT_SEEN.get(pane, (None, sampled))
+        if token != previous:
+            INPUT_DRAFT_SEEN.pop(pane, None)
+            INPUT_DRAFT_SEEN[pane] = (token, sampled)
+            if len(INPUT_DRAFT_SEEN) > 200:
+                del INPUT_DRAFT_SEEN[next(iter(INPUT_DRAFT_SEEN))]
+            return None
+    if sampled - first >= 2.0:
+        return dict(draft, text='\n'.join(draft['rows']))
+    return None
+
+
+def input_draft_action(config, action, token, run=subprocess.run):
+    """Read and act on a draft inside SEND_LOCK and screen_write."""
+    name = INPUT_DRAFT_AGENTS.get(config['agent'])
+    if not config.get('writable') or name is None:
+        return 409, {'error': 'This session has no writable agent input box.'}
+    if config['agent'] not in ('claude', 'codex'):
+        return 409, {'error': f"Open the terminal to send or clear the text in {name}'s input box."}
+    verify(config, run)
+    draft = input_draft(config, run, strict=True)  # An unreadable screen raises: it is never "already empty".
+    if draft is None:
+        _forget_input_draft(config['id'])
+        return 200, {'accepted': True, 'already': True}
+    changed = {'error': f"The text in {name}'s input box changed. Check it and try again.", 'changed': True}
+    if token != draft['token']:
+        return 409, changed
+    if not draft['complete']:
+        return 409, {'error': f"Tether cannot read all of the text in {name}'s input box. Open the terminal to send it."}
+    try:
+        if action == 'send':
+            if draft['command']:
+                return 409, {'error': 'Open the terminal to run a command from the input box.'}
+            if not _draft_idle(fresh_status(config)):
+                raise InputDraftNotReady(config)
+            send_input_draft(config, draft['rows'], run)
+            attention.STORE.clear(config['id'], config.get('thread'))
+        else:
+            terminal_clear_draft(config, run=run, input_token=token)
+    except DraftChanged:
+        return 409, changed
+    _forget_input_draft(config['id'])
+    verb = 'Sent' if action == 'send' else 'Cleared'
+    audit.record('input_draft.' + action, f"{verb} the text in {name}'s input box",
+                 pane=config['id'], thread=config.get('thread'))
+    return 200, {'accepted': True}
 
 
 def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
@@ -3285,6 +3464,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(sleep_state.read_entry(config)), **state)
+    if (draft := _settled_input_draft(config, state, subprocess.run)) is not None:
+        result['inputDraft'] = draft
     owner, started = config.get('owner_pid'), config.get('process_start')
     if result.get('writable') and result.get('agent') != 'shell' and owner and started:
         # The placeholder also identifies this process after its first thread id arrives.
@@ -4282,6 +4463,8 @@ class Handler(BaseHTTPRequestHandler):
                 live_mode.get(self, lambda: session_rows(sessions()))
             elif attention.handles(path):
                 attention.get(self)
+            elif watches.handles(path):
+                watches.get(self, watches.Store())
             elif reminders.handles(path):
                 reminders.get(self)
             elif friday_notes.handles(path):
@@ -4405,7 +4588,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_think.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -4525,6 +4708,9 @@ class Handler(BaseHTTPRequestHandler):
             message = body.get('message') if isinstance(body, dict) else None
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
+            if watches.handles(self.path):
+                self.watch_post(body)
+                return
             if self.path == sleep_tabs.PATH:
                 try:
                     reply = sleep_tabs.dispatch(body,
@@ -4756,11 +4942,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
                 return
             if self.path == '/mobile/api/stop-task':
-                config = choose(body.get('session'), allow_stale=False)
-                if config['agent'] != 'claude':
-                    raise ValueError('Select a Claude conversation.')
-                # No pane guard: this signals the task's own process group and sends nothing to the Claude screen.
-                self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
+                self.respond(200, _stop_background_task(body))
                 return
             if self.path == '/mobile/api/shell':
                 command = body.get('command')
@@ -5235,6 +5417,24 @@ class Handler(BaseHTTPRequestHandler):
                 label = body.get('label')
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
+            if self.path == '/mobile/api/input-draft':
+                session, thread, action, token = (body.get(key) for key in ('session', 'thread', 'action', 'token'))
+                if (not isinstance(session, str) or not re.fullmatch(r'%[0-9]+', session) or 'thread' not in body
+                        or action not in ('send', 'clear') or not isinstance(token, str) or not token):
+                    raise ValueError('Invalid request.')
+                try:
+                    with SEND_LOCK:
+                        config = choose(session, allow_stale=False)
+                        with screen_write(config, body):
+                            _check_tab_write(config, thread)
+                            if thread != config.get('thread'):
+                                raise ConversationChanged(SEND_CONVERSATION_CHANGED)
+                            result = input_draft_action(config, action, token, subprocess.run)
+                except ConversationChanged:
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                else:
+                    self.respond(*result)
+                return
             starting = self.path == '/mobile/api/start'
             shell_mode = self.path == '/mobile/api/message' and body.get('mode') == 'shell'
             session, thread = body.get('session'), body.get('thread')
@@ -5686,8 +5886,8 @@ class Handler(BaseHTTPRequestHandler):
             self._get_without_share()
 
     def do_POST(self):
-        if self.path in (agent_tabs.PATH, coordinator.PATH):
-            # These routes set the audit actor and open an undo step only after verifying the caller pane.
+        if self.path in (agent_tabs.PATH, coordinator.PATH) or watches.handles(self.path):
+            # These routes set the audit actor only after checking the caller pane.
             self._post_without_share()
             return
         import share_api
@@ -5697,6 +5897,28 @@ class Handler(BaseHTTPRequestHandler):
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
             if not share_api.dispatch(self):
                 self._post_without_share()
+
+    def watch_post(self, body):
+        headers = self.headers
+        cli = (headers.get('X-Tether-Client') == 'agent-cli' or 'X-Tether-Pane' in headers
+               or 'X-Tether-Hook' in headers)
+        tmux = None
+        if cli:
+            credential = headers.get('X-Tether-Hook', '')
+            if (not auth.is_loopback(self.client_address[0]) or not credential
+                    or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
+                self.respond(403, {'error': 'Local hook authentication required.'})
+                return
+            tmux = watch_tmux_id()
+        actor = checked_actor(self)
+        if actor is None:
+            return
+        if cli and 'pane' not in actor:
+            self.respond(403, {'error': caller_pane.NO_PANE_MESSAGE})
+            return
+        with audit.acting(**actor):
+            watches.post(self, body, actor, store=watches.Store(), tmux=tmux, tmux_id=watch_tmux_id,
+                         entries=fresh_sessions, cwd=tab_folder)
 
     _delete_plain = do_DELETE
 
@@ -5723,6 +5945,10 @@ def checked_actor(handler):
     if not (auth.signed_in(headers.get('Cookie')) or auth.tailscale_signed_in(handler)):
         return audit.actor_from_request({'User-Agent': headers.get('User-Agent')})
     return actor if caller_pane.gate(handler, actor['pane'], verify=caller_pane.verify) else None
+
+
+def watch_tmux_id():
+    return auto_resume.server_id()[1]
 
 
 class OfficeOriginHandler(Handler):
@@ -5823,7 +6049,6 @@ if __name__ == '__main__':
     atexit.register(browser.stop_all)
     atexit.register(coordinator.FEED.parser_store.save, force=True)
     atexit.register(REVIEW_PARSERS.save, force=True)
-    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS))
     pane_view.zoom_repair_all()
     paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
     # A tmux server that this service starts takes its default-shell from $SHELL. systemd gives /bin/bash, so new panes
@@ -5844,6 +6069,13 @@ if __name__ == '__main__':
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     antigravity_models.warm()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
+    watch_runner = watches.Runner(watches.Store(), entries=current_sessions, fresh=fresh_sessions,
+                                  tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
+                                  submit_locked=submit_locked, track=tracked_tether_delivery,
+                                  send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True))
+    atexit.register(watch_runner.stop)
+    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=watch_runner.stop)
+    watch_runner.start()
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()

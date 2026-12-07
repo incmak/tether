@@ -30,12 +30,15 @@ def arguments(argv):
     parser = Parser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     start = actions.add_parser('start')
-    start.add_argument('--agent', choices=('claude', 'codex'))
+    start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
     start.add_argument('--model')
     start.add_argument('--effort')
     review = start.add_mutually_exclusive_group()
     review.add_argument('--review-it', action='store_true')
     review.add_argument('--reviews-me', action='store_true')
+    start.add_argument('--test', action='store_true',
+                       help="a throwaway tab to test a fix on a real agent: reuse this tab's idle test tab of the "
+                            'same agent, or start one')
     start.add_argument('--context', action='store_true')
     start.add_argument('--name')
     start.add_argument('--role', choices=('advisor', 'second-advisor'), help='name the tab after this tab and mark it with the role icon')
@@ -81,6 +84,16 @@ def arguments(argv):
     args = parser.parse_args(argv)
     body = {'action': args.action}
     if args.action == 'start':
+        if args.agent == 'antigravity' and not args.test:
+            parser.error('Agents start Antigravity only as test tabs: add --test. They run on Vertex AI (Friday project).')
+        if args.test:
+            for flag, used in (('reviews-me', args.reviews_me), ('review-it', args.review_it),
+                               ('role', args.role is not None), ('worktree', args.worktree is not None),
+                               ('context', args.context),
+                               ('owner', args.owner is not None and args.owner != os.environ.get('TMUX_PANE'))):
+                if used:
+                    parser.error(f'--test cannot be used with --{flag}.')
+            body['test'] = True
         message = sys.stdin.read() if args.task == '-' else args.task
         if not args.reviews_me and not message.strip():
             parser.error('a task is required unless --reviews-me is set')
@@ -157,7 +170,7 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' else 30) as response:
+            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' or body.get('test') else 30) as response:
                 result = json.loads(response.read(262144))
             if body['action'] == 'name':
                 if result['name'] is None:

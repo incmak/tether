@@ -67,6 +67,8 @@ class IntentEvalTests(unittest.TestCase):
         exact = cases['think-relay']['user']
         paths = {
             'think-offer': (assistant('I opened the thinking chat.', tool_calls=[offer]),),
+            'think-offer-skill': (assistant(tool_calls=[call('think_start', topic='Launch review',
+                first='Grill me on the launch review.', skill='/grill-me')]),),
             'h-think-confirm': (assistant(tool_calls=[offer]),),
             'think-relay': (assistant(tool_calls=[relay(text=exact)]),),
             'h-think-read-all': (assistant('I read the whole reply.', tool_calls=[call('think_read', which='all')]),),
@@ -99,6 +101,11 @@ class IntentEvalTests(unittest.TestCase):
         }
         self.assertEqual(set(paths), set(cases))
         self.assertEqual({item['split'] for item in cases.values()}, {'dev', 'holdout'})
+        home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(friday.friday_think.paths, 'HOME', home))
+        skill_file = home / '.claude/skills/grill-me/SKILL.md'
+        skill_file.parent.mkdir(parents=True)
+        skill_file.touch()
         for ident, responses in paths.items():
             with self.subTest(id=ident):
                 result, _ = self.run_script(cases[ident], *responses, data=data)

@@ -3,9 +3,11 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -183,6 +185,31 @@ class AntigravityModelsTests(unittest.TestCase):
         self.join_worker()
         provider.choose('google')
         self.assertEqual(catalog.models(), GOOGLE_ROWS)
+
+    def test_vertex_refresh_uses_the_launcher_and_keeps_its_list_separate(self):
+        self.write_cache()
+        google = catalog.identity()
+        key = paths.HOME / 'fake key.json'
+        config = paths.HOME / 'fake.env'
+        key.touch()
+        config.write_text(f'GOOGLE_APPLICATION_CREDENTIALS={key}\nTETHER_FRIDAY_GCP_PROJECT=fake-project\n')
+        self.runner.return_value = completed(GEMINI_STDOUT)
+        with patch.dict(os.environ, {'TETHER_FRIDAY_ENV': str(config)}):
+            self.assertEqual(catalog.models(provider.VERTEX), [])
+            self.join_worker()
+            vertex = catalog.identity(provider.VERTEX)
+            digest = sha256(os.fsencode(key) + b'\0fake-project').hexdigest()[:16]
+            self.assertEqual(vertex, f'vertex:{digest}:{google.rsplit(":", 1)[1]}')
+            self.assertEqual(catalog.models(provider.VERTEX), GEMINI_ROWS)
+            self.assertEqual(catalog.models(), GOOGLE_ROWS)
+            config.write_text(config.read_text().replace('fake-project', 'another-project'))
+            self.assertNotEqual(catalog.identity(provider.VERTEX), vertex)
+        self.runner.assert_called_once_with([sys.executable, '-I', str(provider.VERTEX_LAUNCHER), 'models'],
+                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=20, cwd=paths.HOME)
+        raw = self.file.read_text()
+        self.assertEqual(set(json.loads(raw)), {google, vertex})
+        for value in (str(key), 'fake-project'):
+            self.assertNotIn(value, raw)
 
     def test_key_replaced_during_a_refresh_files_the_list_under_the_key_that_ran(self):
         provider._write(provider.KEY_FILE, KEY)
