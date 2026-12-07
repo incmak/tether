@@ -99,6 +99,8 @@ class Bot:
             if isinstance(script, str):
                 body = dict(recordingLocation='https://recording.example/wav', recordingAccessToken='token', text=script,
                             resultInfo={'subcode': 0})
+            elif isinstance(script, dict):
+                body = script
             else:
                 for sequence, key in script:
                     self.schedule(.1, tone(sequence, key))
@@ -617,7 +619,7 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(urgent_call.CallRefused):
             self.driver.test_call()
         self.planner.status.return_value = {'live': None}
-        self.bot.records = ['reply to test']
+        self.bot.records = ['Hello there']
         finished = threading.Event()
         session_run = self.driver._run
 
@@ -630,10 +632,36 @@ class DriverTests(unittest.TestCase):
         self.driver._run = run
         self.assertEqual(self.driver.test_call(), 'test-call-id')
         self.assertTrue(finished.wait(2))
-        self.assertIn(b'I heard: reply to test.', self.bot.sent)
+        self.assertEqual(self.bot.sent[1], b'From Tether: This is a test call from Tether. '
+                         b'Say a few words after the beep, and I will repeat them.')
+        self.assertIn(b'I heard: Hello there.', self.bot.sent)
         self.planner.finish.assert_not_called()
         self.send.assert_not_called()
         self.approve.assert_not_called()
+
+    def test_test_call_replies_and_logs_how_the_recording_stopped(self):
+        cases = (
+            ('hello there', 'I heard: hello there.', dict(stopped='speech', heard=True, latency_ms=0)),
+            ('', 'I did not hear anything. The test is done.', dict(stopped='speech', heard=False, latency_ms=0)),
+            (self.keypad('1'), 'You pressed 1. The test is done.', dict(stopped='key', key='1')),
+            (self.keypad('#'), 'You pressed hash. The test is done.', dict(stopped='key', key='#')),
+            ([], 'I did not hear anything. The test is done.', dict(stopped='key', key=None)),
+            ({'resultInfo': {'subcode': 0}}, 'I did not hear anything. The test is done.',
+             dict(stopped='silence', heard=False, latency_ms=0)),
+        )
+        for record, reply, fields in cases:
+            with self.subTest(record=record):
+                self.clock.now = 0
+                self.log.reset_mock()
+                self.make()
+                self.bot.records = [record]
+                fixed = {key: self.worker.fixed(key) for key in FIXED}
+                session = Session(self.driver, 'test-call-id', [call_driver.TEST_ASK], fixed, True)
+                session.run()
+                self.assertEqual(self.bot.sent[-3:], [reply.encode(), b'No changes.', b'bye'])
+                self.assertEqual([entry.args[0] for entry in self.log.call_args_list],
+                                 ['started', 'recorded', 'ask_end', 'ended'])
+                self.assertEqual(self.log.call_args_list[1], mock.call('recorded', call_id='test-call-id', **fields))
 
     def test_long_speech_keeps_all_words_and_obeys_worker_limit(self):
         first = 'A short sentence.'

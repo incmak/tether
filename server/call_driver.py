@@ -354,12 +354,15 @@ class Session:
         if (event.get('resultInfo') or {}).get('subcode') == 8514:
             # A late tone callback must still match the record that the keypad stopped.
             key = pressed[0] if pressed else self._key(STOP_TONES, self.driver.monotonic() + 1)
+            self.log('recorded', stopped='key', key=key)
             return key, ''
         moment = self._start_op('play', self.fixed['moment'])
         text = ''
+        stopped = 'silence'
         started = self.driver.monotonic()
         try:
             if event.get('recordingLocation') or event.get('recordingAccessToken'):
+                stopped = 'speech'
                 audio = self.driver.bot.recording(event, timeout=self._timeout(10))
                 try:
                     if len(audio) > MAX_RECORDING:
@@ -367,7 +370,8 @@ class Session:
                     text = self.driver.worker.transcribe(audio, timeout=self._timeout(20))
                 finally:
                     del audio
-            self.log('recorded', latency_ms=round((self.driver.monotonic() - started) * 1000))
+            self.log('recorded', latency_ms=round((self.driver.monotonic() - started) * 1000),
+                     stopped=stopped, heard=bool(text.strip()))
         finally:
             # Finish the wait cue even if STT fails. Graph plays the failure cue next.
             self._finish_op(moment, started + 30)
@@ -411,14 +415,17 @@ class Session:
         self.close_names[ask['id']] = tab
         line = ask['call'] if 'call' in ask else ask['next']
         reply = state.get('last_reply') or ''
-        context = context_sentence(reply)
+        context = '' if self.test else context_sentence(reply)
         opening = f'From {tab}: {sentence(line)}'
-        if context:
-            opening += f' {sentence(context)}'
-        opening += " Say your answer, or say 'more' for details."
-        more = len(self.urgent) + len(self.other)
-        if more:
-            opening += f' And {more} more after this.'
+        if self.test:
+            opening += ' Say a few words after the beep, and I will repeat them.'
+        else:
+            if context:
+                opening += f' {sentence(context)}'
+            opening += " Say your answer, or say 'more' for details."
+            more = len(self.urgent) + len(self.other)
+            if more:
+                opening += f' And {more} more after this.'
         self._prompt(opening)
         self.told.append(ask['id'])
         return dict(tab=tab, urgent=line, context=context, last_reply=reply[:20000])
@@ -532,9 +539,14 @@ class Session:
 
     def _ask(self, ask, topic):
         if self.test:
-            _, text = self._listen()
+            key, text = self._listen()
             if text:
                 self._utter(f'I heard: {sentence(text)}')
+            elif key is not None:
+                spoken_key = {'#': 'hash', '*': 'star'}.get(key, key)
+                self._utter(f'You pressed {spoken_key}. The test is done.')
+            else:
+                self._utter('I did not hear anything. The test is done.')
             return 'stop'
         while True:
             key, transcript = self._listen()
