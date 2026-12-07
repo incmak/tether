@@ -3745,6 +3745,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         finally:
             await service._client.close()
 
+    async def test_tts_silent_contexts_end_the_call_only_when_tts_is_written_off(self):
+        from pipecat.frames.frames import ErrorFrame
+
+        def upstream_errors(push_frame):
+            return [frame for (frame, direction), _ in push_frame.await_args_list
+                    if isinstance(frame, ErrorFrame) and direction == self.rt.FrameDirection.UPSTREAM]
+
+        session = SimpleNamespace(turn=4, tts_ttfb=None)
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False])
+            self.assertTrue(service.is_usable)
+
+            await service._record_context_audio_outcome('c3', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, True])
+            self.assertFalse(service.is_usable)
+
+        service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
+        with patch.object(service, 'push_frame', new_callable=AsyncMock) as push_frame:
+            await service._record_context_audio_outcome('c1', False)
+            await service._record_context_audio_outcome('c2', True)
+            await service._record_context_audio_outcome('c3', False)
+            await service._record_context_audio_outcome('c4', False)
+            self.assertEqual([error.fatal for error in upstream_errors(push_frame)], [False, False, False])
+            self.assertTrue(service.is_usable)
+
     async def test_tts_preroll_keeps_ttfb_and_measures_slack_from_flush(self):
         session = SimpleNamespace(turn=4, tts_ttfb=None)
         service = self.rt.SharedPocketTTS(Mock(sample_rate=24000), 'voice', session)
@@ -4461,6 +4489,49 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
                 self.assertEqual(result, {'error': reason})
                 self.assertNotIn(('dispatch', 'send_to_chat'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 ['That did not go through.'])
+
+    async def test_stale_send_prompt_readback_corrects_false_send_claims(self):
+        # B766: a send_prompt refused because the run, turn or confirmation changed while the draft loaded
+        # takes the shared failure path, so a model "I have sent that." is corrected.
+        loop = asyncio.get_running_loop()
+        draft = draft_proposal(heard=False)
+        heard = draft_proposal()
+        confirmation = [{'role': 'assistant', 'content': friday.send_readback(heard)},
+                        {'role': 'user', 'content': 'Yes.'}]
+        new_turn = friday.Session.new_turn
+        session = None
+
+        def capture_session(current):
+            nonlocal session
+            session = current
+            new_turn(current)
+
+        for change, user, proposal, reason in (
+                ('turn', 'Send the Auth prompt to API Server.', None, 'This spoken request is no longer current.'),
+                ('turn', confirmation, heard, 'This spoken request is no longer current.'),
+                ('proposal', confirmation, heard, 'The send confirmation changed. Ask again.')):
+            with self.subTest(change=change, confirmed=proposal is not None):
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    else:
+                        session.pending_proposal = None
+
+                def load(args, turn):
+                    loop.call_soon_threadsafe(change_authority)
+                    return replace(draft, turn=turn)
+
+                with patch.object(friday.Session, 'new_turn', capture_session), \
+                        patch.object(friday, 'load_prompt_readback', side_effect=load), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(user, [
+                        ('', 1, [('send_prompt', {'topic': 'Auth'}, {'ok': True})]),
+                        (['I have s', 'ent that.'], 1, [])], proposal)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': reason})
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
                 self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
                 self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
                                  ['That did not go through.'])

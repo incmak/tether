@@ -2753,6 +2753,13 @@ def runtime_types():
             self.voice_cancelled = self.voice_speaking = self.voice_playback_ended = False
             self.voice_playback_complete = False
 
+        async def push_error_frame(self, error, force_treat_as_permanent=False):
+            # A voice that cannot speak again ends the call, so the browser falls back to the basic voice.
+            # A nonfatal error (one silent reply) keeps the call.
+            if force_treat_as_permanent:
+                error.fatal = True
+            await super().push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
+
         async def process_frame(self, frame, direction):
             if (hasattr(frame, 'friday_event_generation')
                     and frame.friday_event_generation != self.session.event_generation):
@@ -3833,12 +3840,13 @@ def runtime_types():
                     await params.result_callback({'error': run.failed_reason})
                     return
                 # A second call may have used the grant while the store and destination were checked.
+                # The refusal takes the shared failure path below, so a false send claim is corrected (B766).
                 if (run is not self.tool_run
-                        or (response and response.turn != getattr(self.session, 'turn', None))
-                        or (reason is None and proposal is not self.session.pending_proposal)):
-                    await params.result_callback({'error': READBACK_REQUIRED})
-                    return
-                if reason is None and draft_readback.key != proposal.key:
+                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                    reason = 'This spoken request is no longer current.'
+                elif reason is None and proposal is not self.session.pending_proposal:
+                    reason = 'The send confirmation changed. Ask again.'
+                elif reason is None and draft_readback.key != proposal.key:
                     self.session.pending_proposal = None
                     reason = READBACK_REQUIRED
             if reason:
