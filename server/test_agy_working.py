@@ -45,6 +45,21 @@ class AntigravityScreenWorkingTests(unittest.TestCase):
         self.assertEqual(len(panel['rows']), 13)
         self.assertEqual([row['label'] for row in panel['rows']][:2], ['Gemini 4 Carbon', 'Gemini 4 Neon'])
 
+    def test_read_only_exact_draft_of_an_empty_idle_box_is_empty(self):
+        # Closing a test tab reads its draft read-only (tab_tidy). agy 1.5.25 draws no placeholder (B1145).
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't'}
+        for folder, name in ((FIXTURES.with_name('antigravity_1.5.25_stop'), 'idle_start_w120.ansi'),
+                             (FIXTURES.with_name('antigravity_1.5.25_stop'), 'idle_after_stop_w50.ansi'),
+                             (VERTEX_FIXTURES, 'idle-header.txt'), (VERTEX_FIXTURES, 'b10.txt')):
+            with self.subTest(screen=name):
+                styled = (folder / name).read_text()
+                self.assertEqual(terminal._captured_draft(entry, Mock(), styled, read_only=True, exact=True), [])
+        draft = (FIXTURES.with_name('antigravity_1.5.25_stop') / 'idle_draft_w120.ansi').read_text()
+        with self.assertRaises(terminal.DraftError):  # a long draft still cannot be copied exactly
+            terminal._captured_draft(entry, Mock(), draft, read_only=True, exact=True)
+        self.assertIsNone(terminal.antigravity_input_box(
+            (VERTEX_FIXTURES / 'model-panel.txt').read_text().splitlines(), busy_ok=False))
+
     def test_busy_composer_cancel_hint_does_not_ask_for_input(self):
         screen = capture('busy_before_send', BUSY_FIXTURES)
         rows = plain(screen).rstrip().splitlines()

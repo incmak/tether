@@ -3706,6 +3706,9 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
         return []
     if read_only and agent != 'claude':
         if not has_text:
+            if agent == 'antigravity' and end + 1 < len(lines) and lines[end + 1].startswith('? for shortcuts'):
+                # agy 1.5.25 draws no placeholder. Its idle footer right under the verified box proves an empty draft.
+                return []
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
