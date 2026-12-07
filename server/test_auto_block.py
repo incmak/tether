@@ -117,18 +117,36 @@ class HoldTests(unittest.TestCase):
         self.assertTrue(hold.holding(pane, 'second', second, 131))
         self.assertFalse(hold.holding(pane, 'second', second, 141))
 
-    def test_missing_token_or_invalid_notice_clears_the_deadline(self):
+    def test_no_prompt_or_no_token_clears_the_deadline(self):
         valid = prompt_status('Approval', left=20)
         pane = ENTRY['id']
-        cases = [(None, valid), ('first', {'state': 'Idle', 'autoBlock': {'left': 20}}),
-                 ('first', prompt_status('Approval'))]
-        cases.extend(('first', prompt_status('Approval', left=value)) for value in (-1, '1', 1.5, True))
-        for token, status in cases:
+        for token, status in ((None, valid), ('first', {'state': 'Idle', 'autoBlock': {'left': 20}}),
+                              ('first', {'state': 'Working'})):
             with self.subTest(token=token, status=status):
                 hold = needs.AutoBlockHold()
                 self.assertTrue(hold.holding(pane, 'first', valid, 100))
                 self.assertFalse(hold.holding(pane, token, status, 101))
+                # Forgotten: the same token with a countdown starts a new deadline.
                 self.assertTrue(hold.holding(pane, 'first', valid, 130))
+
+    def test_same_token_without_a_countdown_keeps_the_deadline(self):
+        # One frame that does not parse, or the bridge card still pending after the deny, must not ping at once.
+        pane = ENTRY['id']
+        for status in [prompt_status('Approval'), prompt_status('Input needed')] + [
+                prompt_status('Approval', left=value) for value in (-1, '1', 1.5, True)]:
+            with self.subTest(status=status):
+                hold = needs.AutoBlockHold()
+                self.assertTrue(hold.holding(pane, 'first', prompt_status('Approval', left=20), 100))
+                self.assertTrue(hold.holding(pane, 'first', status, 101))
+                self.assertTrue(hold.holding(pane, 'first', status, 129))
+                self.assertFalse(hold.holding(pane, 'first', status, 130))
+
+    def test_new_token_without_a_countdown_is_not_held(self):
+        pane = ENTRY['id']
+        hold = needs.AutoBlockHold()
+        self.assertTrue(hold.holding(pane, 'first', prompt_status('Approval', left=20), 100))
+        self.assertFalse(hold.holding(pane, 'second', prompt_status('Approval', token='second'), 101))
+        self.assertFalse(hold.holding(pane, 'first', prompt_status('Approval'), 102))
 
 
 def prompt_status(state, token='first', left=None):
@@ -175,6 +193,21 @@ class NotifierTests(unittest.TestCase):
                 clock.return_value = 130
                 notifier.observe(ENTRY, {'state': 'Idle'})
                 send.assert_not_called()
+
+    def test_card_that_stays_after_the_countdown_left_waits_for_the_deadline(self):
+        for state in STATES:
+            with self.subTest(state=state):
+                send, clock = Mock(), Mock(return_value=100)
+                notifier = push.Notifier(send, settle=0, clock=clock)
+                notifier.observe(ENTRY, prompt_status(state, left=20))
+                for now in (101, 120, 129):
+                    clock.return_value = now
+                    notifier.observe(ENTRY, prompt_status(state))
+                send.assert_not_called()
+                clock.return_value = 130
+                notifier.observe(ENTRY, prompt_status(state))
+                notifier.observe(ENTRY, prompt_status(state))
+                send.assert_called_once()
 
     def test_prompt_without_countdown_sends_immediately(self):
         for state in STATES:
@@ -234,6 +267,18 @@ class FeedTests(unittest.TestCase):
                 self.assertIsNone(event({'state': 'Working'}, start + 1))
                 self.assertIsNone(event({'state': 'Idle'}, start + 2))
                 self.assertIsNone(event({'state': 'Idle'}, start + 30))
+
+    def test_card_that_stays_after_the_countdown_left_waits_for_the_deadline(self):
+        for state in STATES:
+            with self.subTest(state=state):
+                status = prompt_status(state, left=20)
+                event, start = self.start_prompt(status)
+                self.assertIsNone(event(status, start))
+                bare = prompt_status(state)
+                self.assertIsNone(event(bare, start + 1))
+                self.assertIsNone(event(bare, start + 29))
+                self.assertEqual(event(bare, start + 30)['token'], coordinator.prompt_identity(bare))
+                self.assertIsNone(event(bare, start + 31))
 
     def test_prompt_without_countdown_reports_after_normal_settle(self):
         for state in STATES:
