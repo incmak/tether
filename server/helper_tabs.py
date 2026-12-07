@@ -70,6 +70,10 @@ def placed(record):
     return bool(record and record.get('kind') == 'helper')
 
 
+def is_test(record):
+    return record is not None and isinstance(record.get('test'), dict)
+
+
 def _coordinator_mark(pane, run):
     try:
         result = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_id}\t#{@tether_role}'],
@@ -238,6 +242,10 @@ def read_panes(run):
         pane, group_by, role, raw, session, done, reopened, done_at, done_by = parts
         panes[pane] = PaneOptions(_record(raw), raw, role, group_by, session, done, reopened, done_at, done_by)
     return panes
+
+
+def test_panes(options):
+    return {pane for pane, option in options.items() if is_test(option.record)}
 
 
 def listing_fields(run, entries, *, options=None):
