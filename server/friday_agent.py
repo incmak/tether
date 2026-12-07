@@ -3816,6 +3816,19 @@ def runtime_types():
                     run.think_succeeded = True
                 if call.name == 'think_close':
                     await self.session.clear_think_grant(call.grant)
+            elif call.name == 'think_start':
+                reason = result.get('error') if isinstance(result, dict) else getattr(frame, 'error', None)
+                spoken = failure_reason(reason) or REFUSED_ACTION_REPLY['think_start']
+                record_failure(run, call.name, spoken)
+                if batch is not None:
+                    batch.stop_rerun = True
+                run.rerun_stopped = True
+                if result_frame:
+                    if call.response.turn == self.session.turn:
+                        frame.properties = FridaySpokenToolResult(run_llm=False, text=spoken)
+                    else:
+                        frame.properties = FunctionCallResultProperties(run_llm=False)
+                return None
             elif call.name in ('think_close', 'think_say'):
                 error = result.get('error') if isinstance(result, dict) else None
                 reason = error if isinstance(error, str) else None

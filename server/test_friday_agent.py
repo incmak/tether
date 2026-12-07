@@ -4628,6 +4628,75 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Opening a thinking chat with Claude about Office. It takes about a minute.',
                       [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
 
+    async def test_thinking_start_browser_refusal_speaks_reason_without_rerun(self):
+        args = {'topic': 'Office', 'first': 'Keep the north window.'}
+        proposal = replace(friday.SendProposal.from_args('think_start', args, 0), heard=True)
+        history = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                   {'role': 'user', 'content': 'Yes.'}]
+        reason = 'The named chat changed. Say it again.'
+        with patch.object(friday, 'mint_think_ticket', return_value='test-ticket'):
+            session, frames = await self.tool_flow(history,
+                [('', 1, [('think_start', args, {'error': reason})])], proposal, aggregate=True)
+
+        self.assertEqual(frames.count(('dispatch', 'think_start')), 1)
+        self.assertEqual(session.llm.tool_run.failed_calls, [('think_start', reason)])
+        self.assertIsNone(session.think_grant)
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [reason])
+        result, = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+        self.assertIsInstance(result.properties, self.rt.FridaySpokenToolResult)
+        self.assertIs(result.properties.run_llm, False)
+        self.assertFalse(any(isinstance(f, self.rt.LLMContextFrame) for f in frames))
+
+    async def test_thinking_start_browser_refusal_requires_fresh_readback(self):
+        args = {'topic': 'Office', 'first': 'Keep the north window.', 'chat': 'Layout'}
+        proposal = replace(friday.SendProposal.from_args('think_start', args, 0, target=('Layout', '%1', 'old'),
+                                                        requested_chat='Layout'), heard=True)
+        history = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                   {'role': 'user', 'content': 'Yes.'}]
+        refused = ('think_start', args, {'error': 'The named chat changed. Say it again.'})
+        dest = {'name': 'Layout', 'pane': '%2', 'thread': 'new'}
+
+        async def check_consent(number, session, _):
+            if number == 0:
+                self.assertIsNone(session.pending_proposal)
+
+        for words in ('Yes.', 'Open the thinking chat about Office with Layout. Keep the north window.'):
+            with (self.subTest(words=words), patch.object(friday, 'mint_think_ticket', return_value='test-ticket') as mint,
+                  patch.object(friday, 'resolve_friday_target', return_value=dest)):
+                session, frames = await self.tool_flow(history, [('', 1, [refused]), ('', 1, [refused])], proposal,
+                    next_speech=words, after_tool_calls=check_consent)
+
+                self.assertEqual(frames.count(('dispatch', 'think_start')), 1)
+                mint.assert_called_once_with('start', dict(args, chat_pane='%1', chat_thread='old'))
+                fresh = session.pending_proposal
+                self.assertIsNotNone(fresh)
+                self.assertEqual(fresh.target, ('Layout', '%2', 'new'))
+                self.assertFalse(fresh.heard)
+                readbacks = [f.text for f in frames if isinstance(f, self.rt.FridayReadbackSpeechFrame)]
+                self.assertEqual(readbacks, [friday.send_readback(fresh)])
+
+    async def test_thinking_start_browser_error_frame_speaks_reason_or_fallback(self):
+        args = {'topic': 'Office', 'first': 'Keep the north window.'}
+        proposal = replace(friday.SendProposal.from_args('think_start', args, 0), heard=True)
+        history = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                   {'role': 'user', 'content': 'Yes.'}]
+        for error, spoken in ((friday.friday_think.GONE, friday.friday_think.GONE),
+                              ('Ask which one.', 'I did not open the thinking chat.')):
+            with self.subTest(error=error):
+                with patch.object(friday, 'mint_think_ticket', return_value='test-ticket'), \
+                        patch.object(friday.Session, 'clear_think_grant', autospec=True) as clear:
+                    session, frames = await self.tool_flow(history,
+                        [('', 1, [('think_start', args, RuntimeError(error))])], proposal, aggregate=True)
+
+                clear.assert_not_awaited()
+                self.assertEqual(session.llm.tool_run.failed_calls, [('think_start', spoken)])
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [spoken])
+                result, = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+                self.assertIsNone(result.result)
+                self.assertIsInstance(result.properties, self.rt.FridaySpokenToolResult)
+                self.assertIs(result.properties.run_llm, False)
+                self.assertFalse(any(isinstance(f, self.rt.LLMContextFrame) for f in frames))
+
     def install_planning_skills(self, *skills):
         home = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(friday.friday_think.paths, 'HOME', home))
