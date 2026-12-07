@@ -1075,6 +1075,11 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
     return result
 
 
+def review_input_empty(entry):
+    """B1179: True only when a strict read shows the input box empty. An unreadable screen raises."""
+    return input_draft(entry, strict=True) is None
+
+
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
     start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
@@ -1108,6 +1113,7 @@ def monitor_notices():
                              turn_reply=review_worker_reply, turn_open=review_turn_open,
                              wake_open=review_wake_open,
                              read_stall_notice=review_stall_notice, sampled_status=sampled_status,
+                             input_empty=review_input_empty,
                              **REVIEW_GIT_CALLBACKS)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.

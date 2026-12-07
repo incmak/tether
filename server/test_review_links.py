@@ -167,6 +167,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.alert = Mock()
         self.work_mark = None
         self.review_reply = None
+        self.input_empty = None
         self.turn_source = None
         self.wake_open = None
         self.turn_reply = None
@@ -219,7 +220,7 @@ class ReviewLinksTests(unittest.TestCase):
                              level=self.level, parent=self.parent,
                              scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
                              turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open,
-                             wake_open=self.wake_open,
+                             wake_open=self.wake_open, input_empty=self.input_empty,
                              read_stall_notice=server.review_stall_notice,
                              sampled_status={pane: {'state': state} for pane, state in self.states.items()})
 
@@ -3076,7 +3077,220 @@ class ReviewLinksTests(unittest.TestCase):
                 for field in ('delivery_error', 'undelivered_notice_sent', 'undelivered_notice_error'):
                     self.assertNotIn(field, self.links()[0])
 
+    def legacy_reviewer_delivery_error_rows(self):
+        rows = [{'worker': '%276',
+                 'reviewer': '%277',
+                 'reviewer_thread': '83c750c3-0a77-4c71-9388-e813aac302f4',
+                 'name': 'B347 Friday thinking partner',
+                 'agent': 'claude',
+                 'created': 1796026001.066161,
+                 'seen_working': True,
+                 'worker_thread': '8f001cd2-e6aa-4bd8-8606-ba42ae76aead',
+                 'awaiting': False,
+                 'work_mark': 'e8a41d18cbbdc819818acbfd16fe6427f8c976a094147db4f136c1cc34005cd4',
+                 'follow_up_checked_at': 1796613440.614,
+                 'request_unchanged': False,
+                 'review_commit': '048c2c3c0de60b09010e680fc53453f1a2595cb9',
+                 'review_clean': True,
+                 'review_folder': '/srv/apps/tether-b347',
+                 'last_review_request': 'b9fa7701',
+                 'review_repo': {'path': '/srv/apps/tether/.git', 'dev': 66305, 'ino': 36440177},
+                 'review_git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347', 'dev': 66305, 'ino': 36707661},
+                 'approved_state': {'commit': '048c2c3c0de60b09010e680fc53453f1a2595cb9',
+                                    'dirty': False,
+                                    'mark': '592cfd5a1f7cf7b36eb81ee91673cb5335be9b385141024809992be32bece67c:99ae27e3135c042cb57be1db6ce5ceffa7da28088c27ea8585721aec81b21aad',
+                                    'folder': '/srv/apps/tether-b347',
+                                    'git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347',
+                                                'dev': 66305,
+                                                'ino': 36707661},
+                                    'at': 1796637901.4323676},
+                 'request_scope': {'commit': '048c2c3c0de60b09010e680fc53453f1a2595cb9',
+                                   'dirty': False,
+                                   'mark': '592cfd5a1f7cf7b36eb81ee91673cb5335be9b385141024809992be32bece67c:99ae27e3135c042cb57be1db6ce5ceffa7da28088c27ea8585721aec81b21aad',
+                                   'folder': '/srv/apps/tether-b347',
+                                   'git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347',
+                                               'dev': 66305,
+                                               'ino': 36707661}},
+                 'working_since': 1796637947.481572},
+                {'worker': '%276',
+                 'reviewer': '%278',
+                 'reviewer_thread': '01a20b0a-45f6-7e51-9928-49864750e10b',
+                 'name': 'B347 Friday thinking partner',
+                 'agent': 'claude',
+                 'created': 1796026006.5925734,
+                 'seen_working': True,
+                 'worker_thread': '8f001cd2-e6aa-4bd8-8606-ba42ae76aead',
+                 'review_commit': '3d8a2a3bc58b5032c33c9e3fa3f2c05d11077576',
+                 'review_folder': '/srv/apps/tether-b347',
+                 'review_repo': {'path': '/srv/apps/tether/.git', 'dev': 66305, 'ino': 36440177},
+                 'review_clean': True,
+                 'awaiting': False,
+                 'work_mark': '81ed3c4cd6c92955cbfe0305f670e52d0fc6208d14b76673b43e1fe78aaf72ac',
+                 'request_unchanged': False,
+                 'follow_up_checked_at': 1796366922.73,
+                 'last_review_request': '034601ce',
+                 'review_git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347', 'dev': 66305, 'ino': 36707661},
+                 'held_work': True,
+                 'undelivered_notice_sent': 'unknown',
+                 'delivery_error': {'pane': '%278',
+                                    'message': 'Tether pasted the message but could not verify the full draft, so it did '
+                                               'not press Enter. Review it in the tab and press Enter to send.'},
+                 'approved_state': {'commit': '3d8a2a3bc58b5032c33c9e3fa3f2c05d11077576',
+                                    'dirty': False,
+                                    'mark': '3e4964c7c1bd73c0a7f9d42d10565472624d11ccb50f723f7a80810db95a9467:1a488374cd9b4d4e01a89e7131252e03b0618fbe11274e45b1e4a2820ccc663f',
+                                    'folder': '/srv/apps/tether-b347',
+                                    'git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347',
+                                                'dev': 66305,
+                                                'ino': 36707661},
+                                    'at': 1796588843.0968525},
+                 'request_scope': {'commit': '3d8a2a3bc58b5032c33c9e3fa3f2c05d11077576',
+                                   'dirty': False,
+                                   'mark': '3e4964c7c1bd73c0a7f9d42d10565472624d11ccb50f723f7a80810db95a9467:1a488374cd9b4d4e01a89e7131252e03b0618fbe11274e45b1e4a2820ccc663f',
+                                   'folder': '/srv/apps/tether-b347',
+                                   'git_dir': {'path': '/srv/apps/tether/.git/worktrees/tether-b347',
+                                               'dev': 66305,
+                                               'ino': 36707661}}},
+                {'cap': True,
+                 'worker': '%276',
+                 'worker_thread': '8f001cd2-e6aa-4bd8-8606-ba42ae76aead',
+                 'name': 'B347 Friday thinking partner',
+                 'counts': {'%277:83c750c3-0a77-4c71-9388-e813aac302f4': {'rounds': 1}},
+                 'cap_reset': '7e97be3b8ca4fe3f',
+                 'scope_reset': 'd4684d803085fe29',
+                 'auto_rounds': 1,
+                 'auto_started': 1796628745.909,
+                 'auto_findings': {'83c750c3-0a77-4c71-9388-e813aac302f4': None},
+                 'feedback_turn': {'sent_at': 1796637901.4323676, 'phase': 'working'}}]
+        peer, blocked, _ = rows
+        self.file.write_text(json.dumps(rows))
+        self.worker.update(id='%276', agent='claude', thread=blocked['worker_thread'])
+        self.reviewer.update(id='%278', agent='codex', thread=blocked['reviewer_thread'])
+        peer_entry = dict(id='%277', agent='codex', thread=peer['reviewer_thread'], writable=True)
+        self.entries = [self.worker, self.reviewer, peer_entry]
+        self.states = {entry['id']: 'Idle' for entry in self.entries}
+        folder = peer['review_folder']
+        self.git_dirs[folder] = peer['review_git_dir']
+        self.repos[folder] = peer['review_repo']
+        self.bind(peer['review_commit'], folder=folder, mark=peer['request_scope']['mark'])
+        self.folder = lambda entry: (folder, self.git_dirs[folder])
+        # The worker can finish the already delivered notice without doing new work for the peer.
+        # The blocked link still has held_work from before the notice.
+        self.turn_source = lambda entry: review_links.UNDELIVERED_SOURCE
+        return rows
+
+    def test_legacy_reviewer_delivery_error_clears_when_the_reviewer_is_idle_with_an_empty_box(self):
+        peer, _, _ = self.legacy_reviewer_delivery_error_rows()
+        self.input_empty = lambda entry: True
+
+        self.observe()
+        link = next(row for row in self.rows() if row.get('reviewer') == '%278')
+        self.assertNotIn('delivery_error', link)
+        self.assertNotIn('undelivered_notice_sent', link)
+        self.send.assert_not_called()
+
+        self.observe()
+        self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+        request = self.send.call_args.args[1]
+        self.assertIn(f"Commit under review: {peer['review_commit']}", request)
+        self.assertIn(f"Transcript: {self.worker['transcript']}", request)
+        self.assertNotIn('Tether resends this request', request)
+
+    def test_legacy_reviewer_delivery_error_stays_without_idle_and_an_empty_box(self):
+        for case, state, input_empty in (
+            ('working', 'Working', Mock(return_value=True)),
+            ('draft', 'Idle', Mock(return_value=False)),
+            ('unreadable', 'Idle', Mock(side_effect=RuntimeError('Unreadable input box'))),
+            ('no callback', 'Idle', None),
+        ):
+            with self.subTest(case=case):
+                _, blocked, _ = self.legacy_reviewer_delivery_error_rows()
+                self.send.reset_mock()
+                self.states['%278'] = state
+                self.input_empty = input_empty
+
+                self.observe()
+                self.observe()
+
+                link = next(row for row in self.rows() if row.get('reviewer') == '%278')
+                self.assertEqual(link['delivery_error'], blocked['delivery_error'])
+                self.assertEqual(link['undelivered_notice_sent'], blocked['undelivered_notice_sent'])
+                self.send.assert_not_called()
+                if case == 'working':
+                    input_empty.assert_not_called()
+                elif input_empty is not None:
+                    self.assertEqual(input_empty.call_args_list, [call(self.reviewer), call(self.reviewer)])
+
+    def test_legacy_delivery_uncertain_clears_and_the_next_turn_requests_review(self):
+        self.bind()
+        rows = self.rows()
+        rows[0]['delivery_error'] = {'pane': '%12', 'message': DeliveryUncertain.ENTER_MESSAGE}
+        self.file.write_text(json.dumps(rows))
+        self.input_empty = Mock(return_value=True)
+
+        self.observe()
+        self.assertNotIn('delivery_error', self.links()[0])
+        self.input_empty.assert_called_once_with(self.reviewer)
+        self.send.assert_not_called()
+
+        # This link has no held work or observed completion, so the next worker turn triggers the request.
+        self.request_review()
+        self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+        self.assertIn(f'Commit under review: {self.HASH}', self.send.call_args.args[1])
+
+    def test_legacy_worker_delivery_error_stays_with_an_idle_reviewer_and_an_empty_box(self):
+        rows = self.rows()
+        error = {'pane': '%13', 'message': DeliveryUncertain.ENTER_MESSAGE}
+        rows[0]['delivery_error'] = error
+        self.file.write_text(json.dumps(rows))
+        self.input_empty = Mock(return_value=True)
+
+        self.observe()
+
+        self.assertEqual(self.links()[0]['delivery_error'], error)
+        self.input_empty.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_resume_clears_legacy_reviewer_delivery_error_and_notice_fields(self):
+        for holding in (True, False):
+            with self.subTest(holding=holding):
+                self.add()
+                rows = self.rows()
+                rows[0].update(delivery_error={'pane': '%12', 'message': DeliveryUncertain.ENTER_MESSAGE},
+                               undelivered_notice_sent='unknown', undelivered_notice_error='Notice delivery failed.')
+                self.file.write_text(json.dumps(rows))
+                if holding:
+                    self.assertTrue(review_links.hold('%13', '%12'))
+                    self.assertIn('delivery_error', self.links()[0])
+
+                self.assertTrue(review_links.resume('%13', '%12'))
+
+                link, = self.links()
+                for field in ('held', 'held_at', 'delivery_error', *review_links.UNDELIVERED_FIELDS):
+                    self.assertNotIn(field, link)
+                self.send.assert_not_called()
+
+    def test_resume_keeps_worker_delivery_errors_and_reviewer_errors_with_requests(self):
+        for error in (
+            {'pane': '%13', 'message': DeliveryUncertain.ENTER_MESSAGE},
+            {'pane': '%12', 'message': DeliveryUncertain.ENTER_MESSAGE, 'request': {'request_id': 'b4dbaaed'}},
+        ):
+            with self.subTest(error=error):
+                self.add()
+                rows = self.rows()
+                rows[0].update(delivery_error=error, undelivered_notice_sent='b4dbaaed')
+                self.file.write_text(json.dumps(rows))
+                self.assertTrue(review_links.hold('%13', '%12'))
+
+                self.assertTrue(review_links.resume('%13', '%12'))
+
+                link, = self.links()
+                self.assertNotIn('held', link)
+                self.assertEqual(link['delivery_error'], error)
+                self.assertEqual(link['undelivered_notice_sent'], 'b4dbaaed')
+                self.send.assert_not_called()
+
     def test_legacy_and_malformed_delivery_errors_remain_frozen_and_notify_worker(self):
+        # Without the empty-box check, legacy and malformed errors stay frozen.
         error = {'pane': '%12', 'message': 'The request could not be sent.'}
         self.review_reply = Mock(return_value=FINDINGS)
         for fields in ({}, {'request': {'request_id': 'WRONG'}}, {'request': 'b4dbaaed'},
@@ -13317,6 +13531,18 @@ class ApprovalClaimTests(unittest.TestCase):
 
 
 class ServerWatcherTests(unittest.TestCase):
+    def test_review_input_empty_requires_a_readable_empty_box(self):
+        entry = {'id': '%12', 'agent': 'codex'}
+        with patch.object(server, 'input_draft') as read:
+            read.return_value = None
+            self.assertIs(server.review_input_empty(entry), True)
+            read.assert_called_once_with(entry, strict=True)
+            read.return_value = {'rows': ['A draft']}
+            self.assertIs(server.review_input_empty(entry), False)
+            read.side_effect = terminal_input.InputDraftUnreadable(entry)
+            with self.assertRaises(terminal_input.InputDraftUnreadable):
+                server.review_input_empty(entry)
+
     def test_review_send_reports_unknown_delivery_if_the_continuation_save_fails_after_submit(self):
         entry = {'id': '%12', 'agent': 'codex', 'writable': True}
         with (patch.object(server, 'agent_folder', return_value='/work'),
@@ -13462,7 +13688,8 @@ class ServerWatcherTests(unittest.TestCase):
                                    request_send=send, worker_reply=server.auto_grant_worker_reply,
                                    turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
                                    wake_open=server.review_wake_open,
-                                   read_stall_notice=server.review_stall_notice, sampled_status={'%12': status})
+                                   read_stall_notice=server.review_stall_notice, sampled_status={'%12': status},
+                                   input_empty=server.review_input_empty)
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
         with patch.object(server, 'review_parent') as parent:
@@ -13489,7 +13716,8 @@ class ServerWatcherTests(unittest.TestCase):
                                         request_send=send, worker_reply=server.auto_grant_worker_reply,
                                         turn_reply=server.review_worker_reply, turn_open=server.review_turn_open,
                                         wake_open=server.review_wake_open,
-                                        read_stall_notice=server.review_stall_notice, sampled_status={})
+                                        read_stall_notice=server.review_stall_notice, sampled_status={},
+                                        input_empty=server.review_input_empty)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 

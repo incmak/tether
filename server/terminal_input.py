@@ -3526,6 +3526,10 @@ _CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m(?:\?|←|tab|f2)\x1
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m ')
 _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?\s*$')
 
+# Both versions use the same textarea and wrapping code, pinned crates, and Unicode 17 tables.
+# Codex 0.174.0 changed width.rs and textarea.rs.
+CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0'})
+
 
 def _codex_draft_end(lines, styled, start, *, read_only=False):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
@@ -3579,7 +3583,9 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
     agent = entry['agent']
     width = None
     exact_codex_wrap = False
-    codex_geometry = agent == 'codex' and not read_only and entry.get('agent_version') in ('0.172.0', 'v0.172.0')
+    version = entry.get('agent_version')
+    codex_geometry = (agent == 'codex' and not read_only and isinstance(version, str)
+                      and version.removeprefix('v') in CODEX_EXACT_WRAP_VERSIONS)
     if codex_geometry:
         styled = capture(entry, run, styled=True, draft_width=True)
         if geometry := re.search(r'(?<=\n)tether-width=(\d+)\n\Z', styled):
@@ -4942,7 +4948,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         if len(separated) > 1:
             parts = [part for part in separated if part]
     version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
-    draft_entry = dict(entry, agent_version=version) if agent == 'codex' and version == '0.172.0' else entry
+    draft_entry = dict(entry, agent_version=version) if agent == 'codex' and version in CODEX_EXACT_WRAP_VERSIONS else entry
     same_stash = expected_restore == message
     if same_stash:
         expected_restore = None
