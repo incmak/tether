@@ -31,7 +31,7 @@ class TeamsRepliesTest(unittest.TestCase):
         self.post = str(tools / 'post-update.py')
         self.config = {'preset': 'briskbot', 'fields': {'space': 'dm'}, 'enabled': True,
                        'command': ['/usr/bin/python3', self.post, '{title}', 'Needs you', '--space', 'dm',
-                                   '--line', 'Question|{question}', '--button', 'Open the tab|{url}']}
+                                   '--line', 'Question|{question}', '--button', '{label}|{url}']}
         for patcher in (mock.patch.object(paths, 'CACHE', self.root / 'cache'),
                         mock.patch.object(paths, 'CONFIG', self.root / 'config')):
             patcher.start()

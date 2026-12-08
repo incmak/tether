@@ -22,6 +22,8 @@ _PANES = {}
 _SENT = deque()
 _ALERTS = deque()  # Security alerts have their own limit, so routine pings cannot use it up.
 _REMINDERS = deque()  # Reminders too: a busy hour of urgent asks must not drop a reminder.
+BUTTON = '{label}|{url}'
+LEGACY_BUTTON = 'Open the tab|{url}'
 
 
 def _name(pane):
@@ -70,11 +72,15 @@ def _argv(ask, security=False):
             or any(not isinstance(arg, str) or '\0' in arg for arg in command) or not command[0]):
         return None
     pane = str(ask.get('pane') or '')
-    values = {'{title}': 'Tether: ' + str(ask.get('name') or _name(pane) or pane),  # a reminder sets name and path
+    # The button names what {url} opens: the tab, or the page a reminder or alert sets.
+    values = {'{label}': ask.get('label') or ('Open the tab' if pane else 'Open Tether'),
+              '{title}': 'Tether: ' + str(ask.get('name') or _name(pane) or pane),  # a reminder sets name and path
               '{question}': str(ask.get('next') or ''), '{pane}': pane,
               '{url}': base_url.rstrip('/') + ask['path'] if ask.get('path') and base_url else _url(base_url, pane)}
     argv = []
     for arg in command:
+        if arg == LEGACY_BUTTON:  # saved before B1240: the label did not follow the link
+            arg = BUTTON
         for placeholder, value in values.items():
             arg = arg.replace(placeholder, value)
         if '\0' in arg:
@@ -139,7 +145,8 @@ def alert(text, *, clock=time.monotonic, runner=subprocess.run):
 def remind(reminder, *, clock=time.monotonic, runner=subprocess.run):
     """Run a reminder ping in the caller's thread with its own limit (20 an hour) and a link to Reminders."""
     title = 'Reminder (late)' if reminder.get('late') else 'Reminder'
-    argv = _argv({'pane': '', 'name': title, 'next': reminder.get('text') or '', 'path': '/chat/?go=reminders'})
+    argv = _argv({'pane': '', 'name': title, 'next': reminder.get('text') or '', 'path': '/chat/?go=reminders',
+                  'label': 'Open reminders'})
     if argv is None:
         return True
     with _LOCK:
