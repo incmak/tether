@@ -47,23 +47,37 @@ function reminderTab(item: Reminder, panes: Pane[]): { pane?: Pane; known: boole
 }
 
 /** Start a new tab for a reminder, beside a chosen chat and in its folder. */
-function StartPanel({ item, api, panes, onStarted, onClose }: { item: Reminder; api: Api; panes: Pane[]; onStarted: (pane: string, name: string) => void; onClose: () => void }) {
+/** A notification's link (focus is its tap number): bring the row into view and move focus to it. */
+function useFocusRow(focus: number | undefined) {
+  const ref = useRef<HTMLLIElement>(null)
+  useEffect(() => {
+    if (!focus || !ref.current) return
+    ref.current.scrollIntoView({ block: 'center' })
+    ref.current.focus({ preventScroll: true })
+  }, [focus])
+  return ref
+}
+
+function StartPanel({ item, api, panes, onStarted, onClose }: { item: Reminder; api: Api; panes: Pane[]; onStarted: (pane: string, note: string) => void; onClose: () => void }) {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
-  const tabs = agentTabs(panes).filter(pane => pane.thread)
+  const tabs = agentTabs(panes)
   const start = async (beside: Pane) => {
     setBusy(beside.id); setError('')
     try {
       const made = await startTab(api, beside, reminderContext(item, true))
       // Link the new tab, so the next tap on this reminder (or its notification) opens it. Keep the item and project links.
       const link = { pane: made.pane, item: item.link?.item, project: item.link?.project }
-      await act(api, 'edit', { id: item.id, link }, item.text).catch(() => undefined)
-      onStarted(made.pane, made.name)
+      // The tab runs either way; say so when the reminder could not link to it yet.
+      const note = await act(api, 'edit', { id: item.id, link }, item.text)
+        .then(result => result.queued ? ` ${item.id} links to it when the server answers.` : '')
+        .catch(failure => ` ${item.id} is not linked to it: ${errorText(failure)}`)
+      onStarted(made.pane, `Started ${made.name} for ${item.id}.${note}`)
     } catch (failure) { setError(errorText(failure)); setBusy('') }
   }
   return <div className="reminder-start" role="group" aria-label={`Start a tab for ${item.id}`} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
     <div className="reminder-start-head"><span>New tab beside</span><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X size={14} /></button></div>
-    {!tabs.length ? <p className="reminder-start-empty">No Claude or Codex chat is open. Open one, then start the tab beside it.</p>
+    {!tabs.length ? <p className="reminder-start-empty">No Claude or Codex tab is open. A new tab starts beside one: open one, then come back.</p>
       : <ul>{tabs.map(pane => <li key={pane.id}>
           <span className="reminder-start-name"><strong>{chatTitle(pane)}</strong><span>{pane.agent} · {folderName(pane.dir)}</span></span>
           <button type="button" className="secondary" disabled={!!busy} autoFocus={pane === tabs[0]} onClick={() => void start(pane)}
@@ -230,18 +244,12 @@ function ReminderTime({ item, now, reference }: { item: Reminder; now: number; r
 function Row({ item, now, zone, zoneName, reference, panes, api, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onDelete, onError, onClock }: {
   item: Reminder; now: number; zone: string; zoneName: string; reference?: WallOffset | null
   panes: Pane[]; api: Api; focus?: number; onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void
-  onOpenNew?: (pane: string, name: string) => void; onOpenItem?: (ref: string) => void
+  onOpenNew?: (pane: string, note: string) => void; onOpenItem?: (ref: string) => void
   onDelete: (item: Reminder) => void; onError: (text: string) => void; onClock: (now: number) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [starting, setStarting] = useState(false)
-  const rowRef = useRef<HTMLLIElement>(null)
-  // A notification's link (focus is its tap number): bring the row into view and move focus to it.
-  useEffect(() => {
-    if (!focus || !rowRef.current) return
-    rowRef.current.scrollIntoView({ block: 'center' })
-    rowRef.current.focus({ preventScroll: true })
-  }, [focus])
+  const rowRef = useFocusRow(focus)
   const [text, setText] = useState(item.text)
   const [when, setWhen] = useState<When>(EMPTY)
   // null until the user picks: the picker then follows the latest polled rule, and Save leaves the rule alone.
@@ -346,7 +354,7 @@ function Row({ item, now, zone, zoneName, reference, panes, api, focus, onOpenPa
       <button type="button" className="icon-button" aria-label={`Delete: ${item.text}`} title="Delete" disabled={busy} onClick={() => onDelete(item)}><Trash2 size={15} /></button>
     </div>
     {canStart && starting && <StartPanel item={item} api={api} panes={panes} onClose={() => setStarting(false)}
-      onStarted={(id, name) => { setStarting(false); onOpenNew!(id, name) }} />}
+      onStarted={(id, note) => { setStarting(false); onOpenNew!(id, note) }} />}
   </li>
 }
 
@@ -369,13 +377,16 @@ function Section<T extends Reminder>({ title, items, children, folded = false, n
 /** Reminders: add one, and see what is due, upcoming and done in the Tether time zone. */
 export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onClose }: {
   api: Api; polled: Polled; panes: Pane[]; current?: Pane; focus?: { id: string; seq: number }
-  onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void; onOpenNew?: (pane: string) => void
+  onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void; onOpenNew?: (pane: string, note: string) => void
   onOpenItem?: (ref: string) => void; onClose: () => void
 }) {
   const modal = useModal(true, onClose, undefined, { view: 'reminders' })
   const zone = useTetherZone()
   const { data, error, loading, refresh } = polled
   const [tab, setTab] = useState<'reminders' | 'todos'>('reminders')
+  // A notification tap while the sheet shows Todos: switch to Reminders (once for each tap).
+  const [shown, setShown] = useState(focus?.seq ?? 0)
+  if (focus && focus.seq !== shown) { setShown(focus.seq); setTab('reminders') }
   const tasks = useTasks(api)
   // An older server or a bad body has no lists: the Reminders tab must still work.
   const todoCount = Array.isArray(tasks.data?.tasks) && Array.isArray(tasks.data?.sources)
@@ -465,12 +476,15 @@ export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane,
     if (deleted.some(item => item.id === focused.id)) setNotice(`Reminder ${focused.id} is deleted. Restore it from Recently deleted.`)
     else if (!data.reminders.some(item => item.id === focused.id)) setNotice(`Reminder ${focused.id} is gone. Tether keeps deleted reminders for 30 days.`)
   }
+  // Done shows the newest 20; a linked older one joins them, so the link always reaches its row.
+  const older = focused && !groups.done.some(item => item.id === focused.id) && data?.reminders.find(item => item.id === focused.id && item.state === 'done')
+  const done = older ? [...groups.done, older] : groups.done
   const has = (items: Reminder[]) => focused && items.some(item => item.id === focused.id) ? focused.seq : undefined
   const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zone={zone} zoneName={zoneName} reference={reference} panes={panes} api={api} onDelete={item => void remove(item)} onError={setProblem} onClock={setNow}
     focus={focused?.id === item.id ? focused.seq : undefined}
     onOpenPane={onOpenPane && (pane => { onClose(); onOpenPane(pane) })} onOpenItem={onOpenItem && (ref => { onClose(); onOpenItem(ref) })}
     onOpenWith={onOpenWith && ((pane, context) => { onClose(); onOpenWith(pane, context) })}
-    onOpenNew={onOpenNew && (id => { onClose(); onOpenNew(id) })} />
+    onOpenNew={onOpenNew && ((id, note) => { onClose(); onOpenNew(id, note) })} />
   const list: Listing | undefined = data
   return <dialog {...modal} className="sheet settings-sheet reminders-sheet" aria-labelledby={`${ids}-title`}>
     <div className="sheet-heading">
@@ -521,12 +535,9 @@ export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane,
       {list && !list.reminders.length && !deleted.length && !waiting.length && <p className="reminder-empty">No reminders yet. Add one above, or ask an agent: “remind me tomorrow at 10 to check the deploy”.</p>}
       <Section title="Due" items={groups.due.filter(item => !waitingIds.has(item.id))}>{row}</Section>
       <Section title="Upcoming" items={groups.upcoming.filter(item => !waitingIds.has(item.id))}>{row}</Section>
-      <Section title="Done" items={groups.done.filter(item => !waitingIds.has(item.id))} folded reveal={has(groups.done)}>{row}</Section>
-      <Section title="Recently deleted" items={deleted.filter(item => !waitingIds.has(item.id))} folded reveal={has(deleted)} note="Kept for 30 days.">{item => <li key={item.id} className="reminder-row deleted">
-        <div className="reminder-main"><p className="reminder-text">{item.text}</p>
-          <p className="reminder-meta"><ReminderTime item={item} now={now} reference={reference} /></p></div>
-        <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => void restore(item)}><Undo2 size={16} /></button></div>
-      </li>}</Section>
+      <Section title="Done" items={done.filter(item => !waitingIds.has(item.id))} folded reveal={has(done)}>{row}</Section>
+      <Section title="Recently deleted" items={deleted.filter(item => !waitingIds.has(item.id))} folded reveal={has(deleted)} note="Kept for 30 days.">{item =>
+        <DeletedRow key={item.id} item={item} now={now} reference={reference} focus={focused?.id === item.id ? focused.seq : undefined} onRestore={item => void restore(item)} />}</Section>
     </div>
     </>}
     </div>
@@ -534,6 +545,15 @@ export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane,
       <button type="button" className="link-button" onClick={() => { const back = undo.back; setUndo(null); back().catch(error => setProblem(errorText(error))) }}>Undo</button>
       <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setUndo(null)}><X size={14} /></button></div>}
   </dialog>
+}
+
+function DeletedRow({ item, now, reference, focus, onRestore }: { item: Reminder; now: number; reference?: WallOffset | null; focus?: number; onRestore: (item: Reminder) => void }) {
+  const rowRef = useFocusRow(focus)
+  return <li ref={rowRef} tabIndex={-1} className={`reminder-row deleted${focus ? ' focused' : ''}`} aria-current={focus ? 'true' : undefined}>
+    <div className="reminder-main"><p className="reminder-text">{item.text}</p>
+      <p className="reminder-meta"><ReminderTime item={item} now={now} reference={reference} /></p></div>
+    <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => onRestore(item)}><Undo2 size={16} /></button></div>
+  </li>
 }
 
 /** The sidebar's way in, under Backlog: how many reminders are due now. */

@@ -1584,11 +1584,14 @@ function App() {
       onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => { setRemindersOpen(false); setReminderFocus(null) }} focus={reminderFocus ?? undefined}
       onOpenWith={(target, context) => {
         // The reminder goes into the tab's message box, never sent: the user reads it and decides.
-        setDraft(chatDraftKey(target.id, chatCache.get(target.id) ?? target), current => current.includes(context) ? current : mergeDraftText(current, context))
+        // The cached chat keys the draft only while it is still the tab's conversation (not after /clear).
+        const cached = chatCache.get(target.id)
+        const chat = cached && (cached.sleeping?.thread ?? cached.thread ?? null) === (target.sleeping?.thread ?? target.thread ?? null) ? cached : target
+        setDraft(chatDraftKey(target.id, chat), current => current.includes(context) ? current : mergeDraftText(current, context))
         openPane(target)
         setNotice(`Added the reminder to the message for ${paneTitle(target)}. Nothing is sent.`)
       }}
-      onOpenNew={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} />}
+      onOpenNew={(id, note) => { setNotice(note); void openNewPane(id).catch(error => setNotice(errorText(error))) }} />}
     {backlogAdd && <BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} />}
     {settings && <Settings api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} />}
     {!settings && <TrialBar onRevert={revertLook} />}

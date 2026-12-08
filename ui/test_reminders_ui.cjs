@@ -83,12 +83,13 @@ async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
   nowLocal, browserZone, skew = 0, dated, pausedClock = false, instantOffset = () => nowLocal?.offset ?? 19800,
+  removed = [], editFails = false,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
   const errors = []
   const live = new Map(records.map(item => [item.id, item]))
-  const deleted = new Map()
+  const deleted = new Map(removed.map(item => [item.id, item]))
   let nextId = 10, reads = 0, closing = false
   const delegated = []
   let releasePrefsGet, releasePrefsSave
@@ -191,6 +192,7 @@ async function open(t, browser, origin, viewport, {
             break
           }
           case 'edit': {
+            if (editFails && 'link' in body) return reject(409, 'Link fixture failed')
             const changedDue = time.due !== undefined && time.due !== old.due
             item = { ...old, ...('text' in body && { text: body.text }), ...('link' in body && { link: body.link }), ...(changedDue && { ...time, occ: old.occ + 1 }) }
             if ('repeat' in body) item.repeat = ruleFrom(body.repeat, old.repeat?.anchor ?? old.due)
@@ -1141,6 +1143,41 @@ test('Reminders in Chromium', async t => {
       assert.equal(await row.getAttribute('aria-current'), 'true')
     })
   }
+
+  await t.test('a notification link reaches a done reminder older than the newest 20', async t => {
+    const old = Array.from({ length: 25 }, (_, n) => reminder(`R${40 + n}`, `Old chore ${n}`, { state: 'done', due: NOW - 90000, done_at: NOW - 3600 - n * 60 }))
+    const { sheet } = await open(t, browser, origin, phone, { records: old, go: '?go=reminders&reminder=R64' })
+    const row = sheet.getByRole('listitem').filter({ hasText: 'Old chore 24' })
+    await row.and(sheet.locator('.reminder-row.focused:focus')).waitFor()
+    assert.equal(await sheet.getByRole('listitem').filter({ hasText: 'Old chore 20' }).count(), 0)
+  })
+
+  await t.test('a notification link unfolds and focuses a deleted reminder', async t => {
+    const gone = reminder('R7', 'Renew the cert', { deleted_at: NOW - 600 })
+    const { sheet } = await open(t, browser, origin, phone, { records: [upcoming], removed: [gone], go: '?go=reminders&reminder=R7' })
+    await sheet.getByText('Reminder R7 is deleted. Restore it from Recently deleted.', { exact: true }).waitFor()
+    await sheet.getByRole('listitem').filter({ hasText: gone.text }).and(sheet.locator('.reminder-row.focused:focus')).waitFor()
+  })
+
+  await t.test('a notification tap while the sheet shows Todos switches to Reminders', async t => {
+    const { page, sheet } = await open(t, browser, origin, phone, { records: [upcoming, done] })
+    await sheet.getByRole('tab', { name: /^Todos/ }).click()
+    assert.equal(await sheet.getByRole('tab', { name: /^Todos/ }).getAttribute('aria-selected'), 'true')
+    await page.evaluate(id => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { go: 'reminders', reminder: id } })), done.id)
+    await sheet.getByRole('listitem').filter({ hasText: done.text }).and(sheet.locator('.reminder-row.focused:focus')).waitFor()
+    assert.equal(await sheet.getByRole('tab', { name: /^Reminders/ }).getAttribute('aria-selected'), 'true')
+  })
+
+  await t.test('a new tab whose link does not save still opens, and the notice says so', async t => {
+    const set = reminder('R6', 'QA bug job alert', { by: 'claude' })
+    const { page, sheet, delegated } = await open(t, browser, origin, phone, { records: [set], panes: [PANE], editFails: true })
+    const row = sheet.getByRole('listitem').filter({ hasText: set.text })
+    await button(row, 'Start a tab').click()
+    await row.getByRole('button', { name: `New claude tab in project, beside ${PANE.pane_name}` }).click()
+    await sheet.waitFor({ state: 'hidden' })
+    assert.equal(delegated.length, 1)
+    await page.getByText(`Started ${STARTED.name} for R6. R6 is not linked to it: Link fixture failed`).waitFor()
+  })
 
   await t.test('a notification for a missing or deleted reminder says so', async t => {
     const { sheet } = await open(t, browser, origin, phone, { records: [upcoming], go: '?go=reminders&reminder=R99' })
