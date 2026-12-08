@@ -39,6 +39,7 @@ const fixtures = {
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
 }
+const STARTED = { pane: '%20', name: 'Reminder tab' }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 
@@ -89,6 +90,7 @@ async function open(t, browser, origin, viewport, {
   const live = new Map(records.map(item => [item.id, item]))
   const deleted = new Map()
   let nextId = 10, reads = 0, closing = false
+  const delegated = []
   let releasePrefsGet, releasePrefsSave
   const prefsPostStarted = new Promise(resolve => { releasePrefsGet = resolve })
   const prefsSaveReleased = new Promise(resolve => { releasePrefsSave = resolve })
@@ -190,7 +192,7 @@ async function open(t, browser, origin, viewport, {
           }
           case 'edit': {
             const changedDue = time.due !== undefined && time.due !== old.due
-            item = { ...old, ...('text' in body && { text: body.text }), ...(changedDue && { ...time, occ: old.occ + 1 }) }
+            item = { ...old, ...('text' in body && { text: body.text }), ...('link' in body && { link: body.link }), ...(changedDue && { ...time, occ: old.occ + 1 }) }
             if ('repeat' in body) item.repeat = ruleFrom(body.repeat, old.repeat?.anchor ?? old.due)
             if (changedDue && item.repeat) item.repeat = { ...item.repeat, anchor: item.due }
             break
@@ -216,6 +218,7 @@ async function open(t, browser, origin, viewport, {
         return route.fulfill({ json: { reminder: item } })
       }
       if (endpoint === 'stream') return route.fulfill({ status: 204 })
+      if (endpoint === 'delegate') { delegated.push(request.postDataJSON()); return route.fulfill({ json: STARTED }) }
       if (endpoint === 'sessions') return route.fulfill({ json: { sessions: panes, default_thread: panes[0]?.thread ?? null } })
       if (endpoint === 'chat') {
         const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? panes[0]
@@ -268,9 +271,9 @@ async function open(t, browser, origin, viewport, {
   const page = await context.newPage()
   page.setDefaultTimeout(5000)
   page.on('pageerror', error => errors.push(error.message))
-  await page.goto(`${origin}/chat/${go ? '?go=reminders' : ''}`)
+  await page.goto(`${origin}/chat/${go === true ? '?go=reminders' : go || ''}`)
   const sheet = page.getByRole('dialog', { name: 'Reminders', exact: true })
-  return { page, sheet, releasePrefsSave }
+  return { page, sheet, releasePrefsSave, delegated, live }
 }
 
 async function postRequest(page, action, trigger, status = 200) {
@@ -1122,8 +1125,63 @@ test('Reminders in Chromium', async t => {
     const { sheet } = await open(t, browser, origin, phone, { records: [linked], panes: [replaced] })
     const row = sheet.getByRole('listitem').filter({ hasText: linked.text })
     await row.getByText('Conversation closed', { exact: true }).waitFor()
-    assert.equal(await row.locator('.reminder-links').getByRole('button').count(), 0)
+    // B1241: the only button left starts a new tab for the reminder.
+    assert.deepEqual(await row.locator('.reminder-links').getByRole('button').allTextContents(), ['Start a tab'])
   })
+
+  // B1241: a notification opens its own reminder; a reminder opens the tab that set it, or starts one for it.
+  const byTab = chat => `claude · tmux $1 · pane %9 · chat ${chat}`
+  for (const width of [320, 1280]) {
+    await t.test(`${width}px a notification link unfolds and focuses its done reminder`, async t => {
+      const { sheet } = await open(t, browser, origin, { width, height: 700 }, { records: [late, upcoming, done], go: `?go=reminders&reminder=${done.id.toLowerCase()}` })
+      const row = sheet.getByRole('listitem').filter({ hasText: done.text })
+      await row.waitFor()
+      assert.equal(await button(sheet, 'Done 1').getAttribute('aria-expanded'), 'true')
+      await row.and(sheet.locator('.reminder-row.focused:focus')).waitFor()
+      assert.equal(await row.getAttribute('aria-current'), 'true')
+    })
+  }
+
+  await t.test('a notification for a missing or deleted reminder says so', async t => {
+    const { sheet } = await open(t, browser, origin, phone, { records: [upcoming], go: '?go=reminders&reminder=R99' })
+    await sheet.getByText('Reminder R99 is gone. Tether keeps deleted reminders for 30 days.', { exact: true }).waitFor()
+  })
+
+  await t.test('a reminder an agent set opens its tab with the reminder in the message box, unsent', async t => {
+    const set = reminder('R5', 'Check the QA job', { by: byTab(PANE.thread) })
+    const { page, sheet } = await open(t, browser, origin, phone, { records: [set], panes: [PANE] })
+    const row = sheet.getByRole('listitem').filter({ hasText: set.text })
+    assert.equal(await button(row, 'Start a tab').count(), 0)
+    await button(row, PANE.pane_name).click()
+    await sheet.waitFor({ state: 'hidden' })
+    const box = page.locator('.composer textarea')
+    await box.waitFor()
+    assert.match(await box.inputValue(), /^Tether reminder R5 \(.+\): Check the QA job$/)
+    await page.getByText(`Added the reminder to the message for ${PANE.pane_name}. Nothing is sent.`).waitFor()
+  })
+
+  for (const [name, by, closed] of [['a closed tab', byTab('gone'), true], ['a cron job', 'claude', false]]) {
+    await t.test(`a reminder from ${name} starts a new tab with the reminder as its task`, async t => {
+      const set = reminder('R6', 'QA bug job alert', { by, link: { project: 'qa' } })
+      const { page, sheet, delegated, live } = await open(t, browser, origin, phone, { records: [set], panes: [PANE] })
+      const row = sheet.getByRole('listitem').filter({ hasText: set.text })
+      await button(row, 'Start a tab').waitFor()
+      assert.equal(await row.getByText('Its tab is closed', { exact: true }).count(), closed ? 1 : 0)
+      await button(row, 'Start a tab').click()
+      const panel = row.getByRole('group', { name: 'Start a tab for R6' })
+      const edit = page.waitForRequest(request => new URL(request.url()).pathname === `${API}reminders/edit`)
+      await panel.getByRole('button', { name: `New claude tab in project, beside ${PANE.pane_name}` }).click()
+      const body = (await edit).postDataJSON()
+      assert.deepEqual({ id: body.id, link: body.link }, { id: 'R6', link: { pane: STARTED.pane, project: 'qa' } })
+      assert.equal(delegated.length, 1)
+      assert.deepEqual({ ...delegated[0], message: undefined }, { session: PANE.id, thread: PANE.thread, agent: 'claude', message: undefined, context: false, review: false })
+      const [head, ...rest] = delegated[0].message.split('\n')
+      assert.match(head, /^Tether reminder R6 \(.+\): QA bug job alert$/)
+      assert.deepEqual(rest, [`- Set by: ${by}`, '- Project: qa', '', 'This tab is for this reminder. When it is finished, mark R6 done in Tether (Reminders, or the reminder command `done R6`).'])
+      await sheet.waitFor({ state: 'hidden' })
+      assert.equal(live.get('R6').link.pane, STARTED.pane)
+    })
+  }
 
   for (const width of [320, 1280]) {
     await t.test(`${width}px uses the synced zone to schedule a typed time after a DST change`, async t => {

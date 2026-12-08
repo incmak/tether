@@ -173,7 +173,7 @@ class Ping(Base):
                                  'Open the tab|https://tether.test/chat/open/12')
                 urgent_ping._REMINDERS.clear()
                 urgent_ping.remind({'id': 'R1', 'occ': 1, 'text': 'QA bug job failed'}, runner=runner)
-                self.assertEqual(buttons(runner.call_args.args[0]), 'Open reminders|https://tether.test/chat/?go=reminders')
+                self.assertEqual(buttons(runner.call_args.args[0]), 'Open reminder|https://tether.test/chat/?go=reminders&reminder=R1')
                 self.assertEqual(buttons(urgent_ping._argv({'pane': '', 'name': 'Test', 'next': 'Test ping'})),
                                  'Open Tether|https://tether.test/chat/')
         # Only the exact old default is rewritten: a hand-made label stays as written.

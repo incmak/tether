@@ -17,7 +17,7 @@ import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
 import { recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
-import { chatDraftKey, editDraft, restoreDraft } from './chatDrafts'
+import { chatDraftKey, editDraft, mergeDraftText, restoreDraft } from './chatDrafts'
 import type { DraftEdit } from './chatDrafts'
 import { resumeBackground } from './backgrounds'
 import { applyPhoto, usePhotoStage } from './photoLook'
@@ -183,6 +183,7 @@ const subscribeVisibility = (notify: () => void) => {
   return () => document.removeEventListener('visibilitychange', notify)
 }
 
+const REMINDER_ID = /^R[0-9]{1,9}$/i
 const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
 
 // One desktop history for this browser tab (paneHistory.ts).
@@ -265,6 +266,10 @@ function App() {
   // The backlog: a sheet, or a full page with views and projects. `query` opens it on a search (the command menu does this).
   const [backlog, setBacklog] = useState<null | { mode: 'sheet' | 'page'; query?: string }>(null)
   const [remindersOpen, setRemindersOpen] = useState(false)
+  // The reminder a notification named (?go=reminders&reminder=R36): the sheet opens on that row. seq lets a second tap on
+  // the same reminder scroll to it again.
+  const [reminderFocus, setReminderFocus] = useState<{ id: string; seq: number } | null>(null)
+  const focusReminder = (id: unknown) => { if (typeof id === 'string' && REMINDER_ID.test(id)) setReminderFocus(current => ({ id: id.toUpperCase(), seq: (current?.seq ?? 0) + 1 })) }
   const reminderList = useReminders(api)
   const dueReminders = useMemo(() => groupReminders(reminderList.data?.reminders ?? []).due, [reminderList.data])
   const menuBacklog = useMemo(() => ({ api, open: (query: string) => setBacklog({ mode: 'page', query }) }), [api])
@@ -874,7 +879,9 @@ function App() {
       history.replaceState(history.state, '', url)
     }
     open(new URL(location.href).searchParams.get('session'))
-    const message = (event: MessageEvent) => { if (event.data?.go) setGo(String(event.data.go)); else open(event.data?.session) }
+    const message = (event: MessageEvent) => {
+      if (event.data?.go) { if (event.data.go === 'reminders') focusReminder(event.data.reminder); setGo(String(event.data.go)) } else open(event.data?.session)
+    }
     if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', message)
     return () => { if ('serviceWorker' in navigator) navigator.serviceWorker.removeEventListener('message', message) }
   }, [update, refresh])
@@ -883,6 +890,8 @@ function App() {
     if (!go || (go === 'attention' && (!data || (lessonsReview === undefined && !reviewError)))) return
     const url = new URL(location.href)
     url.searchParams.delete('go')
+    const reminder = url.searchParams.get('reminder')
+    url.searchParams.delete('reminder')
     history.replaceState(history.state, '', url)
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external navigation request after session data arrives and update history once.
     setGo(null)
@@ -893,7 +902,7 @@ function App() {
     else if (go === 'factory') { setDrawer(false); setFactory(true) }
     else if (go === 'cleanup') { setDrawer(false); setCleanup(true) }
     else if (go === 'backlog') { setDrawer(false); setBacklog({ mode: 'page' }) }
-    else if (go === 'reminders') { setDrawer(false); setRemindersOpen(true) }
+    else if (go === 'reminders') { setDrawer(false); if (reminder) focusReminder(reminder); setRemindersOpen(true) }
     // A framed Tether's notification hint opens this server's own window here (SettingsControls.tsx).
     else if (go === 'notifications') { setDrawer(false); setSettings('notifications') }
     // Like ⌥Space: inside another dialog (Settings), search does not open over it.
@@ -1572,7 +1581,14 @@ function App() {
     {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
       onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} />}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
-      onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => setRemindersOpen(false)} />}
+      onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => { setRemindersOpen(false); setReminderFocus(null) }} focus={reminderFocus ?? undefined}
+      onOpenWith={(target, context) => {
+        // The reminder goes into the tab's message box, never sent: the user reads it and decides.
+        setDraft(chatDraftKey(target.id, chatCache.get(target.id) ?? target), current => current.includes(context) ? current : mergeDraftText(current, context))
+        openPane(target)
+        setNotice(`Added the reminder to the message for ${paneTitle(target)}. Nothing is sent.`)
+      }}
+      onOpenNew={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} />}
     {backlogAdd && <BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} />}
     {settings && <Settings api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} />}
     {!settings && <TrialBar onRevert={revertLook} />}

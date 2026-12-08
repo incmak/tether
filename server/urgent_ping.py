@@ -143,10 +143,11 @@ def alert(text, *, clock=time.monotonic, runner=subprocess.run):
 
 
 def remind(reminder, *, clock=time.monotonic, runner=subprocess.run):
-    """Run a reminder ping in the caller's thread with its own limit (20 an hour) and a link to Reminders."""
+    """Run a reminder ping in the caller's thread with its own limit (20 an hour) and a link to this reminder."""
     title = 'Reminder (late)' if reminder.get('late') else 'Reminder'
-    argv = _argv({'pane': '', 'name': title, 'next': reminder.get('text') or '', 'path': '/chat/?go=reminders',
-                  'label': 'Open reminders'})
+    path = '/chat/?go=reminders' + ('&reminder=' + quote(reminder['id'], safe='') if reminder.get('id') else '')
+    argv = _argv({'pane': '', 'name': title, 'next': reminder.get('text') or '', 'path': path,
+                  'label': 'Open reminder' if reminder.get('id') else 'Open reminders'})
     if argv is None:
         return True
     with _LOCK:

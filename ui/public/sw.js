@@ -243,7 +243,7 @@ async function reminderAction(notification, action) {
   if (!error) return
   const title = changed ? 'Reminder changed' : `Reminder: not ${done ? 'done' : 'snoozed'}`
   await self.registration.showNotification(title, { ...ICONS, body: changed ? error : `${error} Tap to open.`,
-    tag: `${notification.tag}-action`, data: { go: 'reminders' } })
+    tag: `${notification.tag}-action`, data: { go: 'reminders', reminder } })
 }
 self.addEventListener('notificationclick', event => {
   event.notification.close()
@@ -267,17 +267,19 @@ self.addEventListener('notificationclick', event => {
     return
   }
   const go = event.action === 'agents' ? 'agents' : event.notification.data?.go
-  event.waitUntil(['agents', 'work', 'factory', 'cleanup', 'reminders'].includes(go) ? openPage(go) : openPane(session))
+  // A reminder opens on that reminder, not only the list.
+  const reminder = go === 'reminders' && typeof event.notification.data?.reminder === 'string' ? event.notification.data.reminder : undefined
+  event.waitUntil(['agents', 'work', 'factory', 'cleanup', 'reminders'].includes(go) ? openPage(go, reminder) : openPane(session))
 })
 // "All agents" (or an old summary) opens the Agents page; a work item question opens Needs you. In the open Tether
 // window when there is one, else in a new window.
-async function openPage(go) {
+async function openPage(go, reminder) {
   const chat = await lastWindow()
   if (chat) {
-    chat.postMessage({ go })
+    chat.postMessage(reminder ? { go, reminder } : { go })
     try { await chat.focus(); return } catch { /* fall through and open a window */ }
   }
-  await self.clients.openWindow(`/chat/?go=${go}`)
+  await self.clients.openWindow(`/chat/?go=${go}${reminder ? `&reminder=${encodeURIComponent(reminder)}` : ''}`)
 }
 async function lastWindow() {
   const windows = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(client => {

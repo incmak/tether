@@ -1055,7 +1055,7 @@ class DeliveryTests(Base):
             {'command': ['ping', '{title}', '{question}', '{url}', '{pane}'], 'base_url': 'https://tether.example/'}))
         self.assertTrue(self.remind(late=True))
         self.assertEqual(self.runner.call_args.args[0],
-                         ['ping', 'Tether: Reminder (late)', 'Check usage', 'https://tether.example/chat/?go=reminders', ''])
+                         ['ping', 'Tether: Reminder (late)', 'Check usage', 'https://tether.example/chat/?go=reminders&reminder=R1', ''])
         for _ in range(19):
             self.assertTrue(self.remind())
         self.assertFalse(self.remind())  # 21st in an hour: the tick tries again later

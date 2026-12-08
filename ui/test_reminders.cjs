@@ -332,7 +332,7 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   }
   const file = path.join(__dirname, 'public/sw.js')
   vm.runInNewContext(readFileSync(file, 'utf8'), {
-    self, Date: { now: () => assert.fail('Snooze must use the server clock') },
+    self, URL, Date: { now: () => assert.fail('Snooze must use the server clock') },
     fetch: async (url, options) => {
       calls.push({ url, ...structuredClone(options), body: JSON.parse(options.body) })
       if (status === 409) await new Promise(resolve => { release = resolve })
@@ -368,7 +368,7 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   assert.deepEqual(calls[2], post('done', { id: 'R1', occ: 2 }))
   assert.equal(shown[1]?.title, 'Reminder: not done')
   assert.match(shown[1].body, /Reminder R1 was deleted\./)
-  assert.deepEqual(shown[1].data, { go: 'reminders' })
+  assert.deepEqual(shown[1].data, { go: 'reminders', reminder: 'R1' })
   status = 409
   const staleAction = click('reminder-snooze')
   await push(3)
@@ -381,9 +381,17 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   const error = active.get('reminder-R1-action')
   assert.equal(error.title, 'Reminder changed')
   assert.equal(error.body, stale)
-  assert.deepEqual(error.data, { go: 'reminders' })
+  assert.deepEqual(error.data, { go: 'reminders', reminder: 'R1' })
   assert.equal(shown[1].tag, 'reminder-R1-action')
   assert.deepEqual(opened, [], 'actions do not open a tab')
   await fire('notificationclick', { action: '', notification: { ...error, close() {} } })
-  assert.deepEqual(opened, ['/chat/?go=reminders'])
+  assert.deepEqual(opened, ['/chat/?go=reminders&reminder=R1'])
+  // B1241: an open Tether window gets the reminder too, and opens on it.
+  const sent = []
+  self.location = { origin: 'https://tether.test' }
+  self.clients.matchAll = async () => [{ url: 'https://tether.test/chat/', focused: true, postMessage: data => sent.push(structuredClone(data)), focus: async () => undefined }]
+  // The server's push data names the page (reminders.payload).
+  await fire('notificationclick', { action: '', notification: { ...notification, data: { ...notification.data, go: 'reminders' }, close() {} } })
+  assert.deepEqual(sent, [{ go: 'reminders', reminder: 'R1' }])
+  assert.equal(opened.length, 1)
 })
