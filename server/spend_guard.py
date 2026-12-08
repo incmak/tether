@@ -16,7 +16,7 @@ route, is refused when today's spend is at the limit, or when it cannot be count
 response without usage). Turns that Mak types into a running tab are not launches and are not refused. With the
 limit off, the guard does not count at launch at all, so a broken counter cannot block a route without a cap.
 """
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -159,9 +159,18 @@ def _count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _whole(value):
+    """True for a token count Tether can read: a whole number, not negative."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+UNREAD = None  # the time of a row with tokens that Tether cannot read: it counts as uncounted
+
+
 def _vertex_rows(path):
     """(time, model, fresh input, cache reads, output) for each model response with tokens. In agy transcripts
-    input_tokens leaves out cache reads, and output_tokens includes thinking (larger than the visible text)."""
+    input_tokens leaves out cache reads, and output_tokens includes thinking (larger than the visible text).
+    A row with a token field but no readable time or count gets the time UNREAD, so a format change fails closed."""
     rows = []
     with open(path, 'rb') as handle:
         for line in handle:
@@ -173,11 +182,16 @@ def _vertex_rows(path):
                 continue
             if not isinstance(row, dict):
                 continue
-            tokens = [_count(row.get(key)) for key in ('input_tokens', 'cache_read_tokens', 'output_tokens')]
-            at = _iso_time(row.get('created_at'))
-            if at is None or not any(tokens):
+            keys = ('input_tokens', 'cache_read_tokens', 'output_tokens')
+            if not any(key in row for key in keys):
                 continue
-            rows.append((at, row.get('model') if isinstance(row.get('model'), str) else None, *tokens))
+            tokens = [row.get(key, 0) for key in keys]
+            at = _iso_time(row.get('created_at'))
+            model = row.get('model') if isinstance(row.get('model'), str) else None
+            if at is None or not all(_whole(value) for value in tokens):
+                rows.append((UNREAD, model, 0, 0, 0))
+            elif any(tokens):
+                rows.append((at, model, *tokens))
     return rows
 
 
@@ -208,6 +222,10 @@ def _vertex(since, until):
         except FileNotFoundError:  # removed since the listing: its spend is gone with it
             continue
         for at, model, fresh, cached, output in rows:
+            if at is UNREAD:  # the file changed today; the row may be today's
+                state['requests'] += 1
+                state['uncounted'] += 1
+                continue
             if not since <= at < until:
                 continue
             state['requests'] += 1
@@ -220,16 +238,26 @@ def _vertex(since, until):
     return state
 
 
+LEDGER_COUNTS = ('prompt', 'cached', 'tool', 'candidates', 'thoughts')
+
+
 def _ledger_rows(path):
+    """The ledger rows. A line Tether cannot read (torn, no time, a count that is not a whole number) becomes
+    {'at': UNREAD, 'uncounted': True}: the proxy wrote it, so it stands for a reply that Google bills."""
     rows = []
     with open(path, 'rb') as handle:
         for line in handle:
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
             except ValueError:
-                continue
-            if isinstance(row, dict) and isinstance(row.get('at'), (int, float)):
-                rows.append(row)
+                row = None
+            if not (isinstance(row, dict) and isinstance(row.get('at'), (int, float))
+                    and not isinstance(row.get('at'), bool)
+                    and all(_whole(row[key]) for key in LEDGER_COUNTS if key in row)):
+                row = {'at': UNREAD, 'uncounted': True}
+            rows.append(row)
     return rows
 
 
@@ -247,7 +275,7 @@ def _gemini_key(since, until):
         except FileNotFoundError:
             continue
         for row in rows:
-            if not since <= row['at'] < until:
+            if row['at'] is not UNREAD and not since <= row['at'] < until:
                 continue
             state['requests'] += 1
             model = row.get('model') if isinstance(row.get('model'), str) else None
@@ -289,13 +317,13 @@ def _foundry_table(model):
 
 
 def _foundry_files(since, root):
-    start = date.fromtimestamp(since) - timedelta(days=1)
-    end = date.today() + timedelta(days=1)
-    day = start
-    while day <= end:
-        folder = root / f'{day:%Y/%m/%d}'
-        day += timedelta(days=1)
-        for path in folder.glob('*.jsonl'):
+    """Session logs changed since `since`, in every date folder: Codex appends a resumed chat to its first day's file.
+    A stat of all logs takes about 50 ms for 10,000 files."""
+    for folder, _, names in os.walk(root):
+        for name in names:
+            if not name.endswith('.jsonl'):
+                continue
+            path = Path(folder) / name
             try:
                 if path.stat().st_mtime >= since:
                     yield path
@@ -315,7 +343,11 @@ def _foundry(since, until, root=None):
             continue
         for stamp, long, input_tokens, cached, cache_write, output, model in events:
             at = _iso_time(stamp)
-            if at is None or not since <= at < until:
+            if at is None:  # tokens without a readable time, in a log that changed today
+                state['requests'] += 1
+                state['uncounted'] += 1
+                continue
+            if not since <= at < until:
                 continue
             state['requests'] += 1
             table, day = _foundry_table(model) if model else (None, None)
@@ -365,13 +397,13 @@ def reason(route, state, limit):
     name = NAMES[route]
     if state['usd'] >= limit['usd']:
         return (f'{name} reached its daily limit: ${state["usd"]:.2f} of ${limit["usd"]:g} today. New paid launches '
-                f'on {name} pause until midnight (Tether time), or until Mak raises the limit with his passkey.')
+                f'on {name} pause until midnight (Tether time), or until Mak raises the limit with the passkey.')
     if state['unpriced']:
         return (f'{name} spend today includes {", ".join(state["unpriced"])}, which Tether has no price for '
                 f'(prices read {state.get("prices", {}).get("read") or "never"}). While the daily limit is on, new paid '
                 f'launches on {name} pause until a price is added or Mak turns the limit off.')
     if state['uncounted']:
-        return (state.get('error') or f'{state["uncounted"]} {name} response(s) today came without token usage.') + (
+        return (state.get('error') or f'{state["uncounted"]} {name} response(s) today had no token usage that Tether can read.') + (
             f' While the daily limit is on, new paid launches on {name} pause, because Tether cannot count the spend.')
     return None
 

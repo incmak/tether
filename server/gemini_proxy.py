@@ -72,6 +72,10 @@ class UsageTap:
             self.usage = usage
 
 
+LEDGER_FAILED = ('The local Gemini proxy cannot write the spend ledger that Tether\'s cost guard reads. '
+                 'Start the tab again.')
+
+
 def ledger_line(model, usage, at=None):
     row = {'at': round(time.time() if at is None else at, 3), 'model': model}
     counts = {}
@@ -164,6 +168,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         digits = lengths[0].lstrip('0') or '0'
         if len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
             return self.reject(413, 'The request body is too large.', 'RESOURCE_EXHAUSTED')
+        if self.server.ledger and (self.server.ledger_failed or open_ledger(self.server.ledger) is None):
+            # Spend that the ledger cannot record would pass Tether's cost guard uncounted.
+            return self.reject(503, LEDGER_FAILED, 'UNAVAILABLE')
         if not self.server.slots.acquire(blocking=False):
             return self.reject(503, 'The local Gemini proxy is busy.', 'UNAVAILABLE')
 
@@ -246,7 +253,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             write_ledger(self.server.ledger, ledger_line(getattr(self, 'model', None), tap.usage))
         except OSError:
-            pass
+            self.server.ledger_failed = True  # later requests refuse: their spend would go uncounted
 
 
 class ProxyServer(ThreadingHTTPServer):
@@ -255,6 +262,7 @@ class ProxyServer(ThreadingHTTPServer):
     def __init__(self, key, token, ledger=None):
         self.key = key
         self.ledger = ledger
+        self.ledger_failed = False
         self.token = token.encode('ascii')
         self.slots = threading.BoundedSemaphore(8)
         super().__init__(('127.0.0.1', 0), ProxyHandler)

@@ -272,6 +272,38 @@ class GeminiProxyTest(unittest.TestCase):
                           for row in rows],
                          [('gemini-3.1-pro-preview', 9, 4, None), ('gemini-3.1-pro-preview', None, None, True)])
 
+    def test_after_a_failed_ledger_write_the_proxy_refuses_more_requests(self):
+        import gemini_proxy
+
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'ledger'
+        address = serve(self, gemini_proxy.ProxyServer(KEY, TOKEN, gemini_proxy.open_ledger(str(ledger))))
+        self.headers[0] = ('Host', f'127.0.0.1:{address[1]}')
+        self.address = address
+        with patch.object(gemini_proxy, 'write_ledger', side_effect=OSError('disk full')):
+            first = self.request()
+            self.assertEqual(first.status, 200)
+            first.read()  # the handler records before it closes the socket
+        self.upstream.requests.get_nowait()
+        response = self.request()  # the ledger works again, but the lost line stays lost: keep refusing
+        self.assertEqual(response.status, 503)
+        self.assertIn(b'spend ledger', response.read())
+        self.assertTrue(self.upstream.requests.empty())
+
+    def test_a_request_refuses_when_the_ledger_folder_cannot_be_written(self):
+        import gemini_proxy
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger = root / 'ledger'
+        address = serve(self, gemini_proxy.ProxyServer(KEY, TOKEN, gemini_proxy.open_ledger(str(ledger))))
+        self.headers[0] = ('Host', f'127.0.0.1:{address[1]}')
+        self.address = address
+        ledger.rmdir()
+        ledger.write_text('')  # a file where the folder was: no ledger can be written
+        response = self.request()
+        self.assertEqual(response.status, 503)
+        response.read()
+        self.assertTrue(self.upstream.requests.empty())
+
 
 class GeminiProxyProcessTest(unittest.TestCase):
     def setUp(self):

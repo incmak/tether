@@ -117,6 +117,56 @@ class CounterTests(Folder):
         with patch.object(foundry_spend, 'PRICES_FILE', self.folder / 'missing.json'):
             self.assertEqual(spend_guard._foundry(self.since, self.now, root=root)['unpriced'], ['gpt-6.1-sol'])
 
+    def test_rows_with_tokens_that_tether_cannot_read_are_uncounted_not_free(self):
+        self.enterContext(patch.object(antigravity_provider, 'VERTEX_HOME', self.folder / 'vertex'))
+        logs = self.folder / 'vertex/.gemini/antigravity-cli/brain/one/.system_generated/logs'
+        logs.mkdir(parents=True)
+        good = {'created_at': '2026-12-08T10:00:00Z', 'model': 'gemini-4-neon-high', 'input_tokens': 1_000_000,
+                'cache_read_tokens': 0, 'output_tokens': 0}
+        bad = [{k: v for k, v in good.items() if k != 'created_at'}, dict(good, created_at=self.now - 60),
+               dict(good, input_tokens=1e6), dict(good, output_tokens='1000000'), dict(good, input_tokens=-1),
+               dict(good, output_tokens=None)]
+        zero = dict(good, input_tokens=0)  # a row with readable zero counts costs nothing
+        (logs / 'transcript_full.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in [good, zero, *bad]))
+        state = spend_guard._vertex(self.since, self.now)
+        self.assertEqual((state['usd'], state['requests'], state['uncounted']), (3.0, 1 + len(bad), len(bad)))
+
+        ledger = spend_guard.gemini_ledger()
+        ledger.mkdir(parents=True)
+        line = gemini_proxy.ledger_line('gemini-4-neon-high', {'promptTokenCount': 1_000_000}, self.now - 60)
+        row = json.loads(line)
+        broken = [line[:20] + '\n', json.dumps(dict(row, at='today')) + '\n',
+                  json.dumps(dict(row, prompt=1e6)) + '\n', json.dumps({k: v for k, v in row.items() if k != 'at'}) + '\n']
+        (ledger / '2026-12-08.jsonl').write_text(line + '\n' + ''.join(broken))
+        state = spend_guard._gemini_key(self.since, self.now)
+        self.assertEqual((state['usd'], state['requests'], state['uncounted']), (3.0, 5, 4))
+
+    def test_foundry_reads_a_resumed_log_in_an_old_date_folder(self):
+        root = self.folder / 'sessions'
+        old = root / '2026/11/08'
+        old.mkdir(parents=True)
+
+        def count(at, total):
+            return json.dumps({'timestamp': at, 'payload': {'type': 'token_count', 'info': {
+                'total_token_usage': {'input_tokens': total, 'output_tokens': 0},
+                'last_token_usage': {'input_tokens': 10}}}})
+        events = [json.dumps({'payload': {'model_provider': 'azure'}}),
+                  json.dumps({'type': 'turn_context', 'payload': {'model': 'gpt-6.1-sol'}}),
+                  count('2026-11-08T10:00:00Z', 5_000_000), count('2026-12-08T10:00:00Z', 6_000_000),
+                  count('not a time', 7_000_000)]
+        log = old / 'one.jsonl'
+        log.write_text('\n'.join(events) + '\n')
+        os.utime(log, (self.now - 60, self.now - 60))
+        stale = old / 'two.jsonl'  # not changed today: not read
+        stale.write_text('\n'.join(events[:3]) + '\n')
+        os.utime(stale, (self.since - 60, self.since - 60))
+        prices = self.folder / 'prices.json'
+        table = {tier: {'input': 1.0, 'cached': 0.1, 'cache_write': 1.25, 'output': 8.0} for tier in ('short', 'long')}
+        prices.write_text(json.dumps({'models': {'gpt-6.1-sol': {'at': self.now, 'prices': table}}}))
+        with patch.object(foundry_spend, 'PRICES_FILE', prices):
+            state = spend_guard._foundry(self.since, self.now, root=root)
+        self.assertEqual((state['usd'], state['requests'], state['uncounted']), (1.0, 2, 1))
+
 
 class GuardTests(Folder):
     def setUp(self):
@@ -153,7 +203,7 @@ class GuardTests(Folder):
 
     def test_unpriced_or_uncounted_spend_pauses_a_capped_route(self):
         for extra, text in (({'unpriced': ['gemini-9-new']}, 'gemini-9-new, which Tether has no price for'),
-                            ({'uncounted': 2}, 'came without token usage')):
+                            ({'uncounted': 2}, 'had no token usage that Tether can read')):
             with self.subTest(extra=extra):
                 self.counter.return_value = dict(spend_guard._blank(spend_guard.VERTEX_PRICES), **extra)
                 with self.assertRaisesRegex(spend_guard.Paused, text):
@@ -331,6 +381,21 @@ class CallSiteTests(unittest.TestCase):
                 undo._reopen(tab, env)
         target.assert_not_called()
         env.run.assert_not_called()
+
+    def test_continue_on_foundry(self):
+        import continuations
+        run = Mock()
+        entry = {'id': '%1', 'agent': 'claude', 'thread': THREAD}
+        body = {'target': 'codex-foundry', 'request': 'r1'}
+        with patch.object(codex_provider, 'readiness', return_value=(True, '', None)), \
+                patch.object(codex_provider, '_provider_name', return_value='azure'), \
+                patch.object(spend_guard, 'check', side_effect=PAUSED) as check:
+            with self.assertRaisesRegex(ValueError, 'daily limit'):
+                continuations.start(entry, body, '/tmp', [], '', run)
+            # The preview digest builds the command too; it is a read, not a launch.
+            continuations.version(entry, 'codex-foundry', [], '')
+        check.assert_called_once_with(spend_guard.FOUNDRY)
+        run.assert_not_called()
 
     def test_restart_and_auto_resume_check_before_they_build_the_command(self):
         for module, command in ((restart_tab, 'command = terminal_input.resume_command('),

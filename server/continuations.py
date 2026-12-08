@@ -283,6 +283,12 @@ def sent(entry, marker):
 
 def start(entry, body, folder, messages, context, run):
     command = launch(entry, body['target'])  # validate routing before creating a pane
+    if body['target'] == 'codex-foundry':
+        import spend_guard
+        try:
+            spend_guard.check(spend_guard.FOUNDRY)  # a paid launch; version() also calls launch() for the digest
+        except spend_guard.Paused as exc:
+            raise ValueError(str(exc)) from None
     pane = new_window_after(entry['id'], run, cwd=folder)
     identity = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], check=True, capture_output=True, text=True, timeout=5).stdout.strip()
     if not identity.isdigit():
