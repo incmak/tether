@@ -137,3 +137,27 @@
 @media (prefers-reduced-motion: reduce) {
   .task-fold, .task-fold-toggle .chevron, .task-done-toggle .chevron { transition: none; }
 }
+
+/* What this tab waits on (WaitingLine.tsx, B1244): one quiet line in the composer's column, under the last reply.
+   Each started tab is a button that opens it; a watch is text. Items wrap on a phone. */
+.waiting-line { --answer-column: calc(var(--composer-width, 808px) - 28px);
+  display: flex; align-items: flex-start; gap: 6px; flex: none; min-width: 0; max-width: var(--answer-column); padding: 2px 0 6px;
+  margin-left: max(14px, (100% - var(--answer-column)) / 2, var(--tab-gutter-left, 0px));
+  margin-right: max(14px, (100% - var(--answer-column)) / 2, var(--tab-gutter-right, 0px));
+  font-size: 12px; line-height: 1.4; color: var(--muted); }
+.wait-head { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; }
+.wait-head > svg { flex: none; }
+.waiting-line ul { display: flex; flex-wrap: wrap; gap: 2px 6px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.waiting-line li { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; min-width: 0; max-width: 100%; min-height: 24px; }
+.wait-tab { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; min-height: 24px; padding: 0 4px;
+  border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; cursor: pointer; }
+.wait-tab:hover { background: var(--hover); }
+.wait-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+.wait-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.wait-tab .wait-name { text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; }
+.wait-tab:hover .wait-name { text-decoration-color: currentColor; }
+.wait-state { flex: none; white-space: nowrap; }
+.wait-state.needs { color: var(--attention-ink, var(--attention)); font-weight: 600; }
+.wait-watch > svg { flex: none; }
+.wait-watch { flex-wrap: wrap; }
+.wait-watch .wait-state { flex: 0 1 auto; min-width: 0; white-space: normal; }

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { RetryButton } from './Retry'
 import { groupOf, placeName } from './groups'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref } from 'react'
-import { BellRing, Check, ClipboardList, Hand, Menu, MessageCircle, Plus, Terminal } from 'lucide-react'
+import { BellRing, Check, ClipboardList, Hand, Hourglass, Menu, MessageCircle, Plus, Terminal } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { AnswerActions } from './answers'
 import { useAnswers } from './useAnswers'
@@ -23,7 +23,8 @@ import type { Reminder, WallOffset } from './reminders'
 import { errorText } from './api'
 import { age } from './needs'
 import type { Session } from './Sidebar'
-import { AgentIcon, agentNames, chatTitle, sessionName, shownIndex } from './Sidebar'
+import { AgentIcon, agentNames, chatTitle, sessionName, shownIndex, waitingText } from './Sidebar'
+import type { WaitingOn } from './waitingOn'
 import { BacklogNews } from './Backlog'
 import { Bone, Loading } from './Skeleton'
 import { rememberCount, rememberedCount } from './skeletonCounts'
@@ -78,8 +79,10 @@ function cardNames(card: HomeCard) {
   return { title, session: where }
 }
 
-export function Card({ api, card, group, waiting, error, onOpen, onAnswer, onFail, onKey, onMarkRead }: {
+export function Card({ api, card, group, waiting, waitsOn, error, onOpen, onAnswer, onFail, onKey, onMarkRead }: {
   api: Api; card: HomeCard; group: GroupKey; waiting: boolean; error?: string
+  /** The tabs and watches this tab waits on (waitingOn.ts, B1244). A card that needs you says that instead. */
+  waitsOn?: WaitingOn
   onOpen: (pane: Pane) => void
   onAnswer: Parameters<typeof AnswerActions>[0]['onAnswer']
   onFail: Parameters<typeof AnswerActions>[0]['onFail']
@@ -102,6 +105,7 @@ export function Card({ api, card, group, waiting, error, onOpen, onAnswer, onFai
       {group !== 'done' && (group === 'needs' || card.text) && <span className="home-status" title={card.text}>
         {group === 'needs' && <strong>{KIND_LABEL[card.kind]}{card.text ? ': ' : ''}</strong>}{card.text}
       </span>}
+      {waitsOn && group !== 'needs' && <span className="home-status home-waiting" title={waitingText(waitsOn)}><Hourglass size={12} aria-hidden="true" /><span>{waitingText(waitsOn)}</span></span>}
     </button>
     <AnswerActions api={api} item={card} label={title} waiting={waiting} onAnswer={onAnswer} onFail={onFail} />
     {group === 'done' && <button type="button" className="icon-button home-mark" aria-label={`Mark ${title} read`} title="Mark read" onClick={onMarkRead}><Check size={16} /></button>}
@@ -193,8 +197,8 @@ export function NoTerminal({ loaded, loading, error, onRetry, onMenu, inert }: {
   </Blank>
 }
 
-export function Home({ api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog, inert }: {
-  api: Api; groups: HomeGroups; asks?: Waiting[]; later?: Waiting[] | null; reminders?: DueReminders; sessions?: Session[]; sort?: WaitSort; decisions?: ReactNode; decisionCount?: number; hasAgents: boolean; loaded: boolean; loading: boolean; error: string; inert?: boolean
+export function Home({ waitsOn, api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog, inert }: {
+  waitsOn?: Map<string, WaitingOn>; api: Api; groups: HomeGroups; asks?: Waiting[]; later?: Waiting[] | null; reminders?: DueReminders; sessions?: Session[]; sort?: WaitSort; decisions?: ReactNode; decisionCount?: number; hasAgents: boolean; loaded: boolean; loading: boolean; error: string; inert?: boolean
   onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
 }) {
   const root = useRef<HTMLElement>(null)
@@ -297,7 +301,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
               {group.key === 'done' && items.length > 1 && <button type="button" className="ghost sm home-mark-all" onClick={() => onMarkRead(items.map(card => card.pane.id))}>Mark all read</button>}
             </div>
             {!loaded ? <GroupBones group={group.key} />
-              : items.length ? <ul>{items.map(card => <Card key={`${card.pane.id}:${card.kind}${card.ask ?? ''}`} api={api} card={card} group={group.key} waiting={busy === card.pane.id} error={errors[card.pane.id]}
+              : items.length ? <ul>{items.map(card => <Card key={`${card.pane.id}:${card.kind}${card.ask ?? ''}`} api={api} card={card} waitsOn={waitsOn?.get(card.pane.id)} group={group.key} waiting={busy === card.pane.id} error={errors[card.pane.id]}
                 onOpen={onOpen} onAnswer={answer} onFail={fail} onKey={event => onKey(event, card)} onMarkRead={() => onMarkRead([card.pane.id])} />)}</ul>
               : <p className="home-empty">{group.empty}</p>}
           </section>

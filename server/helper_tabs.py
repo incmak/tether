@@ -183,7 +183,27 @@ def _record(raw):
     name = record.get('opener_name')
     if not isinstance(name, str) or not 1 <= len(name) <= 40:
         record.pop('opener_name', None)
+    reported = record.get('reported_at')
+    if not isinstance(reported, (int, float)) or isinstance(reported, bool):
+        record.pop('reported_at', None)
     return record
+
+
+def mark_reported(pane, owner_pane, owner_thread, run, now=time.time):
+    """Record that this tab's latest reply reached the tab that started it (B1244: "Waiting on" drops the tab).
+
+    Display only: a refused or failed write leaves the tab listed and never fails the delivery."""
+    try:
+        with record_lock():
+            exists, record = load(pane, run)
+            if (not exists or record is None or record['owner_pane'] != owner_pane
+                    or record.get('owner_thread') not in (None, owner_thread)):
+                return False
+            write_record(pane, record, dict(record, reported_at=now()), run)
+            return True
+    except (Stale, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        print(f'helper report mark failed for {pane}: {exc!r}', file=sys.stderr)
+        return False
 
 
 def placement_owner(record):
@@ -275,6 +295,8 @@ def listing_fields(run, entries, *, options=None):
         kind = record.get('kind')
         if live:
             row['parent'] = opener_pane
+            if 'reported_at' in record:
+                row['reported'] = record['reported_at']  # its latest reply reached the opener (B1244)
             if kind is None:
                 row['owner'] = opener_pane
         if kind == 'helper':
@@ -460,6 +482,7 @@ def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time
     turn_seen = (isinstance(seen.get('finished'), (int, float)) and seen['finished'] >= record['sent_at']
                  or bool(reply.strip()) and digest(reply) != record.get('before'))
     if turn_seen:
+        mark_reported(pane, caller['id'], verified_thread(caller), run, now)
         return {'status': 'finished', 'pane': pane, 'reply': reply[:MAX_REPLY],
                 'truncated': len(reply) > MAX_REPLY}
     if current - record['sent_at'] >= NO_TURN_GRACE:

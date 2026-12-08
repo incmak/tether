@@ -171,3 +171,7 @@
 .home-backlog li { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .home-backlog .backlog-ref { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .home-backlog-text { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+/* B1244: what the tab waits on, under its status. */
+.home-status.home-waiting { display: flex; align-items: center; gap: 5px; }
+.home-status.home-waiting > svg { flex: none; }
+.home-status.home-waiting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

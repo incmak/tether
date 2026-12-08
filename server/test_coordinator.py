@@ -923,6 +923,20 @@ class Feed(unittest.TestCase):
         self.wait_for_send()
         self.assertEqual(len(self.world.sent), 1)
 
+    def test_a_sent_finished_report_stamps_its_tab_and_a_prompt_does_not(self):
+        stamps = []   # B1244: the tab stops "Waiting on" once its finished turn reached the coordinator
+        self.world.deliver = partial(self.world.deliver, reported=lambda *args: stamps.append(args))
+        self.world.states['%3'] = {'state': 'Approval', 'approval': {'id': 'a1', 'text': 'Bash command\nls'}}
+        self.world.tick()
+        self.world.tick(coordinator.SETTLE)
+        self.wait_for_send()
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual(stamps, [])
+        self.world.run_turn('%2')
+        self.wait_for_send()
+        self.assertEqual(len(self.world.sent), 2)
+        self.assertEqual([stamp[:2] for stamp in stamps], [('%2', '%1')])
+
     def test_a_codex_tab_and_a_claude_tab_join_in_one_message(self):
         self.world.replies['%3'] = 'Which branch?\n\nNeeds you: yes'
         self.world.run_turn('%2')

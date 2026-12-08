@@ -148,6 +148,7 @@ class HelperTests(unittest.TestCase):
         record.update(changes)
         self.run.options['%13'] = json.dumps(record)
         self.run.calls.clear()
+        self.original = record
         return record
 
     def request(self, action, *, real_response=False, headers=None, peer='127.0.0.1', **body):
@@ -167,6 +168,15 @@ class HelperTests(unittest.TestCase):
         handler.respond = Mock()
         handler.do_POST()
         return handler.respond.call_args.args
+
+    def reported_saves(self):
+        """The report stamps that saves wrote; fails when a save changed anything else in the record."""
+        stamps, original = [], dict(self.original)
+        for args in self.run.saves():
+            saved = json.loads(args[-1])
+            stamps.append(saved.pop('reported_at'))
+            self.assertEqual(saved, original)
+        return stamps
 
     def poll(self, now=1010, caller=True):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
@@ -287,7 +297,8 @@ class HelperTests(unittest.TestCase):
         self.status.return_value = {'state': 'Idle'}
         self.reply.return_value = 'New reply'
         self.assertEqual(self.poll(), dict(status='finished', pane='%13', reply='New reply', truncated=False))
-        self.assertEqual(self.run.saves(), [])
+        self.assertEqual(self.reported_saves(), [1010])
+        self.run.calls.clear()
         # A send writes nothing until the helper is confirmed, so a parallel wait never sees a send that fails.
         code, payload = self.request('send')
         self.assertEqual((code, payload['error']), (503, 'That helper is still starting. Try again in a moment.'))
@@ -724,7 +735,8 @@ class HelperTests(unittest.TestCase):
                         self.assertEqual(result, dict(status='no_turn', pane='%13', state=state))
                         self.assertNotIn('reply', result)
                     self.assertEqual(self.poll(now), result)
-                    self.assertEqual(self.run.saves(), [])
+                    # A finished poll writes only the report stamp (B1244); nothing else binds or changes.
+                    self.assertEqual(self.reported_saves(), [now] if expected == 'finished' else [])
             self.reply.return_value = '😀' * (helpers.MAX_REPLY + 1)
             self.assertEqual(len(self.poll()['reply']), helpers.MAX_REPLY)
             self.assertTrue(self.poll()['truncated'])

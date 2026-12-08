@@ -1,6 +1,7 @@
 import { TaskChips } from './TaskChips'
 import { onShowTerminal, terminalPanes } from './terminalView'
 import { TaskNeeds } from './TaskNeeds'
+import { WaitingLine } from './WaitingLine'
 import { InputDraftCard } from './InputDraftCard'
 import { taskChildren, taskOf } from './taskTree'
 import { RetryButton } from './Retry'
@@ -1850,6 +1851,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     ]} />
     {/* A helper's question sits above the notice tray: the tray tucks under the composer's top edge. */}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
+    <WaitingLine pane={activePane} panes={allPanes} onOpen={onOpenPane} />
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
       // A sleeping tab: the agent ended to free memory. A send or Wake starts it again (sleep.ts).
