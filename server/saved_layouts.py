@@ -102,10 +102,12 @@ def clean_snap(snap):
         raise LayoutError('Invalid layout: focus.')
     if not isinstance(snap.get('stack'), bool):
         raise LayoutError('Invalid layout: stack.')
+    # The page keeps a guest after its tab leaves the layout, so guests, column edges and the row edge can hold stale
+    # entries: drop what the page would not use, do not refuse the save.
     guests = snap.get('guests', [])
-    if not (isinstance(guests, list) and all(id in panes for id in guests)):
+    if not isinstance(guests, list):
         raise LayoutError('Invalid layout: guests.')
-    # Column edges and the row edge come from older prefs too: drop what the page would not use, do not refuse the save.
+    snap = {**snap, 'guests': [id for id in dict.fromkeys(guests) if id in panes]}
     cols = snap.get('cols')
     cols = {key: value for key, value in cols.items() if key in ('1', '2', '3', '4') and isinstance(value, list) and len(value) <= 3
             and all(_number(edge) and 0 <= edge <= 1 for edge in value)} if isinstance(cols, dict) else {}
@@ -175,7 +177,7 @@ def apply(action, body, now=None):
             if same and same['id'] != replace:
                 raise LayoutError('A saved layout is already named “%s”.' % same['name'], 409, existing=same['id'])
             if replace is not None and not same:
-                raise LayoutError('Invalid request.')
+                raise LayoutError('The layout to replace was renamed or deleted. Save it again.', 409)
             if same:
                 same.update(name=name, snap=snap, tabs=tabs, updated=now)
                 row = same

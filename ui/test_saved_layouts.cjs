@@ -1,5 +1,5 @@
-// B1211: a saved layout finds its tabs again. Pane ids that tmux reused for another folder do not count; a chat that
-// moved to a new pane follows it; closed tabs drop out; the layout moves to a live session when its own is gone.
+// B1211: a saved layout finds its tabs again. A chat's thread finds it first, in any pane; a reused pane id counts only
+// when no pane has the thread and its folder and agent match; closed tabs drop out; the layout moves to a live session when its own is gone.
 const { strict: assert } = require('node:assert')
 const { readFileSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
@@ -43,6 +43,22 @@ assert.deepEqual(plain(result.snap.guests), [])
 assert.deepEqual(plain(result.missing.map(tab => tab.name)), ['Gamma'])
 // The side chat of Beta stays on Beta; a panel item without a pane stays as it is.
 assert.deepEqual(plain(result.snap.panels.cols[0].items), [{ id: 'p1', kind: 'chat', pane: '%2' }, { id: 'p2', kind: 'shell' }])
+
+// A tmux restart in the same folder: %1 is reused by another chat, and Alpha's chat runs in %7. The thread wins.
+result = resolveSaved(layout(), [pane('%1', '$1', 'Other', '/srv/a', 'tX'), pane('%2', '$1', 'Beta'), pane('%7', '$1', 'Alpha', '/srv/a', 't1')])
+assert.deepEqual(plain(result.snap.panes), ['%7', '%2'])
+assert.deepEqual(plain(tabNames(layout(), [pane('%1', '$1', 'Other', '/srv/a', 'tX'), pane('%7', '$1', 'Alpha', '/srv/a', 't1')]).map(tab => tab.name)), ['Alpha', 'Beta', 'Gamma'])
+// A chat cleared since the save: no pane has its thread, so its old pane in the same folder and agent keeps it.
+result = resolveSaved(layout(), [pane('%1', '$1', 'Alpha'), pane('%2', '$1', 'Beta', '/srv/a', 'tNew'), pane('%3', '$2', 'Gamma')])
+assert.deepEqual(plain(result.snap.panes), ['%1', '%2', '%3'])
+// ... but not when another agent now runs there.
+result = resolveSaved(layout(), [pane('%1', '$1', 'Alpha'), { ...pane('%2', '$1', 'Beta', '/srv/a', 'tNew'), agent: 'codex' }])
+assert.deepEqual(plain(result.snap.panes), ['%1'])
+// A saved tab whose old id now holds another saved tab's chat does not take that pane: the thread match comes first.
+result = resolveSaved(layout(), [pane('%1', '$1', 'Beta', '/srv/a', 't2')])
+assert.deepEqual(plain(result.snap.panes), ['%1'])
+assert.deepEqual(plain(result.missing.map(tab => tab.name)), ['Alpha', 'Gamma'])
+assert.equal(result.snap.selected, '%1')
 
 // The focused tab moved: its panel item follows the new id.
 const moved = [pane('%1', '$1', 'Alpha'), pane('%8', '$1', 'Beta', '/srv/a', 't2')]

@@ -56,11 +56,15 @@ export function SavedLayoutsSheet({ saved, panes, current, saving, onOpen, onClo
       try {
         made = await run('save', { name: clean, snap: current, tabs: currentTabs, ...replace ? { replace: replace.id } : {} })
       } catch (failure) {
-        // Another device saved the same name first.
-        if (failure instanceof ApiError && failure.status === 409) { setClash(clashOf(saved.layouts ?? list, clean) ?? null); return }
+        // Another device saved the same name first: ask about that layout. Else (the layout to replace is gone) say why.
+        const same = failure instanceof ApiError && failure.status === 409 ? clashOf(await load() ?? [], clean) : undefined
+        if (same && same.id !== replace?.id) { setClash(same); return }
         throw failure
       }
-      setUndo(replace ? { label: `Replaced “${replace.name}”.`, back: () => run('update', { id: replace.id, snap: replace.snap, tabs: replace.tabs }) }
+      setUndo(replace ? { label: `Replaced “${replace.name}”.`, back: async () => {
+        await run('update', { id: replace.id, snap: replace.snap, tabs: replace.tabs })
+        if (made && made.name !== replace.name) await run('rename', { id: replace.id, name: replace.name })
+      } }
         : made ? { label: `Saved “${made.name}”.`, back: () => run('delete', { id: made.id }) } : null)
       setTyped(null)
     })

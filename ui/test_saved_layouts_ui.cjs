@@ -31,6 +31,7 @@ function savedStore() {
     if (action === 'save') {
       const same = clash(body.name)
       if (same && same.id !== body.replace) return { status: 409, json: { error: 'A saved layout is already named that.', existing: same.id } }
+      if (body.replace && !same) return { status: 409, json: { error: 'The layout to replace was renamed or deleted. Save it again.' } }
       if (body.replace) { layout = { ...layouts.find(item => item.id === body.replace), name: body.name, snap: body.snap, tabs: body.tabs, updated: now }; layouts = layouts.map(item => item.id === layout.id ? layout : item) }
       else { layout = { id: `a${String(next++).padStart(11, '0')}`, name: body.name, snap: body.snap, tabs: body.tabs, created: now, updated: now, used: now }; layouts.push(layout) }
     } else if (action === 'restore') {
@@ -47,7 +48,9 @@ function savedStore() {
     }
     return { status: 200, json: { layouts: sorted(), layout } }
   }
-  return { list: () => ({ layouts: sorted() }), post, posts, all: () => layouts }
+  // Another device changes the list behind the page's back.
+  const elsewhere = change => { layouts = change(layouts) }
+  return { list: () => ({ layouts: sorted() }), post, posts, all: () => layouts, elsewhere }
 }
 
 async function main() {
@@ -209,10 +212,28 @@ async function main() {
     await sheet.getByText('Replaced “Review trio”.').waitFor()
     assert.equal(saved.all().length, 2)
     assert.deepEqual(saved.all().find(item => item.name.toLowerCase() === 'review trio').snap.panes, ['%2'])
+    // Undo gives the old layout back under its old name.
+    await sheet.getByRole('button', { name: 'Undo' }).click()
+    await sheet.getByRole('button', { name: /^Open Review trio: 3 of 3/ }).waitFor()
+    assert.equal(saved.all().find(item => item.name.toLowerCase() === 'review trio').name, 'Review trio')
+    console.log('ok replace a taken name on purpose; Undo restores its name')
+
+    // 7. Another device saved the same name first: the page asks about that layout, not silently nothing.
+    saved.elsewhere(list => [...list, { ...closedLayout, id: 'e1e1e1e1e1e1', name: 'Desk', used: 99 }])
+    await nameField.fill('desk')
+    await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+    await sheet.getByText('A saved layout is already named “Desk”.').waitFor()
+    // The layout to replace was renamed on another device: the page says why.
+    saved.elsewhere(list => list.map(item => item.id === 'e1e1e1e1e1e1' ? { ...item, name: 'Desk 2' } : item))
+    await sheet.getByRole('button', { name: 'Replace it' }).click()
+    await sheet.getByText('The layout to replace was renamed or deleted. Save it again.').waitFor()
+    assert.equal(saved.all().find(item => item.id === 'e1e1e1e1e1e1').name, 'Desk 2')
+    console.log('ok a save that loses to another device asks or says why')
+
     // Open from the sheet closes it and shows the layout.
     await sheet.getByRole('button', { name: /^Open Old pair/ }).click()
     await sheet.waitFor({ state: 'detached' })
-    console.log('ok replace a taken name on purpose')
+    console.log('ok open from the sheet')
 
     assert.deepEqual(errors, [])
   } finally {

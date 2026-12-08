@@ -105,6 +105,24 @@ class SavedLayoutsTest(unittest.TestCase):
         self.assertEqual(saved['layout']['snap']['cols'], {'2': [0.4]})
         self.assertNotIn('row', saved['layout']['snap'])
 
+    def test_drops_stale_guests(self):
+        # The page keeps a guest after another tab takes its slot or the tab closes (review of f1dd46b0).
+        body = {'name': 'A', 'snap': {**snap(('%1', '%2')), 'guests': ['%9', '%2', '%2']}, 'tabs': tabs(('%1', '%2'))}
+        saved = store.apply('save', body)['layout']
+        self.assertEqual(saved['snap']['guests'], ['%2'])
+        updated = store.apply('update', {'id': saved['id'], 'snap': {**snap(('%1', '%2')), 'guests': ['%7']}, 'tabs': tabs(('%1', '%2'))})
+        self.assertEqual(updated['layout']['snap']['guests'], [])
+        with self.assertRaises(store.LayoutError):
+            store.apply('save', {**body, 'name': 'B', 'snap': {**body['snap'], 'guests': '%2'}})
+
+    def test_replace_of_a_renamed_layout_says_why(self):
+        made = self.save('Review')['layout']
+        store.apply('rename', {'id': made['id'], 'name': 'Other'})
+        with self.assertRaises(store.LayoutError) as caught:
+            self.save('Review', replace=made['id'])
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn('renamed or deleted', str(caught.exception))
+
     def test_count_limit(self):
         with mock.patch.object(store, 'MAX_LAYOUTS', 2):
             self.save('A')

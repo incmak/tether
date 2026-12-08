@@ -49,10 +49,20 @@ export const clashOf = (layouts: SavedLayout[], name: string, other?: string) =>
 }
 
 /** The live tab for one saved tab: the same pane while it shows the same folder, else the tab that has its chat now. */
-function findTab(tab: SavedTab, panes: Pane[], used: Set<string>): Pane | undefined {
-  const same = panes.find(pane => pane.id === tab.pane)
-  if (same && !used.has(same.id) && (!tab.dir || same.dir === tab.dir)) return same
-  return tab.thread ? panes.find(pane => pane.thread === tab.thread && !used.has(pane.id)) : undefined
+/** The live pane for each saved tab, or undefined when the tab is closed. A thread finds its chat in any pane first:
+ * tmux reuses pane ids after a restart, often in the same folder. Only then does a tab take the pane with its old id,
+ * when the folder and agent still match (a tab with no thread yet, or a chat cleared since the save). */
+export function matchTabs(tabs: SavedTab[], panes: Pane[]): (Pane | undefined)[] {
+  const used = new Set<string>()
+  const take = (pane: Pane | undefined) => { if (pane) used.add(pane.id); return pane }
+  const byThread = tabs.map(tab => tab.thread ? take(panes.find(pane => pane.thread === tab.thread && !used.has(pane.id))) : undefined)
+  return tabs.map((tab, at) => byThread[at] ?? take(panes.find(pane => pane.id === tab.pane && !used.has(pane.id)
+    && (!tab.dir || pane.dir === tab.dir) && (!tab.agent || pane.agent === tab.agent))))
+}
+
+/** The saved tab for each pane of the layout. Tabs that Tether did not list at save time keep a bare entry. */
+function savedTabs(layout: SavedLayout): SavedTab[] {
+  return layout.snap.panes.map(id => layout.tabs.find(item => item.pane === id) ?? { pane: id, name: '', dir: '', thread: null, session: '', agent: '' })
 }
 
 export interface Resolved {
@@ -64,14 +74,11 @@ export interface Resolved {
 
 /** A saved layout as it can show now. Closed tabs drop out (fitSnap then refits the split). */
 export function resolveSaved(layout: SavedLayout, panes: Pane[]): Resolved {
-  const used = new Set<string>()
+  const tabs = savedTabs(layout)
+  const live = matchTabs(tabs, panes)
   const map = new Map<string, string>()
   const missing: SavedTab[] = []
-  for (const id of layout.snap.panes) {
-    const tab = layout.tabs.find(item => item.pane === id) ?? { pane: id, name: '', dir: '', thread: null, session: '', agent: '' }
-    const live = findTab(tab, panes, used)
-    if (live) { used.add(live.id); map.set(id, live.id) } else missing.push(tab)
-  }
+  tabs.forEach((tab, at) => { const pane = live[at]; if (pane) map.set(tab.pane, pane.id); else missing.push(tab) })
   if (!map.size) return { snap: null, missing }
   const order = layout.snap.panes.flatMap(id => map.has(id) ? [map.get(id)!] : [])
   const selected = map.get(layout.snap.selected) ?? order[Math.min(layout.snap.focus, order.length - 1)]
@@ -93,13 +100,9 @@ function remapPanels(panels: PanelLayout, map: Map<string, string>): PanelLayout
 
 /** The tab names to show for a saved layout: the live name when the tab is open, else the saved one. */
 export function tabNames(layout: SavedLayout, panes: Pane[]): { name: string; open: boolean }[] {
-  const used = new Set<string>()
-  return layout.snap.panes.map(id => {
-    const tab = layout.tabs.find(item => item.pane === id)
-    const live = tab && findTab(tab, panes, used)
-    if (live) used.add(live.id)
-    return { name: (live ? paneTitle(live) || live.label : tab?.name) || 'Untitled tab', open: !!live }
-  })
+  const tabs = savedTabs(layout)
+  const live = matchTabs(tabs, panes)
+  return tabs.map((tab, at) => { const pane = live[at]; return { name: (pane ? paneTitle(pane) || pane.label : tab.name) || 'Untitled tab', open: !!pane } })
 }
 
 /** Search score for a saved layout: its name first, then its tab names. null: no match. */
@@ -118,10 +121,12 @@ export function useSavedLayouts(api: Api, enabled: boolean) {
     if (ask !== latest.current) return
     if (Array.isArray(listing?.layouts)) { setLayouts(listing.layouts); setError('') } else setError('Saved layouts did not load.')
   }, [])
-  const load = useCallback(() => {
+  /** Load the list. Resolves with it, or undefined when it did not load. */
+  const load = useCallback((): Promise<SavedLayout[] | undefined> => {
     const ask = ++latest.current
-    return api<Listing>(SAVED_PATH).then(listing => take(listing, ask), failure => {
+    return api<Listing>(SAVED_PATH).then(listing => { take(listing, ask); return Array.isArray(listing?.layouts) ? listing.layouts : undefined }, failure => {
       if (ask === latest.current) setError(failure instanceof Error && failure.message ? failure.message : 'Saved layouts did not load.')
+      return undefined
     })
   }, [api, take])
   useEffect(() => { if (enabled) void load() }, [enabled, load])

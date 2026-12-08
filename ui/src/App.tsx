@@ -621,7 +621,7 @@ function App() {
   // Desktop history (paneHistory.ts): each window's own steps and the layout steps, kept for this browser tab.
   const shownSnap: Snap | null = view && pane ? {
     desk: deskKey, selected: pane.id, count: view.slots.length as DesktopLayout['count'], stack: !!desk.stack && view.slots.length === 2, panes: view.slots, focus: view.focus,
-    guests: desk.guests, cols: desk.cols, row: desk.row, panels: desk.panels,
+    guests: desk.guests?.filter(id => view.slots.includes(id)), cols: desk.cols, row: desk.row, panels: desk.panels,
   } : null
   const shownKey = shownSnap ? JSON.stringify(shownSnap) : ''
   useEffect(() => {
