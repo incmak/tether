@@ -253,6 +253,26 @@ class GeminiProxyTest(unittest.TestCase):
         }})
 
 
+    def test_a_ledger_proxy_records_the_usage_of_each_relayed_reply(self):
+        import gemini_proxy
+
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'ledger'
+        address = serve(self, gemini_proxy.ProxyServer(KEY, TOKEN, gemini_proxy.open_ledger(str(ledger))))
+        self.address = address
+        self.headers[0] = ('Host', f'127.0.0.1:{address[1]}')
+        stream = (b'data: {"usageMetadata": {"promptTokenCount": 3}}\r\n\r\n'
+                  b'data: {"usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4}}\r\n\r\n')
+        self.upstream.respond = lambda handler: self.reply(handler, body=stream)
+        self.request().read()
+        self.upstream.respond = self.reply
+        self.request().read()  # a reply without usage counts as uncounted, never as free
+        # The handler writes the line before it closes the socket, so read() at EOF comes after it.
+        rows = [json.loads(line) for file in ledger.glob('*.jsonl') for line in file.read_text().splitlines()]
+        self.assertEqual([(row['model'], row.get('prompt'), row.get('candidates'), row.get('uncounted'))
+                          for row in rows],
+                         [('gemini-3.1-pro-preview', 9, 4, None), ('gemini-3.1-pro-preview', None, None, True)])
+
+
 class GeminiProxyProcessTest(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -303,3 +323,13 @@ sys.stdin.buffer.read(1)
         result = subprocess.run([sys.executable, '-I', str(SCRIPT), str(self.keyfile), '0'],
                                 capture_output=True, timeout=TIMEOUT)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b'', b''))
+
+    def test_an_unusable_ledger_fails_without_output(self):
+        self.keyfile.write_bytes(KEY)
+        plain = self.folder / 'plain'
+        plain.write_text('')
+        for ledger in (plain, plain / 'below'):
+            with self.subTest(ledger=ledger.name):
+                result = subprocess.run([sys.executable, '-I', str(SCRIPT), str(self.keyfile), str(os.getpid()),
+                                         str(ledger)], capture_output=True, timeout=TIMEOUT)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b'', b''))

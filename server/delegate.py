@@ -93,6 +93,11 @@ def _launch_credential(agent, entry, request=None):
         if request and request.get('credential') == antigravity_provider.VERTEX:
             if not antigravity_provider.vertex_ready():
                 raise ValueError(antigravity_provider.VERTEX_MISSING)
+            import spend_guard
+            try:
+                spend_guard.check(spend_guard.VERTEX)
+            except spend_guard.Paused as exc:
+                raise ValueError(str(exc)) from None
             return antigravity_provider.VERTEX
         try:
             return antigravity_provider.launch(entry)
@@ -130,6 +135,8 @@ def _launch_profile(agent, body):
     ready, hint, _ = codex_provider.readiness()
     if not ready:
         raise RuntimeError(hint)
+    import spend_guard
+    spend_guard.check(spend_guard.FOUNDRY)
     return codex_provider.PROFILE
 
 

@@ -11,6 +11,7 @@ import auth
 import auto_resume
 import auto_stacks
 import caller_pane
+import codex_provider
 import delegate
 import groups
 import helper_tabs
@@ -19,6 +20,7 @@ import paths
 import review_links
 import roles
 import self_close
+import spend_guard
 import tab_tidy
 import task_tree
 import task_tree_api
@@ -333,12 +335,20 @@ def _start_request(body, caller):
             request['agent'], signin = _role_choice('test', caller_agent)
             if signin is not None and 'signin' not in body:
                 request['signin'] = signin
+            if 'model' not in body and 'effort' not in body:
+                # The Test role's model and effort, when it names this agent (B1224 item 3).
+                request.update(roles.role_launch('test', request['agent'], request.get('signin')))
         else:
             request['agent'] = caller_agent
     elif request['launch_role'] in ('advisor', 'second') and 'signin' not in body:
         choice = roles.read()['roles'][request['launch_role']]
         if choice['agent'] == request['agent'] and choice['signin'] != 'auto':
             request['signin'] = choice['signin']
+    if (request['launch_role'] in ('advisor', 'second') and request['agent'] == 'codex'
+            and request.get('signin', codex_provider.chosen()) == 'foundry'):
+        # The advisor command sends its stored model; a Foundry launch runs the model its profile names
+        # (roles.launch_model), so the start drops it instead of failing (B1224 item 1).
+        request.pop('model', None)
     if request['agent'] == 'antigravity' and 'agent' not in body:
         # The Test role names Antigravity: its only agent route is Vertex, a paid one, so the role's paid switch rules.
         if 'signin' not in body:
@@ -356,6 +366,11 @@ def _start_request(body, caller):
 
 
 def _before_helper_send(helper, run):
+    # An agent's task to a helper on a paid route (also a reused test tab) runs paid turns: the cost guard applies.
+    try:
+        spend_guard.check_entry(helper)
+    except spend_guard.Paused as exc:
+        raise ValueError(str(exc)) from None
     review_links.check_agent_send(helper, run)
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
@@ -372,7 +387,9 @@ def _test_start_check(body):
 
 
 def _test_mark(request, body):
-    mark = {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+    # The request, not the body: a test start without --model or --effort takes the Test role's (B1224 item 3).
+    mark = {'agent': request['agent'], 'model': request.get('model'), 'effort': request.get('effort'),
+            'cwd': body.get('cwd')}
     if 'signin' in request:
         # Only when given: test tabs started before 2c have no sign-in in their mark and stay reusable.
         mark['signin'] = request['signin']

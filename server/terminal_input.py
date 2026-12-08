@@ -5277,7 +5277,10 @@ def antigravity_command(credential):
     if credential != antigravity_provider.GEMINI_KEY:
         raise ValueError('Choose a supported Antigravity credential.')
     script = Path(__file__).with_name('agy_gemini.sh')
-    return f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}'
+    import spend_guard
+    # The proxy writes the spend ledger that the cost guard counts (B1203 phase 3a).
+    return (f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
+            f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
 
 
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):

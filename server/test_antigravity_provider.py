@@ -411,12 +411,15 @@ class AntigravityProviderTest(unittest.TestCase):
         entry = {'id': '%1', 'agent': 'shell'}
         run = Mock()
         script = self.folder / 'script with a space' / 'agy_gemini.sh'
-        command = shlex.join(['sh', str(script), str(self.key)])
+        import spend_guard
+        # The proxy gets the cost guard's ledger folder in the environment (B1203 phase 3a).
+        words = [f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}', 'sh', str(script), str(self.key)]
+        command = shlex.join(words)
         with patch.object(terminal_input, '__file__', str(script.with_name('terminal_input.py'))), \
                 patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + command]):
             terminal_input.start_agent(entry, 'antigravity', run=run, credential='gemini-key')
         typed = run.call_args_list[0].kwargs['input'].decode()
-        self.assertEqual(shlex.split(typed), ['sh', str(script), str(self.key)])
+        self.assertEqual(shlex.split(typed), words)
         self.assertNotIn(FAKE_KEY, typed)
         for agent, credential in (('antigravity', 'unknown'), ('claude', 'gemini-key'), ('codex', 'gemini-key')):
             with self.assertRaisesRegex(ValueError, 'Antigravity credential'):

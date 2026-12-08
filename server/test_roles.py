@@ -77,7 +77,7 @@ class ReadTests(Base):
         self.assertFalse(any(role['paid'] for role in state['roles'].values()))
         self.assertEqual(state['routes'], {route: {'limit': True, 'usd': 10.0} for route in roles.ROUTES})
         self.assertEqual(set(state['routes']), {'codex:foundry', 'antigravity:gemini-key', 'antigravity:vertex'})
-        self.assertIs(state['limit_enforced'], False)
+        self.assertIs(state['limit_enforced'], True)
         self.assertFalse((paths.CONFIG / 'roles.json').exists())
 
     def test_old_stores_are_the_source(self):

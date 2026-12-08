@@ -41,8 +41,8 @@ def _number(value):
 
 
 # Usage windows that cover the whole account: Claude's session and all-models week, Codex's 5 h, week and other
-# durations (period None). Claude also reports windows for one model ("7d Fable", period weekly_scoped, or another
-# kind): such a window limits that model only, never the sign-in.
+# durations (period None). Claude also reports windows for one model ("7d Fable", scope 'model'): such a window
+# limits that model only, never the sign-in.
 ACCOUNT_PERIODS = (None, 'session', 'five_hour', 'weekly')
 _SCOPE = re.compile(r'\(([^()]+)\)\s*$')
 
@@ -51,21 +51,30 @@ def _names_model(scope, name):
     return isinstance(name, str) and (name == scope or name.startswith(scope + ' '))
 
 
+def _model_scope(window):
+    """The model a window is limited to, or None. Reports since B1224 say the scope kind; an older report has only
+    the name, where a "(Name)" suffix outside the account periods meant a model."""
+    name = window.get('name')
+    if not isinstance(name, str) or window.get('scope', 'model') != 'model' or (
+            'scope' not in window and window.get('period') in ACCOUNT_PERIODS):
+        return None
+    scope = _SCOPE.search(name)
+    return scope[1] if scope else None
+
+
 def _used_up_until(windows, now, *, model=None):
-    """The latest reset among windows that are full now, or None. model None: the account-wide windows. A model
-    name: the windows scoped to that model ("Fable" covers "Fable 5.2"). A full window without a future reset is
-    not counted: an old report must not hold a sign-in as used up."""
+    """The latest reset among windows that are full now, or None. model None: every window not limited to one
+    model. That is the account-wide ones, a surface-scoped one, and one of an unknown kind: Tether cannot tell that
+    such a window spares the launch, so it fails closed (B1224 item 2). A model name: the windows scoped to that
+    model ("Fable" covers "Fable 5.2"). A full window without a future reset is not counted: an old report must not
+    hold a sign-in as used up."""
     until = None
     for window in windows or []:
         if not isinstance(window, dict):
             continue
-        if model is None:
-            if window.get('period') not in ACCOUNT_PERIODS:
-                continue
-        else:
-            scope = _SCOPE.search(window.get('name') or '') if window.get('period') not in ACCOUNT_PERIODS else None
-            if scope is None or not _names_model(scope[1], model):
-                continue
+        scoped_to = _model_scope(window)
+        if (scoped_to is not None) if model is None else (scoped_to is None or not _names_model(scoped_to, model)):
+            continue
         percent, reset = _number(window.get('percent')), _number(window.get('resets_at'))
         if percent is not None and percent >= 100 and reset is not None and reset > now:
             until = max(until or reset, reset)

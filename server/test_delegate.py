@@ -25,6 +25,11 @@ from own_time import own_time
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
+import spend_guard
+# The Gemini-key launch passes the cost guard's ledger folder to the proxy (B1203 phase 3a).
+def gemini_ledger():
+    return f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
+
 
 def entry(**extra):
     return dict({'id': '%12', 'agent': 'claude', 'thread': THREAD, 'writable': True,
@@ -300,7 +305,7 @@ class FirstTaskTests(unittest.TestCase):
             self.assertEqual(delegate.launch_in('%40', task, run=run), '-Fix the bug')
         self.assertEqual([call.args for call in launch.call_args_list], [(None,), (None,)])
         write.assert_called_once_with(message)
-        command = f'sh {shlex.quote(str(script))} {shlex.quote(str(key))} -i "$(cat {shlex.quote(str(prompt))})"'
+        command = f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} -i "$(cat {shlex.quote(str(prompt))})"'
         self.assertEqual(run.call_args_list[1].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
 
     def test_antigravity_first_task_passes_effort_alone(self):
@@ -729,7 +734,7 @@ class LaunchTests(unittest.TestCase):
         with patch.object(provider, 'KEY_FILE', key):
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                      effort=effort, credential=provider.GEMINI_KEY),
-                             f'sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
+                             f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
 
     def test_launch_command_rejects_unknown_agents_and_unsupported_credentials(self):
         provider = delegate.antigravity_provider
@@ -748,7 +753,7 @@ class LaunchTests(unittest.TestCase):
         script = Path(delegate.__file__).with_name('agy_gemini.sh')
         key = Path('/key folder/key')
         for credential, base in ((None, 'agy'),
-                                 (provider.GEMINI_KEY, f'sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
+                                 (provider.GEMINI_KEY, f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
             with self.subTest(credential=credential), \
                     patch.object(provider, 'launch', return_value=credential) as launch, \
                     patch.object(provider, 'KEY_FILE', key), \

@@ -74,9 +74,9 @@ class UsageTests(unittest.TestCase):
                          (self.clock.return_value, 'live', None, False))
         self.assertEqual(report['windows'], [
             {'label': '7d', 'name': 'Current week (all models)', 'percent': 25, 'resets_at': 1797253200.499074,
-             'period': 'weekly', 'headline': True, 'severity': 'normal'},
+             'period': 'weekly', 'headline': True, 'severity': 'normal', 'scope': None},
             {'label': '7d Fable', 'name': 'Current week (Fable)', 'percent': 2, 'resets_at': 1797253200.499361,
-             'period': 'weekly_scoped', 'headline': False, 'severity': 'normal'},
+             'period': 'weekly_scoped', 'headline': False, 'severity': 'normal', 'scope': 'model'},
         ])
         self.assertEqual(claude_probe.check_usage(60), entry)
         self.popen.assert_called_once()
@@ -92,10 +92,10 @@ class UsageTests(unittest.TestCase):
         self.assertTrue(report['session_limit'])
         self.assertEqual(report['windows'][2], {
             'label': '5h', 'name': 'Current session', 'period': 'session', 'percent': 0,
-            'resets_at': 1796738400, 'severity': 'normal', 'headline': False})
+            'resets_at': 1796738400, 'severity': 'normal', 'headline': False, 'scope': None})
         self.assertEqual(report['windows'][3], {
             'label': 'Weekly limit (Web)', 'name': 'Weekly limit (Web)', 'period': 'future', 'percent': 55,
-            'resets_at': None, 'severity': None, 'headline': True})
+            'resets_at': None, 'severity': None, 'headline': True, 'scope': 'surface'})
         self.assertEqual(sum(window['headline'] for window in report['windows']), 1)
 
     def test_first_report_and_active_row_win(self):

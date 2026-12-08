@@ -185,12 +185,15 @@ def post(handler, body, home=None):
 
 
 def launch_profile(home=None):
-    """The profile for a new Codex pane: None for the plan. Refuses Foundry when its setup broke after it was chosen."""
+    """The profile for a new Codex pane: None for the plan. Refuses Foundry when its setup broke after it was chosen,
+    or when the cost guard pauses Foundry for today (spend_guard.Paused, a RuntimeError). Never falls back to the plan."""
     if chosen() != 'foundry':
         return None
     ready, hint, _ = readiness(home)
     if not ready:
         raise RuntimeError(hint + ' Switch Codex provider to ChatGPT plan in Plan usage.')
+    import spend_guard
+    spend_guard.check(spend_guard.FOUNDRY)
     return PROFILE
 
 

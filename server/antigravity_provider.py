@@ -161,13 +161,18 @@ def choose(provider):
         return _status()
 
 
-def launch(entry):
+def launch(entry, *, guard=True):
+    """The credential of a new agy tab from the Plan-usage choice. guard=False only for reads that run no paid turn
+    (the model list); a launch is refused while the cost guard pauses the Gemini key (spend_guard.Paused)."""
     with _lock:
         if _choice()[0] == 'google':
             return None
         if not _key_set():
             raise RuntimeError(MISSING_KEY)
-        return GEMINI_KEY
+    if guard:
+        import spend_guard
+        spend_guard.check(spend_guard.GEMINI_KEY)
+    return GEMINI_KEY
 
 
 def vertex_env():

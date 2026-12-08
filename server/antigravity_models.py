@@ -42,7 +42,7 @@ def _source(credential=_CURRENT):
     hashed, so a key file replaced during the run cannot file one key's list under another key."""
     try:
         if credential is _CURRENT:
-            credential = antigravity_provider.launch(None)
+            credential = antigravity_provider.launch(None, guard=False)  # lists models; runs no paid turn
         binary = antigravity_provider.agy_binary()
         if binary is None:
             return None

@@ -1,4 +1,10 @@
-"""Keep the Gemini API key out of the Antigravity process and its tools."""
+"""Keep the Gemini API key out of the Antigravity process and its tools.
+
+With a ledger folder (the third argument), the proxy also writes one JSON line per successful response to
+LEDGER/YYYY-MM-DD.jsonl (UTC date): the time, the model and the token counts from the last usageMetadata in the
+stream. Tether's cost guard (spend_guard.py) reads it. A response without usage is written as uncounted. The ledger
+never holds a request, a reply or the key, and the relayed bytes do not change.
+"""
 
 from contextlib import ExitStack, closing
 import hmac
@@ -20,11 +26,88 @@ import time
 UPSTREAM_HOST = 'generativelanguage.googleapis.com'
 REFUSED_SHAPE = ('Tether\'s local Gemini proxy allows only streamGenerateContent requests (B1001). '
                  'Report the Antigravity feature that failed.')
-TARGET = re.compile(r'/v1beta/models/[A-Za-z0-9][A-Za-z0-9._-]{0,127}:streamGenerateContent\?alt=sse')
+TARGET = re.compile(r'/v1beta/models/([A-Za-z0-9][A-Za-z0-9._-]{0,127}):streamGenerateContent\?alt=sse')
 MAX_BODY = 32 * 1024 * 1024
 MAX_ERROR_BODY = 1024 * 1024
 FORWARDED_HEADERS = ('Content-Type', 'User-Agent', 'X-Goog-Api-Client')
 UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
+MAX_EVENT = 4 * 1024 * 1024  # usage lines are small; a longer line is skipped, never held
+USAGE_FIELDS = {'prompt': 'promptTokenCount', 'cached': 'cachedContentTokenCount', 'candidates': 'candidatesTokenCount',
+                'thoughts': 'thoughtsTokenCount', 'tool': 'toolUsePromptTokenCount'}
+
+
+class UsageTap:
+    """Reads the last usageMetadata from the SSE bytes that pass through. It only reads a copy."""
+
+    def __init__(self):
+        self.pending, self.skipping, self.usage = b'', False, None
+
+    def feed(self, chunk):
+        data = self.pending + chunk
+        lines = data.split(b'\n')
+        self.pending = lines.pop()
+        for line in lines:
+            if self.skipping:
+                self.skipping = False
+                continue
+            self._line(line)
+        if len(self.pending) > MAX_EVENT:
+            self.pending, self.skipping = b'', True
+
+    def close(self):
+        if self.pending and not self.skipping:
+            self._line(self.pending)
+        self.pending = b''
+
+    def _line(self, line):
+        line = line.rstrip(b'\r')
+        if not line.startswith(b'data:') or b'usageMetadata' not in line:
+            return
+        try:
+            event = json.loads(line[5:])
+        except ValueError:
+            return
+        usage = event.get('usageMetadata') if isinstance(event, dict) else None
+        if isinstance(usage, dict):
+            self.usage = usage
+
+
+def ledger_line(model, usage, at=None):
+    row = {'at': round(time.time() if at is None else at, 3), 'model': model}
+    counts = {}
+    if isinstance(usage, dict):
+        for name, field in USAGE_FIELDS.items():
+            value = usage.get(field, 0)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                counts = None
+                break
+            counts[name] = value
+    if counts and counts['prompt'] + counts['candidates'] + counts['thoughts'] > 0:
+        row.update(counts)
+    else:
+        row['uncounted'] = True
+    return json.dumps(row, sort_keys=True) + '\n'
+
+
+def write_ledger(folder, line, at=None):
+    day = time.strftime('%Y-%m-%d', time.gmtime(time.time() if at is None else at))
+    fd = os.open(os.path.join(folder, f'{day}.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, line.encode('ascii'))
+    finally:
+        os.close(fd)
+
+
+def open_ledger(folder):
+    """The ledger folder, made if missing, or None when it is not a writable folder of this user."""
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        info = os.lstat(folder)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or not os.access(folder, os.W_OK):
+        return None
+    return folder
 
 
 def upstream_connection():
@@ -69,8 +152,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # BaseHTTPRequestHandler normalizes leading slashes in self.path.
         _, _, target_and_version = self.requestline.partition(' ')
         target, _, _ = target_and_version.partition(' ')
-        if not TARGET.fullmatch(target):
+        shape = TARGET.fullmatch(target)
+        if not shape:
             return self.reject(404, REFUSED_SHAPE, 'NOT_FOUND')
+        self.model = shape.group(1)
 
         lengths = self.headers.get_all('Content-Length', [])
         if ('Transfer-Encoding' in self.headers or len(lengths) != 1
@@ -138,9 +223,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             if success:
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                tap = UsageTap() if self.server.ledger else None
+                try:
+                    while chunk := response.read1(65536):
+                        if tap is not None:
+                            tap.feed(chunk)
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                finally:
+                    if tap is not None:
+                        self.record(tap)
             else:
                 body = response.read(MAX_ERROR_BODY)
                 self.wfile.write(body.replace(self.server.key, b'[redacted]'))
@@ -148,12 +240,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
             # The response has started. Close both sides without emitting another status.
             pass
 
+    def record(self, tap):
+        # Google bills a stream that ended early too, so the line is written however the relay ended.
+        tap.close()
+        try:
+            write_ledger(self.server.ledger, ledger_line(getattr(self, 'model', None), tap.usage))
+        except OSError:
+            pass
+
 
 class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, key, token):
+    def __init__(self, key, token, ledger=None):
         self.key = key
+        self.ledger = ledger
         self.token = token.encode('ascii')
         self.slots = threading.BoundedSemaphore(8)
         super().__init__(('127.0.0.1', 0), ProxyHandler)
@@ -179,13 +280,19 @@ def watch_parent(parent_pid):
 
 def main():
     try:
-        _, keyfile, parent = sys.argv
+        _, keyfile, parent, *rest = sys.argv
+        if len(rest) > 1:
+            return 1
         key = read_key(keyfile)
         parent_pid = int(parent)
         if key is None or os.getppid() != parent_pid:
             return 1
+        # Without a writable ledger the spend would go uncounted: refuse to start instead.
+        ledger = open_ledger(rest[0]) if rest else None
+        if rest and ledger is None:
+            return 1
         token = secrets.token_urlsafe(32)
-        with ProxyServer(key, token) as server:
+        with ProxyServer(key, token, ledger) as server:
             print(f'{server.server_port} {token}', flush=True)
             with open(os.devnull, 'wb') as sink:
                 os.dup2(sink.fileno(), 1)

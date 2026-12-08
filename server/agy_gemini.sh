@@ -14,6 +14,9 @@ fail() {
 }
 
 unset GOOGLE_API_KEY GEMINI_API_KEY
+# Tether's spend ledger folder for the cost guard; agy itself does not get the variable.
+ledger=${TETHER_GEMINI_LEDGER-}
+unset TETHER_GEMINI_LEDGER
 dir=$(mktemp -d) || fail
 fifo=$dir/handoff
 if ! mkfifo -m 600 "$fifo"; then
@@ -21,7 +24,7 @@ if ! mkfifo -m 600 "$fifo"; then
     fail
 fi
 
-python3 -I "$(dirname "$0")/gemini_proxy.py" "$file" "$$" >"$fifo" 2>/dev/null </dev/null &
+python3 -I "$(dirname "$0")/gemini_proxy.py" "$file" "$$" ${ledger:+"$ledger"} >"$fifo" 2>/dev/null </dev/null &
 proxy=$!
 IFS=' ' read -r port token <"$fifo" || port=
 rm -f "$fifo"

@@ -331,5 +331,67 @@ class StartRequestTests(LaunchBase):
         self.assertNotIn('signin', request)
 
 
+class LowFindingsTests(LaunchBase):
+    """B1224: the 2c round 2 low findings."""
+    caller = {'id': '%1', 'agent': 'codex', 'thread': THREAD}
+
+    def test_a_foundry_advisor_start_drops_the_model(self):
+        roles.set_role('advisor', choice('codex', 'foundry', 'gpt-a', 'high', paid=True))
+        body = {'role': 'advisor', 'agent': 'codex', 'model': 'gpt-a', 'message': 'x'}
+        request = agent_tabs._start_request(body, self.caller)
+        self.assertEqual(request['signin'], 'foundry')
+        self.assertNotIn('model', request)
+        delegate._check_signin('codex', request['signin'], request['launch_role'], None)
+        roles.set_role('advisor', choice('codex', 'plan', 'gpt-a', 'high'))
+        self.assertEqual(agent_tabs._start_request(body, self.caller)['model'], 'gpt-a')
+        # The Plan-usage choice is Foundry: the same holds without a role sign-in.
+        roles.set_role('advisor', choice('codex', 'auto', 'gpt-a', 'high'))
+        self.chosen.return_value = 'foundry'
+        self.assertNotIn('model', agent_tabs._start_request(body, self.caller))
+
+    def test_a_role_model_whose_own_window_is_full_uses_auto(self):
+        until = time.time() + 3600
+        fable = {'name': 'Current week (Fable)', 'period': 'weekly_scoped', 'scope': 'model', 'percent': 100,
+                 'resets_at': until}
+        self.usage = {'claude': {'windows': [fable]}}
+        roles.set_role('new-tabs', choice('claude'))
+        self.assertEqual(roles.tether_tab(), {'agent': 'claude', 'launch_role': 'new-tabs'})  # no model named
+        roles.set_role('new-tabs', choice('claude', model='latest', effort='high'))
+        for _ in range(2):
+            self.assertEqual(roles.tether_tab(), {'agent': 'codex', 'launch_role': 'new-tabs'})
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('Fable 5.2', self.sent[0][1])
+        self.usage = {'claude': {'windows': [dict(fable, name='Current week (Opus)')]}}
+        self.assertEqual(roles.tether_tab()['model'], 'claude-fable-5-2')
+
+    def test_surface_and_unknown_windows_use_up_the_sign_in(self):
+        until, now = time.time() + 3600, time.time()
+        for window in ({'name': 'Current week (Claude Code)', 'period': 'weekly_scoped', 'scope': 'surface'},
+                       {'name': 'Monthly limit', 'period': 'monthly', 'scope': None},
+                       {'name': 'Current week', 'period': 'weekly_scoped'}):
+            with self.subTest(window=window):
+                windows = [dict(window, percent=100, resets_at=until)]
+                self.assertEqual(agent_catalog._used_up_until(windows, now), until)
+                self.assertIsNone(agent_catalog._used_up_until(windows, now, model='Fable 5.2'))
+        for window in ({'name': 'Current week (Fable)', 'period': 'weekly_scoped', 'scope': 'model'},
+                       {'name': 'Current week (Fable)', 'period': 'weekly_scoped'}):  # a report from before B1224
+            with self.subTest(window=window):
+                windows = [dict(window, percent=100, resets_at=until)]
+                self.assertIsNone(agent_catalog._used_up_until(windows, now))
+                self.assertEqual(agent_catalog._used_up_until(windows, now, model='Fable 5.2'), until)
+
+    def test_the_test_role_model_and_effort_are_used_at_launch(self):
+        roles.set_role('test', choice('codex', 'plan', 'gpt-a', 'high'))
+        request = agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)
+        self.assertEqual((request['model'], request['effort']), ('gpt-a', 'high'))
+        self.assertEqual(agent_tabs._test_mark(request, {}),
+                         {'agent': 'codex', 'model': 'gpt-a', 'effort': 'high', 'cwd': None, 'signin': 'plan'})
+        # A model or effort the agent names wins, and a role for another agent adds nothing.
+        request = agent_tabs._start_request({'test': True, 'effort': 'low', 'message': 'x'}, self.caller)
+        self.assertEqual((request.get('model'), request['effort']), (None, 'low'))
+        request = agent_tabs._start_request({'test': True, 'agent': 'claude', 'message': 'x'}, self.caller)
+        self.assertNotIn('model', request)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -15,7 +15,9 @@ roles.json keeps the agent beside each sign-in. When the old store names another
 a sign-in never applies to an agent it does not belong to. A read never calls an agent and never drops or rewrites a
 stored value; a write checks the choice against the role's own agent only.
 
-Phase 2 stores the daily limits but does not enforce them (limit_enforced is false); phase 3 adds the cost guard.
+Phase 3a enforces the daily limits (limit_enforced is true): spend_guard.py counts each paid route's spend for the
+Tether day and pauses new paid launches on a route at its limit. GET adds each route's spend row (`spend`); read()
+itself stays a files-only read without counting, because every launch calls it.
 
 Launches (2c): paid_allowed() is the one paid gate. pick() turns a role into the agent and sign-in of a tab that
 Tether starts: 'same' is the asking tab's agent, 'last' is Claude, a used-up route falls back to Auto and Mak hears
@@ -75,7 +77,7 @@ ORDER = ('claude', 'codex', 'antigravity')
 # read says so instead of showing the Test role's paid switch as the whole truth.
 CARRIED_OVER = ({'route': f'antigravity:{antigravity_provider.VERTEX}', 'role': 'test',
                  'what': 'Agent test tabs started with --agent antigravity run on Vertex AI (B1145), '
-                         'with the Test role paid switch off. No daily limit applies until the cost guard.',
+                         'with the Test role paid switch off. The Vertex AI daily limit applies to them.',
                  'until': 'Mak decides whether paid-off-by-default ends this route.'},)
 _LOCK = threading.RLock()
 # server.py sets these: the usage reader (used-up checks) and the push sender (the once-only notice).
@@ -166,7 +168,7 @@ def read():
         choice['paid'] = extra.get('paid') is True
         roles[role] = choice
     routes = {route: _route(stored['routes'].get(route)) for route in ROUTES}
-    return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': False,
+    return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': True,
             'carried_over': [dict(row) for row in CARRIED_OVER]}
 
 
@@ -294,9 +296,43 @@ def pick(role, caller_agent):
         return _auto(role, caller_agent, used_up), None
     route = _route_of(agent, signin)
     if (agent, route) not in used_up:
-        return agent, signin
+        model, until = _model_used_up(choice, agent, signin)
+        if until is None:
+            return agent, signin
+        # The role names a Claude model whose own window is full: Auto, like a used-up sign-in (B1224 item 2).
+        _tell_once(role, agent, f'{route}, {model}', until)
+        return _auto(role, agent, used_up), None
     _tell_once(role, agent, route, used_up[(agent, route)])
     return _auto(role, agent, used_up), None
+
+
+def _model_used_up(choice, agent, signin):
+    """(model name, until) when the role names a Claude model whose model-scoped window is full now, else
+    (None, None). Only a model the role itself names counts: 'auto' runs Claude's default."""
+    if _USAGE is None or agent != 'claude' or choice.get('agent') != agent:
+        return None, None
+    import agent_catalog
+    import model_catalog
+    slug = launch_model(agent, signin, choice.get('model', 'auto'))
+    name = next((row['name'] for row in model_catalog.claude()['models'] if row['slug'] == slug), None)
+    if name is None:
+        return None, None
+    windows = ((_USAGE() or {}).get('claude') or {}).get('windows')
+    return name, agent_catalog._used_up_until(windows, time.time(), model=name)
+
+
+def role_launch(role, agent, signin):
+    """The model and effort a launch of this role passes: the role's own, when it names this agent (B1224 item 3)."""
+    choice = read()['roles'][role]
+    fields = {}
+    if choice['agent'] != agent:
+        return fields
+    model = launch_model(agent, signin, choice['model'])
+    if model is not None:
+        fields['model'] = model
+    if choice['effort'] != 'auto' and agent in ('claude', 'codex'):
+        fields['effort'] = choice['effort']
+    return fields
 
 
 def launch_model(agent, signin, model):
@@ -331,19 +367,12 @@ def tether_tab():
         agent, signin = pick('new-tabs', LAST_FALLBACK)
     except RoleError as exc:
         raise ValueError(str(exc)) from None
-    choice = read()['roles']['new-tabs']
     fields = {'agent': agent, 'launch_role': 'new-tabs'}
     if agent == 'antigravity':
         return dict(fields, agent=LAST_FALLBACK)
     if signin is not None:
         fields['signin'] = signin
-    if choice['agent'] == agent:
-        model = launch_model(agent, signin, choice['model'])
-        if model is not None:
-            fields['model'] = model
-        if choice['effort'] != 'auto':
-            fields['effort'] = choice['effort']
-    return fields
+    return dict(fields, **role_launch('new-tabs', agent, signin))
 
 
 # ---- writes ----
@@ -512,8 +541,14 @@ def handles(path_):
     return path_.split('?', 1)[0] == PATH
 
 
+def spend_rows():
+    """Each paid route's row: today's spend, the cap (or "No cap" with the limit off) and whether it is paused."""
+    import spend_guard
+    return {route: spend_guard.status(route) for route in ROUTES}
+
+
 def get(handler):
-    handler.respond(200, read())
+    handler.respond(200, dict(read(), spend=spend_rows()))
 
 
 def post(handler):
@@ -550,7 +585,7 @@ def post(handler):
                 set_route(route, limit, usd)
         else:
             raise RoleError(400, 'Send a role and its choice, or a paid sign-in and its limit.')
-        handler.respond(200, read())
+        handler.respond(200, dict(read(), spend=spend_rows()))
     except approval.ApprovalError as exc:
         approval.error(handler, exc)
     except RoleError as exc:

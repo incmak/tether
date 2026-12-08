@@ -190,7 +190,8 @@ def commands(cwd, wait=6.0):
 def _usage_window(row):
     kind = row['kind']
     scope = row.get('scope') or {}
-    scoped = ((scope.get('model') or {}).get('display_name') or (scope.get('surface') or {}).get('display_name'))
+    model = (scope.get('model') or {}).get('display_name')
+    scoped = model or (scope.get('surface') or {}).get('display_name')
     if kind == 'session':
         label, name, period = '5h', 'Current session', 'session'
     elif kind == 'weekly_all':
@@ -206,7 +207,9 @@ def _usage_window(row):
     severity = row.get('severity')
     return {'label': label, 'name': name, 'percent': row['percent'], 'resets_at': plan_usage.epoch(row.get('resets_at')),
             'period': period, 'headline': row.get('is_active') is True,
-            'severity': severity if isinstance(severity, str) else None}
+            'severity': severity if isinstance(severity, str) else None,
+            # What the limit covers: one model, one surface, or (None) the whole account. Used-up reads it (B1224).
+            'scope': 'model' if model else 'surface' if scoped else None}
 
 
 def _read_usage():
