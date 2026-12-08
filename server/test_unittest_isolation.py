@@ -3,11 +3,15 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import ast
 import json
 import os
+import threading
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from test_tmux_isolation import PrivateTmux
+import unittest_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,3 +80,116 @@ class UnittestIsolationTest(unittest.TestCase):
                 inside_home = {name: path for name, path in paths.items()
                                if Path(path).resolve().is_relative_to(home)}
                 self.assertEqual(inside_home, {}, 'Paths under the fake home before tests ran')
+
+
+class AccountHomeGuardTest(unittest.TestCase):
+    """B1202: a live probe gave Claude the real HOME and the test XDG_DATA_HOME, and Claude relinked ~/.local/bin/claude."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = str(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.bin = self.home / '.local/bin'
+        self.bin.mkdir(parents=True)
+        os.symlink(self.home / '.local/share/claude/versions/2.1.339', self.bin / 'claude')
+        (self.home / '.zshrc').write_text('export EDITOR=vi\n')
+
+    def test_a_child_given_another_home_keeps_no_test_data_folder(self):
+        for kind in ('CONFIG', 'CACHE', 'DATA', 'STATE'):
+            self.assertNotIn(f'XDG_{kind}_HOME', os.environ)
+        private = PrivateTmux(self.root, {'HOME': str(self.home)})
+        isolated = str(Path(os.environ['TETHER_HOME']).parent)
+        self.assertEqual({key: value for key, value in private.env.items()
+                          if key.startswith('XDG_') and isolated in value}, {})
+
+    def run_case(self, write):
+        class Case(unittest.TestCase):
+            def test_write(case):
+                write()
+        result = unittest.TestResult()
+        unittest_environment.guarded(unittest.TestCase.run, self.home, self.root)(Case('test_write'), result)
+        return result
+
+    def test_a_relinked_launcher_fails_the_test_with_the_fix(self):
+        original = os.readlink(self.bin / 'claude')
+        leaked = str(Path(self.root, 'home', '.local/share/claude/versions/2.1.339'))
+
+        def relink():
+            os.symlink(leaked, self.bin / 'claude.new')
+            os.replace(self.bin / 'claude.new', self.bin / 'claude')
+        result = self.run_case(relink)
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn('B1202', result.failures[0][1])
+        self.assertIn(f'fix: ln -sfn {original} {self.bin / "claude"}', result.failures[0][1])
+        self.assertEqual(os.readlink(self.bin / 'claude'), leaked)  # never rewritten: an update could race a repair
+
+    def test_a_new_link_and_a_shell_line_into_the_test_folder_fail_the_test(self):
+        def install():
+            os.symlink(f'{self.root}/bin/codex', self.bin / 'codex')
+            with open(self.home / '.zshrc', 'a') as stream:
+                stream.write(f'export PATH="{self.root}/bin:$PATH"\n')
+        result = self.run_case(install)
+        self.assertEqual(len(result.failures), 1)
+        message = result.failures[0][1]
+        self.assertIn(str(self.bin / 'codex'), message)
+        self.assertIn(str(self.home / '.zshrc'), message)
+
+    def test_any_shell_file_change_and_a_link_out_of_the_home_fail_the_test(self):
+        def write():
+            with open(self.home / '.zshrc', 'a') as stream:
+                stream.write('alias ll="ls -l"\n')
+            os.symlink('/opt/tool/bin/tool', self.bin / 'tool')
+        result = self.run_case(write)
+        self.assertEqual(len(result.failures), 1)
+        message = result.failures[0][1]
+        self.assertIn(str(self.home / '.zshrc'), message)
+        self.assertIn(str(self.bin / 'tool'), message)
+
+    def test_an_agent_update_outside_the_test_folder_passes(self):
+        def update():
+            os.symlink(self.home / '.local/share/claude/versions/2.1.340', self.bin / 'claude.new')
+            os.replace(self.bin / 'claude.new', self.bin / 'claude')
+            (self.bin / 'agy').write_text('#!/bin/sh\n')
+        result = self.run_case(update)
+        self.assertEqual((result.failures, result.errors), ([], []))
+
+    def test_each_test_that_leaks_fails(self):
+        leaked = str(Path(self.root, 'home', '.local/share/claude/versions/2.1.339'))
+        original = os.readlink(self.bin / 'claude')
+
+        def relink():
+            os.symlink(leaked, self.bin / 'claude.new')
+            os.replace(self.bin / 'claude.new', self.bin / 'claude')
+        for _ in range(2):
+            os.symlink(original, self.bin / 'claude.new')
+            os.replace(self.bin / 'claude.new', self.bin / 'claude')
+            self.assertEqual(len(self.run_case(relink).failures), 1)
+
+    def test_a_write_from_tear_down_class_fails_the_run(self):
+        line = f'export PATH="{self.root}/bin:$PATH"\n'
+        zshrc = self.home / '.zshrc'
+
+        class Case(unittest.TestCase):
+            @classmethod
+            def tearDownClass(cls):
+                with open(zshrc, 'a') as stream:
+                    stream.write(line)
+
+            def test_nothing(case):
+                pass
+        result = unittest.TestResult()
+        suite = unittest.TestSuite([unittest.TestSuite([Case('test_nothing')])])
+        unittest_environment.guarded_suite(unittest.TestSuite.run, self.home, self.root)(suite, result)
+        self.assertFalse(result.wasSuccessful())
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(str(zshrc), result.errors[0][1])
+
+    def test_a_new_named_pipe_does_not_block_the_guard(self):
+        done = threading.Event()
+        outcome = []
+
+        def run():
+            outcome.append(self.run_case(lambda: os.mkfifo(self.bin / 'pipe')))
+            done.set()
+        threading.Thread(target=run, daemon=True).start()
+        self.assertTrue(done.wait(10), 'the guard opened the pipe and blocked')
+        self.assertTrue(outcome[0].wasSuccessful())
