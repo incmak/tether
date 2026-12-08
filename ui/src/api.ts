@@ -109,6 +109,8 @@ export interface Pane {
   review_grant?: { rounds: number; limit: number; token: string; thread: string | null }
   review_stalls?: ReviewStall[]  // reviews of this tab that Tether could not read; the card survives a lost push (B1051)
   parent?: string  // the tab that started this one, from @tether_helper (server/helper_tabs.py)
+  reported?: number  // when this tab's last reply reached the tab that started it (B1244, helper_tabs.mark_reported)
+  watches?: PaneWatch[]  // the watches this tab owns that are on (B1244, server.listing_watches)
   opened_by?: { pane: string; name: string | null; live: boolean }  // the tab that ran `start` for this one (B400)
   owner?: string  // the live tab that owns this tab's work; the tab nests under it (B400)
   helper?: boolean  // an agent opened it for its own work; "Hide agent helper tabs" may hide it (helperTabs.ts)
@@ -126,6 +128,8 @@ export interface Pane {
   sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
   keep_awake?: boolean  // the user said never to put this tab to sleep
 }
+/** A watch this tab owns (server/watches.py, B1244): its state and the time of its last event in Unix seconds. */
+export interface PaneWatch { id: string; name: string; state: 'running' | 'backoff' | 'off' | 'failed'; last_event_at: number | null }
 /** A session cron job. every: the schedule in words; next: the next run in Unix seconds, approximate (Claude Code adds jitter). */
 export interface PaneCron { id: string; label: string; every: string; next?: number }
 export interface FooterCron extends PaneCron { schedule: string; recurring: boolean }

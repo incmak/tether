@@ -168,6 +168,25 @@ class ClassificationTests(unittest.TestCase):
         self.assertNotIn('task', fields['%5'])
         self.assertNotIn('helper', fields['%5'])
 
+    def test_report_stamp_reaches_the_listing_only_from_the_opener(self):
+        root, child, other = chat(1), chat(2), chat(3)   # B1244: "Waiting on" drops a tab whose report arrived
+        entries = [root, child, other]
+        run = FakeTmux(entries)
+        run.set_record('%2', owner(root))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+        self.assertTrue(helper_tabs.mark_reported('%2', '%1', root['thread'], run, now=lambda: 50.0))
+        self.assertEqual(helper_tabs.listing_fields(run, entries)['%2']['reported'], 50.0)
+        for pane, by, thread in (('%2', '%3', other['thread']), ('%2', '%1', 'another-chat'), ('%2', '%1', None),
+                                 ('%3', '%1', root['thread']), ('%9', '%1', root['thread'])):
+            with self.subTest(pane=pane, by=by, thread=thread):
+                self.assertFalse(helper_tabs.mark_reported(pane, by, thread, run, now=lambda: 60.0))
+        self.assertEqual(helper_tabs.listing_fields(run, entries)['%2']['reported'], 50.0)
+        run.set_record('%2', owner(root, reported_at='soon'))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+        run.set_record('%2', owner(root, reported_at=True))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+
+
 
 class Routes(unittest.TestCase):
     def setUp(self):

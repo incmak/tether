@@ -624,5 +624,26 @@ class WatchSourceTests(unittest.TestCase):
             self.assertIsNone(review_links.prompt_source(entry, records[0], text + ' A real user follow-up.'))
 
 
+class ListingWatchTests(unittest.TestCase):
+    def test_listing_names_the_on_watches_each_pane_owns_on_this_tmux_only(self):
+        # B1244: the waiting line shows a tab's watches; a parked watch's pane ID may belong to a new tab now
+        def watch(number, pane, **changes):
+            return dict({'id': f'W{number}', 'name': f'watch {number}', 'pane': pane, 'tmux': 'T1', 'enabled': True,
+                         'state': 'running', 'last_event_at': 100 + number, 'cmd': 'secret'}, **changes)
+        rows = [watch(1, '%1'), watch(2, '%1', state='failed', last_event_at=None), watch(3, '%2', tmux='T2'),
+                watch(4, '%3', enabled=False, state='off'), watch(5, '%4', state='parked'), watch(6, '%5', state='backoff')]
+        with patch.object(server, 'watch_tmux_id', return_value='T1'), \
+                patch.object(watches, 'Store', return_value=Mock(list=Mock(return_value=rows))):
+            self.assertEqual(server.listing_watches(), {
+                '%1': [{'id': 'W1', 'name': 'watch 1', 'state': 'running', 'last_event_at': 101},
+                       {'id': 'W2', 'name': 'watch 2', 'state': 'failed', 'last_event_at': None}],
+                '%5': [{'id': 'W6', 'name': 'watch 6', 'state': 'backoff', 'last_event_at': 106}]})
+        with patch.object(server, 'watch_tmux_id', return_value=None):
+            self.assertEqual(server.listing_watches(), {})
+        with patch.object(server, 'watch_tmux_id', return_value='T1'), \
+                patch.object(watches, 'Store', side_effect=OSError('store gone')):
+            self.assertEqual(server.listing_watches(), {})
+
+
 if __name__ == '__main__':
     unittest.main()

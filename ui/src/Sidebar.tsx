@@ -3,7 +3,7 @@ import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
 import { allTabsVisible, hasTabRows, quietTabVisibility, sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
-import { Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { Hourglass, Inbox, Moon, MoreHorizontal } from 'lucide-react'
 import { ASLEEP } from './sleep'
 import { BacklogButton } from './Backlog'
 import { RemindersButton } from './Reminders'
@@ -53,6 +53,7 @@ import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
 import { loadLazyModule } from './staleChunk'
+import { type WaitingOn, waitStateLabel, waitingSummary } from './waitingOn'
 import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
@@ -71,6 +72,16 @@ const LucideIcon = lazy(() => loadLazyModule(import('lucide-react/dynamic')).the
 // Claude gets an asterisk, like the ✳ Claude Code shows in its own title. icon: the pane's own icon, when it has one.
 // A tab with session cron jobs (Claude's CronCreate) shows a clock; its name, schedule and next run are in the tooltip
 // and in the row's accessible name.
+/** The tabs and watches this tab waits on (B1244): an hourglass with the count; the names are in the tooltip. */
+function WaitMark({ waiting }: { waiting?: WaitingOn }) {
+  if (!waiting) return null
+  const text = waitingText(waiting)
+  return <span className="cron-mark wait-mark" title={text}><Hourglass size={12} aria-hidden="true" /><span aria-hidden="true">{waiting.tabs.length + waiting.watches.length}</span><span className="visually-hidden">, {waitingSummary(waiting)}</span></span>
+}
+/** "Waiting on 1 tab and 1 watch: B1243 Neon blind test, Working; coord-stalls" */
+export function waitingText(waiting: WaitingOn) {
+  return `${waitingSummary(waiting)}: ${[...waiting.tabs.map(({ pane, state }) => `${paneTitle(pane)}, ${waitStateLabel[state]}`), ...waiting.watches.map(watch => watch.name)].join('; ')}`
+}
 function CronMark({ pane }: { pane: Pane }) {
   useTetherZone()
   if (!pane.crons?.length) return null
@@ -273,6 +284,8 @@ type Carry = { session: string; pane?: string; chat?: PastChat; taskSource?: Pan
 // The server's answer to a merge: the session that now holds the moved panes, for the rename prompt.
 type Moved = { session: string; name: string; pane: string; warning?: string }
 interface Props {
+  /** pane ID -> the tabs and watches it waits on (waitingOn.ts, B1244). */
+  waitsOn?: Map<string, WaitingOn>
   onDeck?: () => void
   now?: number  // the app's clock, so Catch up and the deck agree on when a snooze ends
   quietTabs: ReadonlyMap<string, ReturnType<typeof quietTabVisibility>>
@@ -342,7 +355,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -633,7 +646,7 @@ export function Sidebar({ onDeck, now: appNow, quietTabs, onToggleQuietTabs, rev
           {compact && waits > 0 && <span className="rollup" id={`tablet-group-${group.key}-waiting`}>{waits} need you</span>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} quietTabs={quietTabs} onToggleQuietTabs={onToggleQuietTabs} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList waitsOn={waitsOn} compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} quietTabs={quietTabs} onToggleQuietTabs={onToggleQuietTabs} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -684,7 +697,7 @@ function projectMark(mark: ProjectMark | undefined) {
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ compact, now, activeOnly, quietTabs, onToggleQuietTabs, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; quietTabs: Props['quietTabs']; onToggleQuietTabs: Props['onToggleQuietTabs']; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ waitsOn, compact, now, activeOnly, quietTabs, onToggleQuietTabs, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { waitsOn?: Props['waitsOn']; compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; quietTabs: Props['quietTabs']; onToggleQuietTabs: Props['onToggleQuietTabs']; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -804,7 +817,8 @@ function SessionList({ compact, now, activeOnly, quietTabs, onToggleQuietTabs, m
         const doneBy = state === 'done' ? doneByLabel(pane) : ''
         const label = pane.task ? helperLabel(pane) : `${name}${from}, Task, ${doneBy || taskStateLabel[state]}`
         const context = contextWarning(pane)
-        const named = [label, pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
+        const waiting = waitsOn?.get(pane.id)
+        const named = [label, waiting && waitingSummary(waiting), pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
         const source = carry?.taskSource
         const drop = !!source && canMoveInto(source, pane, session.panes, session.groups)
         const actions = (event: React.MouseEvent) => onPaneActions(pane, anchorOf(event))
@@ -824,7 +838,7 @@ function SessionList({ compact, now, activeOnly, quietTabs, onToggleQuietTabs, m
               <TaskFrom pane={pane} />
             </span>
             {!compact && pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
-            <WorkMark mark={workMarks?.[pane.id]} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
+            <WorkMark mark={workMarks?.[pane.id]} /><WaitMark waiting={waiting} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
             <ContextMark warning={context} />{slotKey(pane.id)}
           </button>
           {controls}
@@ -928,7 +942,7 @@ function SessionList({ compact, now, activeOnly, quietTabs, onToggleQuietTabs, m
                 {pinned ? null : prefs.pinned.includes(session.id) && <Pin size={11} aria-label="Pinned" />}{projectMark(marks?.[session.id])}
                 {!multi && <>
                   {first.coordinator && <Network size={13} className="side-coordinator" role="img" aria-label="Coordinator" />}
-                  <WorkMark mark={workMarks?.[first.id]} /><CronMark pane={first} /><ContextMark warning={contextWarning(first)} />
+                  <WorkMark mark={workMarks?.[first.id]} /><WaitMark waiting={waitsOn?.get(first.id)} /><CronMark pane={first} /><ContextMark warning={contextWarning(first)} />
                 </>}
               </span>
               {prefs.showPaths && <span className="session-folder"><bdi dir="ltr">{session.dir}</bdi></span>}

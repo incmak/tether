@@ -1149,7 +1149,8 @@ def monitor_notices():
         try:
             latest_outcome = coordinator.FEED.latest_outcome
             deliver = partial(coordinator.deliver, lock=SEND_LOCK, fresh=fresh_sessions, fresh_status=fresh_status,
-                              latest_outcome=latest_outcome, submit_locked=submit_locked)
+                              latest_outcome=latest_outcome, submit_locked=submit_locked,
+                              reported=partial(helper_tabs.mark_reported, run=subprocess.run))
             # B1164: a test tab reports only to its owner tab.
             coordinator.FEED.observe(loud, shared_status, deliver, latest_outcome,
                                      lock=SEND_LOCK, fresh=lambda: [e for e in fresh_sessions() if e['id'] not in tests])
@@ -1479,6 +1480,23 @@ def add_restart_target(moved):
         bind_restart_offer(offer)
 
 
+def listing_watches():
+    """pane -> the watches it owns on this tmux server that are on: what the tab waits on besides its tabs (B1244)."""
+    try:
+        tmux = watch_tmux_id()
+        if tmux is None:
+            return {}
+        owned = {}
+        for watch in watches.Store().list():  # one read of the store per listing
+            # A parked watch's tab is closed: its pane ID may belong to a new tab now.
+            if watch.get('tmux') == tmux and watch.get('enabled') and watch.get('state') != 'parked':
+                owned.setdefault(watch['pane'], []).append(
+                    {key: watch.get(key) for key in ('id', 'name', 'state', 'last_event_at')})
+        return owned
+    except Exception:  # a watch store read error must not hide the session list
+        return {}
+
+
 def build_listing():
     entries = sessions()
     rows = session_rows(entries)
@@ -1501,8 +1519,11 @@ def build_listing():
         helper_fields = helper_tabs.listing_fields(subprocess.run, entries, options=options)
     except Exception:  # a helper record read error must not hide the session list
         options, helper_fields = {}, {}
+    owned_watches = listing_watches()
     by_id = {entry['id']: entry for entry in entries}
     for row in rows:
+        if owned_watches.get(row['id']):
+            row['watches'] = owned_watches[row['id']]
         if links.get(row['id']):
             row['reviewers'] = links[row['id']]
         row['reviewers_paused'] = paused.get(row['id'], [])

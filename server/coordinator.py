@@ -538,8 +538,10 @@ def _codex_turn(state, index, record):
             state['draft'] = payload['message']
 
 
-def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, submit_locked):
-    """Return sent and held events, [] for a stale queue, or None to retry."""
+def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, submit_locked, reported=None):
+    """Return sent and held events, [] for a stale queue, or None to retry.
+
+    reported(tab pane, coordinator pane, coordinator thread): called for each finished report that was sent."""
     if not lock.acquire(timeout=2):
         return None
     try:
@@ -592,6 +594,9 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
             ]
             with tracked_tether_delivery(coordinator, text, f'{MARK} A coordinator update.', 'status', tabs=tabs) as delivery:
                 submit_locked(delivery, coordinator, exact=True)
+            for event in live:
+                if reported is not None and event['kind'] in FINISHED:  # a tab it started stops "Waiting on" (B1244)
+                    reported(event['pane'], pane, helper_tabs.verified_thread(coordinator))
         return live, held
     finally:
         lock.release()
