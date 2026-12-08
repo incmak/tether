@@ -17,6 +17,7 @@ import tool_details
 import activity
 import history
 import paths
+import plan_usage
 import procinfo
 import pane_view
 import sleep_state
@@ -940,7 +941,7 @@ def codex_names():
     return _codex_names['names']
 
 
-def usage(context=None, rates=None, reported=None):
+def usage(context=None, rates=None, reported=None, *, period_only=False):
     context = context or {}
     rates = rates or []
     percent = context.get('percent')
@@ -949,8 +950,10 @@ def usage(context=None, rates=None, reported=None):
     eligible = [r for r in rates if r.get('percent') is not None and r.get('active', True)
                 and (not r.get('resets_at') or r['resets_at'] > time.time())]
     account = max(eligible, key=lambda r: r['percent']) if eligible else {}
-    five_hour = next((r for r in eligible if r.get('period') == 'five_hour' or r.get('window_minutes') == 300 or r.get('label') in ('5h', 'five hour')), {})
-    weekly = next((r for r in eligible if r.get('period') == 'weekly' or r.get('window_minutes') == 10080 or r.get('label') in ('168h', 'seven day', 'weekly')), {})
+    five_hour = next((r for r in eligible if r.get('period') in ('five_hour', 'session') or
+                      (not period_only and (r.get('window_minutes') == 300 or r.get('label') in ('5h', 'five hour')))), {})
+    weekly = next((r for r in eligible if r.get('period') == 'weekly' or
+                   (not period_only and (r.get('window_minutes') == 10080 or r.get('label') in ('168h', 'seven day', 'weekly')))), {})
     return {'context': context, 'account': account, 'five_hour': five_hour, 'weekly': weekly,
             'windows': rates, 'reported_at': reported}
 
@@ -1415,33 +1418,12 @@ def claude_snapshot(entry, clean):
                 queued.append({'id': item['id'], 'text': display, 'time': item['time']})
     metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
-    rate_metrics = metrics
-    inherited = False
-    if not metrics.get('rate_limits'):
-        def modified(path):
-            try:
-                return path.stat().st_mtime
-            except OSError:  # replaced or removed since the glob
-                return 0
-        candidates = sorted(METRICS.glob('*.json'), key=modified, reverse=True)
-        for path in candidates:
-            try:
-                candidate = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
-            if any(isinstance(value, dict) and isinstance(value.get('resets_at'), (int, float))
-                   and value['resets_at'] > time.time() and value.get('used_percentage') is not None
-                   for value in (candidate.get('rate_limits') or {}).values()):
-                rate_metrics = candidate
-                inherited = True
-                break
-    rates = [{'label': name.replace('_', ' '), 'percent': value.get('used_percentage'),
-              'resets_at': value.get('resets_at')}
-             for name, value in (rate_metrics.get('rate_limits') or {}).items() if isinstance(value, dict)]
+    allowance = plan_usage.latest('claude') or {}
+    rates = plan_usage.current_windows(allowance.get('windows', []), time.time())
     report = usage({'percent': context.get('used_percentage'),
                     'tokens': context.get('total_input_tokens'),
-                    'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'))
-    report.update(allowance_inherited=inherited, allowance_reported_at=rate_metrics.get('reported_at'),
+                    'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)
+    report.update(allowance_inherited=False, allowance_reported_at=allowance.get('reported_at'), allowance_source='account',
                   model=(metrics.get('model') or {}).get('display_name') or (metrics.get('model') or {}).get('id') or '')
     return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'],
             'busy': entry.get('busy', False), 'usage': report, 'plan': state.get('plan'), 'ask': state.get('ask'), 'claude_name': state.get('name'),

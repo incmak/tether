@@ -61,6 +61,7 @@ import ask_bridge
 import footer
 import accounts
 import live_usage
+import plan_usage
 import login_flow
 import saved_accounts
 import history
@@ -162,6 +163,8 @@ import ops_agent
 import undo_store
 import codex_level
 import commit_gate
+import agent_catalog
+import roles
 import claude_advisor
 import optimizations
 import optimizations_metrics
@@ -2128,14 +2131,21 @@ def home_path(path):
 
 RATES_FILE = paths.CACHE / 'codex_rates.json'
 LAST_RATES = [None]
+_usage_refresh_lock = threading.Lock()
 
 
 def recent_rates(limit=6, tail=400_000):
     """The newest allowance report found in the most recent Codex history files, as (windows, reported_at)."""
-    files = sorted((paths.CODEX / 'sessions').glob('**/rollout-*.jsonl'), key=lambda path: path.stat().st_mtime, reverse=True)[:limit]
-    for path in files:
+    files = []
+    for path in (paths.CODEX / 'sessions').glob('**/rollout-*.jsonl'):
         try:
-            with open(path, 'rb') as stream:
+            files.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    newest, reported = [], None
+    for _, path in sorted(files, reverse=True)[:limit]:
+        try:
+            with path.open('rb') as stream:
                 stream.seek(0, 2)
                 stream.seek(max(0, stream.tell() - tail))
                 lines = stream.read().decode('utf-8', 'ignore').splitlines()
@@ -2148,86 +2158,113 @@ def recent_rates(limit=6, tail=400_000):
                 entry = json.loads(line)
             except ValueError:
                 continue
-            rates = (entry.get('payload') or {}).get('rate_limits') or {}
-            windows = [{'label': f"{value.get('window_minutes', 0) / 60:g}h", 'percent': value.get('used_percent'), 'resets_at': value.get('resets_at')}
-                       for key in ('primary', 'secondary') if isinstance((value := rates.get(key)), dict)]
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get('payload')
+            if not isinstance(payload, dict) or payload.get('type') != 'token_count':
+                continue
+            rates = payload.get('rate_limits')
+            if not isinstance(rates, dict):
+                continue
+            stamp = plan_usage.epoch(entry.get('timestamp')) or 0
+            if reported is not None and stamp <= reported:
+                continue
+            windows = []
+            for key in ('primary', 'secondary'):
+                value = rates.get(key)
+                if isinstance(value, dict):
+                    window = live_usage.codex_window(value.get('window_minutes'), value.get('used_percent'),
+                                                     value.get('resets_at'), label=key)
+                    if window is not None:
+                        windows.append(window)
             if windows:
-                return windows, entry.get('timestamp')
-    return [], None
+                newest, reported = plan_usage.headline(windows), stamp
+    return newest, reported
 
 
-def usage_summary(now=None, live_age=None):
-    """Account allowances for the sidebar: Claude from the newest status-line report, Codex from the newest rollout report.
-    With live_age, a live Codex check no older than that many seconds replaces a saved report that is older."""
-    now = now or time.time()
-    claude = None
-    claude_switched = saved_accounts.switched_at('claude')
-    codex_switched = saved_accounts.switched_at('codex')
-    from agents import METRICS
-    try:
-        files = sorted(METRICS.glob('*.json'), key=lambda path: path.stat().st_mtime, reverse=True)[:20]
-    except OSError:
-        files = []
-    for path in files:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if claude_switched and (epoch_of(data.get('reported_at')) or 0) < claude_switched:
-            continue
-        rates = data.get('rate_limits') or {}
-        windows = [{'label': {'five_hour': '5h', 'seven_day': '7d'}.get(name, name.replace('_', ' ')),
-                    'percent': value.get('used_percentage'), 'resets_at': value.get('resets_at')}
-                   for name, value in rates.items() if isinstance(value, dict) and value.get('used_percentage') is not None]
-        if windows:
-            claude = {'windows': windows, 'reported_at': data.get('reported_at')}
-            break
-    codex = None
+def _saved_codex_usage():
     try:
         saved = json.loads(RATES_FILE.read_text())
-        windows, reported = saved['windows'], saved.get('reported_at')
-    except (OSError, ValueError, KeyError, TypeError):
-        windows, reported = recent_rates()
-    if windows and (not codex_switched or (epoch_of(reported) or 0) >= codex_switched):
-        codex = {'windows': [dict(w, label={'168h': '7d'}.get(w.get('label'), w.get('label'))) for w in windows], 'reported_at': reported}
-    errors = {}
-    if live_age is not None:
-        # Claude: a live check through Claude Code's SDK mode (no prompt, no cost). Runs beside the Codex check.
-        claude_live = {}
-        worker = threading.Thread(target=lambda: claude_live.update(claude_probe.check_usage(live_age)), daemon=True)
-        worker.start()
-        result = live_usage.check(live_age)
-        worker.join(45)
-        report = claude_live.get('report')
-        if report and report['windows'] and report['reported_at'] >= claude_switched and (epoch_of((claude or {}).get('reported_at')) or 0) <= report['reported_at']:
-            claude = dict(report, windows=[dict(window) for window in report['windows']])
-        if claude_live.get('error'):
-            errors['claude'] = claude_live['error']
-        report = result.get('report')
-        if report and report['windows'] and report['reported_at'] >= codex_switched and (epoch_of((codex or {}).get('reported_at')) or 0) <= report['reported_at']:
-            codex = dict(report, windows=[dict(window) for window in report['windows']], source='live')
-        if result.get('error'):
-            errors['codex'] = result['error']
-    if claude is None and claude_switched:
-        for account in saved_accounts.snapshot()['claude']:
-            if account.get('active') and account.get('windows'):
-                claude = {'windows': [dict(window, resets_at=epoch_of(window.get('resets_at'))) for window in account['windows']],
-                          'reported_at': claude_switched or time.time(), 'source': 'account'}
-                break
-    for report in (claude, codex):  # a window that has reset since the report is back at 0%
-        for window in (report or {}).get('windows', []):
-            if isinstance(window.get('resets_at'), (int, float)) and window['resets_at'] <= now:
-                window.update(percent=0, resets_at=None)
-    return {'claude': claude, 'codex': codex, 'accounts': accounts.summary(), 'live_errors': errors}
+        windows = []
+        for value in saved['windows']:
+            window = live_usage.codex_window(value.get('window_minutes'), value.get('percent'),
+                                             value.get('resets_at'), label=value.get('label') or 'limit')
+            if window is not None:
+                windows.append(window)
+        if windows:
+            return live_usage.snapshot(windows, plan_usage.epoch(saved.get('reported_at')) or 0, 'saved')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
 
 
-def epoch_of(value):
-    if isinstance(value, (int, float)) or value is None:
-        return value
+def _check_plan_usage(live_age):
+    claude = {}
+    worker = threading.Thread(target=lambda: claude.update(claude_probe.check_usage(live_age)), daemon=True)
+    worker.start()
+    codex = live_usage.check(live_age)
+    worker.join(45)
+    return {agent: result['error'] for agent, result in (('claude', claude), ('codex', codex)) if result.get('error')}
+
+
+def _refresh_plan_usage(live_age):
     try:
-        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
-    except ValueError:
-        return None
+        _check_plan_usage(live_age)
+    finally:
+        _usage_refresh_lock.release()
+
+
+def _claude_account_usage(switched):
+    for account in saved_accounts.snapshot()['claude']:
+        if not account.get('active') or not account.get('windows'):
+            continue
+        windows = []
+        for window in account['windows']:
+            session = window['label'] == '5h'
+            windows.append(dict(window, resets_at=plan_usage.epoch(window.get('resets_at')),
+                                name='Current session' if session else 'Current week (all models)',
+                                period='session' if session else 'weekly', severity=None))
+        return {'windows': plan_usage.headline(windows), 'reported_at': switched, 'source': 'account',
+                'session_limit': True if any(window['period'] == 'session' for window in windows) else None}
+    return None
+
+
+def usage_summary(now=None, live_age=None, wait=True):
+    """Return account allowances. A passive refresh serves the saved replies while the checks run."""
+    errors = _check_plan_usage(live_age) if live_age is not None and wait else {}
+    now = time.time() if now is None else now
+    claude = plan_usage.latest('claude')
+    codex = plan_usage.latest('codex')
+    if live_age is not None and not wait:
+        due = False
+        for agent, report, status in (('claude', claude, claude_probe.usage_status()),
+                                      ('codex', codex, live_usage.usage_status())):
+            checked, error = status
+            if checked and checked >= saved_accounts.switched_at(agent):
+                if error:
+                    errors[agent] = error
+            else:
+                checked = 0
+            fresh = ((checked and now - checked < live_age)
+                     or (report is not None and now - report['reported_at'] < live_age))
+            due |= not fresh
+        if due and _usage_refresh_lock.acquire(blocking=False):
+            try:
+                threading.Thread(target=_refresh_plan_usage, args=(live_age,), daemon=True).start()
+            except RuntimeError:
+                _usage_refresh_lock.release()
+                raise
+    if claude is None and (switched := saved_accounts.switched_at('claude')):
+        claude = _claude_account_usage(switched)
+    saved = _saved_codex_usage()
+    windows, reported = recent_rates()
+    rollout = live_usage.snapshot(windows, plan_usage.epoch(reported) or 0, 'saved') if windows else None
+    switched = saved_accounts.switched_at('codex')
+    codex = max((report for report in (codex, saved, rollout) if report is not None and report['reported_at'] >= switched),
+                key=lambda report: report['reported_at'], default=None)
+    claude, codex = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
+                     if report is not None else None for report in (claude, codex))
+    return {'claude': claude, 'codex': codex, 'accounts': accounts.summary(), 'live_errors': errors}
 
 
 def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, tier=''):
@@ -2240,7 +2277,7 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
         newest['windows']
     except (OSError, ValueError, KeyError, TypeError):
         newest = None
-    if windows and newest and newest['windows'] and (epoch_of(newest.get('reported_at')) or 0) > (epoch_of(reported) or 0):
+    if windows and newest and newest['windows'] and (plan_usage.epoch(newest.get('reported_at')) or 0) > (plan_usage.epoch(reported) or 0):
         # An idle tab still holds the report from its last turn, maybe days old. The newest report wins, for the saved
         # file and for this tab's allowance rings; the context ring stays this tab's own.
         windows, reported, inherited = newest['windows'], newest.get('reported_at'), True
@@ -4243,8 +4280,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self.respond(400, {'error': str(exc)})
             elif path == '/mobile/api/usage':
-                # Only the sheet's Refresh starts a Codex check (at most one per 30 s); the 60 s sidebar poll reuses its result.
-                self.respond(200, usage_summary(live_age=30 if parse_qs(urlsplit(self.path).query).get('live') == ['1'] else float('inf')))
+                live = parse_qs(urlsplit(self.path).query).get('live') == ['1']
+                self.respond(200, usage_summary(live_age=30 if live else 600, wait=live))
             elif path == '/mobile/api/history/hidden':
                 hidden = chat_hidden.load()
                 index = history.all_chats()
@@ -4440,6 +4477,10 @@ class Handler(BaseHTTPRequestHandler):
                 commit_gate.get(self)
             elif claude_advisor.handles(path):
                 claude_advisor.get(self)
+            elif agent_catalog.handles(path):
+                self.respond(200, agent_catalog.build(usage_summary()))
+            elif roles.handles(path):
+                roles.get(self)
             elif optimizations.handles(path):
                 optimizations.get(self)
             elif auto_merge.handles(path):
@@ -4600,7 +4641,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -4649,6 +4690,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if codex_level.handles(self.path):
             codex_level.post(self)
+            return
+        if roles.handles(self.path):
+            roles.post(self)
             return
         if commit_gate.handles(self.path):
             commit_gate.post(self)

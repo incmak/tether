@@ -5,7 +5,7 @@ import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
 import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
 import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
-import { usePlanUsage } from './usage'
+import { headlineWindow, percentUsed, usePlanUsage } from './usage'
 import type { WorkLinks } from './WorkBoard'
 import './TabletRail.css'
 
@@ -57,8 +57,9 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
   const running = runningPanes(sessions)
   const working = running.filter(item => item.pane.state === 'Working').length
   const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
-  const windows = [usage.data?.claude, usage.data?.codex].flatMap(report => report?.windows ?? [])
-  const highest = windows.length ? Math.min(100, Math.round(windows.reduce((max, window) => Math.max(max, window.percent), 0))) : null
+  // The higher of the two agents' headline figures, the same windows the desktop rail shows.
+  const headlines = [usage.data?.claude, usage.data?.codex].flatMap(report => report ? [headlineWindow(report)] : []).filter(window => window !== undefined)
+  const highest = headlines.length ? Math.max(...headlines.map(window => percentUsed(window.percent))) : null
 
   return <>
     <nav className="tablet-rail" aria-label="Tether">
@@ -82,7 +83,7 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
       <span className="tablet-rail-spacer" aria-hidden="true" />
       {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
         figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}
-      <RailItem label="Usage" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
+      <RailItem label="Used" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
         figure={highest === null ? '–' : <span className={highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />
       <RailItem label="Settings" figure={<Settings size={20} />} onClick={onSettings} />
     </nav>

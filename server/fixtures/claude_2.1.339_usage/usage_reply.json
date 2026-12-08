@@ -1,0 +1,169 @@
+{
+ "note": "claude -p --input-format stream-json, user message /usage, Claude Code 2.1.339, 2026-12-08. Text after the plan rows removed.",
+ "messages": [
+  {
+   "type": "assistant",
+   "message": {
+    "diagnostics": null,
+    "id": "b1a05af5-38b0-4765-bad7-28519e78dcd0",
+    "container": null,
+    "model": "<synthetic>",
+    "role": "assistant",
+    "stop_details": null,
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "type": "message",
+    "usage": {
+     "output_tokens_details": null,
+     "input_tokens": 0,
+     "output_tokens": 0,
+     "cache_creation_input_tokens": 0,
+     "cache_read_input_tokens": 0,
+     "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+     },
+     "service_tier": null,
+     "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 0
+     },
+     "inference_geo": null,
+     "iterations": null,
+     "speed": null,
+     "fallback_credit": null
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "You are currently using your subscription to power your Claude Code usage\n\nCurrent week (all models): 25% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)\nCurrent week (Fable): 2% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)"
+     }
+    ],
+    "context_management": null
+   },
+   "parent_tool_use_id": null,
+   "local_command_source": "<local-command-stdout>You are currently using your subscription to power your Claude Code usage\n\nCurrent week (all models): 25% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)\nCurrent week (Fable): 2% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)\n\nWhat's contributing to your usage?\nApproximate \u00b7 sessions on this machine only \u00b7 shares overlap\n\nLast 24h \u00b7 3837 requests \u00b7 91 sessions\n  69%  Start fresh when you switch tasks \u00b7 run /clear\n  55%  Run fewer sessions at once \u00b7 up to 16 at once\n  31%  Turn off skills you don't use \u00b7 16k tokens per request\n  24%  Check which models your subagents use \u00b7 share covers whole sessions, not only subagents\n  11%  Review sessions active over many hours \u00b7 whole sessions with requests in 8 or more separate hours\n  Top skills: /anti-slop-design 7%, /artifact-capabilities 2%\n  Top subagents: general-purpose 2%\n  Top MCP servers: claude.ai Claude Docs 2%, plugin:playwright:playwright 1%\n\nLast 7d \u00b7 59784 requests \u00b7 689 sessions\n  87%  Run fewer sessions at once \u00b7 up to 63 at once\n  66%  Start fresh when you switch tasks \u00b7 run /clear\n  38%  Review sessions active over many hours \u00b7 whole sessions with requests in 8 or more separate hours\n  29%  Turn off skills you don't use \u00b7 16k tokens per request\n  29%  Check which models your subagents use \u00b7 share covers whole sessions, not only subagents\n  Top skills: /anti-slop-design 1%\n  Top subagents: general-purpose 4%</local-command-stdout>",
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "uuid": "00000000-0000-4000-8000-000000000002",
+   "timestamp": "2026-12-08T06:13:00.399Z",
+   "usage_report": {
+    "session": {
+     "total_cost_usd": 0,
+     "total_api_duration_ms": 0,
+     "total_duration_ms": 10706,
+     "total_lines_added": 0,
+     "total_lines_removed": 0,
+     "model_usage": {}
+    },
+    "rate_limits": {
+     "limits": [
+      {
+       "kind": "weekly_all",
+       "group": "weekly",
+       "percent": 25,
+       "resets_at": "2026-12-14T13:00:00.499074+00:00",
+       "scope": null,
+       "severity": "normal",
+       "is_active": true
+      },
+      {
+       "kind": "weekly_scoped",
+       "group": "weekly",
+       "percent": 2,
+       "resets_at": "2026-12-14T13:00:00.499361+00:00",
+       "scope": {
+        "model": {
+         "display_name": "Fable"
+        },
+        "surface": null
+       },
+       "severity": "normal",
+       "is_active": false
+      }
+     ],
+     "extra_usage": {
+      "is_enabled": false,
+      "monthly_limit": null,
+      "used_credits": null,
+      "utilization": null,
+      "currency": null
+     }
+    }
+   },
+   "local_command_run": {
+    "command": "usage",
+    "args": ""
+   }
+  },
+  {
+   "is_error": false,
+   "duration_api_ms": 0,
+   "num_turns": 0,
+   "stop_reason": null,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "total_cost_usd": 0,
+   "usage": {
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 0,
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 0,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "",
+    "iterations": [],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "modelUsage": {},
+   "permission_denials": [],
+   "fast_mode_state": "off",
+   "fast_mode_disabled_reason": "sdk_opt_in_required",
+   "subagent_stats": {
+    "spawned": 0,
+    "requested": {
+     "background": 0,
+     "foreground": 0,
+     "unset": 0
+    },
+    "started_in_background": 0,
+    "max_depth": 0,
+    "spawned_by_subagents": 0,
+    "completed": 0,
+    "failed": 0,
+    "killed": {
+     "parent": 0,
+     "user": 0,
+     "system": 0
+    },
+    "refused": {
+     "depth_limit": 0,
+     "concurrency_limit": 0,
+     "budget": 0
+    },
+    "by_type": {}
+   },
+   "safety_stops": 0,
+   "subtype": "success",
+   "result": "You are currently using your subscription to power your Claude Code usage\n\nCurrent week (all models): 25% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)\nCurrent week (Fable): 2% used \u00b7 resets Dec 14, 6:30pm (Asia/Kolkata)",
+   "local_command": "usage",
+   "type": "result",
+   "duration_ms": 10168,
+   "uuid": "fe083a41-8104-45e1-94a6-1960bd44b9d4",
+   "queued_turn_count": 0,
+   "result_index": 0,
+   "model_usage_since_last_result": {},
+   "credential_expires_at": "2027-01-05T08:28:34.042Z",
+   "written_at": "2026-12-08T06:13:00.404Z"
+  }
+ ]
+}
