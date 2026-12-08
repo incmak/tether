@@ -92,9 +92,9 @@ def stuck_screen(entry, styled):
     elif agent == 'codex' and (center := codex_command_center.parse(styled, allow_clipped=True)) and (
             center['state'] == 'list' and center['back'] is False):
         kind = 'codex-command-center'
-    elif agent == 'codex' and choice_state.numbered_prompt(styled, 'codex') and (
-            terminal_input.verified_numbered_menu(entry, styled, app_signin=True)):
-        kind = 'codex-app-signin'
+    elif agent == 'codex' and (prompt := choice_state.numbered_prompt(styled, 'codex')) and (
+            terminal_input.verified_numbered_menu(entry, styled, dialog=prompt['dialog'])):
+        kind = 'codex-' + prompt['dialog']
     else:
         return None
     return {'kind': kind, 'digest': helper_tabs.digest(plain)}
@@ -170,6 +170,8 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
     pane = target['id']
     if screen == 'codex-app-signin':
         raise RuntimeError(f"That tab shows Codex's app sign-in dialog. Run dismiss --pane {pane} first.")
+    if screen == 'codex-rate-nudge':
+        raise RuntimeError("That tab shows Codex's rate-limit model question again. Try close again.")
     # The coordinator never closes a tab while someone views it. An owner keeps its earlier close.
     if role == 'coordinator' and watching(pane):
         raise RuntimeError('Someone views that tab now. Try again later.')
@@ -483,12 +485,14 @@ def dismiss(target, detail, *, run, capture, screen_write, body):
     send_key = auto_resume._bound(run, server)
     with screen_write(target, body):
         pane_transition.check(pane)
-        detail['case'] = 'codex-app-signin'
         styled = _capture_screen(target, run, capture, detail)
-        if detail['screen'] != 'codex-app-signin' or not target.get('writable'):
+        dialog = DIALOGS.get(detail['screen'])
+        detail['case'] = detail['screen'] if dialog else 'codex-app-signin'
+        if dialog is None or not target.get('writable'):
             raise RuntimeError(_screen_refusal(target, detail['version']))
-        menu = terminal_input.verified_numbered_menu(target, styled, app_signin=True)
+        menu = terminal_input.verified_numbered_menu(target, styled, dialog=dialog)
         revision = terminal_input.menu_digest(menu)
+        choice, label = terminal_input.DIALOGS[dialog]
         key_attempted = False
 
         def menu_run(args, **kwargs):
@@ -505,7 +509,7 @@ def dismiss(target, detail, *, run, capture, screen_write, body):
 
         _audit_start(detail)
         try:
-            terminal_input.menu_choose(target, 2, label='Back', revision=revision, run=menu_run, app_signin=True)
+            terminal_input.menu_choose(target, choice, label=label, revision=revision, run=menu_run, dialog=dialog)
         except auto_resume.ServerChanged as exc:
             if key_attempted:
                 detail['outcome'] = 'unknown'
@@ -520,8 +524,38 @@ def dismiss(target, detail, *, run, capture, screen_write, body):
     return {'accepted': True}
 
 
+# Screens that dismiss may answer, by stuck_screen kind: the terminal_input.DIALOGS name.
+DIALOGS = {'codex-app-signin': 'app-signin', 'codex-rate-nudge': 'rate-nudge'}
+NUDGE_WAIT = 5  # seconds for Codex to show its input box after "Keep current model"
+
+
+def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write, body, fresh, status, sleep,
+                     timeline, last_turn, user_prompt_at, watching):
+    """Before a close: on Codex's rate-limit model question (B1214), pick "Keep current model", the choice that changes
+    nothing, then wait for the idle input box so the normal close reads its draft exactly. Returns the current target.
+    Any other screen: no key, the same target."""
+    _capture_screen(target, run, capture, detail)
+    if detail['screen'] != 'codex-rate-nudge':
+        return target
+    # A close that will refuse must not write to the terminal. Run every close check that needs no screen first, as if
+    # the question were gone: the viewer, the conversation, and the coordinator's finished check. close() runs them
+    # all again on the idle screen.
+    close_case(target, {'state': 'Idle'}, None, record, run, server=None, role=role, timeline=timeline,
+               last_turn=last_turn, user_prompt_at=user_prompt_at, watching=watching, version=detail['version'])
+    dismiss(target, detail, run=run, capture=capture, screen_write=screen_write, body=body)
+    for _ in range(int(NUDGE_WAIT / .1)):
+        sleep(.1)
+        current = next((entry for entry in fresh() if entry['id'] == target['id']), None)
+        if current is None:
+            raise ValueError(ENDED)
+        if status(current).get('state') == 'Idle':
+            return current
+    raise RuntimeError('Tether picked "Keep current model" in that tab, but its input box did not come back. '
+                       'Try close again.')
+
+
 def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt_at, watching, web_draft, screen_write,
-        capture=None, write_note=None, clock=time.time):
+        capture=None, write_note=None, clock=time.time, sleep=time.sleep):
     pane = helper_tabs._pane(body)
     action, source = body['action'], body.get('session')
     detail = dict(action=action, outcome='refused', case=None, screen=None, digest=None, caller=source,
@@ -546,6 +580,11 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt
             if action == 'dismiss':
                 result = dismiss(target, detail, run=run, capture=capture, screen_write=screen_write, body=body)
             else:
+                if target['agent'] == 'codex':
+                    target = _pass_rate_nudge(target, detail, record=record, role=role, run=run, capture=capture,
+                                              screen_write=screen_write, body=body, fresh=fresh, status=status,
+                                              sleep=sleep, timeline=timeline, last_turn=last_turn,
+                                              user_prompt_at=user_prompt_at, watching=watching)
                 if via == 'owner':
                     stack.enter_context(undo_store.acting('agent', helper_tabs.visible_name(caller) or ''))
                     stack.enter_context(undo_store.step())

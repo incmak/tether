@@ -2196,7 +2196,7 @@ class HookRouteTests(unittest.TestCase):
         def choose(target, choice, **details):
             self.assertTrue(server.SEND_LOCK.locked())
             self.assertEqual((target['id'], choice, details['label']), ('%2', 2, 'Back'))
-            menu = terminal.verified_numbered_menu(target, frame, app_signin=True)
+            menu = terminal.verified_numbered_menu(target, frame, dialog='app-signin')
             self.assertEqual(details['revision'], terminal.menu_digest(menu))
 
         with patch.object(server, 'fresh_sessions', self.world.fresh), \

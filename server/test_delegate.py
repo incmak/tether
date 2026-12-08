@@ -681,6 +681,30 @@ class LaunchTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 delegate.launch_command(entry(), 'codex', path, name, profile=profile)
 
+    def test_agent_started_codex_hides_the_rate_limit_nudge(self):
+        # B1214: nobody answers Codex's "Switch to <model>?" nudge in a tab an agent started.
+        path = self.root / 'prompt.md'
+        suffix = f' "$(cat {shlex.quote(str(path))})"'
+        flag = ' -c notice.hide_rate_limit_model_nudge=true'
+        self.assertEqual(delegate.launch_command(entry(), 'codex', path, 'Task', agent_started=True), 'codex' + flag + suffix)
+        self.assertEqual(delegate.launch_command(entry(), 'codex', path, 'Task', profile='foundry', model='m', effort='high',
+                                                 agent_started=True),
+                         "codex -p foundry -m m -c model_reasoning_effort=high" + flag + suffix)
+        for agent in ('claude', 'antigravity'):
+            with self.subTest(agent=agent):
+                self.assertNotIn('hide_rate_limit', delegate.launch_command(entry(), agent, path, 'Task', agent_started=True))
+
+    def test_start_hides_the_nudge_only_in_tabs_an_agent_or_a_review_opens(self):
+        def typed(**kwargs):
+            run = self.placement_run('')
+            with patch.object(delegate.helper_tabs, 'write_record'):
+                delegate.start(entry(), body(agent='codex', **kwargs.pop('fields', {})), '/project', run=run, **kwargs)
+            return ' '.join(' '.join(call.args[0]) for call in run.call_args_list if '-l' in call.args[0])
+        source = entry()
+        self.assertIn('hide_rate_limit_model_nudge=true', typed(owner=delegate.helper_tabs.new_record(source)))
+        self.assertIn('hide_rate_limit_model_nudge=true', typed(fields={'review': 'new'}))
+        self.assertNotIn('hide_rate_limit', typed(by_user=True))
+
     def test_commands_pass_and_quote_effort(self):
         path = self.root / 'prompt.md'
         suffix = f' "$(cat {shlex.quote(str(path))})"'

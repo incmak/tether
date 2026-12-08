@@ -21,9 +21,11 @@ import auto_resume
 import backlog_release
 import groups
 import helper_tabs
+import optimizations
 import paths
 import review_links
 import task_tree
+import terminal_input
 from terminal_input import UUID
 
 IDLE = 3 * 60 * 60      # three hours for advisors and linked reviewers
@@ -136,10 +138,25 @@ def _owner(record):
     return record.get('owner_pane'), record.get('owner_thread')
 
 
-def _idle_duration():
-    if IDLE < 60 * 60:
-        return f'{IDLE // 60} minutes'
-    return f'{IDLE // (60 * 60)} hours'
+def quiet(entry, status, run):
+    """Idle or Shell. A Codex tab that shows only its rate-limit model question also counts: nobody answers that in a
+    helper tab, and the close presses no key (B1214). Any other prompt keeps the tab open."""
+    state = status(entry).get('state')
+    if state in QUIET:
+        return True
+    if state != 'Input needed' or entry.get('agent') != 'codex':
+        return False
+    try:
+        frame = terminal_input.capture(entry, run, styled=True)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        return False
+    return terminal_input.verified_numbered_menu(entry, frame, dialog='rate-nudge') is not None
+
+
+def _idle_duration(limit):
+    if limit < 60 * 60:
+        return f'{limit // 60} minutes'
+    return f'{limit // (60 * 60)} hours'
 
 
 class Closer:
@@ -150,10 +167,10 @@ class Closer:
         self.since = {}      # (pane, condition) -> when the close condition was first seen
         self.last_sweep = float('-inf')
 
-    def _idle(self, pane, entry, record, status, watching, now):
+    def _idle(self, pane, entry, record, status, watching, now, run):
         if entry is None:
             return 0
-        if status(entry).get('state') not in QUIET or watching(pane):
+        if not quiet(entry, status, run) or watching(pane):
             self.active[pane] = now
             return 0
         base = self.active.setdefault(pane, now)
@@ -179,17 +196,20 @@ class Closer:
             return []
         by_id = {entry['id']: entry for entry in entries}
         links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
-        try:
-            waiting = review_links.escalated(entries)
-        except OSError:
-            waiting = set()
+        idle_limit, waiting = 30 * 60, set()
+        if optimizations.enabled('keep-helpers-open'):
+            idle_limit = IDLE
+            try:
+                waiting = review_links.escalated(entries)
+            except OSError:
+                pass
         worker_of = {}
         workers_by_reviewer = {}
         for worker, reviewers in links.items():
             for reviewer, state in reviewers.items():
                 worker_of[reviewer] = worker
                 workers_by_reviewer.setdefault(reviewer, {})[worker] = state
-        idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now)
+        idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now, run)
                 for pane, (record, _, _) in panes.items()}
         self.active = {pane: when for pane, when in self.active.items() if pane in panes}
         seen = set()
@@ -197,7 +217,8 @@ class Closer:
         for pane, (record, role, group_by) in panes.items():
             if record is None or pane not in by_id:
                 continue  # not a helper, or a discovery miss
-            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by, waiting=waiting)
+            found = self._reason(pane, record, role, by_id, panes, worker_of, idle, group_by,
+                                 waiting=waiting, idle_limit=idle_limit)
             if found is None:
                 continue
             condition, reason, wait = found
@@ -256,17 +277,17 @@ class Closer:
             return False
         try:
             with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
-                def quiet():
+                def still_quiet():
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement
-                            and status(entry).get('state') in QUIET and not watching(pane)
+                            and quiet(entry, status, run) and not watching(pane)
                             and (worker is None or (status(worker).get('state') in QUIET and not watching(worker['id']))))
 
-                if not quiet():
+                if not still_quiet():
                     return False
 
                 def recheck():
-                    if not quiet() or (worker is not None and review_links.unreviewed_work(worker, entry, self.scope)):
+                    if not still_quiet() or (worker is not None and review_links.unreviewed_work(worker, entry, self.scope)):
                         raise helper_tabs.Stale('The helper is no longer quiet or is being viewed.')
 
                 import undo  # here: undo.py imports this module
@@ -285,7 +306,8 @@ class Closer:
             if lock is not None:
                 lock.release()
 
-    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by='', *, waiting=frozenset()):
+    def _reason(self, pane, record, role, by_id, panes, worker_of, idle, group_by='', *,
+                waiting=frozenset(), idle_limit=IDLE):
         """(condition, reason, wait) when a close condition holds now, else None."""
         quiet = idle[pane]
         if record.get('kind') == 'own' and record.get('moved_by') == 'user':
@@ -304,12 +326,12 @@ class Closer:
             if worker in waiting:
                 return None
             # A linked reviewer waits for the next turn; close it only when both tabs have been quiet a long time.
-            if min(quiet, idle.get(worker, quiet)) >= IDLE:
+            if min(quiet, idle.get(worker, quiet)) >= idle_limit:
                 worker_entry = by_id.get(worker)
                 if worker_entry is not None and review_links.unreviewed_work(worker_entry, by_id[pane], self.scope):
                     return None
-                return 'idle', f'the review has been idle for {_idle_duration()}', 0
+                return 'idle', f'the review has been idle for {_idle_duration(idle_limit)}', 0
             return None
-        if role in ADVISOR and quiet >= IDLE:
-            return 'idle', f'the advisor has been idle for {_idle_duration()}', 0
+        if role in ADVISOR and quiet >= idle_limit:
+            return 'idle', f'the advisor has been idle for {_idle_duration(idle_limit)}', 0
         return None

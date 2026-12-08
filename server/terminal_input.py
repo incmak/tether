@@ -1532,12 +1532,19 @@ def _open_claude_ask(entry):
         return None
 
 
-def verified_numbered_menu(entry, frame, *, parse_screen=None, app_signin=False):
-    """Keep numbered display parsing separate from the evidence required to write."""
+# Codex dialogs that Tether may dismiss, and the one (choice, label) it may pick in each. Never the choice that writes
+# config, such as the nudge's "never show again".
+DIALOGS = {'app-signin': (2, 'Back'), 'rate-nudge': (2, 'Keep current model')}
+
+
+def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
+    """Keep numbered display parsing separate from the evidence required to write. dialog: a DIALOGS name; the frame
+    must show that dialog."""
     parse_screen = parse_screen or _parse_screen
-    if app_signin:
-        if entry['agent'] == 'codex':
-            return parse_screen(choice_state.numbered_prompt, frame, 'codex')
+    if dialog is not None:
+        if entry['agent'] == 'codex' and dialog in DIALOGS:
+            menu = parse_screen(choice_state.numbered_prompt, frame, 'codex')
+            return menu if menu and menu.get('dialog') == dialog else None
         return None
     if entry['agent'] == 'codex':
         return parse_screen(choice_state.codex_numbered_menu, frame)
@@ -1601,13 +1608,13 @@ def menu_digest(menu):
 
 
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
-                current_prompt=None, revision=None, app_signin=False):
+                current_prompt=None, revision=None, dialog=None):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
     Claude's own-answer row, and then every later tap types more ("344"). So: read the cursor row, press Up or Down
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
     its old text is removed first. With a digest, verify the full prompt and preserve drafts."""
-    if app_signin and (choice != 2 or label != 'Back' or answer is not None or not revision):
-        raise ValueError('The app sign-in dialog can only be dismissed with Back.')
+    if dialog is not None and ((choice, label) != DIALOGS.get(dialog) or answer is not None or not revision):
+        raise ValueError('Tether can dismiss that dialog only with its safe option.')
 
     def confirm_cursor(index, typed=None):
         if not look(typed, writing=True)[0][index]['selected']:
@@ -1615,7 +1622,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
 
     def press(*keys, index, typed=None, check=False):
         with ask_bridge.screen_reply(entry):
-            if entry['agent'] == 'claude' or check or app_signin:
+            if entry['agent'] == 'claude' or check or dialog is not None:
                 confirm_cursor(index, typed)
             run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
@@ -1623,8 +1630,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if writing:
             verify(entry, run)
         frame = capture(entry, run, styled=True)
-        menu = (verified_numbered_menu(entry, frame, app_signin=True) if app_signin
-                else verified_numbered_menu(entry, frame))
+        menu = verified_numbered_menu(entry, frame, dialog=dialog)
         if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)
@@ -3526,13 +3532,15 @@ def _draft_picker_title(agent, screen, styled, lines):
 class _DraftRows(list):
     """Visual rows, with the bounds the same snapshot could prove."""
 
-    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False):
+    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False,
+                 claude_wrap=False):
         super().__init__(rows)
         self.complete = complete
         self.height = height
         self.width = width
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
+        self.claude_wrap = claude_wrap
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
@@ -3804,7 +3812,8 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     aligned = aligned and all(not row or row.startswith('  ') for row in continuation)
     draft = _DraftRows([first, *(row.removeprefix('  ') for row in continuation)],
                        complete=complete and aligned, width=width, height=len(lines),
-                       scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap)
+                       scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap,
+                       claude_wrap=agent == 'claude')
     complete = draft.complete
     if scroll_margin and not any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
@@ -4632,8 +4641,13 @@ def _pending_draft(draft, message):
     if getattr(draft, 'exact_codex_wrap', False):
         return _codex_draft_matches(draft, message)
     width = getattr(draft, 'width', None)
+    # Claude wraps with wrap-ansi {hard: true, trim: false}. After a row that fills the width, the break space opens the
+    # next row. capture-pane does not show it, but it takes one cell, so that row holds width - 1 (B1204).
+    claude_wrap = getattr(draft, 'claude_wrap', False)
     offset = 0
+    lead = 0
     for index, row in enumerate(draft):
+        row_lead, lead = lead, 0
         if not message.startswith(row, offset):
             return False
         offset += len(row)
@@ -4647,12 +4661,13 @@ def _pending_draft(draft, message):
         following = draft[index + 1]
         if width is None or width <= 0 or not row or not following:
             return False
-        cells = _terminal_columns(row)
+        cells = _terminal_columns(row) + row_lead
         if separator == ' ':
             word = re.split(r'[ \n]', message[offset + 1:], maxsplit=1)[0]
             if not word or cells + 1 + _terminal_columns(word) <= width:
                 return False
             offset += 1
+            lead = int(claude_wrap and cells == width)
         # A wide character that does not fit moves to the next row and leaves the last cell empty.
         elif (not separator or row[-1].isspace() or following[0].isspace()
               or cells > width or cells + _terminal_columns(following[0]) <= width):
@@ -5327,6 +5342,9 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         command = antigravity_command(credential)
     if arguments:
         command += ' ' + shlex.join(arguments)
+    if any(ord(char) < 32 or ord(char) == 127 for char in command):
+        # The paste must read back as one shell line; a newline or other control character would not.
+        raise ValueError('The launch command must be one line without control characters.')
     prompt = idle_shell_prompt(entry, run)
     if prompt is None:
         raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')

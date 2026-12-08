@@ -11,6 +11,7 @@ import delegate
 from live import ANSI
 import paths
 from projects import ProjectError
+import roles
 import tether_zone
 from work_fix import LAUNCH_ERRORS
 
@@ -153,7 +154,7 @@ def start(profile_name, agent, version, item, result_dir, rows, *, entries, fold
 
         task = (f'Run /usr/bin/python3 {shlex.quote(str(repo / "server/agent_backlog_cli.py"))} start {item} first. '
                 f'Then read {path} and AGENTS.md, and do the work through review and deploy. Use a worktree for code.')
-        body = dict(agent='claude', message=task, name=tab_name(item, agent, version),
+        body = dict(roles.tether_tab(), message=task, name=tab_name(item, agent, version),
                     session=anchor['id'], thread=anchor.get('thread'))
         delegate.validate(body, entries)
         with lock:

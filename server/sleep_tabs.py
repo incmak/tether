@@ -103,6 +103,7 @@ BLOCKERS = {
     'identity': ('FINAL', CHANGED),
     'dead': ('FINAL', 'The pane has exited.'),
     'friday_draft': ('FINAL', 'This tab belongs to a Friday draft.'),
+    'friday_ask': ('FINAL', 'This tab belongs to the Friday Ask helper.'),
     'keep_awake': ('FINAL', 'Keep awake is on for this tab.'),
     'busy': ('FINAL', 'The agent is busy or Tether could not confirm that it is idle.'),
     'permission': ('FINAL', 'Answer the pending approval first.'),
@@ -388,6 +389,8 @@ def _role_blockers(entry, run):
         raise RuntimeError('Tab options are unavailable.')
     if row.role == agents.FRIDAY_DRAFT_ROLE:
         yield 'friday_draft'
+    elif row.role == agents.FRIDAY_ASK_ROLE:
+        yield 'friday_ask'
     elif row.role.startswith('coordinator'):
         yield 'coordinator'
     elif row.raw or row.role:
@@ -479,7 +482,7 @@ def eligibility(entry, thread, *, entries, web_draft, browser_grant, run=subproc
             veto(reason)
             return None
 
-    for blocker in ('friday_draft', 'keep_awake', 'coordinator'):
+    for blocker in ('friday_draft', 'friday_ask', 'keep_awake', 'coordinator'):
         if entry.get(blocker):
             veto(_reason(blocker))
     if activity is not None:

@@ -436,6 +436,39 @@ class SubmitTimingTests(unittest.TestCase):
             self.assert_refuses_unverified_input(
                 picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
 
+    def test_claude_skill_arguments_before_enter(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Hello.', 'Check the second option.'):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                proof = {}
+                terminal.submit(self.entry, f'/grill-me {words}', run, proof=proof)
+                self.assertEqual(proof, {'delivered': True})
+                self.assertEqual(len(self.enters), 1)
+
+    def test_claude_skill_cursor_does_not_hide_a_changed_draft(self):
+        captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
+        for words in ('Different words.', 'Hello. '):
+            with self.subTest(words=words):
+                self.reset_pane('claude')
+                screen = captured.replace('Hello.', words)
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                        return Mock(stdout=screen)
+                    return self.run_tmux(command, **kwargs)
+
+                with self.assertRaises(terminal.DraftUnverified):
+                    terminal.submit(self.entry, '/grill-me Hello.', run)
+                self.assertFalse(self.enters)
+
     def test_claude_model_picker_during_settle_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
 
@@ -1567,6 +1600,27 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertIs(caught.exception.__cause__, problem)
         self.assertIn('paste-buffer', self.commands)
         self.assertFalse(self.enters)
+
+
+class SafeDialogChoiceTests(unittest.TestCase):
+    def test_rate_nudge_takes_only_keep_current_model(self):
+        # B1214: option 3 would write the user's Codex config, and option 1 would switch the model.
+        frame = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge/nudge_120.ansi').read_text()
+        entry = {'agent': 'codex', 'id': '%2'}
+        menu = terminal.verified_numbered_menu(entry, frame, dialog='rate-nudge')
+        self.assertIsNotNone(menu)
+        self.assertIsNone(terminal.verified_numbered_menu(entry, frame, dialog='app-signin'))
+        self.assertIsNone(terminal.verified_numbered_menu({'agent': 'claude', 'id': '%2'}, frame, dialog='rate-nudge'))
+        self.assertEqual(terminal.DIALOGS['rate-nudge'], (2, 'Keep current model'))
+        revision = terminal.menu_digest(menu)
+        run = Mock()
+        for choice, label in ((1, 'Switch to gpt-6-luna'), (3, 'Keep current model (never show again)'),
+                              (2, 'Back'), (3, 'Keep current model')):
+            with self.subTest(choice=choice, label=label), self.assertRaisesRegex(ValueError, 'safe option'):
+                terminal.menu_choose(entry, choice, label=label, revision=revision, run=run, dialog='rate-nudge')
+        with self.assertRaisesRegex(ValueError, 'safe option'):
+            terminal.menu_choose(entry, 2, label='Keep current model', revision=None, run=run, dialog='rate-nudge')
+        run.assert_not_called()
 
 
 class NumberedDraftTests(unittest.TestCase):

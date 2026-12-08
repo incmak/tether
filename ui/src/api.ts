@@ -507,8 +507,11 @@ export type TemporaryMode = 'collapsed' | 'open' | 'hidden'
 export interface HistoryDir { dir: string; count: number; temporary?: boolean }
 export interface HiddenData { temporary: TemporaryMode; temporaryCount: number; dirs: { dir: string; count: number }[]; chats: { id: string; agent: ChatAgent; title: string; dir: string | null; time: string }[] }
 export interface HistoryData { chats: PastChat[]; total: number; next: number | null; counts: { all: number; claude: number; codex: number }; dirs: HistoryDir[]; temporary?: TemporaryMode; hiddenCount?: number }
-export interface UsageWindow { label: string; percent: number; resets_at: number | null }
-export interface UsageReport { windows: UsageWindow[]; reported_at: string | number | null; source?: 'live' }
+/** One plan limit (server/plan_usage.py). name: the agent's own wording (Claude /usage, Codex /status). headline: the
+ * window a single figure shows (Claude's is_active pick; for Codex the most used). severity: Claude's own grade. */
+export interface UsageWindow { label: string; percent: number; resets_at: number | null; name?: string; period?: string | null; headline?: boolean; severity?: string | null }
+/** session_limit: true when the account has a session (Claude) or 5-hour (Codex) limit, false when the reply lists none, null when unknown. */
+export interface UsageReport { windows: UsageWindow[]; reported_at: string | number | null; source?: 'live' | 'saved' | 'account'; session_limit?: boolean | null }
 export interface SavedAccount { number: number; email: string | null; org?: string | null; plan?: string | null; active: boolean; disabled?: boolean; windows: { label: string; percent: number; resets_at: string | null }[] }
 export interface SavedAccounts { available: boolean; claude: SavedAccount[]; codex: SavedAccount[] }
 // The provider for new Codex panes. ready: Foundry's profile and key command look set up on the server; hint says what is missing.

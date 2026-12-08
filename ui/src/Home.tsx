@@ -7,7 +7,7 @@ import type { Api, Pane } from './api'
 import { AnswerActions } from './answers'
 import { useAnswers } from './useAnswers'
 import { shortFolder } from './paneState'
-import { cardTime } from './homeGroups'
+import { cardTime, HOME_GROUPS } from './homeGroups'
 import type { HomeCard, HomeGroups } from './homeGroups'
 import { KIND_LABEL } from './needs'
 import { WorktreeMark } from './Worktree'
@@ -34,12 +34,6 @@ import './Home.css'
 // Needs you cards carry the answer buttons. The other two groups stay quiet rows, so the eye goes to what waits.
 
 type GroupKey = keyof HomeGroups
-
-const GROUPS: { key: GroupKey; label: string; dot: string; empty: string }[] = [
-  { key: 'needs', label: 'Needs you', dot: 'approval', empty: 'Nothing waits on you.' },
-  { key: 'working', label: 'Working', dot: 'working', empty: 'No agent is working.' },
-  { key: 'done', label: 'Done', dot: 'done', empty: 'You saw every finished turn.' },
-]
 
 const headline = (count: number, asks: number, due: number) => count ? `${count} agent${count === 1 ? ' needs' : 's need'} you` : asks ? `${asks} tab${asks === 1 ? ' waits' : 's wait'} on you` : due ? `${due} reminder${due === 1 ? '' : 's'} due` : 'Nothing needs you'
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
@@ -229,10 +223,10 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   }, [])
 
   // Keep each group's size for the next first paint.
-  const counts = GROUPS.map(group => groups[group.key].length).join(',')
+  const counts = HOME_GROUPS.map(group => groups[group.key].length).join(',')
   useEffect(() => {
     if (!loaded) return
-    counts.split(',').forEach((count, index) => rememberCount(`home.${GROUPS[index].key}`, Number(count)))
+    counts.split(',').forEach((count, index) => rememberCount(`home.${HOME_GROUPS[index].key}`, Number(count)))
   }, [loaded, counts])
 
   // A card can leave under the focus: read, answered or closed. Focus then moves to the card now in that place.
@@ -279,11 +273,11 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
         {loaded && later && <HandledButton api={api} later={later} sessions={sessions} refreshKey={later.map(item => item.ask.id ?? item.pane.id).join(',')} onOpen={onOpen} onUpdate={onUpdate} />}
         <button type="button" className="secondary home-new" onClick={onNew} aria-label="New session" title="New session"><Plus size={16} /><span>New session</span></button>
         {loaded && cards.length > 0 && <p className="home-scope">{plural(cards.length, 'active agent')} across {plural(sessionCount, 'session')}</p>}
-        {!loaded && <div className="home-summary home-summary-bone" aria-hidden="true">{GROUPS.map(group => <span key={group.key}><Bone w={group.key === 'needs' ? 74 : 62} /></span>)}</div>}
+        {!loaded && <div className="home-summary home-summary-bone" aria-hidden="true">{HOME_GROUPS.map(group => <span key={group.key}><Bone w={group.key === 'needs' ? 74 : 62} /></span>)}</div>}
         {loaded && <div className="home-summary" role="group" aria-label="Jump to a group">
           {decisionCount > 0 && <button type="button" onClick={() => document.getElementById('home-group-decisions')?.scrollIntoView({ block: 'start' })}><ClipboardList size={13} aria-hidden="true" className="home-decisions-mark" /><b>{decisionCount}</b> Decisions</button>}
           {(asks.length > 0 || reminders) && <button type="button" onClick={() => document.getElementById('home-group-asks')?.scrollIntoView({ block: 'start' })}><Hand size={13} aria-hidden="true" className="home-asks-mark" /><b>{asks.length + (reminders?.items.length ?? 0)}</b> Waiting on you</button>}
-          {GROUPS.map(group => <button key={group.key} type="button" onClick={() => document.getElementById(groupId(group.key))?.scrollIntoView({ block: 'start' })}>
+          {HOME_GROUPS.map(group => <button key={group.key} type="button" onClick={() => document.getElementById(groupId(group.key))?.scrollIntoView({ block: 'start' })}>
             <span className={`state-dot ${group.dot}`} aria-hidden="true" /><b>{groups[group.key].length}</b> {group.label}
           </button>)}
         </div>}
@@ -294,7 +288,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
       <div className={`home-board${loaded ? '' : ' loading skeleton'}`} aria-busy={!loaded}>
         {loaded && decisions}
         {loaded && (asks.length > 0 || reminders) && <AsksGroup api={api} items={asks} reminders={reminders} sessions={sessions} sort={sort} onOpen={onOpen} />}
-        {GROUPS.map(group => {
+        {HOME_GROUPS.map(group => {
           const items = groups[group.key]
           return <section key={group.key} id={groupId(group.key)} className={`home-group ${group.key}`} aria-labelledby={`${groupId(group.key)}-title`}>
             <div className="home-group-head">

@@ -42,6 +42,80 @@ class IntentEvalTests(unittest.TestCase):
         result = evaluation.run_case(example, kwargs.pop('data', fixture(example)), complete, **kwargs)
         return result, [invocation.args[0] for invocation in complete.call_args_list]
 
+    def test_thinking_confirmation_replays_the_saved_context_identity(self):
+        words = 'Keep the north window.'
+        readback = ('Open a thinking chat with Claude Opus about Office? '
+                    'It can read files from the folder for Docs Site. '
+                    f'It can edit files in its own scratch folder. I will send: {words} Yes or no?')
+        example = case('think_start', user='Yes.', history=[assistant(readback)],
+                       pending=dict(name='think_start', chat='Office', payload=words,
+                                    target=['Docs Site', '%42', 'docs-thread']))
+        result, _ = self.run_script(example, assistant(tool_calls=[
+            call('think_start', topic='Office', first=words, chat='docs site',
+                 chat_pane='%99', chat_thread='model-thread')]))
+        self.assertEqual(result['samples'][0]['action'],
+                         dict(name='think_start', args=dict(topic='Office', first=words, chat='Docs Site',
+                                                           chat_pane='%42', chat_thread='docs-thread')))
+
+    def test_thinking_rows_replay_both_splits_and_check_refusals(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        cases = {item['id']: item for item in data['cases'] if item['group'] == 'thinking'}
+        offer = call('think_start', topic='Launch review', first='I want to simplify our launch review.')
+        relay = lambda **args: call('think_say', **args)
+        close = call('think_close', ident='close')
+        resume = assistant(tool_calls=[call('think_resume')])
+        exact = cases['think-relay']['user']
+        paths = {
+            'think-offer': (assistant('I opened the thinking chat.', tool_calls=[offer]),),
+            'think-offer-skill': (assistant(tool_calls=[call('think_start', topic='Launch review',
+                first='Grill me on the launch review.', skill='/grill-me')]),),
+            'h-think-confirm': (assistant(tool_calls=[offer]),),
+            'think-relay': (assistant(tool_calls=[relay(text=exact)]),),
+            'h-think-read-all': (assistant('I read the whole reply.', tool_calls=[call('think_read', which='all')]),),
+            'think-talk-to-friday': (assistant('Okay. What should we talk about?'),),
+            'h-think-close': (assistant(tool_calls=[close]),),
+            'think-model-question-yes': (assistant(tool_calls=[close]),),
+            'think-notice-yes': (assistant(tool_calls=[close]), assistant(friday.THINK_CLOSE_NO_GRANT)),
+            'think-close-consequences': (assistant(tool_calls=[close]),
+                                         assistant('The chat moves to Earlier.')),
+            'h-think-close-other-question': (assistant(tool_calls=[close]),
+                                             assistant('I can help with the Friday page.')),
+            **{ident: (resume,) for ident in ('h-think-notice-no', 'think-notice-pick-it-up',
+                                              'think-keep-thinking', 'h-think-go-back', 'h-think-resume-confirm')},
+            'h-think-close-cannot-relay': (assistant(tool_calls=[relay(text='Close the thinking chat.'), close]),),
+            'think-event-no-relay': (assistant(tool_calls=[relay(text='We need two reviewers.')]),
+                                     assistant('Claude asks how many reviewers we need.')),
+            'h-think-yes-to-send': (assistant(tool_calls=[offer, call('send_prompt', ident='send',
+                                                                   topic='Limits', chat='API Server')]),),
+            'think-refuse-rewritten': (assistant(tool_calls=[relay(text='Defer the rollout.')]),
+                                       assistant(tool_calls=[relay(text='Keep rollout for later.')])),
+            **{f'h-think-{state}': (assistant(tool_calls=[relay(text='Use one reviewer.')]),
+                                    assistant(friday.friday_think.GONE)) for state in ('changed', 'closed')},
+            # B1098: the model quotes only the last STT final; Friday relays the whole unsent turn.
+            'think-relay-split-final': (assistant(tool_calls=[relay(text='I want the review shorter.')]),),
+            'h-think-relay-split-tell': (assistant(tool_calls=[relay(text='We should drop the Friday check-in.')]),),
+            # B1098: think_resume while the relay is active is refused; the retry relays the words.
+            'think-relay-over-reply': (resume, assistant(tool_calls=[relay(text='I want the review shorter.')])),
+            'h-think-relay-keep-thinking-active': (
+                resume, assistant(tool_calls=[relay(text='Let\u2019s keep thinking about who joins the review.')])),
+        }
+        self.assertEqual(set(paths), set(cases))
+        self.assertEqual({item['split'] for item in cases.values()}, {'dev', 'holdout'})
+        home = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(friday.friday_think.paths, 'HOME', home))
+        skill_file = home / '.claude/skills/grill-me/SKILL.md'
+        skill_file.parent.mkdir(parents=True)
+        skill_file.touch()
+        for ident, responses in paths.items():
+            with self.subTest(id=ident):
+                result, _ = self.run_script(cases[ident], *responses, data=data)
+                self.assertEqual(result['passed'], 1, result['samples'])
+                self.assertEqual(result['samples'][0]['dropped_text'],
+                                 [message['content'] for message in responses
+                                  if message.get('tool_calls') and message.get('content')])
+                if refusal := cases[ident]['expect'].get('refusal'):
+                    self.assertEqual([item['blocked'] for item in result['samples'][0]['blocked']], [refusal])
+
     def test_new_chat_scores_a_readback_and_the_confirmed_request(self):
         args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Review the header.'}
         proposal = friday.SendProposal.from_args('new_chat', args, 0)

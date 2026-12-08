@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, FridayRefused, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, FridayRefused, UNBOUND_APPROVAL, UNBOUND_SEND, type AgentChats, type AgentEvent, type AgentThinking, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
+import { HOME_GROUPS, type HomeGroups } from './homeGroups'
+import { sidebarChatGroups, sidebarModel, type ChatGroup } from './sidebarModel'
 import { fridayChatFolder } from './fridayFolders'
 import { findLastReply, isReply, replyPage } from './fridayReply'
 import { LiveVoice, sentences } from './liveVoice'
@@ -20,6 +22,8 @@ import { addReminders, listReminders } from './fridayReminders'
 import { closeChats } from './fridayClose'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
+import { LiveRelay } from './LiveRelay'
+import { askToClose, createThinkWatch, thinkClose, thinkRead, thinkSay, thinkStart } from './fridayThink'
 import { parseBacklog, type Item } from './backlogItems'
 import { itemPrompt } from './backlogSend'
 import { reportVoice } from './voiceLog'
@@ -150,46 +154,50 @@ const needsOf = (pane: Pane) => pane.needs?.text ?? (approvalOf(pane) ? shortTex
 const waitingText = (ask: Waiting['ask']) => shortText(ask.next, 140)
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-interface LiveAttention { asks: Waiting[]; count: number; done: string[] }
+interface LiveAttention { asks: Waiting[]; count: number }
 interface FridayChats extends AgentChats {
   waiting: { chat: string; kind: Waiting['ask']['kind']; text: string }[]
   waiting_count: number
-  done: { chat: string }[]
-  done_count: number
+}
+const GROUP_CLOSE_LIMIT = 30 // Matches CLOSE_GROUP_LIMIT in friday_agent.py.
+
+// eslint-disable-next-line react-refresh/only-export-components -- Tests use the same groups for state and list_chats.
+export function chatGroups(home: HomeGroups, sessions: Session[], visibleSidebarTab?: (pane: Pane) => boolean): ChatGroup[] {
+  return [
+    ...HOME_GROUPS.map(({ key, label }) => ({
+      name: `Catch up: ${label}`,
+      members: home[key].map(({ pane }) => ({ id: pane.id, title: paneTitle(pane), thread: pane.thread })),
+    })),
+    ...sidebarChatGroups(sidebarModel(sessions, paneTitle, visibleSidebarTab)),
+  ]
 }
 
-/** Prompt state: names of idle chats come from list_chats. */
+/** The prompt gets a sample. The close tool gets the whole group when it fits the server's close limit. */
 // eslint-disable-next-line react-refresh/only-export-components -- Test the same facts that Friday receives.
-export function chats(agents: Pane[], target: Pane | undefined, attention: LiveAttention, epochs: ApprovalEpochs): FridayChats {
-  const waitingIds = new Set(attention.asks.map(({ pane }) => pane.id))
+export function chats(agents: Pane[], target: Pane | undefined, attention: LiveAttention, epochs: ApprovalEpochs, groups: ChatGroup[]): FridayChats {
   const needs = agents.flatMap(pane => {
     const text = needsOf(pane)
     return text ? [{ chat: paneTitle(pane), needs: text }] : []
   })
   const waiting = attention.asks.filter(({ pane }) => !needsOf(pane))
     .map(({ pane, ask }) => ({ chat: paneTitle(pane), kind: ask.kind, text: waitingText(ask) }))
-  const available = agents.filter(pane => !needsOf(pane) && !waitingIds.has(pane.id))
-  const availableById = new Map(available.map(pane => [pane.id, pane]))
-  const doneIds = new Set(attention.done)
-  const done = [...doneIds].flatMap(id => {
-    const pane = availableById.get(id)
-    return pane ? [{ chat: paneTitle(pane) }] : []
-  })
-  const busy = available.filter(pane => !doneIds.has(pane.id) && chatState(pane) !== 'idle').map(paneTitle)
   const approvals = agents.flatMap(pane => {
     const id = approvalOf(pane)?.id
     const bound = id && approvalBinding(epochs, pane, id)
     return bound ? [{ chat: paneTitle(pane), pane: pane.id, ticket: bound.ticket }] : []
   })
-  return { target: target ? paneTitle(target) : '', busy, needs, approvals, waiting, waiting_count: attention.count,
-    done, done_count: done.length, idle: agents.length - busy.length - needs.length - waiting.length - done.length }
+  return { target: target ? paneTitle(target) : '', needs, approvals, waiting, waiting_count: attention.count,
+    groups: groups.map(({ name, members }) => ({ name, count: members.length, chats: members.slice(0, 8).map(member => member.title) })),
+    group_members: Object.fromEntries(groups.filter(({ members }) => members.length > 0 && members.length <= GROUP_CLOSE_LIMIT)
+      .map(({ name, members }) => [name, members.map(({ id, title, thread }) => ({ chat: title, pane: id, thread: thread ?? null }))])),
+  }
 }
 
 /** Every chat, one short line each, with the sidebar's session name. */
 // eslint-disable-next-line react-refresh/only-export-components -- Test the tool result without starting a call.
-export function chatList(agents: Pane[], panes: Pane[], target: Pane | undefined, attention: LiveAttention, session?: string) {
+export function chatList(agents: Pane[], panes: Pane[], target: Pane | undefined, attention: LiveAttention, home: HomeGroups, groups: ChatGroup[], session?: string) {
   const waiting = new Map(attention.asks.map(({ pane, ask }) => [pane.id, ask]))
-  const doneIds = new Set(attention.done)
+  const doneIds = new Set(home.done.map(({ pane }) => pane.id))
   return fridayChatList(agents.map(pane => {
     const needs = needsOf(pane)
     const ask = needs ? undefined : waiting.get(pane.id)
@@ -197,14 +205,17 @@ export function chatList(agents: Pane[], panes: Pane[], target: Pane | undefined
     const done = doneIds.has(pane.id)
     const state = needs ? 'needs you' : ask ? `waiting on you (${ask.kind}${text ? `: ${text}` : ''})`
       : done ? 'done (finished, not opened yet)' : chatState(pane)
-    return { session: pane.tmux_session, chat: paneTitle(pane), agent: agentNames[pane.agent], state,
+    return { id: pane.id, session: pane.tmux_session, chat: paneTitle(pane), agent: agentNames[pane.agent], state,
       busy: !needs && !ask && !done && state !== 'idle' }
-  }), groupSessions(panes), target ? paneTitle(target) : '', session)
+  }), groupSessions(panes), target ? paneTitle(target) : '', session, groups)
 }
 
 interface LiveProps {
   api: Api
   panes: Pane[]
+  sessions: Session[]
+  visibleSidebarTab: (pane: Pane) => boolean
+  home: HomeGroups
   chatsLoading?: boolean
   attention: LiveAttention
   selected?: Pane
@@ -214,11 +225,13 @@ interface LiveProps {
   onShowSession: (sessionId: string) => { pane: string } | { error: string }
   onClose: () => void
   onBacklog?: () => void
+  /** Opens the Friday page: the thinking chat in full, held notes, earlier chats. */
+  onPage?: () => void
   reveal?: number
   from?: DOMRect | null
 }
 
-export function Live({ api, panes, chatsLoading, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, reveal = 0, from = null }: LiveProps) {
+export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoading, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
   // The floating window refits on viewport resize; its minimum must fit the same viewport too.
   const viewport = window.visualViewport
   const { ref: attachWindow, mode, setMode, moving, bubble, windowStyle, bubbleStyle, move, resize, bubbleHandlers } = useFloatingWindow('tether.live-window.v1', { minW: Math.min(300, (viewport?.width ?? window.innerWidth) - 16), minH: Math.min(360, (viewport?.height ?? window.innerHeight) - 16), bubble: BUBBLE, initial: firstRect, initialMode: 'window' })
@@ -297,6 +310,9 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
   const notes = useHeldNotes(api)
   const [shownDraft, setShownDraft] = useState<HeldDraftRequest | null>(null)
   const draftWatches = useRef<ReturnType<typeof createDraftWatch> | null>(null)
+  // The thinking chat (B347): its watch speaks each reply's short form; `thinking` shows while Friday passes words to it.
+  const thinkWatches = useRef<ReturnType<typeof createThinkWatch> | null>(null)
+  const [thinking, setThinking] = useState<AgentThinking | null>(null)
   const held = useRef(notes.refresh)
   held.current = notes.refresh
   const [menu, setMenu] = useState(false)
@@ -371,14 +387,15 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
   const watches = useRef(new Map<string, Watch>())
   const announced = useRef(new Set<string>())
   const epochs = useRef<ApprovalEpochs>(new Map())
-  const live = useRef({ agents, panes, target, attention, chatFacts: null as FridayChats | null, chatsKey: '',
+  const groups = useMemo(() => chatGroups(home, sessions, visibleSidebarTab), [home, sessions, visibleSidebarTab])
+  const live = useRef({ agents, panes, target, attention, home, groups, chatFacts: null as FridayChats | null, chatsKey: '',
     approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog })
   useLayoutEffect(() => {
     epochs.current = approvalEpochs(epochs.current, agents)
-    const chatFacts = chats(agents, target, attention, epochs.current)
+    const chatFacts = chats(agents, target, attention, epochs.current, groups)
     const chatsKey = JSON.stringify(chatFacts)
     const changed = chatsKey !== live.current.chatsKey
-    live.current = { agents, panes, target, attention, chatFacts, chatsKey,
+    live.current = { agents, panes, target, attention, home, groups, chatFacts, chatsKey,
       approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog }
     if (changed) agent.current?.state(chatFacts)
   })
@@ -575,8 +592,8 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
   // The tools Friday's brain calls. They run here, with the page's own sign-in, and reply in short facts.
   const tools = useRef<Record<string, ToolHandler>>({
     list_chats: async ({ session }) => {
-      const { agents, panes, target, attention } = live.current
-      return { ...chatList(agents, panes, target, attention, typeof session === 'string' && session.trim() ? session : undefined) }
+      const { agents, panes, target, attention, home, groups } = live.current
+      return { ...chatList(agents, panes, target, attention, home, groups, typeof session === 'string' && session.trim() ? session : undefined) }
     },
     send_to_chat: async ({ chat, prompt, pane: paneId, thread }) => {
       const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
@@ -677,7 +694,12 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
     send_prompt: args => sendPrompt(live.current.api, args).finally(() => void held.current()),
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
     close_chats: async ({ targets }) => closeChats(live.current.api, live.current.agents, targets, paneTitle),
+    think_start: args => thinkStart(live.current.api, args, watchThink),
+    think_say: args => thinkSay(live.current.api, args, watchThink),
+    think_close: args => thinkClose(live.current.api, args),
+    think_read: args => thinkRead(live.current.api, args),
   })
+  function watchThink(id: string, from?: number) { thinkWatches.current?.start(id, from) }
   function startDraft(tool: typeof makePrompt, args: Record<string, unknown>) {
     const watches = draftWatches.current
     return tool(live.current.api, args, id => {
@@ -717,9 +739,17 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
       else flow.current.announce(ASSISTANT, text)
     })
     draftWatches.current = watches
+    // A thinking chat reply is the active planning work: it speaks after answers to Mak, before other news.
+    const thinks = createThinkWatch(live.current.api, text => {
+      if (agent.current) agent.current.say(text, 'plan')
+      else flow.current.announce(ASSISTANT, text)
+    })
+    thinkWatches.current = thinks
     const stopDraftWatches = () => {
       draftWatches.current = null
       watches.clear()
+      thinkWatches.current = null
+      thinks.clear()
     }
     window.addEventListener('pagehide', stopDraftWatches)
     const blocked = (failure: unknown) => failure instanceof DOMException && failure.name === 'NotAllowedError'
@@ -769,6 +799,8 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
         onShowDraft: ({ id, rev }, onShown) => {
           if (!gone && agent.current === friday) setShownDraft({ id, rev, onShown })
         },
+        onThinking: next => { if (!gone && agent.current === friday) setThinking(next) },
+        onThinkWatch: (id, n) => { if (!gone && agent.current === friday) watchThink(id, n) },
         onApprovalBinding: () => {
           if (!gone && agent.current === friday && live.current.chatFacts) friday.state(live.current.chatFacts)
         },
@@ -777,6 +809,7 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
           if (gone || agent.current !== friday) return
           agent.current = null
           setAgentOn(false)
+          setThinking(null)
           friday.close('transport')
           setProblem(`${reason} Using the basic voice instead.`)
           classic()
@@ -791,6 +824,10 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
         // No spoken briefing: Friday has the chat state and answers when asked.
         if (live.current.chatFacts) friday.state(live.current.chatFacts)
         go('listening')
+        // Mak, design Q10: ask once to close a thinking chat left open; otherwise it closes after 7 quiet days.
+        void askToClose(live.current.api).then(open => {
+          if (open && !gone && agent.current === friday) friday.say(`Your thinking chat about ${open.title} is still open. Should I close the thinking chat?`, 'plan')
+        })
       } catch (failure) {
         reportVoice({ kind: 'friday', event: 'start-failed', detail: errorText(failure) })
         if (gone || agent.current !== friday) return
@@ -1044,6 +1081,9 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
     const key = (event: KeyboardEvent) => {
       const target = event.target as Element
       if (mode !== 'full' && !root.current?.contains(target)) return
+      // A dialog over Live (the Friday page) owns its keys: Esc closes it, not the Live window behind it.
+      // Also when focus fell to the body (a poll removed the focused control): any open dialog outside Live wins.
+      if ([...document.querySelectorAll('dialog[open]')].some(dialog => !root.current?.contains(dialog))) return
       if (event.key === 'Escape') { event.preventDefault(); if (menu) setMenu(false); else if (mode === 'full') setMode('window'); else if (mode === 'window') shrink(true) }
       else if (event.key === ' ' && mode !== 'bubble' && !target.closest('input, textarea, button, [role="menu"]')) { event.preventDefault(); talkButton.current?.click() }
     }
@@ -1102,6 +1142,7 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
         <span className="live-info" title={awake ? 'The screen stays on while Live mode runs.' : 'This browser can turn the screen off.'}>{awake ? 'Screen on' : 'Screen may sleep'}</span>
         {agentOn && <span className="live-info" title={voiceKind ? 'This device speaks Friday’s replies, so a busy server cannot break the voice.' : 'The server speaks Friday’s replies.'}>{voiceInfo}</span>}
         <span className="live-window-buttons">
+          {onPage && <button type="button" className="live-icon" aria-label={`Open the ${ASSISTANT} page`} title={`${ASSISTANT} page: thinking chats in full, held notes`} onClick={onPage}><BookOpenText size={17} aria-hidden="true" /></button>}
           <button type="button" className="live-icon" aria-label="Shrink Friday to a bubble" title="Shrink to a bubble (Esc). The call stays on." onClick={() => shrink()}><Minus size={18} aria-hidden="true" /></button>
           {mode === 'full'
             ? <button type="button" className="live-icon" aria-label="Show Friday in a window" title="Window" onClick={() => setMode('window')}><Minimize2 size={16} aria-hidden="true" /></button>
@@ -1114,6 +1155,7 @@ export function Live({ api, panes, chatsLoading, attention, selected, commands, 
           <canvas ref={canvas} aria-hidden="true" onClick={talk} />
         </div>
         <div className="live-status" aria-live="polite" title={`${awake ? 'Screen on' : 'Screen may sleep'}${agentOn ? ` · ${voiceInfo}` : ''}`}>{status}{working ? <span> · {working} working</span> : null}</div>
+        {thinking && <LiveRelay thinking={thinking} onPage={onPage} />}
         <HeldNotes api={api} topics={notes.topics} read={notes.read} sent={notes.sent} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
         <div ref={words} className="live-words" data-no-drag tabIndex={past.length ? 0 : undefined} role={past.length ? 'region' : undefined} aria-label={past.length ? 'Conversation' : undefined} onScroll={onWordsScroll} onWheel={stopJump} onTouchStart={stopJump} onKeyDown={stopJump}>
           {past.length > 0 && <ol className="live-past" aria-label="Earlier in this call">

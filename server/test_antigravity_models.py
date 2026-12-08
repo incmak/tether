@@ -211,6 +211,20 @@ class AntigravityModelsTests(unittest.TestCase):
         for value in (str(key), 'fake-project'):
             self.assertNotIn(value, raw)
 
+    def test_a_list_for_the_sign_in_that_is_not_current_still_publishes(self):
+        # The catalog asks for every sign-in's list: Google while the key is chosen, and the key while Google is.
+        provider._write(provider.KEY_FILE, KEY)
+        provider.choose('gemini')
+        self.assertEqual(catalog.models(None), [])
+        self.join_worker()
+        self.assertEqual(catalog.models(None), GOOGLE_ROWS)
+        provider.choose('google')
+        self.runner.return_value = completed(GEMINI_STDOUT)
+        self.assertEqual(catalog.models(provider.GEMINI_KEY), [])
+        self.join_worker()
+        self.assertEqual(catalog.models(provider.GEMINI_KEY), GEMINI_ROWS)
+        self.assertEqual(self.runner.call_count, 2)
+
     def test_key_replaced_during_a_refresh_files_the_list_under_the_key_that_ran(self):
         provider._write(provider.KEY_FILE, KEY)
         provider.choose('gemini')

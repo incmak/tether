@@ -49,9 +49,9 @@ class NotesError(ValueError):
 
 
 @contextlib.contextmanager
-def _locked(folder):
+def _locked(folder, *, lock_name='.lock'):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with file_lock.exclusive(folder / '.lock'):
+    with file_lock.exclusive(folder / lock_name):
         yield
 
 
@@ -143,8 +143,8 @@ def _visible(topic, now):
     return topic['state'] == 'open' or topic['sent_at'] >= now - SENT_AGE
 
 
-def _raw_topics(source):
-    """The exact JSON of each topic, including whitespace and escapes within the record."""
+def _raw_records(source, collection):
+    """The exact JSON of each record, including whitespace and escapes within it."""
     decoder = json.JSONDecoder()
     skip = re.compile(r'[ \t\r\n]*').match
     index = skip(source, skip(source).end() + 1).end()  # the file is a parsed object
@@ -152,14 +152,14 @@ def _raw_topics(source):
     while source[index] != '}':
         key, end = decoder.raw_decode(source, index)
         index = skip(source, skip(source, end).end() + 1).end()
-        if key == 'topics':
+        if key == collection:
             start = index
         _, end = decoder.raw_decode(source, index)
         index = skip(source, end).end()
         if source[index] == '}':
             break
         index = skip(source, index + 1).end()
-    index = skip(source, start + 1).end()  # the last "topics" value is the array the decoder used
+    index = skip(source, start + 1).end()  # the last value is the array the decoder used
     while source[index] != ']':
         _, end = decoder.raw_decode(source, index)
         yield source[index:end]
@@ -213,7 +213,7 @@ def _load(folder, now, *, strict=False, include_expired=False):
                     pass
             if not _valid(topic):
                 if raw_records is None:
-                    raw_records = list(_raw_topics(source))
+                    raw_records = list(_raw_records(source, 'topics'))
                 order.append(raw_records[index])
                 continue
             _number_notes(topic)
@@ -228,7 +228,11 @@ def _load(folder, now, *, strict=False, include_expired=False):
 
 
 def _save(folder, data):
-    remaining = {id(topic): topic for topic in data['topics']}
+    _save_records(folder, data, 'notes', 'topics')
+
+
+def _save_records(folder, data, filename, collection):
+    remaining = {id(record): record for record in data[collection]}
     records = []
     for record in data['order']:
         if isinstance(record, str):
@@ -236,15 +240,15 @@ def _save(folder, data):
         elif id(record) in remaining:
             records.append(remaining.pop(id(record)))
     records.extend(remaining.values())
-    fd, temp = tempfile.mkstemp(prefix='.notes-', dir=folder)
+    fd, temp = tempfile.mkstemp(prefix=f'.{filename}-', dir=folder)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            stream.write(f'{{\n "version": 1,\n "next": {data["next"]},\n "topics": [')
+            stream.write(f'{{\n "version": 1,\n "next": {data["next"]},\n "{collection}": [')
             if records:
                 stream.write('\n  ' + ',\n  '.join(record if isinstance(record, str) else
                              json.dumps(record, indent=1).replace('\n', '\n  ') for record in records) + '\n ')
             stream.write(']\n}\n')
-        os.replace(temp, folder / 'notes.json')
+        os.replace(temp, folder / f'{filename}.json')
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temp)
@@ -577,7 +581,7 @@ def handles(path):
 
 
 def friday_target(handler, *, draft_runtime, close_refusal=None):
-    """close=1 (B613): the target also carries 'refusal', why Friday may not close that chat, or None."""
+    """For close=1, accept an exact pane and thread and return a close refusal or None."""
     import command_history
     import friday_drafts
 
@@ -585,10 +589,18 @@ def friday_target(handler, *, draft_runtime, close_refusal=None):
         if not command_history.friday_authorized(handler):
             handler.respond(403, {'error': 'Friday access refused.'})
             return
-        query = parse_qs(urlsplit(handler.path).query)
-        chat = query.get('chat', [''])[0]
-        check = close_refusal if query.get('close') == ['1'] and close_refusal is not None else None
-        handler.respond(200, friday_drafts.resolve(chat, runtime=draft_runtime(), check=check))
+        query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+        chat = next((name for name in query.get('chat', []) if name), '')
+        close = [value for value in query.get('close', []) if value] == ['1']
+        if close and ('pane' in query or 'thread' in query):
+            panes, threads = query.get('pane', []), query.get('thread', [])
+            if len(panes) != 1 or len(threads) != 1 or not panes[0].strip() or not threads[0].strip():
+                raise NotesError('Use one pane and thread to check a group member.')
+            target = friday_drafts.resolve_close_member(chat, panes[0], threads[0], runtime=draft_runtime(),
+                                                        check=close_refusal)
+        else:
+            target = friday_drafts.resolve(chat, runtime=draft_runtime(), check=close_refusal if close else None)
+        handler.respond(200, target)
     except NotesError as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except OSError:

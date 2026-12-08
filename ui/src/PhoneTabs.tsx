@@ -28,6 +28,7 @@ export interface PhoneNavigationProps {
   waiting?: number
   onScreen: (screen: Screen) => void
   onLive?: (event?: { currentTarget: Element | null }) => void
+  onFriday?: () => void
   browser?: PhoneBrowser
 }
 
@@ -35,7 +36,7 @@ export function PhoneTabs(props: PhoneNavigationProps) {
   return <nav className="phone-tabbar" aria-label="Tether"><PhoneNavigation {...props} /></nav>
 }
 
-export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
+export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFriday, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
   const [moreTarget, setMoreTarget] = useState<Element | 'inline' | null>(null)
   const more = moreTarget !== null
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -100,8 +101,8 @@ export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, browser
         <span className="phone-tab-icon"><Globe size={22} aria-hidden="true" />{browserState && <span className={`phone-tab-dot${browser.asking ? ' asking' : ''}`} aria-hidden="true" />}</span>
         <span>Browser</span>{browserState && <small>{browser.asking ? 'An agent needs you' : 'Agents are using it'}</small>}
       </button>}
-      {/* The assistant's panel grows from the More tab. */}
-      {onLive && <button type="button" role="menuitem" onClick={() => choose(() => onLive({ currentTarget: moreButton.current }))}>
+      {/* The assistant's page (B347), with its call button; without it, the call panel grows from the More tab. */}
+      {(onFriday || onLive) && <button type="button" role="menuitem" onClick={() => choose(() => onFriday ? onFriday() : onLive?.({ currentTarget: moreButton.current }))}>
         <span className="phone-tab-icon"><AudioLines size={22} aria-hidden="true" /></span><span>{ASSISTANT}</span>
       </button>}
     </div>

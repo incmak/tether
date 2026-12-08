@@ -14,8 +14,10 @@ import caller_pane
 import delegate
 import groups
 import helper_tabs
+import optimizations
 import paths
 import review_links
+import roles
 import self_close
 import tab_tidy
 import task_tree
@@ -301,10 +303,49 @@ def _mark_done(body, tree_factory):
     return 200, {'done': True, 'pane': pane, 'by': 'agent'}
 
 
+# The role a start fills (B1203 2c). The server sets it; a body cannot choose the role whose paid switch applies.
+HELPER_ROLES = {'advisor': 'advisor', 'second-advisor': 'second'}
+
+
+def _role_choice(role, caller_agent):
+    try:
+        return roles.pick(role, caller_agent)
+    except roles.RoleError as exc:
+        raise ValueError(str(exc)) from None
+
+
 def _start_request(body, caller):
     request = dict(body, thread=caller.get('thread'))
     request.pop('credential', None)
-    request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
+    test = body.get('test') is True
+    role = body.get('role')
+    request['launch_role'] = 'test' if test else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs'
+    caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude'
+    if 'agent' not in body:
+        if body.get('review') == 'new' and body.get('model') is None:
+            # Auto reviewer (3A): another agent than the worker, neither used up nor paid. A named model belongs to
+            # the worker's agent, so a start with a model and no agent keeps that agent.
+            try:
+                request['agent'] = roles.auto_agent('normal', caller.get('agent'))
+            except roles.RoleError as exc:
+                raise ValueError(str(exc)) from None
+        elif test:
+            request['agent'], signin = _role_choice('test', caller_agent)
+            if signin is not None and 'signin' not in body:
+                request['signin'] = signin
+        else:
+            request['agent'] = caller_agent
+    elif request['launch_role'] in ('advisor', 'second') and 'signin' not in body:
+        choice = roles.read()['roles'][request['launch_role']]
+        if choice['agent'] == request['agent'] and choice['signin'] != 'auto':
+            request['signin'] = choice['signin']
+    if request['agent'] == 'antigravity' and 'agent' not in body:
+        # The Test role names Antigravity: its only agent route is Vertex, a paid one, so the role's paid switch rules.
+        if 'signin' not in body:
+            request.pop('signin', None)
+        if not roles.paid_allowed('test', 'antigravity', antigravity_provider.VERTEX):
+            raise ValueError('The Test role names Antigravity, which runs on Vertex AI, and paid is off for it. '
+                             'Mak turns it on in Settings, or name an agent with --agent.')
     if request['agent'] == 'antigravity':
         if body.get('test') is not True:
             raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
@@ -331,7 +372,11 @@ def _test_start_check(body):
 
 
 def _test_mark(request, body):
-    return {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+    mark = {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+    if 'signin' in request:
+        # Only when given: test tabs started before 2c have no sign-in in their mark and stay reusable.
+        mark['signin'] = request['signin']
+    return mark
 
 
 def _test_tabs(caller, entries, run):
@@ -438,6 +483,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             result = 409, {'error': str(exc)}
         handler.respond(*result)
         return
+    stale_tests = []
     if action == 'start' and 'test' in body:
         _test_start_check(body)
         entries = sessions()
@@ -446,14 +492,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             raise ValueError('That session has ended. Select another tab.')
         request = _start_request(body, caller)
         delegate.validate(request, entries)
-        try:
-            reused, stale_tests = _reuse_test_tab(handler, body, caller, entries, run=run, status=status,
-                                                  send=send, last_reply=last_reply, lock=lock)
-        except helper_tabs.Stale as exc:
-            handler.respond(409, {'error': str(exc)})
-            return
-        if reused:
-            return
+        if optimizations.enabled('reuse-test-tabs'):
+            try:
+                reused, stale_tests = _reuse_test_tab(handler, body, caller, entries, run=run, status=status,
+                                                      send=send, last_reply=last_reply, lock=lock)
+            except helper_tabs.Stale as exc:
+                handler.respond(409, {'error': str(exc)})
+                return
+            if reused:
+                return
     if body.get('action') == 'start' and 'worktree' in body:
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)

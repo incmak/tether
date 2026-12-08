@@ -30,7 +30,7 @@ DETAIL_LIST_MAX = 50  # Matches review_links.MAX_LINKS. Importing review_links h
 KINDS = {
     'setting.codex_level': 'settings', 'setting.codex_run': 'settings',
     'setting.autonomy_level': 'settings', 'setting.reviewers': 'settings',
-    'setting.advisor': 'settings', 'setting.claude_advisor': 'settings',
+    'setting.advisor': 'settings', 'setting.claude_advisor': 'settings', 'setting.optimizations': 'settings',
     'setting.learning': 'settings', 'setting.automation': 'settings',
     'passkey.add': 'settings', 'passkey.remove': 'settings',
     'setting.urgent_calls': 'settings', 'setting.call_pin': 'settings',

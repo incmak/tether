@@ -114,3 +114,8 @@ diff is ignored.
 - Paths: `^server/(briskbot_calls|call_setup|call_driver|call_worker|urgent_call|urgent_call_api)\.py$|^server/deploy/tether-call\.service$`
 - Check: After the deploy, run `python3 scripts/check_calls.py` on the Tether host. It must exit 0: `available` (BriskBot connected) and `ready` (the speech worker answers) are both true on the live service. A test on a scratch store does not show this.
 - Incident: B350 (d5918d9d) shipped with calls off: the live service had no BriskBot settings and no call worker ran. The deploy check tested answers on a scratch store. Fix and in-app setup: B1143.
+
+## R18: A test or live probe never gives an agent the account home with test folders
+- Paths: `^server/(unittest_environment|unittest_isolated|test_tmux_isolation)\.py$`
+- Check: Run `test_unittest_isolation.AccountHomeGuardTest`. `isolate()` sets no `XDG_*_HOME`, so a child given another HOME uses that HOME's folders. A test fails when it changes a shell rc file or `.gitconfig` in the account home, or leaves a link out of the home or a mention of its temp folder in `~/.local/bin`. The failure prints the fix command; the guard never rewrites the link. Run `readlink ~/.local/bin/claude` after a live probe that starts Claude with the real HOME.
+- Incident: B1202, 2026-12-08. A one-off B1196 probe imported `unittest_isolated`, then started Claude in `private_tmux` with the real HOME. Claude kept the test `XDG_DATA_HOME` and linked the real `~/.local/bin/claude` into the temp folder. Every `claude` call failed until a hand repair.

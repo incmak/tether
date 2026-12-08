@@ -132,6 +132,27 @@ class MatchingPaneTests(unittest.TestCase):
         self.assertEqual((journal.pending, journal.closed), (pane, []))
 
 
+class QuietTests(unittest.TestCase):
+    def test_only_the_verified_codex_rate_nudge_counts_as_quiet_besides_idle(self):
+        # B1214: a helper on Codex's rate-limit model question is as quiet as an idle one; other prompts are not.
+        frame = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge/nudge_120.ansi').read_text()
+        signin = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        changed = frame.replace('2. Keep current model', '2. Keep current mode!')
+        codex, claude = {'id': '%2', 'agent': 'codex'}, {'id': '%2', 'agent': 'claude'}
+        for entry, state, screen, expected in (
+                (codex, 'Idle', None, True), (codex, 'Shell', None, True), (codex, 'Working', frame, False),
+                (codex, 'Approval', frame, False), (codex, 'Input needed', frame, True),
+                (codex, 'Input needed', changed, False), (codex, 'Input needed', signin, False),
+                (claude, 'Input needed', frame, False)):
+            with self.subTest(agent=entry['agent'], state=state, screen=screen is frame):
+                with patch.object(helper_close.terminal_input, 'capture', return_value=screen) as capture:
+                    self.assertIs(helper_close.quiet(entry, lambda _: {'state': state}, Mock()), expected)
+                if screen is None:
+                    capture.assert_not_called()
+        with patch.object(helper_close.terminal_input, 'capture', side_effect=subprocess.TimeoutExpired('tmux', 3)):
+            self.assertFalse(helper_close.quiet(codex, lambda _: {'state': 'Input needed'}, Mock()))
+
+
 class CloserTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.0]
@@ -487,6 +508,19 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.sweep(tmux), [])
         self.assertEqual(self.sweep(tmux, after=31 * 60), [])
         self.assertEqual(tmux.killed, [])
+
+    def test_turning_off_keep_helpers_open_restores_the_thirty_minute_rule(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        self.links = {'%1': ['%2']}
+        with patch.object(helper_close.review_links, 'escalated', return_value={'%1'}) as escalated:
+            self.assertEqual(self.sweep(tmux), [])
+            self.assertEqual(self.sweep(tmux, after=30 * 60), [])
+            with patch.object(helper_close.optimizations, 'enabled', return_value=False) as enabled:
+                self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                                 [('%2', 'the review has been idle for 30 minutes'),
+                                  ('%3', 'the advisor has been idle for 30 minutes')])
+            enabled.assert_called_once_with('keep-helpers-open')
+            self.assertEqual(escalated.call_count, 2)
 
     def test_escalated_read_error_uses_the_plain_idle_rule(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})

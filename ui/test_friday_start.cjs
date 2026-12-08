@@ -11,7 +11,8 @@ runInNewContext(ts.transpileModule(readFileSync('src/audioLevel.ts', 'utf8'), {
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
-function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve(), onShowDraft, onTurn = () => {}, onWarning } = {}) {
+function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork,
+  disconnect = Promise.resolve(), onShowDraft, onThinkWatch, onTurn = () => {}, onWarning } = {}) {
   const exports = {}
   const timeouts = new Map()
   const intervals = new Map()
@@ -67,7 +68,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     console,
   })
   const agent = new exports.FridayAgent({
-    tools: {}, onTurn, onWarning, onShowDraft,
+    tools: {}, onTurn, onWarning, onShowDraft, onThinkWatch,
     onClosed: reason => {
       closed.push(reason)
       agent.close('transport')
@@ -82,6 +83,7 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     disconnects: () => disconnects,
     channel: dc => { clientOptions.transport.dc = dc },
     showDraft: d => clientOptions.callbacks.onServerMessage({ t: 'show_draft', d }),
+    serverMessage: message => clientOptions.callbacks.onServerMessage(message),
     advance: async ms => {
       await settle()
       const end = now + ms
@@ -305,4 +307,5 @@ async function main() {
   console.log('Friday calls: warnings keep the call and the turn, fatal errors close once')
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+module.exports = { setup }
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

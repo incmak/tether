@@ -167,7 +167,7 @@ function HelperSheet({ role, data, value, busy, onChange, onClose }: { role: Rol
     </fieldset>}
     {provider && options.length > 0 && <fieldset className="choice helper-field" disabled={busy}><legend>Effort</legend>
       <div className="segmented effort-levels">{['auto', ...options].map(effort => <label key={effort}><input type="radio" name={`${id}-effort`} value={effort} checked={value.effort === effort} onChange={() => pick({ effort })} /><span>{effortLabel(effort)}</span></label>)}</div>
-      <p className="setting-note">Higher effort answers better and takes longer. Auto uses the model default.</p>
+      <p className="setting-note">Higher effort answers better and takes longer. Auto uses the model default. While Effort Ceiling is on (Settings › Optimizations), new tabs run at High at most.</p>
     </fieldset>}
     <p className="visually-hidden" role="status">{busy ? 'Saving' : 'Saved'}</p>
     <button type="button" className="primary create-button" onClick={onClose}>Done</button>

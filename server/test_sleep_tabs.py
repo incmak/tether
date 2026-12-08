@@ -365,7 +365,8 @@ class SleepTests(unittest.TestCase):
                          ['That tab has closed.'])
         for changes, reason in (({'agent': 'shell'}, 'Only Claude'), ({'agent': 'antigravity'}, 'Only Claude'),
                                 ({'thread': OTHER}, 'another chat'), ({'pending_conversation': True}, 'another chat'),
-                                ({'friday_draft': True}, 'Friday draft'), ({'keep_awake': True}, 'Keep awake')):
+                                ({'friday_draft': True}, 'Friday draft'), ({'friday_ask': True}, 'Friday Ask'),
+                                ({'keep_awake': True}, 'Keep awake')):
             with self.subTest(changes=changes):
                 self.reason(reason, self.entry | changes)
 
@@ -1401,6 +1402,7 @@ cwd = "worker"
                 'identity': lambda: write(env.registry, {'pid': 101, 'sessionId': OTHER}),
                 'dead': lambda: pane.update(pane_dead='1'),
                 'friday_draft': lambda: options.update({'%1': helper_tabs.PaneOptions(None, role='friday-draft')}),
+                'friday_ask': lambda: options.update({'%1': helper_tabs.PaneOptions(None, role='friday-ask')}),
                 'keep_awake': lambda: pane.update({sleep_state.KEEP_AWAKE: '1'}),
                 'busy': lambda: env.status.update(state='Working'),
                 'permission': lambda: env.status.update(approval={'kind': 'tool'}),

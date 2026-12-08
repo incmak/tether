@@ -551,6 +551,15 @@ class SessionControlTests(unittest.TestCase):
                 terminal.start_agent(entry, 'antigravity', run=run)
             self.assertIn('Could not confirm the launch command', str(ctx.exception))
 
+        # A multi-line command cannot read back as one shell line: refuse it before any tmux call.
+        for bad in ('two\nlines', 'carriage\rreturn', 'tab\there'):
+            tmux = Mock()
+            with patch.object(terminal, 'shell_prompt') as prompt, self.assertRaises(ValueError) as ctx:
+                terminal.start_agent(entry, 'claude', run=tmux, arguments=('--append-system-prompt', bad))
+            self.assertIn('one line', str(ctx.exception))
+            tmux.assert_not_called()
+            prompt.assert_not_called()
+
     def test_invalid_session_names_never_invoke_tmux(self):
         for name in ('', '../other', 'x; echo nope', '-option', 'x' * 65, ' lead', 'trail ', 'a.b', 'a:b', 'tab\tname'):
             with patch.object(terminal.subprocess, 'run') as run:

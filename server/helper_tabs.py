@@ -21,6 +21,7 @@ import time
 import unicodedata
 
 from antigravity_provider import VERTEX
+import optimizations
 import paths
 from agents import BOUND
 from terminal_input import UUID
@@ -245,6 +246,9 @@ def read_panes(run):
 
 
 def test_panes(options):
+    """Test panes excluded from person-facing notifications for this monitor pass."""
+    if not optimizations.enabled('quiet-test-tabs'):
+        return set()
     return {pane for pane, option in options.items() if is_test(option.record)}
 
 

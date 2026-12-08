@@ -12,7 +12,8 @@ import { useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
-import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability } from './backNav'
+import { goBack, goForward, reloadPage, setLocalNav, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability, type Place as NavPlace } from './backNav'
+import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
 import { recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
@@ -27,6 +28,7 @@ import './layouts.css'
 import './glass.css'
 import { PlanUsage, Sidebar, groupSessions, isArchived, isDone, needsYou, paneTitle, runningPanes, shownIndex, sortByPrefs, toggleArchive } from './Sidebar'
 import type { Session } from './Sidebar'
+import { hasTabRows, quietTabVisibility } from './sidebarModel'
 import { withColor, withGroup } from './Organize'
 import { PaneActions, ResumeChat, SessionActions, Settings } from './Sheets'
 import { NO_SELECTION, choose, keepLive, stamp } from './tabSelection'
@@ -88,7 +90,7 @@ import { useKeyboardState } from './keyboardState'
 import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
-import { Explorer, ExplorerPhone, Live, prefetchPanels, Share } from './lazyPanels'
+import { Explorer, ExplorerPhone, FridayPage, Live, prefetchPanels, Share } from './lazyPanels'
 import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
@@ -183,6 +185,9 @@ const subscribeVisibility = (notify: () => void) => {
 
 const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
 
+// One desktop history for this browser tab (paneHistory.ts).
+const workspaceHistory = createWorkspaceHistory()
+
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
   const [backlogHolds, setBacklogHolds] = useState(false)
@@ -268,6 +273,7 @@ function App() {
   const [project, setProject] = useState<{ session: string; pin?: string; group?: string } | null>(null)
   const [planSheet, setPlanSheet] = useState(false)
   const [liveMode, setLive] = useState(false)
+  const [fridayPage, setFridayPage] = useState(false)  // More › Friday: the thinking chat in full (B347)
   const [liveReveal, setLiveReveal] = useState(0)  // a new ask while Friday runs as a bubble opens its window again
   const [liveFrom, setLiveFrom] = useState<DOMRect | null>(null)  // the button that opened Friday: the window grows out of it
   const openLive = (event?: unknown) => {
@@ -557,10 +563,12 @@ function App() {
   }, [workspaceRoute, home, requestMode, pane?.id, slotKey, zoomed, unauthorized])
   const panesRef = useRef(panes)
   useLayoutEffect(() => { panesRef.current = panes })
+  // Back or Forward onto a browser entry. On the desktop it brings back the session layout the entry showed (B1207).
+  const restoreLayout = useRef<((place: NavPlace) => boolean) | null>(null)
   useEffect(() => {
     setPlaceHandler(place => {
       const id = panesRef.current.find(item => item.id === place.pane)?.id
-      if (id) update(() => ({ selected: id }))
+      if (!restoreLayout.current?.(place) && id) update(() => ({ selected: id }))
       setScreen(screenDestination(place.screen, id))
     })
     return () => setPlaceHandler(null)
@@ -574,6 +582,7 @@ function App() {
       else if (view === 'work:board' || view === 'work:needs') setWorkSheet(view === 'work:board' ? 'board' : 'needs')
       else if (view === 'settings') setSettings(true)
       else if (view === 'agents') setAgentsPage('list')
+      else if (view === 'friday') setFridayPage(true)
       else if (view === 'factory') setFactory(true)
       else if (view === 'lessons') setReviewing(true)
       else if (view === 'cleanup') setCleanup(true)
@@ -599,14 +608,45 @@ function App() {
   const navAvailable = useNavAvailability()
   const historyScreen = workspaceRoute && pane && !focusedMode ? undefined : screen
   const previousPlace = useRef<{ pane?: string; screen: Screen; slots: string[] }>({ screen, slots: [] })
+  // Desktop history (paneHistory.ts): each window's own steps and the layout steps, kept for this browser tab.
+  const shownSnap: Snap | null = view && pane ? {
+    desk: deskKey, selected: pane.id, count: view.slots.length as DesktopLayout['count'], stack: !!desk.stack && view.slots.length === 2, panes: view.slots, focus: view.focus,
+    guests: desk.guests, cols: desk.cols, row: desk.row, panels: desk.panels,
+  } : null
+  const shownKey = shownSnap ? JSON.stringify(shownSnap) : ''
   useEffect(() => {
     // Only the focused pane's mode request can delay recording its history.
     if (!historyScreen || (requestMode && requestMode !== appliedMode.current && targetsPane(requestMode, pane?.id))) return
-    const before = previousPlace.current
-    const focusOnly = before.screen === historyScreen && before.pane !== pane?.id && !!before.pane && !!pane?.id && before.slots.includes(before.pane) && before.slots.includes(pane.id)
-    setPlace({ pane: pane?.id, screen: historyScreen }, { push: !focusOnly })
-  }, [pane, historyScreen, requestMode])
+    const snap: Snap | null = shownKey ? JSON.parse(shownKey) : null
+    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null)
+    const last = previousPlace.current
+    // Off the desktop workspace: a focus move between two windows that show is not an entry.
+    const focusOnly = last.screen === historyScreen && last.pane !== pane?.id && !!last.pane && !!pane?.id && last.slots.includes(last.pane) && last.slots.includes(pane.id)
+    setPlace({ pane: pane?.id, screen: historyScreen, snap: snap ?? undefined }, write ?? { push: !focusOnly }, write?.at)
+  }, [pane, historyScreen, requestMode, shownKey])
   useEffect(() => { if (historyScreen) previousPlace.current = { pane: pane?.id, screen: historyScreen, slots: view?.slots ?? [] } })
+  // Show a stored layout (Back or Forward). Closed tabs drop out; with none open, nothing changes.
+  useLayoutEffect(() => {
+    const isLive = (id: string) => live.has(id)
+    const show = (snap: Snap) => {
+      const shown = fitSnap(snap, isLive, id => panesRef.current.find(item => item.id === id)?.tmux_session)
+      if (!shown) return null
+      setZoomed(false)
+      update(current => {
+        const stored = deskFor(current.layout, shown.desk)
+        return { selected: shown.selected, layout: withDesk(current.layout, shown.desk, { ...stored, count: shown.count, stack: shown.stack, panes: storeSlots(stored.panes, shown.panes),
+          focus: shown.focus, guests: shown.guests, cols: shown.cols ?? stored.cols, row: shown.row ?? stored.row, panels: shown.panels }) }
+      })
+      return shown
+    }
+    workspaceHistory.connect({ show, live: isLive })
+    restoreLayout.current = place => !!place.snap && workspaceHistory.restore(place.snap as Snap, place.screen)
+  })
+  // The in-app Back and Forward (buttons, keys, mouse) first take the focused window's own steps (backNav drain).
+  useEffect(() => {
+    setLocalNav(workspaceHistory.nav)
+    return () => setLocalNav(null)
+  }, [])
   // Desktop "Needs you" list (Inbox.tsx). Its show/hide switch is the shared layout.desktop.inbox pref.
   const desktop = !!view
   const agentBrowser = useAgentBrowser(api)
@@ -625,6 +665,20 @@ function App() {
   const groups = useMemo(() => homeGroups(panes, sessions, prefs.seen, readingId, asks), [panes, sessions, prefs.seen, readingId, asks])
   // Attention mode: the tabs whose ask waits on you (oldest first). The Home badge counts them with the open prompts.
   const now = useNow()
+  const [quietShown, setQuietShown] = useState<string[]>([])
+  const { activeOnly, archived, attention, pinned, seen } = prefs
+  const quietTabs = useMemo(() => {
+    const tabs = new Map<string, ReturnType<typeof quietTabVisibility>>()
+    if (!activeOnly) return tabs
+    for (const session of sessions) {
+      if (hasTabRows(session) && !pinned.includes(session.id) && !isArchived(session, archived)) {
+        tabs.set(session.id, quietTabVisibility(session, { seen, attention }, openId, now, quietShown.includes(session.id)))
+      }
+    }
+    return tabs
+  }, [activeOnly, archived, attention, pinned, seen, sessions, openId, now, quietShown])
+  const onToggleQuietTabs = (id: string) => setQuietShown(shown => shown.includes(id) ? shown.filter(other => other !== id) : [...shown, id])
+  const visibleSidebarTab = useCallback((tab: Pane) => quietTabs.get(tab.tmux_session)?.visible(tab) ?? true, [quietTabs])
   const waitSort = { order: prefs.waitingOrder ?? 'oldest', onOrder: (waitingOrder: WaitOrder) => update(() => ({ waitingOrder })) }
   // Only the visible tabs count, like Catch up: an archived tab never opens the deck or gets a card.
   const visiblePanes = useMemo(() => sessions.flatMap(item => item.panes), [sessions])
@@ -1195,7 +1249,7 @@ function App() {
     setDrawer(false)
     setTabTask({ pane: item.panes.find(entry => entry.id === prefs.lastPane[item.id]) ?? item.panes[0], at })
   }
-  const sidebarProps = { onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now, onDeck: () => setDeck(true), review, archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, sessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
+  const sidebarProps = { quietTabs, onToggleQuietTabs, onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now, onDeck: () => setDeck(true), review, archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, sessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
   // The command menu runs the same actions as the keys. A command shows only when it would do something now.
   const desktopKeys = wide && !files && !share
   const slotCommands: Command[] = view ? [
@@ -1262,6 +1316,7 @@ function App() {
     { label: 'Factory view', run: () => setFactory(true) },
     ...(canMessage ? [{ label: 'Message all sessions', run: () => setAgentsPage('message') }] : []),
     { label: `${ASSISTANT} Live mode: talk hands-free`, run: openLive },
+    { label: `${ASSISTANT} page`, run: () => setFridayPage(true) },
   ]
   // The phone shows no key hints: its sheets have no shortcut keys to learn.
   const commands = wide ? commandList : commandList.map(command => ({ ...command, key: undefined }))
@@ -1419,6 +1474,7 @@ function App() {
     : null
   const phoneNavigation: PhoneNavigationProps | null = wide ? null : {
     screen: home ? 'home' : screen, waiting: waitingCount, onScreen: chooseScreen, onLive: openLive,
+    onFriday: () => setFridayPage(true),
     browser: pane ? {
       // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
       onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else openBrowserSheet() },
@@ -1504,7 +1560,8 @@ function App() {
     {reviewing && <LessonsReview api={api} onClose={() => { setReviewing(false); void refreshReview() }} />}
     {cleanup && <CleanUp api={api} onClose={() => setCleanup(false)} />}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
-    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount, done: groups.done.map(card => card.pane.id) }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} sessions={sessions} visibleSidebarTab={visibleSidebarTab} home={groups} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={sessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}
       onSize={(key, size) => update(current => { const sizes = { ...current.panelSizes[lookId] }; if (size === null) delete sizes[key]; else sizes[key] = size; return { panelSizes: { ...current.panelSizes, [lookId]: sizes } } })}
