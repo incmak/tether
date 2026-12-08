@@ -50,6 +50,9 @@ def fingerprints():
                                                    # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
                                                    # checks them.
                                                    'codex_0.170.0_review_pointer',
+                                                   # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
+                                                   # checks them.
+                                                   'claude_2.1.339_full_row_wrap',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',

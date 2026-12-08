@@ -1,0 +1,2 @@
+Call the AskUserQuestion tool once with exactly this input, then stop. Do not do anything else.
+Input: {"questions": [{"header": "Order", "question": "Which fruit should the weekly order for the team kitchen start with? Pick the one fruit that should come first, because the order goes out on Friday morning and cannot change after that.", "multiSelect": false, "options": [{"label": "Apple", "description": "Red."}, {"label": "Pear", "description": "Green."}, {"label": "Plum", "description": "Purple."}]}]}
