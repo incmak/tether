@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { ChevronUp, Search, X } from 'lucide-react'
 import type { Pane } from './api'
 import type { DesktopLayout } from './prefs'
@@ -49,6 +49,15 @@ export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choi
 }
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
+// Targets that do their own thing on a click. A click anywhere else in a window puts the caret in its message box.
+const OWN_CLICK = 'a[href], button, input, textarea, select, summary, label, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="tab"], [role="option"], dialog, [draggable="true"]'
+
+function focusComposer(slot: Element) {
+  const box = slot.querySelector<HTMLTextAreaElement>('.composer textarea')
+  if (!box || box.disabled || box.readOnly || !box.getClientRects().length || box.closest('[inert]')) return
+  box.focus({ preventScroll: true })
+}
+
 export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = bare || zoomed ? slots.slice(focus, focus + 1) : slots
   const [lastSlotIds, setLastSlotIds] = useState<string[]>([])
@@ -82,6 +91,30 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
   }
   useEffect(() => () => cancelAnimationFrame(frame.current), [])
   const grid = useRef<HTMLDivElement>(null)
+  // The window that a press is about to focus. Its first click only focuses it (B1207: a click on the title of a
+  // window without the focus opened the Session details dialog, so the user had to close it and click again).
+  const activating = useRef<number | null>(null)
+  // Saved at pointerdown: some browsers send a click as a plain MouseEvent without pointerType.
+  const pressType = useRef('')
+  const clickSlot = (event: ReactMouseEvent<HTMLElement>, index: number) => {
+    const first = activating.current === index
+    activating.current = null
+    // Keyboard clicks (detail 0) keep their action: the Tab key already moved the focus into this window.
+    if (event.detail === 0 || event.button !== 0) return
+    const target = event.target as Element
+    const touch = pressType.current === 'touch'
+    if (first && target.closest('.chat-title')) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (!touch) focusComposer(event.currentTarget)
+      return
+    }
+    // Touch skips this: a tap on the chat must not open the on-screen keyboard.
+    if (touch || target.closest(OWN_CLICK) || !document.getSelection()?.isCollapsed) return
+    const active = document.activeElement
+    if (active && active !== document.body && active !== event.currentTarget && event.currentTarget.contains(active)) return
+    focusComposer(event.currentTarget)
+  }
   useLayoutEffect(() => {
     if (!bare) return
     cancelAnimationFrame(frame.current)
@@ -183,7 +216,9 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
             hidden={held || undefined}
             id={!held && (tabs || tabsOnTop) ? `workspace-slot-${bare ? 0 : index}` : undefined}
             data-slot={bare ? undefined : index} aria-label={interactive ? `Slot ${index + 1}` : undefined}
-            onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(interactive ? dropProps(index) : undefined)}>
+            onPointerDownCapture={interactive ? event => { activating.current = event.button === 0 && index !== focus ? index : null; pressType.current = event.pointerType; focusSlot?.() } : undefined}
+            onClickCapture={interactive ? event => clickSlot(event, index) : undefined}
+            onFocusCapture={focusSlot} {...(interactive ? dropProps(index) : undefined)}>
             {renderSlot(pane, index, count)}
             {interactive && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
             {interactive && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}

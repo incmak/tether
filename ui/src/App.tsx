@@ -12,7 +12,8 @@ import { useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
-import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability } from './backNav'
+import { goBack, goForward, reloadPage, setLocalNav, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability, type Place as NavPlace } from './backNav'
+import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
 import { recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
@@ -183,6 +184,9 @@ const subscribeVisibility = (notify: () => void) => {
 }
 
 const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
+
+// One desktop history for this browser tab (paneHistory.ts).
+const workspaceHistory = createWorkspaceHistory()
 
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
@@ -559,10 +563,12 @@ function App() {
   }, [workspaceRoute, home, requestMode, pane?.id, slotKey, zoomed, unauthorized])
   const panesRef = useRef(panes)
   useLayoutEffect(() => { panesRef.current = panes })
+  // Back or Forward onto a browser entry. On the desktop it brings back the session layout the entry showed (B1207).
+  const restoreLayout = useRef<((place: NavPlace) => boolean) | null>(null)
   useEffect(() => {
     setPlaceHandler(place => {
       const id = panesRef.current.find(item => item.id === place.pane)?.id
-      if (id) update(() => ({ selected: id }))
+      if (!restoreLayout.current?.(place) && id) update(() => ({ selected: id }))
       setScreen(screenDestination(place.screen, id))
     })
     return () => setPlaceHandler(null)
@@ -602,14 +608,45 @@ function App() {
   const navAvailable = useNavAvailability()
   const historyScreen = workspaceRoute && pane && !focusedMode ? undefined : screen
   const previousPlace = useRef<{ pane?: string; screen: Screen; slots: string[] }>({ screen, slots: [] })
+  // Desktop history (paneHistory.ts): each window's own steps and the layout steps, kept for this browser tab.
+  const shownSnap: Snap | null = view && pane ? {
+    desk: deskKey, selected: pane.id, count: view.slots.length as DesktopLayout['count'], stack: !!desk.stack && view.slots.length === 2, panes: view.slots, focus: view.focus,
+    guests: desk.guests, cols: desk.cols, row: desk.row, panels: desk.panels,
+  } : null
+  const shownKey = shownSnap ? JSON.stringify(shownSnap) : ''
   useEffect(() => {
     // Only the focused pane's mode request can delay recording its history.
     if (!historyScreen || (requestMode && requestMode !== appliedMode.current && targetsPane(requestMode, pane?.id))) return
-    const before = previousPlace.current
-    const focusOnly = before.screen === historyScreen && before.pane !== pane?.id && !!before.pane && !!pane?.id && before.slots.includes(before.pane) && before.slots.includes(pane.id)
-    setPlace({ pane: pane?.id, screen: historyScreen }, { push: !focusOnly })
-  }, [pane, historyScreen, requestMode])
+    const snap: Snap | null = shownKey ? JSON.parse(shownKey) : null
+    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null)
+    const last = previousPlace.current
+    // Off the desktop workspace: a focus move between two windows that show is not an entry.
+    const focusOnly = last.screen === historyScreen && last.pane !== pane?.id && !!last.pane && !!pane?.id && last.slots.includes(last.pane) && last.slots.includes(pane.id)
+    setPlace({ pane: pane?.id, screen: historyScreen, snap: snap ?? undefined }, write ?? { push: !focusOnly }, write?.at)
+  }, [pane, historyScreen, requestMode, shownKey])
   useEffect(() => { if (historyScreen) previousPlace.current = { pane: pane?.id, screen: historyScreen, slots: view?.slots ?? [] } })
+  // Show a stored layout (Back or Forward). Closed tabs drop out; with none open, nothing changes.
+  useLayoutEffect(() => {
+    const isLive = (id: string) => live.has(id)
+    const show = (snap: Snap) => {
+      const shown = fitSnap(snap, isLive, id => panesRef.current.find(item => item.id === id)?.tmux_session)
+      if (!shown) return null
+      setZoomed(false)
+      update(current => {
+        const stored = deskFor(current.layout, shown.desk)
+        return { selected: shown.selected, layout: withDesk(current.layout, shown.desk, { ...stored, count: shown.count, stack: shown.stack, panes: storeSlots(stored.panes, shown.panes),
+          focus: shown.focus, guests: shown.guests, cols: shown.cols ?? stored.cols, row: shown.row ?? stored.row, panels: shown.panels }) }
+      })
+      return shown
+    }
+    workspaceHistory.connect({ show, live: isLive })
+    restoreLayout.current = place => !!place.snap && workspaceHistory.restore(place.snap as Snap, place.screen)
+  })
+  // The in-app Back and Forward (buttons, keys, mouse) first take the focused window's own steps (backNav drain).
+  useEffect(() => {
+    setLocalNav(workspaceHistory.nav)
+    return () => setLocalNav(null)
+  }, [])
   // Desktop "Needs you" list (Inbox.tsx). Its show/hide switch is the shared layout.desktop.inbox pref.
   const desktop = !!view
   const agentBrowser = useAgentBrowser(api)
