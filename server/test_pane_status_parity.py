@@ -26,6 +26,10 @@ B637_CAPTURES = {'after_pull_multiline_60col', 'after_pull_paste', 'after_pull_w
                  'working_empty_queue_after_key'}
 
 
+def _without_dialog(prompt):
+    return prompt and {key: value for key, value in prompt.items() if key != 'dialog'}
+
+
 def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
@@ -50,6 +54,12 @@ def fingerprints():
                                                    # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
                                                    # checks them.
                                                    'codex_0.170.0_review_pointer',
+                                                   # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
+                                                   # test_tab_tidy and test_terminal_input check them.
+                                                   'codex_0.172.0_rate_nudge',
+                                                   # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
+                                                   # checks them.
+                                                   'claude_2.1.339_full_row_wrap',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
@@ -110,7 +120,8 @@ def fingerprints():
             stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
             entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
             observed = {
-                'choice': {agent: [choice_state.parse(frame, agent), choice_state.numbered_prompt(frame, agent),
+                # B1214 names the dialog that numbered_prompt read. The baseline compares the rest with origin/main.
+                'choice': {agent: [choice_state.parse(frame, agent), _without_dialog(choice_state.numbered_prompt(frame, agent)),
                                    choice_state.cursor_picker(frame, agent)] for agent in AGENTS},
                 'ask': choice_state.ask_current(frame),
                 'review': choice_state.ask_review(frame),

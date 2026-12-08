@@ -228,6 +228,9 @@ def _sanitize(row):
         for field in ('stall_notice', 'stall_notice_sent'):
             if row.get(field) != row.get('stalled'):
                 row.pop(field, None)
+        for field in DIALOG_FIELDS:
+            if row.get(field) is not True or 'reviewer_dialog' not in row:
+                row.pop(field, None)
         if 'stall_notice_sent' not in row:
             row.pop('stall_notice_at', None)
         if 'stall_notice' not in row:
@@ -2519,6 +2522,22 @@ def _send_undelivered_notice(link, error, cap, snapshot, entries, status, send, 
         link['undelivered_notice_sent'] = marker
 
 
+def _send_dialog_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    """Tell the worker once that its reviewer waits on a dialog, so the request is not sent."""
+    if link.get('reviewer_dialog_sent') or link.get('stalled'):
+        return
+    worker = entries.get(link['worker'])
+    reviewer = entries.get(link['reviewer'])
+    if (worker is None or reviewer is None or helper_tabs._thread(worker) != link.get('worker_thread')
+            or not _reviewer_ready(link, entries) or status(reviewer)['state'] not in DIALOG_STATES):
+        return
+    text = f"{UNDELIVERED_HEAD}A review request did not reach reviewer tab {link['reviewer']}: {DIALOG_REASON} {UNDELIVERED_TAIL}"
+    if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
+                    kind=UNDELIVERED_SOURCE, notice=('reviewer_dialog', True), intent=('reviewer_dialog_sent', True),
+                    guarded_send=request_send, ready_state=status):
+        link['reviewer_dialog_sent'] = True
+
+
 def _prompt_kind(marker):
     return marker if isinstance(marker, str) else marker[0]  # old stores have no send time
 
@@ -2666,6 +2685,10 @@ UNDELIVERED_HEAD = '[Tether review] '
 UNDELIVERED_REASON = 'Tether could not confirm that the reviewer tab got it.'
 UNDELIVERED_TAIL = ('The review is not approved: do not push, deploy or merge on it. Tell Mak in one line that the '
                     'review request waits in the reviewer tab, then stop and wait. Do not type in the reviewer tab.')
+# A reviewer that waits on a dialog or an approval cannot take a request. The worker hears it at once (B1214).
+DIALOG_STATES = ('Approval', 'Input needed')
+DIALOG_REASON = 'it waits on a dialog or an approval, so Tether cannot send the request.'
+DIALOG_FIELDS = ('reviewer_dialog', 'reviewer_dialog_sent')
 UNDELIVERED_PROMPT = re.compile(
     rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
@@ -3103,6 +3126,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link['seen_working'] = True
     summary = source == 'review-summary'
     stall_turn = source == 'review-stall'
+    # The worker's reply to a dialog notice is not new work, but the work it finished before still waits (B1214).
+    dialog_turn = source == UNDELIVERED_SOURCE and link.get('reviewer_dialog_sent', False)
     if (queued_resend and source in ('user', 'tether', 'review-feedback') and not clipped
             and started_at is not None and finished_at is not None
             and finished_at >= started_at >= link.get('resend_at', float('inf'))):
@@ -3161,7 +3186,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
     if source in NON_WORK_REVIEW_SOURCES:
-        if not stall_turn:
+        if not (stall_turn or dialog_turn):
             link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
             cap['agent_prompt'] = time.time()
@@ -3624,6 +3649,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
+        # A shared reviewer's dialog during another link's request belongs to that review; a stall card already
+        # told the worker.
+        if reviewer_state in DIALOG_STATES and clear(link['reviewer']) and not link.get('stalled'):
+            link['reviewer_dialog'] = True
+        else:
+            for field in DIALOG_FIELDS:
+                link.pop(field, None)
         ready = reviewer_state == 'Idle' or (
             recovery is None and not link.get('named_paused')
             and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
@@ -4155,6 +4187,9 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                             and updated.get('stall_notice') == notice):
                         _send_stall_notice(updated, notice, cap, snapshot, by_pane,
                                            fresh if fresh is not None else status, send, clear, delivery, request_send)
+                    if current.get('reviewer_dialog') and updated.get('reviewer_dialog'):
+                        _send_dialog_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
+                                            send, clear, delivery, request_send)
                 if updated is not None and updated != current:
                     if not updated['seen_working']:
                         updated.pop('working_since', None)

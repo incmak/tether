@@ -2094,7 +2094,8 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe(entries=entries, **states)
             self.assertLessEqual(sum(bool(link.get('awaiting')) for link in self.links()), 1)
 
-        tick(**{worker['id']: 'Working' for worker in workers}, **{'%12': 'Approval'})
+        # Unavailable, not Approval: a dialog in the reviewer sends each worker a notice (B1214).
+        tick(**{worker['id']: 'Working' for worker in workers}, **{'%12': 'Unavailable'})
         tick(**{worker['id']: 'Idle' for worker in workers})
         # All three requests survive more than the former fifteen-minute limit.
         for _ in range(160):
@@ -2246,8 +2247,13 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(**{'%13': 'Working'})
         for state in ('Approval', 'Input needed', 'Unavailable'):
             self.observe(**{'%13': 'Idle', '%12': state})
-            self.send.assert_not_called()
+            # B1214: a dialog in the reviewer gets one worker notice; the request itself waits.
+            for call in self.send.call_args_list:
+                self.assertEqual(call.args[0], self.worker)
+                self.assertIn('did not reach reviewer tab %12: it waits on a dialog', call.args[1])
+            self.assertLessEqual(self.send.call_count, 1)
             self.assertTrue(self.links()[0]['seen_working'])
+        self.send.reset_mock()
         self.reviewer['writable'] = False
         self.observe(**{'%12': 'Idle'})
         self.send.assert_not_called()
@@ -2270,11 +2276,46 @@ class ReviewLinksTests(unittest.TestCase):
         for _ in range(1000):
             self.observe(**{'%13': 'Idle'})
         self.assertTrue(self.links()[0]['seen_working'])
-        self.send.assert_not_called()
+        # B1214: the worker hears once that the reviewer waits on a dialog; 1000 ticks send no second notice.
+        self.send.assert_called_once_with(self.worker, ANY, 'Idle')
+        self.assertEqual(review_links._relay_source(self.send.call_args.args[1]), review_links.UNDELIVERED_SOURCE)
+        self.assertIn('did not reach reviewer tab %12: it waits on a dialog', self.send.call_args.args[1])
+        self.assertTrue(self.links()[0]['reviewer_dialog_sent'])
+        self.send.reset_mock()
         self.reply.return_value = 'Latest worker reply.'
         self.observe(**{'%12': 'Idle'})
         self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn('Latest worker reply.', self.send.call_args.args[1])
+        self.assertNotIn('reviewer_dialog', self.links()[0])
+        self.assertNotIn('reviewer_dialog_sent', self.links()[0])
+
+    def test_reviewer_dialog_notice_turn_keeps_the_request_for_the_idle_reviewer(self):
+        # B1214: the Codex rate-limit nudge left reviewers on "Input needed" and the link waited in silence.
+        self.observe(**{'%13': 'Working', '%12': 'Input needed'})
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_not_called()  # The first blocked tick stores the dialog; the next one sends.
+        self.observe()
+        self.send.assert_called_once_with(self.worker, ANY, 'Idle')
+        notice = self.send.call_args.args[1]
+        self.send.reset_mock()
+        # The worker answers the notice in its own turn. That turn is not new work and the request still waits.
+        self.turn_source = Mock(return_value=(review_links.UNDELIVERED_SOURCE, None, None))
+        self.observe(**{'%13': 'Working'})
+        self.observe(**{'%13': 'Idle'})
+        self.observe()
+        self.send.assert_not_called()
+        self.assertTrue(self.links()[0]['seen_working'])
+        self.reply.return_value = 'Work before the notice.'
+        self.observe(**{'%12': 'Idle'})
+        self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
+        self.assertNotIn(notice, self.send.call_args.args[1])
+        # A dialog while the reviewer holds this request is part of that review: no notice.
+        self.send.reset_mock()
+        for _ in range(3):
+            self.observe(**{'%12': 'Input needed'})
+        self.send.assert_not_called()
+        self.assertNotIn('reviewer_dialog', self.links()[0])
 
     def test_draft_and_runtime_errors_retry_and_success_resets_retries(self):
         self.observe(**{'%13': 'Working'})

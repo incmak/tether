@@ -1,0 +1,2 @@
+Call the AskUserQuestion tool once with exactly this input, then stop. Do not do anything else.
+Input: {"questions": [{"header": "Color", "question": "Which color?", "multiSelect": false, "options": [{"label": "Red", "description": "Warm."}, {"label": "Green", "description": "Fresh."}, {"label": "Blue", "description": "Cool."}]}]}

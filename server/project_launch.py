@@ -744,7 +744,38 @@ def codex_args(pid, args, group=None, cwd=None):
         optimizations.log_launch('codex', applied)
     except Exception:  # A failed optimization must leave the project and standing rules intact.
         pass
+    try:
+        if not _sets_config(options, NUDGE_KEY) and agent_started_tab():
+            result = ['-c', NUDGE_KEY + '=true', *result]
+    except Exception:  # A failed tmux read keeps the nudge: the user may still answer it.
+        pass
     return result
+
+
+# Codex 0.170 and later ask "Switch to <model> for lower credit usage?" near a rate limit. Nobody answers that dialog in
+# a tab an agent started, so it stalls a review or a delegate run. Mak's own tabs keep it (B1214).
+NUDGE_KEY = 'notice.hide_rate_limit_model_nudge'
+
+
+def _sets_config(options, key):
+    return any(value.partition('=')[0].strip() == key for value in _option(options, '-c', '--config'))
+
+
+def agent_started_tab():
+    """True when this pane is a tab that Tether started for an agent: it has a helper record (agent_tab_cli start,
+    advisor, test tab) or is a reviewer. delegate.start sets both before it types the launch, and they stay on the pane,
+    so a resume, wake or restart in the same pane sees them too."""
+    pane = os.environ.get('TMUX_PANE', '')
+    if not os.environ.get('TMUX') or not re.fullmatch(r'%[0-9]+', pane):
+        return False
+    shown = _tmux('display-message', '-p', '-t', pane, '#{pane_id}\t#{@tether_role}\t#{@tether_helper}')
+    found, role, raw = (shown.stdout.rstrip('\n').split('\t', 2) + ['', '', ''])[:3]
+    if shown.returncode or found != pane:
+        return False
+    if role == 'reviewer':
+        return True
+    import helper_tabs
+    return helper_tabs._record(raw) is not None
 
 
 def _codex_project_args(pid, args, options, group, cwd):

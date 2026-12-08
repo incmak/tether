@@ -1,0 +1,40 @@
+
+           [1mClaude Code[0m [38;5;246mv2.1.339[39m
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [38;5;246mOpus 5.5 with medium effort[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mClaude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/tmp/probe-work[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                        [38;5;246mctrl+g to edit in Vim[39m
+[38;5;244m───────────────────────────────────────────────
+[39m❯ Call the AskUserQuestion tool once with
+  exactly this input, then stop. Do not do
+  anything else.
+  Input: {"questions": [{"header": "Order",
+  "question": "Which fruit should the weekly
+  order for the team kitchen start with? Pick
+  the one fruit that should come first,
+  because the order goes out on Friday
+  morning and cannot change after that.",
+  "multiSelect": false, "options": [{"label":
+  "Apple", "description": "Red."}, {"label":
+  "Pear", "description": "Green."},
+  {"label": "Plum", "description":
+  "Purple."}]}]}
+[38;5;244m───────────────────────────────────────────────
+[39m  [38;5;246mOpus 5.5 | ctx 0% (0k/1000k) | probe-work…[39m
+  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle)[39m

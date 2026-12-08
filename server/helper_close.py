@@ -25,6 +25,7 @@ import optimizations
 import paths
 import review_links
 import task_tree
+import terminal_input
 from terminal_input import UUID
 
 IDLE = 3 * 60 * 60      # three hours for advisors and linked reviewers
@@ -137,6 +138,21 @@ def _owner(record):
     return record.get('owner_pane'), record.get('owner_thread')
 
 
+def quiet(entry, status, run):
+    """Idle or Shell. A Codex tab that shows only its rate-limit model question also counts: nobody answers that in a
+    helper tab, and the close presses no key (B1214). Any other prompt keeps the tab open."""
+    state = status(entry).get('state')
+    if state in QUIET:
+        return True
+    if state != 'Input needed' or entry.get('agent') != 'codex':
+        return False
+    try:
+        frame = terminal_input.capture(entry, run, styled=True)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        return False
+    return terminal_input.verified_numbered_menu(entry, frame, dialog='rate-nudge') is not None
+
+
 def _idle_duration(limit):
     if limit < 60 * 60:
         return f'{limit // 60} minutes'
@@ -151,10 +167,10 @@ class Closer:
         self.since = {}      # (pane, condition) -> when the close condition was first seen
         self.last_sweep = float('-inf')
 
-    def _idle(self, pane, entry, record, status, watching, now):
+    def _idle(self, pane, entry, record, status, watching, now, run):
         if entry is None:
             return 0
-        if status(entry).get('state') not in QUIET or watching(pane):
+        if not quiet(entry, status, run) or watching(pane):
             self.active[pane] = now
             return 0
         base = self.active.setdefault(pane, now)
@@ -193,7 +209,7 @@ class Closer:
             for reviewer, state in reviewers.items():
                 worker_of[reviewer] = worker
                 workers_by_reviewer.setdefault(reviewer, {})[worker] = state
-        idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now)
+        idle = {pane: self._idle(pane, by_id.get(pane), record, status, watching, now, run)
                 for pane, (record, _, _) in panes.items()}
         self.active = {pane: when for pane, when in self.active.items() if pane in panes}
         seen = set()
@@ -261,17 +277,17 @@ class Closer:
             return False
         try:
             with groups.LOCK(), helper_tabs.record_lock(), backlog_release.budget():
-                def quiet():
+                def still_quiet():
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement
-                            and status(entry).get('state') in QUIET and not watching(pane)
+                            and quiet(entry, status, run) and not watching(pane)
                             and (worker is None or (status(worker).get('state') in QUIET and not watching(worker['id']))))
 
-                if not quiet():
+                if not still_quiet():
                     return False
 
                 def recheck():
-                    if not quiet() or (worker is not None and review_links.unreviewed_work(worker, entry, self.scope)):
+                    if not still_quiet() or (worker is not None and review_links.unreviewed_work(worker, entry, self.scope)):
                         raise helper_tabs.Stale('The helper is no longer quiet or is being viewed.')
 
                 import undo  # here: undo.py imports this module
