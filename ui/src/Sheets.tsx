@@ -77,8 +77,8 @@ export function Usage({ footer, onClose }: { footer: Footer; onClose: () => void
     <div className="usage-detail">
       {context && <div className="usage-row"><div><strong>Context</strong><span>{context.percent.toFixed(1)}% used · {(100 - context.percent).toFixed(1)}% left</span></div>
         {context.tokens != null && context.limit != null && <small>{context.tokens.toLocaleString()} / {context.limit.toLocaleString()} tokens</small>}</div>}
-      {footer.windows?.map(window => <div className="usage-row" key={window.label}><div><strong>{usageLabel(window.label)}</strong><span>{window.percent}% used</span></div>
-        <div className="meter-bar" role="meter" aria-label={`${usageLabel(window.label)} used`} aria-valuenow={window.percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.max(0, Math.min(100, window.percent))}%` }} /></div>
+      {footer.windows?.map(window => <div className="usage-row" key={window.label}><div><strong>{window.name ?? usageLabel(window.label)}</strong><span>{window.percent}% used</span></div>
+        <div className="meter-bar" role="meter" aria-label={`${window.name ?? usageLabel(window.label)} used`} aria-valuenow={window.percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.max(0, Math.min(100, window.percent))}%` }} /></div>
         {window.resets_at != null && <small>Resets {fmtDateTime(window.resets_at * 1000)}</small>}</div>)}
       {credits && <dl className="info-list"><div><dt>Credits</dt><dd>{credits}</dd></div></dl>}
     </div>

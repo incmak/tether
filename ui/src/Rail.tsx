@@ -310,13 +310,13 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
           onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}>
           <Figure><span className={`running-mark ${tone}`} />{working}</Figure><span className="desktop-rail-label">Running</span>
         </button>
-        {meters.length ? meters.map(({ id, name, left, tone, label }) =>
+        {meters.length ? meters.map(({ id, name, used, tone, label }) =>
           <button key={id} type="button" className="app-rail-button desktop-rail-usage" data-tone={tone}
-            aria-label={`Usage: ${label}`} title={`Usage: ${label}`} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
-            <strong>{left}%</strong>
-            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${left}%` }} /></span>
+            aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
+            <strong>{used}%</strong>
+            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used}%` }} /></span>
             {meters.length > 1 && <small>{name}</small>}
-            <span className="desktop-rail-label">Usage</span>
+            <span className="desktop-rail-label">Used</span>
           </button>) : <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"
             title="Plan usage" aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
             <span aria-hidden="true">–</span><span className="desktop-rail-label">Usage</span>
