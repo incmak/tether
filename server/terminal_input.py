@@ -5122,12 +5122,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             _note_unsent(exc, entry, run)
         raise
     finally:
-        if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
+        # paste-buffer -d already deletes a successfully pasted buffer, so a pending buffer means a send error is in
+        # flight. A failed cleanup must not replace that error or its unsent note (B1038).
+        if buffer_pending:
             try:
                 run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
             except (OSError, subprocess.SubprocessError):
-                if not agy_prompt:
-                    raise
+                pass
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}

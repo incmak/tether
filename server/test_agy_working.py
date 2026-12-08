@@ -372,6 +372,33 @@ class AntigravityBusyCleanupTests(unittest.TestCase):
         self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_KEPT)
         self.assert_keys(run)
 
+    def test_failed_buffer_cleanup_keeps_the_send_error(self):
+        # Codex review %1622: a slash command's paste timed out, then delete-buffer timed out too. The cleanup error
+        # replaced the send error and its note: a 503 without `unsent`. A cleanup failure never replaces it.
+        idle, draft = capture('idle_start'), capture('busy_draft', BUSY_FIXTURES)
+        for message, frames in (('/help', (idle, idle, draft, draft)),
+                                ('Keep working.', (capture('busy_before_send', BUSY_FIXTURES),) * 2 + (draft,) * 2)):
+            with self.subTest(message=message):
+                reads, paste = iter(frames), subprocess.TimeoutExpired('tmux', 5)
+
+                def run(argv, **_):
+                    if argv[1] == 'paste-buffer':
+                        raise paste
+                    if argv[1] == 'delete-buffer':
+                        raise subprocess.TimeoutExpired('tmux delete-buffer', 5)
+                    return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+                run = Mock(side_effect=run)
+                with patch.object(terminal, 'antigravity_submit') as enter, \
+                        patch.object(terminal, 'antigravity_command_submit') as command, \
+                        self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    terminal.submit(self.entry, message, run)
+                enter.assert_not_called()
+                command.assert_not_called()
+                self.assertIs(caught.exception, paste)
+                self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_KEPT)
+                self.assertIn('delete-buffer', [call.args[0][1] for call in run.call_args_list])
+                self.assert_keys(run)
+
     def test_failure_before_paste_or_after_enter_has_no_note(self):
         draft = capture('busy_draft', BUSY_FIXTURES)
         with self.assertRaises(terminal.DraftError) as caught:
