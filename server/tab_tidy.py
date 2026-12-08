@@ -529,13 +529,19 @@ DIALOGS = {'codex-app-signin': 'app-signin', 'codex-rate-nudge': 'rate-nudge'}
 NUDGE_WAIT = 5  # seconds for Codex to show its input box after "Keep current model"
 
 
-def _pass_rate_nudge(target, detail, *, run, capture, screen_write, body, fresh, status, sleep):
+def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write, body, fresh, status, sleep,
+                     timeline, last_turn, user_prompt_at, watching):
     """Before a close: on Codex's rate-limit model question (B1214), pick "Keep current model", the choice that changes
     nothing, then wait for the idle input box so the normal close reads its draft exactly. Returns the current target.
     Any other screen: no key, the same target."""
     _capture_screen(target, run, capture, detail)
     if detail['screen'] != 'codex-rate-nudge':
         return target
+    # A close that will refuse must not write to the terminal. Run every close check that needs no screen first, as if
+    # the question were gone: the viewer, the conversation, and the coordinator's finished check. close() runs them
+    # all again on the idle screen.
+    close_case(target, {'state': 'Idle'}, None, record, run, server=None, role=role, timeline=timeline,
+               last_turn=last_turn, user_prompt_at=user_prompt_at, watching=watching, version=detail['version'])
     dismiss(target, detail, run=run, capture=capture, screen_write=screen_write, body=body)
     for _ in range(int(NUDGE_WAIT / .1)):
         sleep(.1)
@@ -575,8 +581,10 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt
                 result = dismiss(target, detail, run=run, capture=capture, screen_write=screen_write, body=body)
             else:
                 if target['agent'] == 'codex':
-                    target = _pass_rate_nudge(target, detail, run=run, capture=capture, screen_write=screen_write,
-                                              body=body, fresh=fresh, status=status, sleep=sleep)
+                    target = _pass_rate_nudge(target, detail, record=record, role=role, run=run, capture=capture,
+                                              screen_write=screen_write, body=body, fresh=fresh, status=status,
+                                              sleep=sleep, timeline=timeline, last_turn=last_turn,
+                                              user_prompt_at=user_prompt_at, watching=watching)
                 if via == 'owner':
                     stack.enter_context(undo_store.acting('agent', helper_tabs.visible_name(caller) or ''))
                     stack.enter_context(undo_store.step())

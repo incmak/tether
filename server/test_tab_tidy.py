@@ -563,6 +563,27 @@ class TidyTests(unittest.TestCase):
         self.close.assert_not_called()
         self.assertEqual(self.record_detail('refused')['screen'], 'codex-rate-nudge')
 
+    def test_close_that_will_refuse_presses_no_key_on_the_rate_nudge(self):
+        # A close that will refuse must not write to the terminal: these checks need no screen and run first.
+        cases = (
+            ('viewed', lambda: self.watching.configure_mock(return_value=True), 'Someone views that tab'),
+            ('unresolved', lambda: self.target.update(codex_unresolved=True), 'already has a conversation'),
+            ('no conversation', lambda: self.target.update(thread=None), 'cannot confirm that tab'),
+            ('not finished', lambda: self.last_turn.configure_mock(return_value='Pick one?\nNeeds you: yes'),
+             'cannot confirm that tab finished'),
+        )
+        for name, change, message in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.rate_nudge()
+                change()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.act()
+                self.choose.assert_not_called()
+                self.close.assert_not_called()
+                self.assertEqual(self.events, [])
+                self.assertEqual(self.record_detail('refused')['screen'], 'codex-rate-nudge')
+
     def test_close_presses_no_key_on_a_changed_rate_nudge(self):
         self.rate_nudge()
         changed = nudge().replace('Keep current model (never show again)', 'Keep current model (never ask again) ')
