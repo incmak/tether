@@ -982,6 +982,11 @@ def _wake_chat(entry, thread):
         raise Refused(CHANGED)
     if not os.path.isdir(asleep['cwd']):
         raise Refused('The saved tab folder no longer exists.')
+    import spend_guard
+    try:
+        spend_guard.check_profile(asleep['agent'], asleep.get('profile'))  # a wake starts the paid process again
+    except spend_guard.Paused as exc:
+        raise Refused(str(exc)) from None
     return asleep
 
 

@@ -230,9 +230,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     if agent == 'codex':
         saved = auto_resume.saved_tab(pane) or {}
         profile = saved['profile'] if 'profile' in saved else codex_provider.launch_profile()
-        if profile == codex_provider.PROFILE:
-            import spend_guard
-            spend_guard.check(spend_guard.FOUNDRY)  # a restart starts a paid Codex process again
+        import spend_guard
+        spend_guard.check_profile(agent, profile)  # a restart starts a paid Codex process again
     command = terminal_input.resume_command(thread, agent=agent, profile=profile)
     shell = default_shell(run, pane)
     title = delegate.source_title(entry, fallback=pane)

@@ -1301,6 +1301,11 @@ def _reopen(tab, env, after=None):
             sleep_state.check_thread_owner(tab['thread'], env.fresh(), run=run)
         except pane_transition.Conflict as exc:
             raise Refused(str(exc)) from exc
+        import spend_guard
+        try:
+            spend_guard.check_profile(tab['agent'], tab.get('profile'))  # a reopened Foundry chat is a paid start
+        except spend_guard.Paused as exc:
+            raise Refused(str(exc)) from None
     session_id = None if after else _target_session(tab, run)
     front = False
     if session_id:

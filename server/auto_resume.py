@@ -892,6 +892,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             # The chat list hides some threads that can still resume, such as `codex exec` ones.
             if chat is None and not os.path.isfile(tab['transcript']):
                 raise ValueError('Conversation not found.')
+            import spend_guard
+            spend_guard.check_profile(tab['agent'], tab['profile'])  # fails this tab with the reason; no paid start
             command = resume_command(thread, agent=tab['agent'], profile=tab['profile'])
             if not _update(thread, state='resuming', started=now(), error=''):
                 continue

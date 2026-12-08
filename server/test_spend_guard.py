@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import agent_tabs
 import antigravity_provider
+import auto_resume
 import codex_provider
 import delegate
 import foundry_spend
@@ -17,7 +18,10 @@ import gemini_proxy
 import paths
 import restart_tab
 import roles
+import sleep_tabs
 import spend_guard
+import terminal_input
+import undo
 
 
 def stamp(text):
@@ -187,7 +191,63 @@ class GuardTests(Folder):
         self.assertEqual(body['spend'][spend_guard.FOUNDRY]['cap'], '$10 a day')
 
 
+class DayBoundaryTests(Folder):
+    """The Tether day is local; ledger files and session folders are dated otherwise. Kolkata: the day of 8 Dec
+    starts at 2026-12-07T18:30Z, so a row at 20:00Z on 7 Dec counts for 8 Dec and a row at 18:00Z does not."""
+
+    def setUp(self):
+        super().setUp()
+        import tether_zone
+        self.enterContext(patch.object(tether_zone, 'name', return_value='Asia/Kolkata'))
+        self.now = stamp('2026-12-08T03:00:00')
+        self.before, self.inside = '2026-12-07T18:00:00Z', '2026-12-07T20:00:00Z'
+
+    def test_the_day_starts_at_local_midnight(self):
+        self.assertEqual(spend_guard.today(self.now), (stamp('2026-12-07T18:30:00'), '2026-12-08'))
+
+    def test_the_ledger_reads_the_utc_file_of_yesterday(self):
+        ledger = spend_guard.gemini_ledger()
+        ledger.mkdir(parents=True)
+        usage = {'promptTokenCount': 1_000_000}
+        (ledger / '2026-12-07.jsonl').write_text(
+            gemini_proxy.ledger_line('gemini-4-neon-high', usage, stamp(self.before[:-1]))
+            + gemini_proxy.ledger_line('gemini-4-neon-high', usage, stamp(self.inside[:-1])))
+        state = spend_guard.spend(spend_guard.GEMINI_KEY, self.now)
+        self.assertEqual((state['day'], state['requests'], state['usd']), ('2026-12-08', 1, 3.0))
+
+    def test_a_vertex_transcript_that_started_yesterday(self):
+        self.enterContext(patch.object(antigravity_provider, 'VERTEX_HOME', self.folder / 'vertex'))
+        logs = self.folder / 'vertex/.gemini/antigravity-cli/brain/one/.system_generated/logs'
+        logs.mkdir(parents=True)
+        rows = [{'created_at': at, 'model': 'gemini-4-neon-high', 'input_tokens': 1_000_000, 'output_tokens': 0}
+                for at in ('2026-12-06T10:00:00Z', self.before, self.inside)]
+        (logs / 'transcript_full.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        state = spend_guard.spend(spend_guard.VERTEX, self.now)
+        self.assertEqual((state['requests'], state['usd']), (1, 3.0))
+
+    def test_a_codex_session_from_yesterday_counts_only_today_s_requests(self):
+        root = self.folder / 'codex/sessions'
+        (root / '2026/12/07').mkdir(parents=True)
+        self.enterContext(patch.object(paths, 'CODEX', self.folder / 'codex'))
+
+        def count(at, total):
+            return json.dumps({'timestamp': at, 'payload': {'type': 'token_count', 'info': {
+                'total_token_usage': {'input_tokens': total, 'output_tokens': 0},
+                'last_token_usage': {'input_tokens': 1_000_000, 'output_tokens': 0}}}})
+        events = [json.dumps({'payload': {'model_provider': 'azure'}}),
+                  json.dumps({'type': 'turn_context', 'payload': {'model': 'gpt-6.1-sol'}}),
+                  count(self.before, 1_000_000), count(self.inside, 2_000_000)]
+        (root / '2026/12/07/one.jsonl').write_text('\n'.join(events) + '\n')
+        prices = self.folder / 'prices.json'
+        table = {tier: {'input': 1.0, 'cached': 0.1, 'cache_write': 1.25, 'output': 8.0} for tier in ('short', 'long')}
+        prices.write_text(json.dumps({'models': {'gpt-6.1-sol': {'at': self.now, 'prices': table}}}))
+        with patch.object(foundry_spend, 'PRICES_FILE', prices):
+            state = spend_guard.spend(spend_guard.FOUNDRY, self.now)
+        self.assertEqual((state['requests'], state['usd']), (1, 1.0))
+
+
 PAUSED = spend_guard.Paused('Azure Foundry reached its daily limit.')
+THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
 
 class CallSiteTests(unittest.TestCase):
@@ -236,11 +296,49 @@ class CallSiteTests(unittest.TestCase):
         check.assert_called_once_with(spend_guard.FOUNDRY)
         send.assert_not_called()
 
-    def test_restart_of_a_foundry_tab(self):
-        source = Path(restart_tab.__file__).read_text(encoding='utf-8')
-        guard = source.index('spend_guard.check(spend_guard.FOUNDRY)')
-        self.assertLess(source.index('if profile == codex_provider.PROFILE:'), guard)
-        self.assertLess(guard, source.index('command = terminal_input.resume_command('))
+    def test_a_foundry_profile_is_a_paid_start_and_other_profiles_are_free(self):
+        with patch.object(spend_guard, 'check', side_effect=PAUSED) as check:
+            for agent, profile in (('codex', None), ('claude', 'foundry'), ('codex', 'other')):
+                spend_guard.check_profile(agent, profile)
+            check.assert_not_called()
+            with self.assertRaises(spend_guard.Paused):
+                spend_guard.check_profile('codex', 'foundry')
+        check.assert_called_once_with(spend_guard.FOUNDRY)
+
+    def test_a_copy_of_a_foundry_chat(self):
+        run = Mock()
+        entry = {'id': '%1', 'agent': 'codex', 'thread': THREAD, 'codex_profile': 'foundry'}
+        with patch.object(spend_guard, 'check', side_effect=PAUSED):
+            with self.assertRaises(spend_guard.Paused):
+                terminal_input.fork_chat(entry, [entry], '/tmp', run=run)
+        run.assert_not_called()
+
+    def test_a_wake_of_a_sleeping_foundry_tab(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        asleep = {'thread': THREAD, 'cwd': folder, 'agent': 'codex', 'profile': 'foundry'}
+        with patch.object(spend_guard, 'check', side_effect=PAUSED):
+            with self.assertRaisesRegex(sleep_tabs.Refused, 'daily limit'):
+                sleep_tabs._wake_chat({'sleeping': asleep}, THREAD)
+            self.assertIs(sleep_tabs._wake_chat({'sleeping': dict(asleep, profile=None)}, THREAD)['profile'], None)
+
+    def test_an_undo_that_reopens_a_foundry_tab(self):
+        env = Mock()
+        tab = {'agent': 'codex', 'thread': THREAD, 'profile': 'foundry', 'session': 'main', 'folder': '/tmp'}
+        with patch.object(undo.sleep_state, 'check_thread_owner'), \
+                patch.object(spend_guard, 'check', side_effect=PAUSED), \
+                patch.object(undo, '_target_session') as target:
+            with self.assertRaisesRegex(undo.Refused, 'daily limit'):
+                undo._reopen(tab, env)
+        target.assert_not_called()
+        env.run.assert_not_called()
+
+    def test_restart_and_auto_resume_check_before_they_build_the_command(self):
+        for module, command in ((restart_tab, 'command = terminal_input.resume_command('),
+                                (auto_resume, "command = resume_command(thread, agent=tab['agent']")):
+            with self.subTest(module=module.__name__):
+                source = Path(module.__file__).read_text(encoding='utf-8')
+                guard = source.index('spend_guard.check_profile(')
+                self.assertLess(guard, source.index(command))
 
 
 class LedgerTests(unittest.TestCase):

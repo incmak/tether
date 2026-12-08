@@ -510,6 +510,8 @@ def fork_chat(entry, entries, cwd, run=subprocess.run):
         raise ValueError('Only Claude and Codex chats can be copied to a new chat.')
     if not isinstance(thread, str) or not UUID.fullmatch(thread) or entry.get('pending_conversation'):
         raise ValueError('Send a first message in this chat, then try again.')
+    import spend_guard
+    spend_guard.check_profile(agent, entry.get('codex_profile'))  # a copy of a Foundry chat runs on Foundry
     name = fork_name(entry, entries)
     try:
         pane = new_window_after(entry['id'], run, cwd=cwd)

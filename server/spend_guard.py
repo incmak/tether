@@ -365,7 +365,7 @@ def reason(route, state, limit):
     name = NAMES[route]
     if state['usd'] >= limit['usd']:
         return (f'{name} reached its daily limit: ${state["usd"]:.2f} of ${limit["usd"]:g} today. New paid launches '
-                f'on {name} pause until midnight (Tether time). Mak can raise the limit in Settings › Roles.')
+                f'on {name} pause until midnight (Tether time), or until Mak raises the limit with his passkey.')
     if state['unpriced']:
         return (f'{name} spend today includes {", ".join(state["unpriced"])}, which Tether has no price for '
                 f'(prices read {state.get("prices", {}).get("read") or "never"}). While the daily limit is on, new paid '
@@ -403,6 +403,13 @@ def check(route, now=None):
     raise Paused(why)
 
 
+def check_profile(agent, profile):
+    """check() for a Codex process that starts on a saved profile: resume, wake, fork, restart or undo of a close."""
+    import codex_provider
+    if agent == 'codex' and profile == codex_provider.PROFILE:
+        check(FOUNDRY)
+
+
 def check_entry(entry):
     """check() for a running tab, by the route its process started on. Free tabs pass."""
     route = entry_route(entry)
@@ -411,8 +418,9 @@ def check_entry(entry):
 
 
 def entry_route(entry):
+    import codex_provider
     agent = entry.get('agent')
-    if agent == 'codex' and entry.get('codex_profile') == 'foundry':
+    if agent == 'codex' and entry.get('codex_profile') == codex_provider.PROFILE:
         return FOUNDRY
     if agent == 'antigravity' and entry.get('agy_credential') in ('vertex', 'gemini-key'):
         return f'antigravity:{entry["agy_credential"]}'
