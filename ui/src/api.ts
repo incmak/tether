@@ -128,8 +128,9 @@ export interface Pane {
   sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
   keep_awake?: boolean  // the user said never to put this tab to sleep
 }
-/** A session cron job. every: the schedule in words; next: the next run in Unix seconds, approximate (Claude Code adds jitter). */
+/** A watch this tab owns (server/watches.py, B1244): its state and the time of its last event in Unix seconds. */
 export interface PaneWatch { id: string; name: string; state: 'running' | 'backoff' | 'off' | 'failed'; last_event_at: number | null }
+/** A session cron job. every: the schedule in words; next: the next run in Unix seconds, approximate (Claude Code adds jitter). */
 export interface PaneCron { id: string; label: string; every: string; next?: number }
 export interface FooterCron extends PaneCron { schedule: string; recurring: boolean }
 // A clock time for a Unix second: "14:05" today, "Wed 09:00" within a week, else the date.
