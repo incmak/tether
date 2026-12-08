@@ -77,6 +77,10 @@ def fingerprints():
                                                    'antigravity_1.5.25_panels',
                                                    # B911's agy 1.5.25 Stop captures: test_terminal_input checks them.
                                                    'antigravity_1.5.25_stop',
+                                                   # B878's agy 1.5.25 slash captures: test_terminal_input checks them.
+                                                   'antigravity_1.5.25_slash',
+                                                   # B878's agy 1.5.26 slash captures: test_terminal_input checks them.
+                                                   'antigravity_1.5.26_slash',
                                                    # B967's agy 1.5.25 command approvals: test_approval_identity checks them.
                                                    'antigravity_1.5.25_approval',
                                                    # B910's agy 1.5.25 task panel captures: test_agy_working and

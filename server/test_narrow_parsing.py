@@ -485,6 +485,13 @@ class CapturedScreenTests(unittest.TestCase):
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
                 message = '/rewind' if agent == 'claude' else '/model'
+                typed_screen = typed['screen']
+                # B878: these renderer replays draw no footer. Real agy captures always show the status under a
+                # one-row draft, and Tether presses Enter on a command only with a known footer.
+                status = 'Gemini 4 Hydrogen · high'
+                narrow_agy = agent == 'antigravity' and fixture['width'] < len(status) + 2
+                if agent == 'antigravity' and not narrow_agy:
+                    typed_screen = typed_screen.rstrip('\n') + '\n' + status.rjust(fixture['width']) + '\n'
 
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
@@ -492,19 +499,23 @@ class CapturedScreenTests(unittest.TestCase):
                         enters.append(True)
                         state.styled = fixture['screen']
                     elif argv[1] == 'paste-buffer':
-                        state.styled = typed['screen'].replace('keep this draft', message)
+                        state.styled = typed_screen.replace('keep this draft', message)
                     elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 
                 with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), own_time(terminal, sleep=Mock()):
                     entry = {'id': '%test', 'agent': agent}
-                    if fixture['kind'] == 'clipped_menu' and (agent == 'claude' or agent == 'codex' and fixture['width'] < 30):
+                    if narrow_agy:
+                        # No capture shows an agy footer this narrow, so Tether refuses before Enter.
+                        with self.assertRaises(terminal.DraftError):
+                            terminal.submit(entry, message, run=run)
+                    elif fixture['kind'] == 'clipped_menu' and (agent == 'claude' or agent == 'codex' and fixture['width'] < 30):
                         with self.assertRaises(terminal.DeliveryUncertain):
                             terminal.submit(entry, message, run=run)
                     else:
                         terminal.submit(entry, message, run=run)
-                self.assertEqual(enters, [True])
+                self.assertEqual(enters, [] if narrow_agy else [True])
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
     def test_real_tmux_22_column_styled_input_on_private_socket(self):
