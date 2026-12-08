@@ -12,6 +12,7 @@ import type { Session } from './Sidebar'
 import { keyLabel } from './keys'
 import { useDictation } from './useDictation'
 import { WORKTREE_TIMEOUT, WorktreeField } from './Worktree'
+import { TAB_START_TIMEOUT } from './backlogSend'
 import type { MadeWorktree } from './Worktree'
 import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
@@ -270,7 +271,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       const result = await api<{ pane: string; name: string; worktree?: MadeWorktree }>('delegate', {
         session: pane.id, thread: pane.thread, agent: worker, message, context: context && canContext, review: review === 'off' ? false : review,
         ...(model ? { model } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
-      }, abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : undefined)
+      }, abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : TAB_START_TIMEOUT)
       remember()
       onCreated(result.pane, result.worktree)
     } catch (failure) {

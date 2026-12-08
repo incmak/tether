@@ -83,7 +83,7 @@ async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
   nowLocal, browserZone, skew = 0, dated, pausedClock = false, instantOffset = () => nowLocal?.offset ?? 19800,
-  removed = [], editFails = false, sessionsGate,
+  removed = [], editFails = false, sessionsGate, delegateDelay = 0,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -220,7 +220,12 @@ async function open(t, browser, origin, viewport, {
         return route.fulfill({ json: { reminder: item } })
       }
       if (endpoint === 'stream') return route.fulfill({ status: 204 })
-      if (endpoint === 'delegate') { delegated.push(request.postDataJSON()); return route.fulfill({ json: STARTED }) }
+      if (endpoint === 'delegate') {
+        delegated.push(request.postDataJSON())
+        // The real server answers when the tab has started, which can take longer than a plain write.
+        if (delegateDelay) await new Promise(resolve => setTimeout(resolve, delegateDelay))
+        return route.fulfill({ json: STARTED }).catch(() => {})
+      }
       if (endpoint === 'sessions') { if (sessionsGate) await sessionsGate; if (closing) return route.abort().catch(() => {}) }
       if (endpoint === 'sessions') return route.fulfill({ json: { sessions: panes, default_thread: panes[0]?.thread ?? null } })
       if (endpoint === 'chat') {
@@ -1167,6 +1172,18 @@ test('Reminders in Chromium', async t => {
     await page.evaluate(id => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { go: 'reminders', reminder: id } })), done.id)
     await sheet.getByRole('listitem').filter({ hasText: done.text }).and(sheet.locator('.reminder-row.focused:focus')).waitFor()
     assert.equal(await sheet.getByRole('tab', { name: /^Reminders/ }).getAttribute('aria-selected'), 'true')
+  })
+
+  await t.test('a tab start that takes longer than a plain write still opens its tab and links it', async t => {
+    const set = reminder('R6', 'QA bug job alert', { by: 'claude' })
+    const { page, sheet, delegated, live } = await open(t, browser, origin, phone, { records: [set], panes: [PANE], delegateDelay: 11000 })
+    const row = sheet.getByRole('listitem').filter({ hasText: set.text })
+    await button(row, 'Start a tab').click()
+    await row.getByRole('button', { name: `New claude tab in project, beside ${PANE.pane_name}` }).click()
+    await sheet.waitFor({ state: 'hidden', timeout: 20000 })
+    assert.equal(delegated.length, 1)
+    await page.getByText(`Started ${STARTED.name} for R6.`, { exact: true }).waitFor()
+    assert.equal(live.get('R6').link?.pane, STARTED.pane)
   })
 
   await t.test('a new tab whose link does not save still opens, and the notice says so', async t => {
