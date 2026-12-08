@@ -27,6 +27,7 @@ PREVIEWS = FIXTURES / 'claude_2.1.334_ask_preview'
 REDRAWN = FIXTURES / 'claude_canary' / 'redrawn-preview-120.ansi'
 VERSION = '2.1.336'
 NEXT_VERSION = '2.1.337'
+PREVIEW_REJECTION = "Only an option's label and description are shown here, not previews."
 PANE, SPLIT, OTHER = '%1', '%2', '%3'
 IDLE = '────────────\n❯\n────────────\n'
 LOGIN_CODE = '1234-5678'
@@ -46,11 +47,17 @@ class Clock:
 
 class World:
     def __init__(self, clock, *, version=VERSION, width=140, refusal=None, refusal_screen=REDRAWN, fail=None,
-                 changed_ask=None, model_failure=None, model_width=120, bridge=False):
+                 changed_ask=None, model_failure=None, model_width=120, bridge=False, preview_rejection=None,
+                 late_preview_rejection=False, preemptive_wrap=False):
         self.clock, self.version, self.width, self.full_width = clock, version, width, width
         self.refusal, self.fail = refusal, fail
         self.refusal_screen = refusal_screen
         self.changed_ask = changed_ask
+        self.preview_rejection = preview_rejection
+        self.late_preview_rejection = late_preview_rejection
+        self.preemptive_wrap = preemptive_wrap
+        self.rejection = None
+        self.retry_ask = None
         self.model_failure, self.model_width = model_failure, model_width
         self.model = '1'
         self.models = [('1', 'Haiku'), ('2', 'Haiku'), ('3', 'Sonnet'), ('4', 'Opus')]
@@ -178,6 +185,15 @@ class World:
     def transcript(self, role, part):
         with self.file.open('a') as stream:
             stream.write(json.dumps(dict(type=role, message=dict(content=[part]))) + '\n')
+
+    def wait(self, seconds):
+        self.clock.advance(seconds)
+        if self.rejection and self.clock() >= self.retry_ask_at - .5:
+            self.transcript('user', self.rejection)
+            self.rejection = None
+        if self.retry_ask and self.clock() >= self.retry_ask_at:
+            self.transcript('assistant', self.retry_ask)
+            self.retry_ask = None
 
     def screen(self):
         if self.stage == 'model dialog':
@@ -348,6 +364,28 @@ class World:
             self.count += 1
             self.revision = f'{self.count:064x}'
             self.tool_id = f'tool-{self.count}'
+            retry = self.preview_rejection is not None and self.case in ('preview', 'wrap')
+            if retry and self.preemptive_wrap and self.case == 'wrap':
+                # Claude 2.1.339 saw the rejection earlier in the session and drops the previews at once.
+                retry = False
+                for question in questions:
+                    for option in question['options']:
+                        option.pop('preview', None)
+            if retry:
+                rejected = dict(type='tool_use', id=self.tool_id, name='AskUserQuestion', input={'questions': questions})
+                self.transcript('assistant', rejected)
+                self.transcript('assistant', rejected)
+                rejection = dict(type='tool_result', tool_use_id=self.tool_id, is_error=True,
+                                 content=f' <tool_use_error>InputValidationError: {self.preview_rejection}'
+                                         '</tool_use_error>')
+                if self.late_preview_rejection:
+                    self.rejection = rejection
+                else:
+                    self.transcript('user', rejection)
+                for question in questions:
+                    for option in question['options']:
+                        option.pop('preview', None)
+                self.tool_id += '-retry'
             if self.case == self.changed_ask:
                 questions = canary.ask_input('plain')
             if self.fail == 'reworded' and self.case == 'plain':
@@ -361,8 +399,11 @@ class World:
                 questions = [dict(self.question, question=self.question['question'] + '  ', options=[
                     dict(option, label=option['label'] + '  ') for option in self.question['options']])]
             if self.fail != 'no ask':
-                self.transcript('assistant', dict(type='tool_use', id=self.tool_id, name='AskUserQuestion',
-                                                 input={'questions': questions}))
+                ask = dict(type='tool_use', id=self.tool_id, name='AskUserQuestion', input={'questions': questions})
+                if retry:
+                    self.retry_ask, self.retry_ask_at = ask, self.clock() + 1.5
+                else:
+                    self.transcript('assistant', ask)
                 self.questions = questions
                 if self.fail == 'delayed hook':
                     self.stage = 'menu'
@@ -453,7 +494,7 @@ class CanaryTest(unittest.TestCase):
         with patch.object(terminal_input, 'idle_shell_prompt', return_value='$'), \
                 patch.object(terminal_input, 'start_agent', side_effect=world.launch):
             result = canary.run(VERSION, run=world.tmux, request=world.request, clock=self.clock,
-                                wait=self.clock.advance, now=self.clock, only=only)
+                                wait=world.wait, now=self.clock, only=only)
         return result, world
 
     def test_disabled_or_unreadable_config_never_starts(self):
@@ -588,10 +629,11 @@ class CanaryTest(unittest.TestCase):
         with canary._state() as state:
             directory = canary._result_dir(VERSION, self.clock())
             result = canary.CLAUDE.result(VERSION, directory)
-            result['asks'] = dict(first=dict(status='pass', path='hook'), second=dict(status='pass', path='screen'))
+            result['asks'] = dict(first=dict(status='pass', path='hook'), second=dict(status='pass', path='screen'),
+                                  retry=dict(status='skipped', path='hook'))
             result['model']['model-120']['status'] = 'pass'
             canary._finish(state, result, directory, self.clock())
-        self.assertIn('2 cards passed (hook 1, screen 1), 1 model checks passed, 1 skipped',
+        self.assertIn('2 cards passed (hook 1, screen 1), 1 model checks passed, 2 skipped',
                       (canary._store() / 'log.txt').read_text())
 
     def test_interrupted_runner_reclaims_only_owned_panes_and_safe_work(self):
@@ -1083,6 +1125,66 @@ class CanaryTest(unittest.TestCase):
         self.assertTrue({'key', 'menu', 'pick'}.isdisjoint(endpoint for _, endpoint, _ in world.writes))
         self.assertIn('16 cards passed (hook path), 1 model checks passed, 1 skipped',
                       (canary._store() / 'log.txt').read_text())
+
+    def test_rejected_previews_retry_on_both_paths_and_count_as_skipped(self):
+        version = '2.1.339'
+        reason = (f'not tested: Claude Code {version} does not accept option previews (InputValidationError); '
+                  'the ask without previews passed')
+        for bridge, late in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(bridge=bridge, late_rejection=late):
+                result, world = self.run_canary(version=version, bridge=bridge, preview_rejection=PREVIEW_REJECTION,
+                                                late_preview_rejection=late)
+                path = 'hook' if bridge else 'screen'
+                self.assertEqual(result['result'], 'pass')
+                expected = {'preview-120', 'preview-47', 'wrap-120'}
+                if bridge:
+                    expected.add('wrap-47')
+                else:
+                    self.assertEqual(result['asks']['wrap-47']['reason'], canary.SKIP['wrap-47'])
+                self.assertEqual({key for key, row in result['asks'].items() if row['reason'] == reason}, expected)
+                for key in expected:
+                    row = result['asks'][key]
+                    self.assertEqual((row['status'], row['path']), ('skipped', path))
+                    self.assertGreaterEqual(row['seconds'], 1.5)
+                preview = canary.ask_input('preview')[0]
+                question, label = preview['question'], preview['options'][0]['label']
+                answers = [body for width, endpoint, body in world.writes
+                           if width == 120 and endpoint == ('ask-answer' if bridge else 'menu')]
+                labels = [body['answers'].get(question) if bridge else body['label'] for body in answers]
+                self.assertEqual(labels.count(label), 1)
+                self.assertEqual(self.items, [])
+                self.assertNotIn('alert', self.state()['checked'][version])
+                self.assertIn(f'{VERSION} pass 12 cards passed ({path} path), 1 model checks passed, 5 skipped',
+                              (canary._store() / 'log.txt').read_text().splitlines()[-1])
+
+    def test_previews_dropped_after_an_earlier_rejection_are_skipped(self):
+        result, world = self.run_canary(version='2.1.339', bridge=True, preview_rejection=PREVIEW_REJECTION,
+                                        preemptive_wrap=True)
+        self.assertEqual(result['result'], 'pass')
+        for key in ('preview-120', 'wrap-120', 'preview-47', 'wrap-47'):
+            row = result['asks'][key]
+            self.assertEqual(row['status'], 'skipped', key)
+            self.assertIn('does not accept option previews', row['reason'])
+        self.assertEqual(self.items, [])
+
+    def test_other_validation_errors_and_other_layout_changes_are_not_skipped(self):
+        for rejection, changed_ask in (('An option has an invalid field.', None), (PREVIEW_REJECTION, 'preview')):
+            with self.subTest(rejection=rejection):
+                result, world = self.run_canary(bridge=True, preview_rejection=rejection, changed_ask=changed_ask)
+                row = result['asks']['preview-120']
+                self.assertEqual((row['status'], row['reason']),
+                                 ('inconclusive', 'Claude changed the requested ask layout'))
+                self.assertEqual(result['result'], 'inconclusive')
+                self.assertEqual(world.writes[-1][1], 'message')
+
+    def test_preview_rejection_fixture_selects_the_retry(self):
+        transcript = FIXTURES / 'claude_2.1.339_ask_preview' / 'transcript.jsonl'
+        rejected_id = 'toolu_01Qo8A8s9Bspy1GBr42aHMyZ'
+        retry_id = 'toolu_018mMAgZkvZDHKBJ1maHv1BE'
+        self.assertEqual(canary._new_ask(transcript, set())['id'], retry_id)
+        self.assertIsNone(canary._new_ask(transcript, {retry_id}))
+        self.assertTrue(canary._preview_rejected(transcript, set()))
+        self.assertFalse(canary._preview_rejected(transcript, {rejected_id}))
 
     def test_hook_mismatch_and_missing_hook_refuse_without_screen_writes(self):
         for fail, reason, seconds in (

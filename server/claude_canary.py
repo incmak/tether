@@ -7,6 +7,8 @@ through /mobile/api/chat. With the ask bridge enabled at the start, every ask mu
 hook. The canary checks the hook card against the transcript, submits it through /mobile/api/ask-answer, and checks
 that the card clears. With the bridge off, it verifies the native screen card and uses /mobile/api/menu or
 /mobile/api/pick. Both paths check the answer in the transcript and wait for Claude to return to idle.
+If Claude rejects option previews, the canary verifies the ask without previews and records the case as skipped. After
+one rejection, Claude may drop the previews from later asks in the same session without a new rejection (B1196).
 At 120 columns it then changes the model and changes it back through /mobile/api/model. The model check at
 47 columns is skipped because Claude cuts the Default model name and Tether refuses cut names (B893).
 
@@ -462,7 +464,8 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     result.update(result=status, changelog=flags)
     (directory / 'changelog.txt').write_text(('\n'.join(flags) if isinstance(flags, list) else flags) + '\n')
     _write(directory / 'result.json', result)
-    ask_paths = Counter(row['path'] for row in result.get('asks', {}).values() if row.get('path'))
+    ask_paths = Counter(row['path'] for row in result.get('asks', {}).values()
+                        if row.get('path') and row['status'] != 'skipped')
     passed = []
     for key, label in profile.counts(result):
         if checks := result.get(key):
@@ -849,6 +852,11 @@ def _asks(transcript):
             if part.get('name') == 'AskUserQuestion' and isinstance(part.get('id'), str) and part['id']]
 
 
+def _tool_result(transcript, tool_use_id):
+    return next((part for part in _tool_parts(transcript, 'user', 'tool_result')
+                 if part.get('tool_use_id') == tool_use_id), None)
+
+
 def _result_text(part):
     content = part.get('content')
     if isinstance(content, str):
@@ -857,6 +865,25 @@ def _result_text(part):
         return '\n'.join(block['text'] for block in content if isinstance(block, dict)
                          and block.get('type') == 'text' and isinstance(block.get('text'), str))
     return ''
+
+
+def _ask_rejection(transcript, tool_use_id):
+    result = _tool_result(transcript, tool_use_id)
+    if result and result.get('is_error') is True:
+        text = _result_text(result).strip()
+        if text.startswith('<tool_use_error>InputValidationError'):
+            return text
+    return ''
+
+
+def _new_ask(transcript, seen):
+    return next((part for part in reversed(_asks(transcript))
+                 if part['id'] not in seen and not _ask_rejection(transcript, part['id'])), None)
+
+
+def _preview_rejected(transcript, seen):
+    new_ids = {part['id'] for part in _asks(transcript)} - seen
+    return any('not previews' in _ask_rejection(transcript, tool_use_id) for tool_use_id in new_ids)
 
 
 def _question_length(length):
@@ -869,9 +896,9 @@ def _question_length(length):
     return None
 
 
-def _ask_layout(ask):
+def _ask_layout(ask, *, previews=True):
     return [(_question_length(len(q['question'])), q['multi'],
-             [('preview' in option, len(option['label']) > 40) for option in q['options']])
+             [(previews and 'preview' in option, len(option['label']) > 40) for option in q['options']])
             for q in ask['questions']]
 
 
@@ -1332,7 +1359,12 @@ class Trial:
     def ask(self, name, width, key, row, started):
         seen = {part['id'] for part in _asks(self.transcript)}
         requested = {'questions': ask_input(name)}
-        expected = _ask_layout(agents.ask_questions(dict(id=name, input=requested)))
+        expected_ask = agents.ask_questions(dict(id=name, input=requested))
+        expected = _ask_layout(expected_ask)
+        has_previews = any('preview' in option for question in requested['questions'] for option in question['options'])
+        previewless_layout = _ask_layout(expected_ask, previews=False) if has_previews else expected
+        preview_rejected = False
+        version = self.result['tested_version'] or self.result['version']
         message = ('Call the AskUserQuestion tool once with exactly this input, then stop. Do not do anything else.\n'
                    'Input: ' + json.dumps(requested, ensure_ascii=False))
 
@@ -1351,19 +1383,29 @@ class Trial:
         def ask_visible():
             card, _ = read_card()
             hook = card.get('askBridge')
-            return True if isinstance(hook, dict) and hook.get('kind') == 'ask' else native_screen()
+            return hook if isinstance(hook, dict) and hook.get('kind') == 'ask' else native_screen()
 
-        def new_ask():
-            asks = _asks(self.transcript)
-            if asks and asks[-1]['id'] not in seen:
-                return asks[-1]
+        def new_ask(preview_deadline=None):
+            part = _new_ask(self.transcript, seen)
+            if part and has_previews and preview_deadline is not None and self.clock() < preview_deadline:
+                # A previewless card can arrive before the error for the call with previews.
+                tool_input = part.get('input')
+                questions = _hook_questions(tool_input.get('questions')) if isinstance(tool_input, dict) else None
+                if questions and any(option['preview'] for question in questions for option in question['options']):
+                    return None
+            return part
 
         def verify_layout(part):
+            nonlocal preview_rejected
+            # Wait for the retry's tool use before checking for the original call's validation error. A rejection
+            # earlier in this canary session counts too: Claude then drops previews from later asks at once.
+            preview_rejected = has_previews and _preview_rejected(self.transcript, set())
+            layout = previewless_layout if preview_rejected else expected
             try:
                 ask = agents.ask_questions(part)
             except (AttributeError, TypeError):
                 ask = None
-            if not ask or _ask_layout(ask) != expected:
+            if not ask or _ask_layout(ask) != layout:
                 raise CanaryError('Claude changed the requested ask layout')
             return ask['questions'][0]
 
@@ -1384,8 +1426,9 @@ class Trial:
             self.require_width(width)
             self.post('message', message=message)
         deadline = self.clock() + 90
+        visible = None
         try:
-            self.poll(90, ask_visible, 'Question screen did not appear')
+            visible = self.poll(90, ask_visible, 'Question screen did not appear')
         except CanaryError as exc:
             if str(exc) != 'Question screen did not appear':
                 raise
@@ -1396,7 +1439,10 @@ class Trial:
 
         bridge_id = None
         if self.bridge:
-            part = self.poll(max(0, deadline - self.clock()), new_ask, 'Claude did not ask')
+            questions = _hook_questions(visible.get('questions')) if has_previews and isinstance(visible, dict) else None
+            previewless = questions and not any(option['preview'] for q in questions for option in q['options'])
+            part = self.poll(max(0, deadline - self.clock()), lambda: new_ask(deadline if previewless else None),
+                             'Claude did not ask')
             row['path'] = 'hook'
             tool_input = part.get('input')
             if not isinstance(tool_input, dict):
@@ -1410,7 +1456,6 @@ class Trial:
                 if isinstance(card, dict) and card.get('kind') == 'ask':
                     return card
 
-            version = self.result['tested_version'] or self.result['version']
             missing = f'{HOOK_MISSING} (bridge on, Claude Code {version})'
             try:
                 card = self.poll(15, hook_card, missing)
@@ -1445,11 +1490,13 @@ class Trial:
                 raise CanaryError('ask-answer did not submit the answer')
         else:
             previous = None
+            settle_deadline = self.clock() + 10
 
             def stable():
                 nonlocal previous
                 card, epoch = read_card()
-                part = new_ask()
+                previewless = has_previews and not any(option.get('preview') for option in card.get('options') or [])
+                part = new_ask(settle_deadline if previewless else None)
                 question = verify_layout(part) if part else None
                 sample = card, epoch
                 matches, previous = sample == previous, sample
@@ -1482,7 +1529,11 @@ class Trial:
                         return True
         self.poll(60, answered, 'Answer did not appear in the transcript or Claude did not return to idle')
         self.require_width(width)
-        row.update(status='pass')
+        if preview_rejected:
+            row.update(status='skipped', reason=f'not tested: Claude Code {version} does not accept option previews '
+                                                '(InputValidationError); the ask without previews passed')
+        else:
+            row.update(status='pass')
         return True
 
     def refuse_ask(self, row, key, width, card, reason):
