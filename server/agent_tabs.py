@@ -318,11 +318,13 @@ def _start_request(body, caller):
     request = dict(body, thread=caller.get('thread'))
     request.pop('credential', None)
     test = body.get('test') is True
-    request['launch_role'] = 'test' if test else HELPER_ROLES.get(body.get('role'), 'new-tabs')
+    role = body.get('role')
+    request['launch_role'] = 'test' if test else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs'
     caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude'
     if 'agent' not in body:
-        if body.get('review') == 'new':
-            # Auto reviewer (3A): another agent than the worker, neither used up nor paid.
+        if body.get('review') == 'new' and body.get('model') is None:
+            # Auto reviewer (3A): another agent than the worker, neither used up nor paid. A named model belongs to
+            # the worker's agent, so a start with a model and no agent keeps that agent.
             try:
                 request['agent'] = roles.auto_agent('normal', caller.get('agent'))
             except roles.RoleError as exc:

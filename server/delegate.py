@@ -28,9 +28,11 @@ CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('h
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
-def task_models(home=None):
+def task_models(home=None, codex_signin=None):
+    """codex_signin: the Codex sign-in of this launch (B1203 2c); without one, the Plan-usage choice. A Foundry
+    launch runs the model its profile names, so it lists no Codex model."""
     codex = []
-    if codex_provider.chosen() != 'foundry':
+    if (codex_signin or codex_provider.chosen()) != 'foundry':
         try:
             rows = json.loads((Path(home or paths.HOME) / '.codex' / 'models_cache.json').read_text())['models']
             codex = [{'id': row['slug'], 'label': row.get('display_name') or row['slug']}
@@ -156,6 +158,8 @@ def validate(body, entries, models=None):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     _check_effort(agent, body.get('model'), body.get('effort'))
     credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
+    if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
+        models = task_models(codex_signin=body['signin'])
     _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
     if 'signin' in body:

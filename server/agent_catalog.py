@@ -40,13 +40,32 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value else None
 
 
-def _used_up_until(windows, now):
-    """The latest reset among windows that are full now, or None. A full window without a future reset is
+# Usage windows that cover the whole account: Claude's session and all-models week, Codex's 5 h, week and other
+# durations (period None). Claude also reports windows for one model ("7d Fable", period weekly_scoped, or another
+# kind): such a window limits that model only, never the sign-in.
+ACCOUNT_PERIODS = (None, 'session', 'five_hour', 'weekly')
+_SCOPE = re.compile(r'\(([^()]+)\)\s*$')
+
+
+def _names_model(scope, name):
+    return isinstance(name, str) and (name == scope or name.startswith(scope + ' '))
+
+
+def _used_up_until(windows, now, *, model=None):
+    """The latest reset among windows that are full now, or None. model None: the account-wide windows. A model
+    name: the windows scoped to that model ("Fable" covers "Fable 5.2"). A full window without a future reset is
     not counted: an old report must not hold a sign-in as used up."""
     until = None
     for window in windows or []:
         if not isinstance(window, dict):
             continue
+        if model is None:
+            if window.get('period') not in ACCOUNT_PERIODS:
+                continue
+        else:
+            scope = _SCOPE.search(window.get('name') or '') if window.get('period') not in ACCOUNT_PERIODS else None
+            if scope is None or not _names_model(scope[1], model):
+                continue
         percent, reset = _number(window.get('percent')), _number(window.get('resets_at'))
         if percent is not None and percent >= 100 and reset is not None and reset > now:
             until = max(until or reset, reset)
@@ -111,9 +130,16 @@ def _status(account, used_up):
 def claude(usage, now):
     catalog = model_catalog.claude()
     account = accounts.claude()
-    until = _used_up_until(((usage or {}).get('claude') or {}).get('windows'), now)
+    windows = ((usage or {}).get('claude') or {}).get('windows')
+    until = _used_up_until(windows, now)
+
+    def model_until(name):
+        found = [value for value in (until, _used_up_until(windows, now, model=name)) if value is not None]
+        return max(found) if found else None
+
     # The model ID is the slug that the advisor and reviewer stores keep; launch holds the alias Claude Code takes.
-    models = [_model(row['slug'], row['name'], row['efforts'], access=row.get('access', 'ok'), used_up_until=until,
+    models = [_model(row['slug'], row['name'], row['efforts'], access=row.get('access', 'ok'),
+                     used_up_until=model_until(row['name']),
                      launch={effort: row['launch'] for effort in row['efforts']} or {'': row['launch']})
               for row in catalog['models']]
     latest = (catalog.get('latest') or {}).get('slug')

@@ -222,6 +222,9 @@ def _used_up():
     return found
 
 
+NOTICE_SLACK = 600
+
+
 def _notices():
     return paths.CACHE / 'roles-notices.json'
 
@@ -229,16 +232,19 @@ def _notices():
 def _tell_once(role, agent, signin, until):
     """Tell Mak once per used-up period that a role uses Auto (decision 4A). The marker is a file: a restart does
     not repeat the notice."""
-    key, when = f'{role}|{agent}:{signin}', int(until)
+    key, when = f'{role}|{agent}:{signin}', float(until)
     with _LOCK:
         try:
             seen = json.loads(_notices().read_text(encoding='utf-8'))
             seen = seen if isinstance(seen, dict) else {}
         except (OSError, ValueError):
             seen = {}
-        if seen.get(key) == when:
+        old = seen.get(key)
+        # Reports move the reset time by a fraction or a few seconds; a new used-up period resets hours later.
+        if isinstance(old, (int, float)) and abs(old - when) < NOTICE_SLACK:
             return
-        seen = {name: value for name, value in seen.items() if isinstance(value, int) and value > time.time()}
+        seen = {name: value for name, value in seen.items()
+                if isinstance(value, (int, float)) and value > time.time()}
         seen[key] = when
         _notices().parent.mkdir(parents=True, exist_ok=True)
         autonomy._write(_notices(), json.dumps(seen, sort_keys=True) + '\n')
@@ -293,6 +299,31 @@ def pick(role, caller_agent):
     return _auto(role, agent, used_up), None
 
 
+def launch_model(agent, signin, model):
+    """The model a launch passes for a stored role model, or None for the agent's own default. 'latest' is the
+    catalog's newest model; a Foundry launch runs the model its profile names, so it passes none."""
+    import model_catalog
+    if model == 'auto' or agent not in ('claude', 'codex'):
+        return None
+    if agent == 'codex' and _route_of(agent, signin) == 'foundry':
+        return None
+    if model == 'latest':
+        latest = (model_catalog.claude() if agent == 'claude' else model_catalog.codex()).get('latest') or {}
+        return latest.get('slug')
+    return model
+
+
+def _check_launch(agent, signin, model):
+    """New tabs and test tabs launch through delegate: refuse a stored model that its launch check would refuse."""
+    if agent not in ('claude', 'codex'):
+        return
+    value = launch_model(agent, signin, model)
+    try:
+        delegate._check_model(agent, value, delegate.task_models(codex_signin=_route_of(agent, signin)))
+    except ValueError:
+        raise RoleError(400, 'New tabs cannot start that model with this sign-in. Choose another model.') from None
+
+
 def tether_tab():
     """Launch fields for a tab that Tether starts itself (work fix, triage, canary fix): the new-tabs role. These tabs
     go through review, and Antigravity tabs get review links only after phase 3, so Antigravity becomes Claude."""
@@ -307,9 +338,11 @@ def tether_tab():
     if signin is not None:
         fields['signin'] = signin
     if choice['agent'] == agent:
-        for key in ('model', 'effort'):
-            if choice[key] != 'auto':
-                fields[key] = choice[key]
+        model = launch_model(agent, signin, choice['model'])
+        if model is not None:
+            fields['model'] = model
+        if choice['effort'] != 'auto':
+            fields['effort'] = choice['effort']
     return fields
 
 
@@ -327,7 +360,7 @@ def _check_model(agent, signin, model, effort):
     """Strict check of a model and effort against the role's own agent and sign-in."""
     if not isinstance(model, str) or not isinstance(effort, str):
         raise RoleError(400, 'Choose a model and an effort.')
-    if agent in ('auto', 'last', 'none'):
+    if agent in ('auto', 'same', 'last', 'none'):
         if model != 'auto' or effort != 'auto':
             raise RoleError(400, 'Choose an agent before a model or an effort.')
         return
@@ -377,18 +410,24 @@ def _check(role, choice):
         raise RoleError(400, 'Background jobs use the agent’s own sign-in.')
     if role in OWN:
         _check_model(agent, signin, choice['model'], choice['effort'])
+    if role in ('new-tabs', 'test'):
+        _check_launch(agent, signin, choice['model'])
 
 
 def raises_spend(role, choice, *, current=None):
-    """True when the write turns paid on for a role."""
-    current = current or read()
-    return choice.get('paid') is True and current['roles'][role]['paid'] is not True
+    """True when the write lets the role use a paid route that the stored choice does not: paid turns on, or paid
+    stays on while the agent or the sign-in changes. Mak's passkey approves one route, not the switch alone."""
+    if choice.get('paid') is not True:
+        return False
+    old = (current or read())['roles'][role]
+    return not (old['paid'] is True and old['agent'] == choice.get('agent') and old['signin'] == choice.get('signin'))
 
 
 def route_raises_spend(route, limit, usd, *, current=None):
-    """True when the write turns a limit off or raises its amount."""
+    """True when the write turns a limit off or raises its amount, also while the limit is off: a later switch on
+    must not bring back an amount Mak did not approve."""
     old = (current or read())['routes'][route]
-    return (old['limit'] and not limit) or (limit and usd > old['usd'])
+    return (old['limit'] and not limit) or usd > old['usd']
 
 
 def _write(data):
@@ -495,18 +534,20 @@ def post(handler):
         if set(payload) == {'role', 'choice'}:
             role, choice = payload['role'], payload['choice']
             _check(role, choice)
-            if raises_spend(role, choice):
-                approval.require(handler, 'spend-raise', payload, body.get('approval'))
-            set_role(role, choice)
+            with _LOCK:
+                if raises_spend(role, choice):
+                    approval.require(handler, 'spend-raise', payload, body.get('approval'))
+                set_role(role, choice)
         elif set(payload) == {'route', 'limit', 'usd'}:
             route, limit, usd = payload['route'], payload['limit'], payload['usd']
             if route not in ROUTES:
                 raise RoleError(404, 'There is no such paid sign-in.')
             if not isinstance(limit, bool) or not _usd(usd):
                 raise RoleError(400, f'Set the limit on or off and an amount from $1 to ${MAX_USD:.0f}.')
-            if route_raises_spend(route, limit, usd):
-                approval.require(handler, 'spend-raise', payload, body.get('approval'))
-            set_route(route, limit, usd)
+            with _LOCK:
+                if route_raises_spend(route, limit, usd):
+                    approval.require(handler, 'spend-raise', payload, body.get('approval'))
+                set_route(route, limit, usd)
         else:
             raise RoleError(400, 'Send a role and its choice, or a paid sign-in and its limit.')
         handler.respond(200, read())

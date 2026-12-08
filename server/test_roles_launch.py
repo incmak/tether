@@ -1,15 +1,18 @@
 """Agent-neutral launch (B1203 2c): the paid gate, the per-launch sign-in, role picks and the pinned Vertex test path."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
 import time
 import unittest
 from unittest.mock import patch
 
+import agent_catalog
 import agent_tabs
 import antigravity_provider
 import codex_provider
 import delegate
+import paths
 import roles
-from test_roles import Base, choice
+from test_roles import Base, Handler, approval, choice
 
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
@@ -27,6 +30,9 @@ class LaunchBase(Base):
         self.sent = []
         roles.configure(usage=lambda: self.usage, notify=lambda title, body: self.sent.append((title, body)))
         self.addCleanup(roles.configure)
+        cache = paths.HOME / '.codex' / 'models_cache.json'
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({'models': [{'slug': 'gpt-a', 'display_name': 'GPT A', 'visibility': 'list'}]}))
 
     def foundry_on(self, role='new-tabs', paid=True):
         roles.set_role(role, choice('codex', 'foundry', paid=paid))
@@ -101,6 +107,109 @@ class PaidGateTests(LaunchBase):
         for key in ('signin', 'launch_role', 'credential'):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'Plan usage'):
                 delegate.check_place({key: 'foundry'})
+
+
+class SpendBindsTheRouteTests(LaunchBase):
+    def post(self, body):
+        handler = Handler(body)
+        roles.post(handler)
+        return handler
+
+    def test_a_route_switch_with_paid_on_needs_the_passkey(self):
+        """Review 1 finding 1: Mak approved Test = Antigravity on Vertex; Codex Foundry is another route."""
+        for stored in (choice('antigravity', antigravity_provider.VERTEX, paid=True), choice('codex', 'plan', paid=True)):
+            with self.subTest(stored=stored['signin']):
+                roles.set_role('test', stored)
+                with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)) as asked:
+                    handler = self.post({'role': 'test', 'choice': choice('codex', 'foundry', paid=True)})
+                self.assertEqual((handler.status, asked.call_args.args[1]), (403, 'spend-raise'))
+                self.assertFalse(roles.paid_allowed('test', 'codex', 'foundry'))
+                self.assertEqual(roles.read()['roles']['test']['signin'], stored['signin'])
+        # The same route again, a model change on it, or paid off: no passkey.
+        roles.set_role('test', choice('codex', 'foundry', paid=True))
+        with patch.object(approval, 'require', side_effect=AssertionError('asked')):
+            for body in (choice('codex', 'foundry', 'gpt-a', paid=True), choice('claude', paid=False)):
+                self.assertEqual(self.post({'role': 'test', 'choice': body}).status, 200)
+
+    def test_raising_the_amount_while_the_limit_is_off_needs_the_passkey(self):
+        roles.set_route('codex:foundry', False, 10)
+        with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)):
+            self.assertEqual(self.post({'route': 'codex:foundry', 'limit': False, 'usd': 500}).status, 403)
+        with patch.object(approval, 'require', side_effect=AssertionError('asked')):
+            self.assertEqual(self.post({'route': 'codex:foundry', 'limit': True, 'usd': 10}).status, 200)
+        self.assertEqual(roles.read()['routes']['codex:foundry'], {'limit': True, 'usd': 10.0})
+
+
+class RoleModelsLaunchTests(LaunchBase):
+    """Review 1 finding 3: a stored new-tabs or test model must be one the launch takes."""
+
+    def test_latest_maps_to_the_catalog_model_and_foundry_to_its_profile(self):
+        roles.set_role('new-tabs', choice('claude', model='latest'))
+        self.assertEqual(roles.tether_tab()['model'], 'claude-fable-5-2')
+        roles.set_role('new-tabs', choice('codex', 'foundry', 'gpt-a', paid=True))
+        self.assertNotIn('model', roles.tether_tab())  # the Foundry profile names the model
+        # The launch reads Codex's own model cache: a model the catalog keeps but Codex no longer lists is refused.
+        (paths.HOME / '.codex' / 'models_cache.json').write_text(json.dumps({'models': []}))
+        for role in ('new-tabs', 'test'):
+            with self.subTest(role=role), self.assertRaisesRegex(roles.RoleError, 'New tabs cannot start'):
+                roles.set_role(role, choice('codex', 'plan', 'gpt-a'))
+
+    def test_every_model_a_new_tabs_write_accepts_passes_the_launch_check(self):
+        entry = {'id': '%1', 'thread': THREAD, 'agent': 'claude'}
+        for agent, signin, model, chosen in (('claude', 'auto', 'latest', 'plan'), ('claude', 'auto', 'opus', 'plan'),
+                                              ('codex', 'plan', 'gpt-a', 'foundry'), ('codex', 'auto', 'latest', 'plan'),
+                                              ('codex', 'foundry', 'gpt-a', 'plan')):
+            with self.subTest(agent=agent, signin=signin, model=model, chosen=chosen):
+                self.chosen.return_value = chosen
+                roles.set_role('new-tabs', choice(agent, signin, model, paid=signin == 'foundry'))
+                body = dict(roles.tether_tab(), session='%1', thread=THREAD, message='Task')
+                with patch.object(delegate.sleep_state, 'check_thread'):
+                    self.assertIs(delegate.validate(body, [entry]), entry)
+
+    def test_same_takes_no_model(self):
+        for model, effort in (('auto', 'xhigh'), ('gemini-4-neon', 'auto')):
+            with self.subTest(model=model), self.assertRaises(roles.RoleError):
+                roles.set_role('test', choice('same', model=model, effort=effort))
+
+
+class UsedUpWindowsTests(LaunchBase):
+    """Review 1 finding 2: a window for one model does not use up the sign-in."""
+
+    def windows(self, until):
+        return {'windows': [{'name': 'Current week (all models)', 'period': 'weekly', 'percent': 38, 'resets_at': until},
+                            {'name': 'Current week (Fable)', 'period': 'weekly_scoped', 'percent': 100,
+                             'resets_at': until}]}
+
+    def test_a_model_window_marks_that_model_only(self):
+        until = time.time() + 3600
+        self.usage = {'claude': self.windows(until)}
+        self.assertEqual(roles.pick('test', 'claude'), ('claude', None))
+        self.assertEqual(roles.tether_tab()['agent'], 'claude')
+        self.assertEqual(roles.auto_agent('normal', 'codex'), 'claude')
+        self.assertEqual(self.sent, [])
+        signin = agent_catalog.claude(self.usage, time.time())['signins'][0]
+        self.assertNotEqual(signin['status'], 'used-up')
+        self.assertIsNone(signin['used_up_until'])
+        marks = {row['name']: row['used_up_until'] for row in signin['models']}
+        self.assertEqual(marks['Fable 5.2'], until)
+        self.assertTrue(all(value is None for name, value in marks.items() if name != 'Fable 5.2'))
+
+    def test_account_windows_of_both_agents_still_count(self):
+        until = time.time() + 3600
+        for agent, window in (('claude', {'name': 'Current session', 'period': 'session'}),
+                              ('codex', {'name': '5h limit', 'period': 'five_hour'}),
+                              ('codex', {'name': '3h limit', 'period': None})):
+            with self.subTest(agent=agent, period=window['period']):
+                found = agent_catalog._used_up_until(
+                    [dict(window, percent=100, resets_at=until)], time.time())
+                self.assertEqual(found, until)
+
+    def test_a_reset_time_that_moves_a_little_is_the_same_period(self):
+        until = time.time() + 3600
+        for shift in (0, 0.4, 3):
+            self.usage = {'claude': full(until + shift)}
+            roles.pick('new-tabs', 'claude')
+        self.assertEqual(len(self.sent), 1)
 
 
 class PickTests(LaunchBase):
@@ -195,6 +304,16 @@ class StartRequestTests(LaunchBase):
         request = agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)
         self.assertEqual((request['agent'], request['credential']), ('antigravity', antigravity_provider.VERTEX))
         self.assertNotIn('signin', request)
+
+    def test_a_list_role_is_not_a_helper_role(self):
+        request = agent_tabs._start_request({'role': ['advisor'], 'agent': 'codex', 'message': 'x'}, self.caller)
+        self.assertEqual(request['launch_role'], 'new-tabs')
+
+    def test_a_reviewer_with_a_model_and_no_agent_keeps_the_worker_agent(self):
+        claude_caller = dict(self.caller, agent='claude')
+        request = agent_tabs._start_request({'review': 'new', 'model': 'fable', 'message': ''}, claude_caller)
+        self.assertEqual(request['agent'], 'claude')
+        self.assertEqual(agent_tabs._start_request({'review': 'new', 'message': ''}, claude_caller)['agent'], 'codex')
 
     def test_test_mark_has_a_sign_in_only_when_given(self):
         request = agent_tabs._start_request({'test': True, 'agent': 'codex', 'message': 'x'}, self.caller)
