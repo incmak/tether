@@ -94,13 +94,15 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
   // The window that a press is about to focus. Its first click only focuses it (B1207: a click on the title of a
   // window without the focus opened the Session details dialog, so the user had to close it and click again).
   const activating = useRef<number | null>(null)
+  // Saved at pointerdown: some browsers send a click as a plain MouseEvent without pointerType.
+  const pressType = useRef('')
   const clickSlot = (event: ReactMouseEvent<HTMLElement>, index: number) => {
     const first = activating.current === index
     activating.current = null
     // Keyboard clicks (detail 0) keep their action: the Tab key already moved the focus into this window.
     if (event.detail === 0 || event.button !== 0) return
     const target = event.target as Element
-    const touch = (event.nativeEvent as PointerEvent).pointerType === 'touch'
+    const touch = pressType.current === 'touch'
     if (first && target.closest('.chat-title')) {
       event.preventDefault()
       event.stopPropagation()
@@ -214,7 +216,7 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
             hidden={held || undefined}
             id={!held && (tabs || tabsOnTop) ? `workspace-slot-${bare ? 0 : index}` : undefined}
             data-slot={bare ? undefined : index} aria-label={interactive ? `Slot ${index + 1}` : undefined}
-            onPointerDownCapture={interactive ? event => { activating.current = event.button === 0 && index !== focus ? index : null; focusSlot?.() } : undefined}
+            onPointerDownCapture={interactive ? event => { activating.current = event.button === 0 && index !== focus ? index : null; pressType.current = event.pointerType; focusSlot?.() } : undefined}
             onClickCapture={interactive ? event => clickSlot(event, index) : undefined}
             onFocusCapture={focusSlot} {...(interactive ? dropProps(index) : undefined)}>
             {renderSlot(pane, index, count)}
