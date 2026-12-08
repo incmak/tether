@@ -252,6 +252,7 @@ BLOCKED_REQUESTS = [
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
+    # Web Locks (navigator.locks.request) and Screen Wake Lock (wakeLock.request) calls are not HTTP requests.
     r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
     r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
     r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
@@ -349,6 +350,11 @@ COMPUTED_ROUTES = {
     ('fridayNotes.ts', 'POST', 'api', '`${PATH}/draft-asked`'): ('friday-notes/draft-asked',),
     ('fridayReminders.ts', 'GET', 'api', 'PATH'): ('reminders',),
     ('fridayReminders.ts', 'POST', 'api', '`${PATH}/add`'): ('reminders/add',),
+    ('fridayThink.ts', 'GET', 'api', 'PATH'): ('friday-think',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/start`'): ('friday-think/start',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/say`'): ('friday-think/say',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/close`'): ('friday-think/close',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/asked`'): ('friday-think/asked',),
     ('quickBacklog.ts', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('quickBacklog.ts', 'POST', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('reminders.ts', 'GET', 'api', 'PATH'): ('reminders',),
@@ -391,6 +397,7 @@ REPEATED_COMPUTED = {
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): 2,
     ('approval.ts', 'POST', 'api', 'path'): 2,
     ('fridayNotes.ts', 'GET', 'api', 'PATH'): 3,
+    ('fridayThink.ts', 'GET', 'api', 'PATH'): 4,
     ('quickBacklog.ts', 'GET', 'api', 'BACKLOG_PATH'): 3,
 }
 
@@ -638,6 +645,7 @@ with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real rou
         ('codex-runs?session=%259', {'pane': '%17', 'running': 0, 'runs': []}),
         ('host', {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False}),
         ('reminders', {'reminders': [], 'deleted': [], 'now': 1234}),
+        ('friday-think', verify_server.thinking_fixture('%17')),
     ):
         assert not verify_server.allowed_route('GET', '/mobile/api/' + path)
         for cookie, expected_status in (('', 401), (server.auth.session_value(), 200)):

@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import DEFAULT, patch, Mock
 from urllib.parse import urlencode
@@ -16,6 +17,7 @@ from urllib.parse import urlencode
 import history
 import chat_hidden
 import paths
+import plan_usage
 import server
 import terminal_input
 from own_time import own_time
@@ -608,24 +610,102 @@ class BackendTests(unittest.TestCase):
             agent.assert_called_once_with(claude, 'shop')
             self.assertEqual(self.run.call_args.args[0][1:7], ['set-option', '-p', '-t', '%12', '@chat_name', 'shop'])
 
-    def test_usage_summary_reads_claude_and_codex_reports(self):
-        import agents
-        metrics = self.root / 'usage'
-        metrics.mkdir()
-        (metrics / 'a.json').write_text(json.dumps({'reported_at': 50, 'rate_limits': {
-            'five_hour': {'used_percentage': 12, 'resets_at': 200}, 'seven_day': {'used_percentage': 40, 'resets_at': 50}}}))
-        rates = self.root / 'codex_rates.json'
-        rates.write_text(json.dumps({'windows': [{'label': '168h', 'percent': 48.0, 'resets_at': 300}], 'reported_at': 'T'}))
-        with patch.object(agents, 'METRICS', metrics), patch.object(server, 'RATES_FILE', rates), \
-                patch.object(server.saved_accounts, 'switched_at', return_value=0):  # not this machine's account switches
-            report = server.usage_summary(now=100)
-        self.assertEqual(report['claude'], {'reported_at': 50, 'windows': [
-            {'label': '5h', 'percent': 12, 'resets_at': 200}, {'label': '7d', 'percent': 0, 'resets_at': None}]})
-        self.assertEqual(report['codex'], {'reported_at': 'T', 'windows': [{'label': '7d', 'percent': 48.0, 'resets_at': 300}]})
-        with patch.object(agents, 'METRICS', self.root / 'none'), patch.object(server, 'RATES_FILE', self.root / 'none.json'), \
-                patch.object(server, 'recent_rates', return_value=([], None)):
+    def test_usage_summary_displays_expired_windows_on_a_copy(self):
+        windows = [{'label': '5h', 'name': 'Current session', 'percent': 12, 'resets_at': 200,
+                    'period': 'session', 'headline': False, 'severity': 'normal'},
+                   {'label': '7d', 'name': 'Current week (all models)', 'percent': 40, 'resets_at': 50,
+                    'period': 'weekly', 'headline': True, 'severity': 'normal'}]
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
             empty = server.usage_summary(now=100)
-        self.assertEqual((empty['claude'], empty['codex']), (None, None))
+            self.assertEqual((empty['claude'], empty['codex']), (None, None))
+            plan_usage.save('claude', {'reported_at': 45, 'source': 'live', 'session_limit': True, 'windows': windows})
+            report = server.usage_summary(now=100)['claude']
+            self.assertEqual(report['windows'], [windows[0], dict(windows[1], percent=0, resets_at=None)])
+            self.assertEqual(plan_usage.latest('claude')['windows'], windows)
+
+    def test_newest_codex_report_wins_and_old_labels_are_normalized(self):
+        rates = self.root / 'codex_rates.json'
+        sessions = paths.CODEX / 'sessions'
+        sessions.mkdir(parents=True)
+        rollout = sessions / 'rollout-current.jsonl'
+        older_rollout = sessions / 'rollout-rewritten.jsonl'
+
+        def record(percent, stamp):
+            primary = {'used_percent': percent, 'window_minutes': 10080, 'resets_at': 300} if percent is not None else None
+            return json.dumps({'timestamp': stamp, 'payload': {'type': 'token_count',
+                               'rate_limits': {'primary': primary, 'secondary': None}}})
+
+        rollout.write_text('\n'.join((record(50, 75), record(None, 99))))
+        older_rollout.write_text(record(65, 60))
+        os.utime(rollout, (100, 100))
+        os.utime(older_rollout, (101, 101))
+        saved = {'reported_at': '1970-01-01T00:01:10Z', 'windows': [
+            {'label': '168h', 'percent': 48, 'resets_at': 300}, {'label': '5h', 'percent': 0}]}
+        rates.write_text(json.dumps(saved))
+        weekly = {'label': '7d', 'name': 'Weekly limit', 'percent': 50, 'resets_at': 300,
+                  'period': 'weekly', 'headline': True, 'severity': None}
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', rates):
+            plan_usage.save('codex', {'windows': [dict(weekly, percent=30)], 'reported_at': 65,
+                                     'source': 'live', 'session_limit': False})
+            found = server.usage_summary(now=100)['codex']
+            self.assertEqual(found, {'windows': [weekly], 'reported_at': 75, 'source': 'saved', 'session_limit': False})
+            saved['reported_at'] = 76
+            rates.write_text(json.dumps(saved))
+            found = server.usage_summary(now=100)['codex']
+            self.assertEqual(found['windows'][0], dict(weekly, percent=48))
+            self.assertEqual(found['windows'][1]['period'], 'five_hour')
+            self.assertTrue(found['session_limit'])
+            live = {'windows': [dict(weekly, percent=92)], 'reported_at': 76, 'source': 'live', 'session_limit': False}
+            plan_usage.save('codex', live)
+            self.assertEqual(server.usage_summary(now=100)['codex'], live)
+
+    def test_usage_poll_returns_saved_reply_and_starts_only_one_background_check(self):
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def create_worker(*args, **kwargs):
+            worker = threading.Thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        def refresh(age):
+            self.assertEqual(age, 600)
+            started.set()
+            release.wait(5)
+
+        cached = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.object(server, 'threading', Mock(Thread=create_worker)),
+              patch.object(server, '_usage_refresh_lock', threading.Lock()),
+              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
+              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
+              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
+            for agent in ('claude', 'codex'):
+                plan_usage.save(agent, cached)
+            self.assertEqual(server.usage_summary(now=699, live_age=600, wait=False)['claude'], cached)
+            self.assertEqual(workers, [])
+            try:
+                self.assertEqual(server.usage_summary(now=700, live_age=600, wait=False)['claude'], cached)
+                self.assertTrue(started.wait(5))
+                self.assertTrue(workers[0].is_alive())
+                self.assertEqual(server.usage_summary(now=701, live_age=600, wait=False)['claude'], cached)
+                self.assertEqual(len(workers), 1)
+                check.assert_called_once_with(600)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+            self.assertFalse(workers[0].is_alive())
+            self.assertFalse(server._usage_refresh_lock.locked())
+
+    def test_usage_endpoint_selects_passive_poll_or_live_refresh(self):
+        with patch.object(server, 'usage_summary', return_value={}) as summary:
+            self.assertEqual(self.request('/mobile/api/usage', method='GET'), (200, {}))
+            summary.assert_called_once_with(live_age=600, wait=False)
+            summary.reset_mock()
+            self.assertEqual(self.request('/mobile/api/usage?live=1', method='GET'), (200, {}))
+            summary.assert_called_once_with(live_age=30, wait=True)
 
     def test_split_rejects_bad_input_and_reports_tmux_errors(self):
         for body in ({}, {'session': '%12'}, {'session': '%12', 'direction': 'left'}, {'session': '$1', 'direction': 'right'},

@@ -6,6 +6,7 @@ import { paneTitle } from './Sidebar'
 import { helperLabel, TaskDot } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { taskIdentity, taskState } from './taskTree'
+import { DONE_FOLD_LABEL } from './sidebarModel'
 
 export function TaskBranch({ task, children, selected, search, row }: {
   task: Pane; children: Pane[]; selected?: string; search: boolean
@@ -66,7 +67,7 @@ export function DoneTasks({ count, children, openForSelection }: { count: number
   return <li className="task-done">
     <button type="button" className="task-done-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
       <ChevronRight size={14} className="chevron" aria-hidden="true" /><Check size={14} className="task-check" aria-hidden="true" />
-      Done <span className="group-count">{count}</span>
+      {DONE_FOLD_LABEL} <span className="group-count">{count}</span>
     </button>
     <div id={id} className={`task-fold${open ? ' open' : ''}`} inert={!open}><div><ul className="task-list">{children}</ul></div></div>
   </li>

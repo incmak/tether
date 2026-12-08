@@ -10,6 +10,7 @@ import threading
 import delegate
 import groups
 import paths
+import roles
 import work_items
 from projects import ProjectError
 
@@ -148,9 +149,10 @@ def start(item_id, version, entries, run=subprocess.run, lock=None, question='')
         project = work_items.project(item['project'])
         source, folder = _where(project, 'work', entries, 'use Start fix tab')
         name = f'{item["id"]} fix'
-        body = {'agent': 'claude', 'message': brief(item, question), 'name': name,
+        body = {'message': brief(item, question), 'name': name,
                 'session': source['id'], 'thread': source.get('thread')}
         try:
+            body.update(roles.tether_tab())  # the agent comes from the new-tabs role (B1203 2c)
             delegate.validate(body, entries)
         except ValueError as exc:
             raise NotStarted(str(exc)) from exc
@@ -205,9 +207,10 @@ def start_triage(item, entries, run=subprocess.run, lock=None):
         project = work_items.project(item['project'])
         source, folder = _where(project, 'triage', entries, f'ask an agent there to triage {item["id"]}')
         name = f'{item["id"]} triage'
-        body = {'agent': 'claude', 'message': triage_brief(item), 'name': name,
+        body = {'message': triage_brief(item), 'name': name,
                 'session': source['id'], 'thread': source.get('thread')}
         try:
+            body.update(roles.tether_tab())  # the agent comes from the new-tabs role (B1203 2c)
             delegate.validate(body, entries)
         except ValueError as exc:
             raise NotStarted(str(exc)) from exc

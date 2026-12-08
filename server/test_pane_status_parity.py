@@ -26,6 +26,10 @@ B637_CAPTURES = {'after_pull_multiline_60col', 'after_pull_paste', 'after_pull_w
                  'working_empty_queue_after_key'}
 
 
+def _without_dialog(prompt):
+    return prompt and {key: value for key, value in prompt.items() if key != 'dialog'}
+
+
 def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
@@ -47,6 +51,15 @@ def fingerprints():
                                                    # B895's Codex 0.172.0 captures: test_terminal_input, test_footer
                                                    # and test_choice_state check them.
                                                    'codex_0.172.0_model',
+                                                   # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
+                                                   # checks them.
+                                                   'codex_0.170.0_review_pointer',
+                                                   # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
+                                                   # test_tab_tidy and test_terminal_input check them.
+                                                   'codex_0.172.0_rate_nudge',
+                                                   # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
+                                                   # checks them.
+                                                   'claude_2.1.339_full_row_wrap',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
@@ -72,8 +85,13 @@ def fingerprints():
                                                    # test_terminal_input check them.
                                                    'antigravity_1.5.25_tasks',
                                                    # B812's `agy models` stdout, not a pane: test_antigravity_models checks it.
-                                                   'antigravity_1.5.25_models'))
+                                                   'antigravity_1.5.25_models',
+                                                   # B1203's Vertex `agy models` list, not a pane: test_agent_catalog checks it.
+                                                   'antigravity_1.5.26_models'))
     for path in fixtures:
+        # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
+        if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
+            continue
         # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
         if path.parent.name == 'codex_0.172.0_command_center':
             continue
@@ -104,7 +122,8 @@ def fingerprints():
             stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
             entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
             observed = {
-                'choice': {agent: [choice_state.parse(frame, agent), choice_state.numbered_prompt(frame, agent),
+                # B1214 names the dialog that numbered_prompt read. The baseline compares the rest with origin/main.
+                'choice': {agent: [choice_state.parse(frame, agent), _without_dialog(choice_state.numbered_prompt(frame, agent)),
                                    choice_state.cursor_picker(frame, agent)] for agent in AGENTS},
                 'ask': choice_state.ask_current(frame),
                 'review': choice_state.ask_review(frame),

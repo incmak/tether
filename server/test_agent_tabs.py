@@ -285,6 +285,7 @@ class AgentTabsTests(unittest.TestCase):
                 self.assertEqual(effect.mock_calls, [])
 
     def test_start_fills_thread_defaults_agent_and_holds_send_lock(self):
+        # A reviewer without --agent is Auto (B1203 3A): another agent than the Codex worker.
         def start(entry, body, folder, run, recent, cwd, owner, group, name):
             self.assertTrue(server.SEND_LOCK.locked())
             self.assertEqual(group, 'gabcdef12')  # from the auto stack rules
@@ -292,7 +293,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual((owner['owner_pane'], owner['root_pane']), (entry['id'], entry['id']))
             self.assertEqual(self.stack_calls[-1][2], {})
             self.assertIs(entry, self.entries[0])
-            self.assertEqual((body['thread'], body['agent']), (THREAD, 'codex'))
+            self.assertEqual((body['thread'], body['agent'], body['launch_role']), (THREAD, 'claude', 'new-tabs'))
             self.assertEqual((folder, cwd), (str(self.root), str(self.root)))
             self.assertIs(run, server.subprocess.run)
             self.assertEqual(recent(), [{'role': 'user', 'text': 'Recent task'}])
@@ -362,6 +363,21 @@ class AgentTabsTests(unittest.TestCase):
         self.assertGreater(updated['sent_at'], record['sent_at'])
         prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD)
         log.assert_called_once_with('tab.reuse', 'Reused test tab Reviewer (claude)', pane='%13')
+
+    def test_start_test_with_reuse_off_starts_a_new_marked_tab(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        with patch.object(agent_tabs.optimizations, 'enabled', return_value=False) as enabled:
+            for agent in ('claude', 'codex'):
+                with self.subTest(agent=agent):
+                    helper['agent'] = agent
+                    self.mark_test_tab(helper)
+                    self.assertEqual(self.start_test_tab(agent=agent),
+                                     (201, {'pane': '%15', 'name': 'New test', 'test': True}))
+                    self.assertEqual(self.test_start.call_args.kwargs['owner']['test']['agent'], agent)
+        self.assertEqual(enabled.call_args_list, [unittest.mock.call('reuse-test-tabs')] * 2)
+        self.test_read.assert_not_called()
+        self.test_send.assert_not_called()
 
     def test_vertex_test_tab_starts_reuses_sends_waits_and_lists(self):
         self.mock_test_starts()

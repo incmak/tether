@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import terminal_input as terminal
+import injected_prompts
 
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
@@ -64,6 +65,31 @@ class ClaudeDraftTextTests(unittest.TestCase):
         text = 'Fetch https://example.com/a/very/long/path/that/has/no/spaces/at/all/anywhere/in/it ok'
         self.write_transcript(user_prompt(text))
         self.assertEqual(self.recover('long_token.ansi'), text)
+
+    def test_claude_reverse_video_cursor_does_not_become_draft_text(self):
+        capture = FIXTURES.parent / 'claude_2.1.337_input_draft' / 'task-stop.ansi'
+        screen = capture.read_text()
+        wire = ('[Tether] The user stopped background task "Probe background shell" (b00000001). '
+                'Do not restart it or arm a new waiter for it unless the user asks.\n\n[Tether id 0000000000000000]')
+        for suffix in ('', ' '):
+            with self.subTest(suffix=suffix), patch.object(terminal, 'capture',
+                    return_value=screen.replace('\x1b[7m ', suffix + '\x1b[7m ')):
+                draft = terminal.prompt_draft(self.entry)
+                self.assertTrue(terminal._pending_draft(draft, wire + suffix))
+                self.assertFalse(terminal._pending_draft(draft, wire + (' ' if not suffix else '')))
+
+    def test_tracked_claude_queue_confirmation_requires_a_new_matching_enqueue(self):
+        stamp = '2099-01-01T12:00:00Z'
+        text = 'Task stopped.\n\n[Tether id 0000000000000000]'
+        self.write_transcript(queue_operation('enqueue', text, timestamp=stamp))
+        anchor = injected_prompts.anchor(self.entry)
+        with self.transcript.open('a') as stream:
+            for operation, content in [('enqueue', 'another message'), ('remove', text), ('enqueue', text)]:
+                stream.write(json.dumps(queue_operation(operation, content, timestamp=stamp)) + '\n')
+        self.assertEqual(terminal._confirm_transcript(self.entry, text, anchor, allow_queue=True), 'queued')
+        with patch.object(terminal.time, 'monotonic', side_effect=[0, 6]):
+            with self.assertRaises(terminal.DeliveryUncertain):
+                terminal._confirm_transcript(self.entry, text + ' edited', anchor, allow_queue=True)
 
     def test_no_matching_record_refuses_recovery(self):
         self.assertIsNone(self.recover('soft_wrap.ansi'))
@@ -235,3 +261,50 @@ class ClaudeDraftTextTests(unittest.TestCase):
     def test_missing_blank_row_refuses_recovery(self):
         self.write_transcript(user_prompt('ab cd\nef'))
         self.assertIsNone(self.recover_rows(['ab cd', '', 'ef']))
+
+
+FULL_ROW = Path(__file__).parent / 'fixtures' / 'claude_2.1.339_full_row_wrap'
+
+
+class ClaudeFullRowWrapTests(unittest.TestCase):
+    """B1204: after a row that fills the width, Claude's next row holds one column less (wrap-ansi trim: false)."""
+
+    def draft(self, name):
+        with patch.object(terminal, 'capture', return_value=(FULL_ROW / f'{name}.ansi').read_text()):
+            return terminal.prompt_draft({'id': '%test', 'agent': 'claude'})
+
+    def test_captured_drafts_match_their_messages(self):
+        names = sorted(path.stem for path in FULL_ROW.glob('*.msg'))
+        self.assertEqual(len(names), 11)
+        for name in names:
+            with self.subTest(name=name):
+                draft = self.draft(name)
+                self.assertEqual(draft.width, 43)
+                self.assertTrue(draft.complete)
+                message = (FULL_ROW / f'{name}.msg').read_text()
+                self.assertTrue(terminal._pending_draft(draft, message))
+                self.assertFalse(terminal._pending_draft(draft, message + ' x'))
+                self.assertFalse(terminal._pending_draft(draft, message.replace('a', 'e', 1)))
+
+    def test_canary_row_after_a_full_row_holds_one_column_less(self):
+        draft = self.draft('canary-plain')
+        self.assertEqual([len(row) for row in draft[-4:]], [35, 43, 35, 35])  # The probe capture rows.
+
+    def test_carry_needs_a_full_row_before_a_space_break(self):
+        x43, x42, a41 = 'x' * 43, 'x' * 42, 'a' * 41
+        for rows, message, matches in (
+                ([x43, a41, 'b'], f'{x43} {a41} b', True),
+                ([x42, a41, 'b'], f'{x42} {a41} b', False),  # b fits after a 42-column row.
+                ([x43, a41, 'b'], f'{x43}\n{a41} b', False),  # A newline opens a row with no break space.
+                ([x43, 'a' * 42, 'b' * 41, 'c'], f'{x43} {"a" * 42} {"b" * 41} c', True),  # The carry chains.
+                ([x43, 'a' * 42, 'b' * 41, 'c'], f'{x43} {"a" * 42}\n{"b" * 41} c', False),
+                ([x43, 'a' * 42, 'a' * 18], f'{x43} {"a" * 60}', True),  # Hard wrap inside the carried row.
+                ([x43, 'a' * 43, 'a' * 17], f'{x43} {"a" * 60}', False)):
+            with self.subTest(rows=[len(row) for row in rows], message=message[-12:]):
+                draft = terminal._DraftRows(rows, complete=True, height=len(rows), width=43, claude_wrap=True)
+                self.assertEqual(terminal._pending_draft(draft, message), matches)
+
+    def test_other_agents_keep_the_plain_rule(self):
+        rows = ['x' * 43, 'a' * 41, 'b']
+        draft = terminal._DraftRows(rows, complete=True, height=3, width=43)
+        self.assertFalse(terminal._pending_draft(draft, ' '.join(rows)))

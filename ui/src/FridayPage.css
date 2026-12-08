@@ -1,0 +1,92 @@
+/* The Friday page: the same dark stage and accent glow as Live (Live.css), with a reading column for long replies. */
+.friday-page {
+  --friday-bg: color-mix(in oklab, var(--bg) 70%, black);
+  --friday-hair: color-mix(in oklab, var(--text) 12%, transparent);
+  --friday-you: var(--accent);
+  position: fixed; inset: 0; width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0;
+  border: 0; border-radius: 0; background: var(--friday-bg); color: var(--text); overflow: hidden;
+}
+.friday-page[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); isolation: isolate; }
+.friday-page::backdrop { background: var(--friday-bg); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .friday-page { --friday-bg: var(--surface); } }
+:root[data-theme="light"] .friday-page { --friday-bg: var(--surface); }
+@media (prefers-reduced-motion: no-preference) {
+  .friday-page[open] { animation: friday-in .24s cubic-bezier(.2, .8, .2, 1); }
+  @keyframes friday-in { from { opacity: 0; transform: translateY(12px); } }
+}
+.friday-glow { position: absolute; z-index: -1; inset: 0 0 auto; height: 46dvh; pointer-events: none;
+  background: radial-gradient(80% 70% at 50% 0%, color-mix(in oklab, var(--accent) 24%, transparent), transparent); }
+
+.friday-head { display: flex; align-items: center; gap: 8px; padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left)); }
+.friday-head h2 { margin: 0 auto 0 4px; font-size: 17px; font-weight: 600; }
+.friday-head .icon-button { width: 44px; height: 44px; border-radius: 50%; color: var(--text); }
+.friday-call { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 99px; border: 0;
+  background: var(--accent-fill); color: var(--accent-text); font-weight: 600; font-size: 15px; white-space: nowrap; }
+/* The shared hover shade: tones.ts accentFill keeps --accent-text at 4.5:1 on it, in custom layouts too. */
+.friday-page .friday-call:hover { background: var(--accent-hover); color: var(--accent-text); }
+
+.friday-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px max(16px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.friday-section { width: 100%; max-width: 760px; margin: 0 auto 36px; }
+.friday-section > h3 { margin: 18px 0 12px; font-size: 13px; font-weight: 500; color: var(--muted); }
+.friday-quiet { color: var(--muted); line-height: 1.5; }
+.friday-problem { color: var(--error); line-height: 1.5; }
+
+.friday-chat-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 16px; }
+.friday-chat-head > div { min-width: 0; flex: 1 1 260px; }
+.friday-chat h4 { margin: 0; font-size: clamp(24px, 6vw, 34px); line-height: 1.15; font-weight: 600; text-wrap: balance; overflow-wrap: anywhere; }
+.friday-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 10px 0 0; font-size: 13px; color: var(--muted); }
+.friday-state { display: inline-flex; align-items: center; gap: 7px; color: var(--text); font-weight: 500; }
+.friday-state::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.friday-state[data-state="ready"]::before { background: var(--friday-you); }
+.friday-state:is([data-state="thinking"], [data-state="starting"])::before { background: var(--text); }
+.friday-state[data-state="failed"]::before { background: var(--error); }
+@media (prefers-reduced-motion: no-preference) {
+  .friday-state:is([data-state="thinking"], [data-state="starting"])::before { animation: friday-pulse 1.4s ease-in-out infinite; }
+  @keyframes friday-pulse { 50% { opacity: .3; } }
+}
+.friday-close { min-height: 44px; padding: 0 16px; border-radius: 99px; border: 1px solid var(--friday-hair); background: transparent; color: var(--text); font-size: 14px; }
+.friday-close:hover { background: var(--friday-hair); }
+.friday-close.armed { border-color: var(--error); color: var(--error); }
+.friday-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; max-width: 100%; }
+.friday-confirm > span { flex: 1 1 100%; font-size: 14px; color: var(--muted); }
+.friday-draft { margin-top: 8px; }
+.friday-draft summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-size: 13px; color: var(--muted); }
+.friday-draft summary:hover { color: var(--text); }
+.friday-draft pre { margin: 4px 0 0; padding: 12px; border-radius: 12px; background: var(--friday-hair); font: inherit; font-size: 14px;
+  line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50dvh; overflow-y: auto; }
+
+.friday-turns { list-style: none; margin: 24px 0 0; padding: 0; display: grid; gap: 28px; }
+.friday-turns > li { display: grid; gap: 14px; min-width: 0; }
+.friday-who { display: block; margin-bottom: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.friday-you { margin: 0; padding: 10px 14px; border-radius: 16px; background: color-mix(in oklab, var(--friday-you) 14%, transparent);
+  line-height: 1.5; overflow-wrap: anywhere; justify-self: end; max-width: min(100%, 560px); }
+.friday-you code { margin-right: 4px; font-size: 13px; }
+.friday-claude { min-width: 0; font-size: 16px; line-height: 1.6; overflow-wrap: anywhere; max-width: 68ch; }
+.friday-claude :is(p, ul, ol, pre, blockquote, table) { margin: 0 0 12px; }
+.friday-claude :is(h1, h2, h3, h4) { margin: 20px 0 8px; font-size: 17px; line-height: 1.3; font-weight: 600; }
+.friday-claude :is(ul, ol) { padding-left: 22px; }
+.friday-claude ul { list-style: disc; }
+.friday-claude ol { list-style: decimal; }
+.friday-claude li + li { margin-top: 4px; }
+.friday-claude pre { overflow-x: auto; padding: 12px; border-radius: 12px; background: var(--friday-hair); font-size: 13px; }
+.friday-claude table { display: block; overflow-x: auto; border-collapse: collapse; }
+.friday-claude :is(td, th) { padding: 4px 10px; border: 1px solid var(--friday-hair); }
+.friday-claude a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .friday-dots::after { content: '…'; display: inline-block; animation: friday-pulse 1.4s ease-in-out infinite; }
+}
+.friday-folder { margin: 24px 0 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+.friday-held, .friday-earlier { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.friday-held > li { padding: 14px 16px; border-radius: 16px; border: 1px solid var(--friday-hair); }
+.friday-held h4 { margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.friday-held h4 span { font-weight: 400; color: var(--muted); }
+.friday-held ol { margin: 0; padding-left: 22px; list-style: decimal; line-height: 1.5; overflow-wrap: anywhere; }
+.friday-held p { margin: 6px 0 0; font-size: 13px; }
+.friday-earlier details { border-radius: 16px; border: 1px solid var(--friday-hair); }
+.friday-earlier details[open] { padding-bottom: 16px; }
+.friday-earlier details > :not(summary) { margin-inline: 16px; }
+.friday-earlier summary { display: grid; gap: 2px; min-height: 44px; padding: 12px 16px; cursor: pointer; border-radius: 16px; }
+.friday-earlier summary:hover { background: var(--friday-hair); }
+.friday-earlier summary b { font-weight: 500; overflow-wrap: anywhere; }
+.friday-earlier summary small { color: var(--muted); font-size: 12px; }

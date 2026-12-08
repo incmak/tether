@@ -4,11 +4,16 @@ import type { Screen } from './Rail'
 // Tether's own history steps. Each entry Tether writes carries its place (pane and screen), how many overlays were
 // open (layer), and its index in Tether's run of entries. Index 0 is the first Tether entry: Back from there would
 // leave the app, so the in-app Back stops there. view names an overlay that Forward can open again (setViewOpener).
-export type Place = { pane?: string; screen: Screen }
+// snap: on the desktop workspace, the session layout this entry shows (paneHistory.ts Snap). Back restores it.
+export type Place = { pane?: string; screen: Screen; snap?: unknown }
 // frame: a frame overlay pushed this entry. The frame's own entries may follow it, so the flag stays with the entry
 // when another overlay or place reuses it, and a new entry drops it.
 // spare: the entry the browser added for an "Open Tether search" request (#search). Tether steps back over it at once.
-type NavState = { tether: 1; layer: number; place?: Place; index?: number; view?: string; spare?: true; frame?: true }
+// at: when Tether made this place entry (paneHistory.ts stamp). Overlay entries keep the at of the entry under them.
+type NavState = { tether: 1; layer: number; place?: Place; index?: number; view?: string; spare?: true; frame?: true; at?: number }
+/** Back and Forward steps that are not browser entries: the desktop windows' own steps (paneHistory.ts). back and
+ * forward return the time stamp of the step they would take, or null; goBack and goForward take it. */
+export type LocalNav = { back: () => number | null; forward: () => number | null; goBack: () => void; goForward: () => void }
 // home: for an overlay that holds a cross-origin frame, the key of the entry under it (Navigation API).
 type Overlay = { id: number; close: () => void; layer: number; noEntry: boolean; frame: boolean; home?: string }
 // The Navigation API, where the browser has it (Chrome, Edge, Android Chrome, Safari 26.2 and later).
@@ -42,6 +47,7 @@ let leaving = false
 let pendingBacks = 0
 const queue: (() => void)[] = []
 let placeHandler: ((place: Place) => void) | null = null
+let local: LocalNav | null = null
 let viewOpener: ((view: string) => boolean) | null = null
 let searchOpener: (() => void) | null = null
 let reopening: { view: string; layer: number } | null = null
@@ -61,9 +67,10 @@ let moving = false
 let movingTimer: ReturnType<typeof setTimeout> | undefined
 
 const state = () => (typeof history === 'undefined' ? null : history.state) as Partial<NavState> | null
-const equal = (a: Place | null | undefined, b: Place | null) => a?.pane === b?.pane && a?.screen === b?.screen
+const equal = (a: Place | null | undefined, b: Place | null) => a?.pane === b?.pane && a?.screen === b?.screen && JSON.stringify(a?.snap) === JSON.stringify(b?.snap)
 const activated = () => navigator.userActivation?.isActive !== false
 const TOP_KEY = 'tether-nav-top'
+const AT_KEY = 'tether-nav-at'
 
 function saveTop() {
   try { sessionStorage.setItem(TOP_KEY, String(top)) } catch { /* Private mode: Forward is lost after a reload only. */ }
@@ -71,10 +78,24 @@ function saveTop() {
 function readTop() {
   try { return Number(sessionStorage.getItem(TOP_KEY)) || 0 } catch { return 0 }
 }
+// The at of each entry by index, so Forward can compare the next entry with the windows' undone steps.
+let ats: number[] = []
+function readAts() {
+  try { const list = JSON.parse(sessionStorage.getItem(AT_KEY) ?? '[]'); return Array.isArray(list) ? list.map(Number) : [] } catch { return [] }
+}
+function saveAts() {
+  try { sessionStorage.setItem(AT_KEY, JSON.stringify(ats)) } catch { /* Private mode: lost after a reload only. */ }
+}
+const entryAt = (at: number) => ats[at] ?? 0
+// Local steps only when no overlay is open: Back closes an open overlay first.
+const localBack = () => (overlays.length ? null : local?.back() ?? null)
+const localForward = () => (overlays.length ? null : local?.forward() ?? null)
+const localBackWins = () => { const mine = localBack(); return mine !== null && (index === 0 || mine > entryAt(index)) }
+const localForwardWins = () => { const mine = localForward(); return mine !== null && (index >= top || mine < entryAt(index + 1)) }
 
 let snapshot = { back: false, forward: false }
 function changed() {
-  const next = { back: index > 0, forward: index < top }
+  const next = { back: index > 0 || localBack() !== null, forward: index < top || localForward() !== null }
   if (next.back === snapshot.back && next.forward === snapshot.forward) return
   snapshot = next
   watchers.forEach(watch => watch())
@@ -84,6 +105,9 @@ function push(next: NavState) {
   index = (state()?.index ?? index) + 1
   top = index
   saveTop()
+  ats = ats.slice(0, index)
+  ats[index] = next.at ?? entryAt(index - 1)
+  saveAts()
   history.pushState({ ...next, index }, '')
   changed()
 }
@@ -101,10 +125,15 @@ function traverse(step: -1 | 1) {
 }
 
 function drain() {
-  if (moving || pendingBacks > 0) return
-  if (wanted < 0 && index > 0) { wanted++; traverse(-1) }
-  else if (wanted > 0 && index < top) { wanted--; traverse(1) }
-  else wanted = 0
+  while (!moving && pendingBacks === 0 && wanted !== 0) {
+    // A window's own step is newer than the entry Back would leave (or older than the one Forward would enter).
+    if (wanted < 0 && localBackWins()) { wanted++; local!.goBack(); changed(); continue }
+    if (wanted > 0 && localForwardWins()) { wanted--; local!.goForward(); changed(); continue }
+    if (wanted < 0 && index > 0) { wanted++; traverse(-1) }
+    else if (wanted > 0 && index < top) { wanted--; traverse(1) }
+    else wanted = 0
+    return
+  }
 }
 
 // History writes wait while a Back or a traversal is in flight, so that they act on the entry it lands on.
@@ -134,6 +163,7 @@ function listen() {
   listening = true
   index = state()?.index ?? 0
   top = Math.max(index, readTop())
+  ats = readAts()
   window.addEventListener('pagehide', markLeaving)
   window.addEventListener('pageshow', event => { if (event.persisted) leaving = false })
   const navigation = nav()
@@ -170,6 +200,7 @@ function listen() {
     const layer = next?.layer ?? 0
     // Remove first, so the close callback cannot go back a second time.
     const count = overlays.length
+    const owned = overlays.filter(item => !item.noEntry).length
     while (overlays.length > layer) overlays.pop()!.close()
     // Back landed on the entry of the top open overlay. It may have opened with no entry during a cancelled leave;
     // it owns this entry now, so its own close steps back once.
@@ -194,6 +225,12 @@ function listen() {
     if (skip) {
       if (skip.bounced && index === skip.start) { top = index; saveTop(); changed() }
       skip = null
+    }
+    // Browser Back closed overlays onto the place entry. Changes made while they were open did not reach that entry:
+    // write them now instead of going back to its older place.
+    if (layer === 0 && owned > 0 && from - index === owned && currentPlace) {
+      if (!equal(next?.place, currentPlace)) replace({ ...next, tether: 1, layer: 0, index, place: currentPlace })
+      return
     }
     if (layer === 0 && next?.place && !equal(next.place, currentPlace)) {
       currentPlace = next.place
@@ -288,9 +325,9 @@ export function closeOverlay(id: number) {
   if (!overlays.length) window.removeEventListener('beforeunload', markLeaving)
 }
 
-export function setPlace(place: Place, { push: wantPush }: { push: boolean }) {
+export function setPlace(place: Place, { push: wantPush }: { push: boolean }, at?: number) {
   listen()
-  if (equal(place, currentPlace)) return
+  if (equal(place, currentPlace)) { changed(); return }
   const first = currentPlace === null
   const canPush = wantPush && overlays.length === 0 && activated()
   currentPlace = place
@@ -300,9 +337,20 @@ export function setPlace(place: Place, { push: wantPush }: { push: boolean }) {
     if (first) replace(next)
     else if (canPush) {
       if ((previous?.layer ?? 0) > overlays.length) replace(next)
-      else push({ ...next, frame: undefined })
+      else push({ ...next, frame: undefined, at })
     } else if ((previous?.layer ?? 0) === 0) replace(next)
+    // A window step (at, no new entry) drops the Forward entries, as a new entry does.
+    if (at !== undefined && !wantPush && index < top) { top = index; saveTop() }
+    // A window step changes what Back and Forward offer, without a new entry.
+    changed()
   })
+}
+
+/** The desktop windows' own steps. setPlace updates what Back and Forward offer after each step. */
+export function setLocalNav(nav: LocalNav | null) {
+  listen()
+  local = nav
+  changed()
 }
 
 export function setPlaceHandler(fn: ((place: Place) => void) | null) {

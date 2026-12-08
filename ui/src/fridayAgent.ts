@@ -25,13 +25,18 @@ export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
 export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
-export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
+// Speech order (B347, Mak's design Q9): answers to Mak first, then the thinking chat ('plan'), then all other news in
+// arrival order. 'now' is the old approval level; the server files it with the other news.
+export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' | 'plan' }
+export type SayPriority = 'answer' | 'plan' | 'idle'
+/** The thinking chat Friday passes Mak's words to, while it does (null: Friday answers itself). */
+export interface AgentThinking { id: string; title: string }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
 export interface AgentChats {
   target: string
-  busy: string[]
+  groups: { name: string; count: number; chats: string[] }[]
+  group_members: Record<string, { chat: string; pane: string; thread: string | null }[]>
   needs: { chat: string; needs: string }[]
-  idle: number
   approvals: { chat: string; pane: string; ticket: string }[]
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
@@ -46,6 +51,8 @@ export interface AgentEvents {
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
   onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
+  onThinking?: (thinking: AgentThinking | null) => void
+  onThinkWatch?: (id: string, n: number) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
   /** Reports a nonfatal error during an open call. */
@@ -193,6 +200,18 @@ export class FridayAgent {
                 this.send('draft_shown', draft)
               }
             } : undefined)
+          }
+          else if (message?.t === 'thinking') this.events.onThinking?.((message.d as AgentThinking | null) ?? null)
+          else if (message?.t === 'think_watch' && !this.closed) {
+            const watch = message.d as { id?: unknown; n?: unknown } | null
+            if (this.events.onThinkWatch && typeof watch?.id === 'string' && watch.id &&
+                typeof watch.n === 'number' && Number.isSafeInteger(watch.n) && watch.n > 0) {
+              const channel = transport.dc
+              this.events.onThinkWatch(watch.id, watch.n)
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('think_watch_started', { id: watch.id, n: watch.n })
+              }
+            }
           }
           else if (message?.t === 'approval_binding') {
             const peer = (message.d as { peer?: unknown } | null)?.peer
@@ -345,7 +364,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown' | 'think_watch_started', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {
@@ -358,7 +377,7 @@ export class FridayAgent {
     this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
-  say(text: string) { this.send('say', { text }) }
+  say(text: string, priority?: SayPriority) { this.send('say', priority ? { text, priority } : { text }) }
   note(text: string) { this.send('note', { text }) }
   /** Stop Friday now. Phones on speaker often hide the user's voice from the server, so a tap must work too. */
   interrupt(source = 'tap', phase?: string) { this.send('interrupt', { source, ...(phase !== undefined ? { phase } : {}) }); this.voice.stop(); this.setTurn('listening') }

@@ -129,6 +129,14 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     forget_sessions()
     entries = list(sessions())
     entry = next((item for item in entries if item['id'] == pane), None)
+    # A bound Friday helper cannot restart, so there is no replacement owner to check.
+    if (entry is not None and (entry.get('friday_think') or entry.get('friday_ask'))
+            and entry['agent'] in ('claude', 'codex')
+            and entry.get('thread') == thread and not entry.get('pending_conversation')):
+        sleep_state.check_thread(entry, thread)
+        if entry.get('friday_ask'):
+            raise Refused(409, 'The Friday Ask helper cannot restart.')
+        raise Refused(409, 'Ask Friday to open a thinking chat again.')
     # Restart replaces this live owner. A separate live owner or sleep marker still vetoes it.
     sleep_state.check_thread_owner(thread, entries, replacing=entry, run=run)
     if entry is None:

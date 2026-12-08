@@ -28,9 +28,11 @@ CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('h
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
-def task_models(home=None):
+def task_models(home=None, codex_signin=None):
+    """codex_signin: the Codex sign-in of this launch (B1203 2c); without one, the Plan-usage choice. A Foundry
+    launch runs the model its profile names, so it lists no Codex model."""
     codex = []
-    if codex_provider.chosen() != 'foundry':
+    if (codex_signin or codex_provider.chosen()) != 'foundry':
         try:
             rows = json.loads((Path(home or paths.HOME) / '.codex' / 'models_cache.json').read_text())['models']
             codex = [{'id': row['slug'], 'label': row.get('display_name') or row['slug']}
@@ -99,6 +101,38 @@ def _launch_credential(agent, entry, request=None):
     return None
 
 
+def _check_signin(agent, signin, role, review):
+    """A per-launch sign-in (B1203 2c). role comes from the server (agent_tabs, work_fix, canary_fix), never from a
+    browser body: check_place refuses a sign-in there. A paid sign-in needs roles.paid_allowed()."""
+    import roles
+    if agent == 'antigravity':
+        raise ValueError('Agents start Antigravity only as Vertex AI test tabs for now. Leave out --signin.')
+    if not isinstance(signin, str) or signin not in roles.SIGNINS[agent]:
+        raise ValueError('That sign-in does not belong to this agent.')
+    if roles.is_paid(agent, signin):
+        if review == 'new':
+            raise ValueError('A reviewer tab uses a free sign-in until the next update. Leave out --signin.')
+        if not roles.paid_allowed(role, agent, signin):
+            raise ValueError(f'{signin} is a paid sign-in, and paid is off for the {role or "new-tabs"} role. '
+                             'Mak turns it on in Settings, or chooses the sign-in in Plan usage.')
+
+
+def _launch_profile(agent, body):
+    """The Codex profile of this launch: a per-launch sign-in, checked again under the send lock (Mak can turn paid
+    off between validate and start), or else the Plan-usage choice."""
+    if agent != 'codex':
+        return None
+    if 'signin' not in body:
+        return codex_provider.launch_profile()
+    _check_signin(agent, body['signin'], body.get('launch_role'), normalize_review(body.get('review', False)))
+    if body['signin'] == 'plan':
+        return None
+    ready, hint, _ = codex_provider.readiness()
+    if not ready:
+        raise RuntimeError(hint)
+    return codex_provider.PROFILE
+
+
 def normalize_review(value):
     if value is False:
         return None
@@ -124,8 +158,12 @@ def validate(body, entries, models=None):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     _check_effort(agent, body.get('model'), body.get('effort'))
     credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
+    if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
+        models = task_models(codex_signin=body['signin'])
     _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
+    if 'signin' in body:
+        _check_signin(agent, body['signin'], body.get('launch_role'), review)
     if agent == 'antigravity' and review:
         raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
     if 'worktree' in body and review == 'new':
@@ -261,7 +299,10 @@ def _check_profile(profile):
         raise ValueError('Choose a supported Codex provider.')
 
 
-def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None):
+def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
+                   agent_started=False):
+    """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
+    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
     if credential is not None and agent in ('claude', 'codex'):
         raise ValueError('Choose a supported Antigravity credential.')
     if agent == 'claude':
@@ -277,6 +318,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
             command += f' -m {shlex.quote(model)}'
         if effort is not None:
             command += f' -c {shlex.quote("model_reasoning_effort=" + effort)}'
+        if agent_started:
+            command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
         command = antigravity_command(credential)
         if model is not None:
@@ -302,7 +345,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError('Choose an absolute path to an existing directory.')
         folder = cwd
-    profile = codex_provider.launch_profile() if agent == 'codex' else None
+    profile = _launch_profile(agent, body)
     _check_profile(profile)
     credential = _launch_credential(agent, entry, body)
     _check_launch_model(agent, body.get('model'), credential)
@@ -339,7 +382,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
     path = write_prompt(prompt)
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=body.get('effort'), credential=credential)
+                             effort=body.get('effort'), credential=credential,
+                             agent_started=owner is not None or review == 'new')
     try:
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
@@ -364,8 +408,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
 def check_place(body):
     """The place fields of POST /mobile/api/delegate (the New tab and New stack popovers): cwd or worktree, and a stack
     id (group) or a new stack name (stack). Agent tabs use other rules: there "group" is a --stack name."""
-    if 'credential' in body:
-        raise ValueError('Antigravity sign-in for new tasks comes from Plan usage.')
+    if 'credential' in body or 'signin' in body or 'launch_role' in body:
+        raise ValueError('The sign-in for new tasks comes from Plan usage.')
     if 'cwd' in body and 'worktree' in body:
         raise ValueError('Choose a folder or a new worktree, not both.')
     if 'stack' in body and 'group' in body:

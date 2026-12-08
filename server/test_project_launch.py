@@ -414,6 +414,37 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(key, 'developer_instructions')
         self.assertIn('Use "pnpm".', tomllib.loads('v = ' + value)['v'])
 
+    def test_codex_hides_the_rate_limit_nudge_only_in_agent_started_tabs(self):
+        # B1214: a reviewer or helper tab keeps the hide flag across a resume in the same pane; Mak's tabs keep the nudge.
+        import helper_tabs
+        record = json.dumps(helper_tabs.new_record({'id': '%3', 'thread': None}))
+        flag = ['-c', 'notice.hide_rate_limit_model_nudge=true']
+
+        def args_for(role='', helper='', pane='%7', code=0, argv=('resume', '--last')):
+            shown = subprocess.CompletedProcess([], code, stdout=f'{pane}\t{role}\t{helper}\n', stderr='')
+            with mock.patch.dict(os.environ, {'TMUX': '/tmp/x,1,0', 'TMUX_PANE': '%7'}), \
+                    mock.patch.object(project_launch, '_tmux', return_value=shown):
+                return project_launch.codex_args(PID, list(argv))
+
+        self.assertEqual(args_for(role='reviewer')[:2], flag)
+        self.assertEqual(args_for(helper=record)[:2], flag)
+        for case in ({}, {'helper': '{bad json'}, {'role': 'reviewer', 'pane': '%8'}, {'role': 'reviewer', 'code': 1}):
+            with self.subTest(case=case):
+                self.assertNotIn('notice.hide_rate_limit_model_nudge=true', args_for(**case))
+        # The user's own -c for the key wins, in either spelling.
+        for given in (['-c', 'notice.hide_rate_limit_model_nudge=false'], ['--config=notice.hide_rate_limit_model_nudge=false']):
+            with self.subTest(given=given):
+                self.assertNotIn('notice.hide_rate_limit_model_nudge=true', args_for(role='reviewer', argv=[*given, 'resume']))
+        # Outside tmux, or when tmux fails, the tab keeps the nudge.
+        self.assertNotIn('notice.hide_rate_limit_model_nudge=true', project_launch.codex_args(PID, ['resume', '--last']))
+        def role_read_fails(*args):
+            if '@tether_role' in ' '.join(args):
+                raise subprocess.TimeoutExpired('tmux', 3)
+            return subprocess.CompletedProcess([], 0, stdout='', stderr='')
+        with mock.patch.dict(os.environ, {'TMUX': '/tmp/x,1,0', 'TMUX_PANE': '%7'}), \
+                mock.patch.object(project_launch, '_tmux', side_effect=role_read_fails):
+            self.assertNotIn('notice.hide_rate_limit_model_nudge=true', project_launch.codex_args(PID, ['resume', '--last']))
+
     def test_codex_plain_cases(self):
         projects.set_instructions(PID, 'x', 0)
         for args in (['exec', 'hi'], ['e', 'hi'], ['login'], ['--help'], ['review']):

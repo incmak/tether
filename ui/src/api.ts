@@ -284,6 +284,10 @@ export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined)
   const messages = chatMessages(data)
   return messages === data.messages ? data : { ...data, messages }
 }
+/** The rows as the terminal shows them. `complete` is false when part of the text is scrolled away or collapsed;
+ * `command` is true when the text starts with / or !, where Enter would run a command. Actions send `token` back. */
+// `keys` is false when Tether does not send or clear from the chat for this agent yet (Antigravity): Open terminal only.
+export interface InputDraft { text: string; rows: string[]; complete: boolean; command: boolean; keys: boolean; token: string }
 export interface ChatData {
   holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
@@ -312,6 +316,8 @@ export interface ChatData {
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]
+  // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
+  inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
@@ -501,8 +507,11 @@ export type TemporaryMode = 'collapsed' | 'open' | 'hidden'
 export interface HistoryDir { dir: string; count: number; temporary?: boolean }
 export interface HiddenData { temporary: TemporaryMode; temporaryCount: number; dirs: { dir: string; count: number }[]; chats: { id: string; agent: ChatAgent; title: string; dir: string | null; time: string }[] }
 export interface HistoryData { chats: PastChat[]; total: number; next: number | null; counts: { all: number; claude: number; codex: number }; dirs: HistoryDir[]; temporary?: TemporaryMode; hiddenCount?: number }
-export interface UsageWindow { label: string; percent: number; resets_at: number | null }
-export interface UsageReport { windows: UsageWindow[]; reported_at: string | number | null; source?: 'live' }
+/** One plan limit (server/plan_usage.py). name: the agent's own wording (Claude /usage, Codex /status). headline: the
+ * window a single figure shows (Claude's is_active pick; for Codex the most used). severity: Claude's own grade. */
+export interface UsageWindow { label: string; percent: number; resets_at: number | null; name?: string; period?: string | null; headline?: boolean; severity?: string | null }
+/** session_limit: true when the account has a session (Claude) or 5-hour (Codex) limit, false when the reply lists none, null when unknown. */
+export interface UsageReport { windows: UsageWindow[]; reported_at: string | number | null; source?: 'live' | 'saved' | 'account'; session_limit?: boolean | null }
 export interface SavedAccount { number: number; email: string | null; org?: string | null; plan?: string | null; active: boolean; disabled?: boolean; windows: { label: string; percent: number; resets_at: string | null }[] }
 export interface SavedAccounts { available: boolean; claude: SavedAccount[]; codex: SavedAccount[] }
 // The provider for new Codex panes. ready: Foundry's profile and key command look set up on the server; hint says what is missing.

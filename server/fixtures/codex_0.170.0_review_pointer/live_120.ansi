@@ -1,0 +1,40 @@
+[2m╭───────────────────────────────────────────────────────────────╮[0m
+[2m│ [0;1m[38;5;75m✨ Update available![0m [1m0.170.0 -> 0.174.0[0;2m                       │[0m
+[2m│ [0mSee [4m[38;5;75mhttps://github.com/openai/codex[0m for installation options.[2m │[0m
+[2m│                                                               │[0m
+[2m│ [0mSee full release notes:[2m                                       │[0m
+[2m│ [0;4m[38;5;75mhttps://github.com/openai/codex/releases/latest[0;2m               │[0m
+[2m╰───────────────────────────────────────────────────────────────╯[0m
+
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.170.0)[0m
+     [2m/tmp/claude-1000/s/540744345761/scratchpad/work[0m
+
+[2m  To get started, describe a task or try one of these commands:[0m
+
+  /init[2m - create an AGENTS.md file with instructions for Codex[0m
+  /status[2m - show current session configuration[0m
+  /permissions[2m - choose what Codex is allowed to do[0m
+  /model[2m - choose what model and reasoning effort to use[0m
+  /review[2m - review any changes and find issues[0m
+
+[1m⚠ Heads up, you have less than 25% of your weekly limit left. Run /status for a breakdown.[0m
+
+
+
+
+
+
+
+
+
+
+                                                                                     [38;5;179m⚠ weekly limit: 22% left · /status[39m
+
+[1m›[0m [Tether review request] Review id: 9c0410c5. Read the full text in /srv/user/.cache/mobile-tmux/prompt-
+  files/9c097a9940004430b0f6e1e39f2c69b3.txt
+
+  [Tether id 2600797d56f7b601]
+
+  [38;5;223mGPT-6.2-Sol high fast[39m · [38;5;151m/tmp/claude-1000/s/540744345761/scratchpad/work[39m · [38;5;183mgranular[39m · [38;5;216mContext 0% used[39m · [38;5;175mweekly 22% left
+[39m                                                                                              ⚠ [38;5;179m5 warnings[39m · [1mf2[0m to view

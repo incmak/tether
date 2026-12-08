@@ -521,13 +521,14 @@ class ParserCheckpoints(unittest.TestCase):
                 stores[0].save(force=True, timeout=0)
                 assert not stores[0].path.exists()
             atexit.register(Path(sys.argv[2]).touch)
-            parser_store.install_sigterm_flush(stores)
+            parser_store.install_sigterm_flush(stores, cleanup=Path(sys.argv[3]).touch)
             print('ready', flush=True)
             signal.pause()
         """)
         marker = self.folder / 'atexit'
+        stopped = self.folder / 'stopped'
         with subprocess.Popen(
-            [sys.executable, '-c', script, str(self.path), str(marker)],
+            [sys.executable, '-c', script, str(self.path), str(marker), str(stopped)],
             cwd=Path(parser_store.__file__).parent, text=True,
             env=dict(os.environ, TETHER_PARSERS=str(paths.PARSERS)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -546,6 +547,7 @@ class ParserCheckpoints(unittest.TestCase):
                     child.kill()
                     child.communicate(timeout=5)
         self.assertFalse(marker.exists())
+        self.assertTrue(stopped.exists())
         for name in ('feed', 'review'):
             saved = json.loads((paths.PARSERS / f'{name}.json').read_text())
             self.assertEqual(saved['records']['%1']['record']['offset'], self.path.stat().st_size)

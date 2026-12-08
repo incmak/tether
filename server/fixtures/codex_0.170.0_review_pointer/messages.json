@@ -1,0 +1,51 @@
+{
+ "live_120": {
+  "message": "[Tether review request] Review id: 9c0410c5. Read the full text in /srv/user/.cache/mobile-tmux/prompt-files/9c097a9940004430b0f6e1e39f2c69b3.txt\n\n[Tether id 2600797d56f7b601]",
+  "width": 117,
+  "rows": [
+   "[Tether review request] Review id: 9c0410c5. Read the full text in /srv/user/.cache/mobile-tmux/prompt-",
+   "files/9c097a9940004430b0f6e1e39f2c69b3.txt",
+   "",
+   "[Tether id 2600797d56f7b601]"
+  ]
+ },
+ "live_60": {
+  "message": "[Tether review request] Review id: 9c0410c5. Read the full text in /srv/user/.cache/mobile-tmux/prompt-files/9c097a9940004430b0f6e1e39f2c69b3.txt\n\n[Tether id 2600797d56f7b601]",
+  "width": 57,
+  "rows": [
+   "[Tether review request] Review id: 9c0410c5. Read the",
+   "full text in /srv/user/.cache/mobile-tmux/prompt-",
+   "files/9c097a9940004430b0f6e1e39f2c69b3.txt",
+   "",
+   "[Tether id 2600797d56f7b601]"
+  ]
+ },
+ "relay_60": {
+  "message": "[Tether review] Read the full text in /srv/user/.cache/mobile-tmux/prompt-files/e6cb7099c10040a7b657fa36ad895fa1.txt\n\n[Tether id 5074761205493063]",
+  "width": 57,
+  "rows": [
+   "[Tether review] Read the full text in /srv/user/.cache/",
+   "mobile-tmux/prompt-files/",
+   "e6cb7099c10040a7b657fa36ad895fa1.txt",
+   "",
+   "[Tether id 5074761205493063]"
+  ]
+ },
+ "hyphens_60": {
+  "message": "Check the pre-commit and post-merge hooks in tether-b1180/server/terminal_input.py, then the follow-up notes for the review-request flow and the codex-wrap port.",
+  "width": 57,
+  "rows": [
+   "Check the pre-commit and post-merge hooks in tether-",
+   "b1180/server/terminal_input.py, then the follow-up notes",
+   "for the review-request flow and the codex-wrap port."
+  ]
+ },
+ "token_120": {
+  "message": "see /srv/user/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/end.txt now",
+  "width": 117,
+  "rows": [
+   "see /srv/user/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/",
+   "a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/a1b2c3d4e5/end.txt now"
+  ]
+ }
+}

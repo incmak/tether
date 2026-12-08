@@ -27,6 +27,7 @@ import commit_gate
 import continuations
 import helper_tabs
 import injected_prompts
+import watches
 import paths
 import review_progress
 import review_scope
@@ -105,7 +106,8 @@ REPLY_PENDING = object()  # the request reached the transcript and its turn has 
 REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
 UNDELIVERED_SOURCE = 'review-undelivered'
 UNDELIVERED_FIELDS = ('undelivered_notice_sent', 'undelivered_notice_error')
-NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall', UNDELIVERED_SOURCE)
+NON_WORK_REVIEW_SOURCES = ('review-summary', 'review-notice', 'review-stall', UNDELIVERED_SOURCE,
+                           *injected_prompts.WAKE_KINDS)
 MARKED_FEEDBACK = ('review-correction', 'review-grant', 'review-stall', UNDELIVERED_SOURCE)
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_request')
@@ -196,7 +198,7 @@ def _sanitize(row):
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error'),
          lambda value: isinstance(value, str)),
-        (('scope_retry_seen',), _is_time),
+        (('scope_retry_seen', 'working_since'), _is_time),
     ):
         for field in fields:
             if field in row and not check(row[field]):
@@ -225,6 +227,9 @@ def _sanitize(row):
             row.pop('resend_at', None)
         for field in ('stall_notice', 'stall_notice_sent'):
             if row.get(field) != row.get('stalled'):
+                row.pop(field, None)
+        for field in DIALOG_FIELDS:
+            if row.get(field) is not True or 'reviewer_dialog' not in row:
                 row.pop(field, None)
         if 'stall_notice_sent' not in row:
             row.pop('stall_notice_at', None)
@@ -1208,10 +1213,18 @@ def _set_hold(worker, reviewer, holding):
                     if link['seen_working']:
                         link['held_work'] = True
         else:
-            changed = [link for link in links if 'held' in link or 'held_at' in link]
-            for link in changed:
+            changed = []
+            for link in links:
+                error = link.get('delivery_error')
+                legacy_error = error and error['pane'] == link['reviewer'] and 'request' not in error
+                if not (legacy_error or 'held' in link or 'held_at' in link):
+                    continue
+                changed.append(link)
                 link.pop('held', None)
                 link.pop('held_at', None)
+                if legacy_error:
+                    for field in ('delivery_error', *UNDELIVERED_FIELDS):
+                        link.pop(field, None)
         if changed:
             _write(rows)
             if not holding:
@@ -2509,6 +2522,22 @@ def _send_undelivered_notice(link, error, cap, snapshot, entries, status, send, 
         link['undelivered_notice_sent'] = marker
 
 
+def _send_dialog_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    """Tell the worker once that its reviewer waits on a dialog, so the request is not sent."""
+    if link.get('reviewer_dialog_sent') or link.get('stalled'):
+        return
+    worker = entries.get(link['worker'])
+    reviewer = entries.get(link['reviewer'])
+    if (worker is None or reviewer is None or helper_tabs._thread(worker) != link.get('worker_thread')
+            or not _reviewer_ready(link, entries) or status(reviewer)['state'] not in DIALOG_STATES):
+        return
+    text = f"{UNDELIVERED_HEAD}A review request did not reach reviewer tab {link['reviewer']}: {DIALOG_REASON} {UNDELIVERED_TAIL}"
+    if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
+                    kind=UNDELIVERED_SOURCE, notice=('reviewer_dialog', True), intent=('reviewer_dialog_sent', True),
+                    guarded_send=request_send, ready_state=status):
+        link['reviewer_dialog_sent'] = True
+
+
 def _prompt_kind(marker):
     return marker if isinstance(marker, str) else marker[0]  # old stores have no send time
 
@@ -2656,6 +2685,10 @@ UNDELIVERED_HEAD = '[Tether review] '
 UNDELIVERED_REASON = 'Tether could not confirm that the reviewer tab got it.'
 UNDELIVERED_TAIL = ('The review is not approved: do not push, deploy or merge on it. Tell Mak in one line that the '
                     'review request waits in the reviewer tab, then stop and wait. Do not type in the reviewer tab.')
+# A reviewer that waits on a dialog or an approval cannot take a request. The worker hears it at once (B1214).
+DIALOG_STATES = ('Approval', 'Input needed')
+DIALOG_REASON = 'it waits on a dialog or an approval, so Tether cannot send the request.'
+DIALOG_FIELDS = ('reviewer_dialog', 'reviewer_dialog_sent')
 UNDELIVERED_PROMPT = re.compile(
     rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
@@ -2696,7 +2729,12 @@ def prompt_source(entry, record, text):
     """Classify a native prompt for callers that decide who started a turn."""
     receipt = injected_prompts.bound_receipt(entry, record)
     if receipt is not None:
-        return (_relay_source(text) if receipt['metadata']['prompt'] == 'review' else None) or 'tether'
+        kind = receipt['metadata']['prompt']
+        if kind in injected_prompts.WAKE_KINDS:
+            return kind
+        return (_relay_source(text) if kind == 'review' else None) or 'tether'
+    if watches.antigravity_prompt(entry, text):
+        return watches.KIND
     if injected_prompts.has_delivery_id(text):
         return injected_prompts.UNKNOWN_RECEIPT
     if injected_prompts.keeps_receipts(entry) and not injected_prompts.is_legacy(
@@ -2948,7 +2986,7 @@ def _turn_ended_on_limit(worker):
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None,
-          *, recovery_status, peer_named_retry=False):
+          *, recovery_status, wake_open, input_empty=None, peer_named_retry=False):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -2983,6 +3021,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for field in ('delivery_error', *UNDELIVERED_FIELDS):
                     link.pop(field, None)
                 # Save the request before the next step uses the normal guarded reply path.
+        elif (error['pane'] == reviewer['id'] and 'request' not in error
+              and recovery_status(reviewer).get('state') == 'Idle' and _call(input_empty, reviewer) is True):
+            # B1179: Legacy or malformed errors have no request to match to a reply. An Idle reviewer with an
+            # empty box means the old draft is gone. The normal send path still checks for a draft on the next tick.
+            for field in ('delivery_error', *UNDELIVERED_FIELDS):
+                link.pop(field, None)
         return link
     state = status(worker)['state']
     on_hold = link.get('held', False)
@@ -2992,7 +3036,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     recovery = cap.get('scope_recovery')
     pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
     queued_resend = link.get('resend_from')
-    if pending_recovery and state == 'Working':
+    work_running = state == 'Working' and not wake_open(worker)
+    if pending_recovery and work_running:
         _drop_scope_recovery(cap)
         link['seen_working'] = False  # The flag belongs to the completion the recovery was retrying.
         pending_recovery = False
@@ -3025,8 +3070,20 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
     turn_unavailable = key in turn_reads and turn_reads[key] is None
-    if pending_recovery and state == 'Idle':
-        candidate, started, finished = turn_reads[key] or (None, None, None)
+    turn_read = turn_reads.get(key)
+    if turn_read and turn_read[0] in injected_prompts.WAKE_KINDS:
+        prior = turn_read[3] if len(turn_read) > 3 else None
+        turn_read = turn_read[:3]
+        if prior and link['seen_working']:
+            # Working is provisional until the transcript identifies the turn. A wake alone must not
+            # revive old work, but a completion inside this Working period still belongs to the review.
+            since = link.get('working_since', link.get('created', float('inf')))
+            if (_is_time(prior[2]) and prior[2] >= since
+                    and prior[0] not in ('unknown', 'unknown-background', injected_prompts.UNKNOWN_RECEIPT)):
+                turn_read = prior
+                turn_reply = None  # The latest reply belongs to the wake, so it cannot name the earlier scope.
+    if pending_recovery and state == 'Idle' and (not turn_read or turn_read[0] not in injected_prompts.WAKE_KINDS):
+        candidate, started, finished = turn_read or (None, None, None)
         if any(_is_time(stamp) and stamp > recovery['turn'] for stamp in (started, finished)):
             _drop_scope_recovery(cap)
             link['seen_working'] = True
@@ -3046,7 +3103,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if stored is not None:
                 for field in PARENT_FIELDS:
                     _keep_latest_time(cap, field, (cap, stored))
-            candidate, started, finished = turn_reads[key]
+            candidate, started, finished = turn_read
             judged = snapshot.get('review_turn_at', float('-inf'))
             fresh_completion = _is_time(finished) and finished > max(judged, cap.get('upgrade_at', float('-inf')))
         if between_ticks:
@@ -3058,15 +3115,19 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                   and finished > judged and not _parent_sent(cap, started)):
                 source, started_at, finished_at = candidate, started, finished
                 cap['restart'] = _restart_state(cap)
+        elif turn_read[0] in injected_prompts.WAKE_KINDS:
+            source, started_at, finished_at = turn_read
         else:
             if turn not in sources:
-                sources[turn] = _idle_source(link, cap, turn_reads[key])
+                sources[turn] = _idle_source(link, cap, turn_read)
             source, started_at, finished_at, clipped, user_after_stall = sources[turn]
             if user_after_stall:
                 # The notice masked Working before the transcript identified the user turn.
                 link['seen_working'] = True
     summary = source == 'review-summary'
     stall_turn = source == 'review-stall'
+    # The worker's reply to a dialog notice is not new work, but the work it finished before still waits (B1214).
+    dialog_turn = source == UNDELIVERED_SOURCE and link.get('reviewer_dialog_sent', False)
     if (queued_resend and source in ('user', 'tether', 'review-feedback') and not clipped
             and started_at is not None and finished_at is not None
             and finished_at >= started_at >= link.get('resend_at', float('inf'))):
@@ -3100,7 +3161,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
-            user_started = started_at if turn_reads[key][0] == 'user' and _is_time(started_at) else None
+            user_started = started_at if turn_read[0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
             _reset_cap(cap, start, replayed=replayed)
             if user_after_stall:
@@ -3112,8 +3173,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 if (not cap['counts'] and _is_time(created) and user_started > created and _is_time(finished_at)
                         and key[1] is not None and _call(helper_tabs.verified_thread, worker) == key[1]):
                     cap['auto_rounds'] = 0
-    probe_only = turn_unavailable
-    if (state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False)
+    wake_turn = source in injected_prompts.WAKE_KINDS
+    probe_only = turn_unavailable or wake_turn
+    if (state == 'Idle' and not turn_unavailable and not wake_turn and link.pop('worker_busy_send', False)
             and not (summary or stall_turn or queued_stall_notice)):
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
             link['seen_working'] = False
@@ -3124,11 +3186,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         else:
             link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
     if source in NON_WORK_REVIEW_SOURCES:
-        if not stall_turn:
+        if not (stall_turn or dialog_turn):
             link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
             cap['agent_prompt'] = time.time()
-    if state == 'Working':
+    if work_running:
+        link.setdefault('working_since', time.time())
         feedback = cap.get('feedback_turn')
         if feedback is not None:
             if feedback['phase'] == 'pending':
@@ -3138,15 +3201,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             cap.setdefault('restart', _restart_state(cap))
         if on_hold and link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True  # Keep a work turn even while its earlier review is in flight.
-    if state == 'Working' and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
+    if work_running and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
         cap['restart'] = {**cap['restart'], 'agent': True}
         # During an upgrade pause the marker stays: a queued parent turn may start after this one.
         if not upgrade_paused and 'limit' not in cap and not cap.get('review_prompts'):
             cap.pop('agent_prompt', None)
     if cap.get('paused') == UPGRADE_PAUSE:
         # Keep watching for a new Mak turn while all review requests and reply delivery are on hold.
-        if not turn_unavailable and not stall_turn:
-            link['seen_working'] = state == 'Working'
+        if not (turn_unavailable or stall_turn or wake_turn) and (state != 'Working' or work_running):
+            link['seen_working'] = work_running
         return link
     if cap.get('grant_pending') or (state == 'Idle'
             and (feedback := cap.get('feedback_turn')) is not None
@@ -3492,7 +3555,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         # This completion cannot start a review. A later turn can still do so.
         link['seen_working'] = False
         probe_only = True
-    if state == 'Working':
+    if work_running:
         if link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True
     elif state == 'Idle':
@@ -3586,6 +3649,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
+        # A shared reviewer's dialog during another link's request belongs to that review; a stall card already
+        # told the worker.
+        if reviewer_state in DIALOG_STATES and clear(link['reviewer']) and not link.get('stalled'):
+            link['reviewer_dialog'] = True
+        else:
+            for field in DIALOG_FIELDS:
+                link.pop(field, None)
         ready = reviewer_state == 'Idle' or (
             recovery is None and not link.get('named_paused')
             and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
@@ -3826,7 +3896,7 @@ def _record_request(link, request):
     for field in ('deferred', 'request_scope', 'stall_resent', 'pending_idle_ticks', 'send_reply', 'stale_commit',
                   'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
-                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused',
+                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused', 'working_since',
                   *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
@@ -3986,12 +4056,13 @@ def _send_stall_alert(link, notify):
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
-            worker_reply=None, turn_reply=None, turn_open=None, read_stall_notice=None, sampled_status=None):
+            worker_reply=None, turn_reply=None, turn_open=None, wake_open=None, read_stall_notice=None,
+            sampled_status=None, input_empty=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     sampled_status = sampled_status or {}
 
     def recovery_status(entry):
-        # Recovery uses the monitor's existing sample and never asks for a second screen read.
+        # Recovery uses the monitor's existing status sample.
         return sampled_status.get(entry['id'], {})
 
     if turn_open is not None:
@@ -4043,8 +4114,21 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             return False
 
         turn_reads = {}
+        wake_reads = {}
         sources = {}
         unreadable_caps = set()
+
+        def worker_on_wake(entry):
+            if wake_open is None:
+                return False
+            pane = entry['id']
+            if pane not in wake_reads:
+                try:
+                    wake_reads[pane] = wake_open(entry)
+                except Exception:  # A read error must leave the Working evidence in place.
+                    wake_reads[pane] = False
+            return wake_reads[pane]
+
         for original in links:
             key = _cap_key(original)
             delivery = object()
@@ -4070,7 +4154,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 delivery, work_mark, review_reply, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
-                                recovery_status=recovery_status,
+                                recovery_status=recovery_status, wake_open=worker_on_wake, input_empty=input_empty,
                                 peer_named_retry=cap_version in unreadable_caps)
                 if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
                     if snapshot.get('unreadable'):
@@ -4103,7 +4187,12 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                             and updated.get('stall_notice') == notice):
                         _send_stall_notice(updated, notice, cap, snapshot, by_pane,
                                            fresh if fresh is not None else status, send, clear, delivery, request_send)
+                    if current.get('reviewer_dialog') and updated.get('reviewer_dialog'):
+                        _send_dialog_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
+                                            send, clear, delivery, request_send)
                 if updated is not None and updated != current:
+                    if not updated['seen_working']:
+                        updated.pop('working_since', None)
                     updated.pop('wait_ticks', None)
                     updated.pop('retries', None)
                 applied, merged = _apply_step(current, updated, snapshot, cap, by_pane, delivery)

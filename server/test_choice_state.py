@@ -166,6 +166,52 @@ class ChoiceStateTests(unittest.TestCase):
                 self.assertIsNotNone(choice_state.parse(screen, 'codex'))
                 self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
 
+    def test_numbered_prompt_reads_the_codex_rate_limit_nudge_at_each_width(self):
+        # B1214: Codex 0.172.0's nudge left reviewer tabs on Input needed.
+        folder = Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge'
+        for width in (120, 59, 47):
+            with self.subTest(width=width):
+                found = choice_state.numbered_prompt((folder / f'nudge_{width}.ansi').read_text(), 'codex')
+                self.assertEqual(found['dialog'], 'rate-nudge')
+                self.assertEqual(found['question'],
+                                 'Approaching rate limits. Switch to gpt-6-luna for lower credit usage?')
+                self.assertEqual([(o['id'], o['text'], o['selected']) for o in found['options']],
+                                 [(1, 'Switch to gpt-6-luna', True), (2, 'Keep current model', False),
+                                  (3, 'Keep current model (never show again)', False)])
+        signin = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        self.assertEqual(choice_state.numbered_prompt(signin.read_text(), 'codex')['dialog'], 'app-signin')
+
+    def test_numbered_prompt_refuses_a_changed_rate_limit_nudge(self):
+        folder = Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge'
+        dialog = (folder / 'nudge_120.ansi').read_text()
+        self.assertIsNotNone(choice_state.numbered_prompt(dialog, 'codex'))
+        edits = (
+            ('title', 'Approaching rate limits', 'Approaching usage limits'),
+            ('question', 'for lower credit usage?', 'for lower usage?'),
+            ('model', 'Switch to gpt-6-luna for', 'Switch to gpt 6 luna for'),
+            ('switch option', '1. Switch to gpt-6-luna', '1. Switch to gpt-6-astr'),
+            ('keep option', '2. Keep current model', '2. Keep current mode!'),
+            ('never option', 'Keep current model (never show again)', 'Keep current model (never ask again) '),
+            ('never detail', 'Hide future rate limit reminders', 'Show future rate limit reminders'),
+            ('hints', '\x1b[0;2m back', '\x1b[0;2m quit'),
+            ('ellipsis', 'Approaching rate limits', 'Approaching rate limi…'),
+        )
+        for part, original, replacement in edits:
+            with self.subTest(part=part):
+                self.assertIn(original, dialog)
+                screen = dialog.replace(original, replacement, 1)
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+        rows = dialog.splitlines()
+        keep = next(index for index, row in enumerate(rows) if '2. Keep current model' in row)
+        with self.subTest(part='extra option'):
+            extra = rows[keep].replace('2. Keep current model', '4. Keep current model')
+            self.assertIsNone(choice_state.numbered_prompt('\n'.join([*rows[:keep + 2], extra, *rows[keep + 2:]]),
+                                                           'codex'))
+        with self.subTest(part='detail on Keep'):
+            detailed = rows[keep] + '  Stay on this model'
+            self.assertIsNone(choice_state.numbered_prompt('\n'.join([*rows[:keep], detailed, *rows[keep + 1:]]),
+                                                           'codex'))
+
     def test_numbered_prompt_refuses_hidden_choices(self):
         fixtures = Path(__file__).with_name('fixtures')
         for name in ('codex_0.169.0_model_menu.ansi', 'codex_0.170.0_menus/model-wide.ansi'):

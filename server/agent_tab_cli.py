@@ -31,6 +31,9 @@ def arguments(argv):
     actions = parser.add_subparsers(dest='action', required=True)
     start = actions.add_parser('start')
     start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
+    start.add_argument('--signin', choices=('plan', 'foundry', 'google', 'gemini-key', 'vertex'),
+                       help='the sign-in for this tab; default: the one chosen in Plan usage. A paid one needs '
+                            "Mak's paid switch for the role in Settings")
     start.add_argument('--model')
     start.add_argument('--effort')
     review = start.add_mutually_exclusive_group()
@@ -99,7 +102,7 @@ def arguments(argv):
             parser.error('a task is required unless --reviews-me is set')
         body.update(message=message, context=args.context,
                     review='new' if args.reviews_me else 'source' if args.review_it else False)
-        for key in ('agent', 'model', 'effort', 'name', 'role', 'cwd', 'worktree', 'owner', 'group'):
+        for key in ('agent', 'signin', 'model', 'effort', 'name', 'role', 'cwd', 'worktree', 'owner', 'group'):
             value = getattr(args, key)
             if value is not None:
                 body[key] = os.path.abspath(value) if key == 'cwd' else value

@@ -19,7 +19,7 @@ import urgent_ping
 
 PATH = '/mobile/api/passkeys'
 ACTIONS = ('setup-hook', 'setup-ping', 'decision-save', 'lesson-promote', 'level-raise', 'passkey-add', 'passkey-remove',
-           'codex-trust', 'auto-merge', 'calls-setup')
+           'codex-trust', 'auto-merge', 'calls-setup', 'spend-raise')
 NO_PASSKEY = 'Add a passkey in Settings › Autonomy › Setup first.'
 APPROVE = 'Approve with your passkey.'
 OTHER_HOST = 'Add more passkeys from the Tether address where your first passkey works.'

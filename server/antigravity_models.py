@@ -140,7 +140,9 @@ def _run_models(argv, secret):
 
 def _refresh(key, job):
     argv, secret = job
-    credential = antigravity_provider.VERTEX if key.startswith('vertex:') else _CURRENT
+    # The key names its own sign-in, so a list for a sign-in that is not the current one still publishes.
+    credential = {'vertex': antigravity_provider.VERTEX, 'gemini': antigravity_provider.GEMINI_KEY,
+                  'google': None}.get(key.split(':', 1)[0], _CURRENT)
     # A queued job can outlive a sign-in change. Check again before publishing its output.
     if identity(credential) != key:
         return None
