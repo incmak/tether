@@ -791,7 +791,6 @@ const layoutOf = ws => `${ws.desk} ${ws.panes.join(',')}${ws.stack ? ' stacked' 
   closed.add('work:d')
   back()
   assert.equal(ws.panes.join(','), 'work:a,work:b')
-  // A layout whose tabs are all closed is not restored: nothing changes.
   console.log('ok B1207 Back skips a closed tab')
 }
 
@@ -857,4 +856,137 @@ const layoutOf = ws => `${ws.desk} ${ws.panes.join(',')}${ws.stack ? ' stacked' 
   forward()
   assert.equal(ws.desk, 'ops', 'Forward goes to the newer entry, not the dropped window step')
   console.log('ok B1207 a new step drops the Forward steps')
+}
+
+// B1233: a layout step whose tabs are all closed is not a step. Back and Forward step over it to the next one.
+{
+  const closed = new Set()
+  const { ws, act, back, forward, nav } = workspace({ desk: 'ops', panes: ['ops:z'], focus: 0 }, { live: id => !closed.has(id) })
+  act(ws => Object.assign(ws, { desk: 'work', panes: ['work:a', 'work:b'], focus: 0 }))
+  act(ws => { ws.panes = ['work:a', 'work:b', 'work:c'] })
+  closed.add('work:a'); closed.add('work:b')
+  act(ws => { ws.panes = ['work:c'] })
+  back()
+  assert.equal(layoutOf(ws), 'ops ops:z focus 0', 'Back steps over the closed layout to the entry before it')
+  assert.equal(can(nav).back, false)
+  forward()
+  assert.equal(layoutOf(ws), 'work work:c focus 0')
+  console.log('ok B1233 Back steps over a layout whose tabs are all closed')
+}
+{
+  // Forward: the undone layout's tabs close, and Forward goes on to the next browser entry.
+  const closed = new Set()
+  const { ws, act, back, forward, nav } = workspace({ desk: 'work', panes: ['work:a'], focus: 0 }, { live: id => !closed.has(id) })
+  act(ws => { ws.panes = ['work:c', 'work:d'] })
+  act(ws => Object.assign(ws, { desk: 'ops', panes: ['ops:z'], focus: 0 }))
+  back()
+  assert.equal(layoutOf(ws), 'work work:c,work:d focus 0')
+  back()
+  assert.equal(layoutOf(ws), 'work work:a focus 0')
+  closed.add('work:c'); closed.add('work:d')
+  forward()
+  assert.equal(layoutOf(ws), 'ops ops:z focus 0', 'Forward steps over the closed layout to the next entry')
+  console.log('ok B1233 Forward steps over a layout whose tabs are all closed')
+}
+{
+  // A closed layout above an open one: Back takes the open one, and the closed one is gone.
+  const closed = new Set()
+  const { ws, act, back, forward, nav } = workspace({ desk: 'work', panes: ['work:x'], focus: 0 }, { live: id => !closed.has(id) })
+  act(ws => { ws.panes = ['work:a', 'work:b'] })
+  act(ws => { ws.panes = ['work:c'] })
+  closed.add('work:a'); closed.add('work:b')
+  back()
+  assert.equal(layoutOf(ws), 'work work:x focus 0', 'Back skips the closed layout and restores the one before it')
+  assert.equal(can(nav).back, false)
+  forward()
+  assert.equal(layoutOf(ws), 'work work:c focus 0')
+  assert.equal(can(nav).forward, false)
+  console.log('ok B1233 Back skips a closed layout above an open one')
+}
+
+// B1233: Back and Forward never put a tab in a window when another window shows it. That step waits until the
+// other window leaves the tab; a step Back passes over is gone, as a closed tab's step is.
+{
+  const { ws, act, back, nav } = workspace({ desk: 'work', panes: ['work:a', 'work:b'], focus: 0 })
+  act(ws => { ws.panes = ['work:c', 'work:b'] })
+  act(ws => { ws.panes = ['work:c', 'work:a']; ws.focus = 1 })
+  act(ws => { ws.focus = 0 })
+  assert.equal(can(nav).back, false, 'window 1 cannot go back to the tab that window 2 shows')
+  back()
+  assert.equal(ws.panes.join(','), 'work:c,work:a', 'no window shows a tab twice')
+  act(ws => { ws.focus = 1 })
+  back()
+  assert.equal(ws.panes.join(','), 'work:c,work:b', "window 2 keeps its own history")
+  act(ws => { ws.focus = 0 })
+  back()
+  assert.equal(ws.panes.join(','), 'work:a,work:b', 'window 1 goes back once the tab is free')
+  console.log('ok B1233 Back skips a tab that another window shows')
+}
+{
+  // An older step: Back passes the shown tab and takes the step before it.
+  const { ws, act, back, forward } = workspace({ desk: 'work', panes: ['work:x', 'work:b'], focus: 0 })
+  act(ws => { ws.panes = ['work:a', 'work:b'] })
+  act(ws => { ws.panes = ['work:c', 'work:b'] })
+  act(ws => { ws.panes = ['work:c', 'work:a']; ws.focus = 1 })
+  act(ws => { ws.focus = 0 })
+  back()
+  assert.equal(ws.panes.join(','), 'work:x,work:a')
+  forward()
+  assert.equal(ws.panes.join(','), 'work:c,work:a', 'Forward redoes the step to the tab window 1 left')
+  act(ws => { ws.focus = 1 })
+  back()
+  assert.equal(ws.panes.join(','), 'work:c,work:b', "window 2's history is whole")
+  console.log('ok B1233 Back passes a tab that another window shows')
+}
+{
+  // Forward: window 2 now shows the tab that window 1's Forward would open.
+  const { ws, act, back, forward, nav } = workspace({ desk: 'work', panes: ['work:a', 'work:b'], focus: 0 })
+  act(ws => { ws.panes = ['work:c', 'work:b'] })
+  back()
+  act(ws => { ws.panes = ['work:a', 'work:c']; ws.focus = 1 })
+  act(ws => { ws.focus = 0 })
+  assert.equal(can(nav).forward, false)
+  forward()
+  assert.equal(ws.panes.join(','), 'work:a,work:c', 'no window shows a tab twice')
+  console.log('ok B1233 Forward skips a tab that another window shows')
+}
+
+// B1233: a layout change drops every window's undone steps, as any new step drops what Forward offered.
+{
+  const { ws, act, back, forward, nav } = workspace({ desk: 'work', panes: ['work:a', 'work:b'], focus: 0 })
+  act(ws => { ws.panes = ['work:c', 'work:b'] })
+  back()
+  act(ws => { ws.panes = ['work:a', 'work:b', 'work:d'] })
+  assert.equal(can(nav).forward, false, 'the undone window step is no longer Forward')
+  forward()
+  assert.equal(ws.panes.join(','), 'work:a,work:b,work:d')
+  back()
+  assert.equal(ws.panes.join(','), 'work:a,work:b')
+  forward()
+  assert.equal(ws.panes.join(','), 'work:a,work:b,work:d', 'Forward redoes the layout change, not the old window step')
+  console.log('ok B1233 a layout change drops the windows\' Forward')
+}
+{
+  // Two windows with undone steps.
+  const { ws, act, back, nav } = workspace({ desk: 'work', panes: ['work:a', 'work:b'], focus: 0 })
+  act(ws => { ws.panes = ['work:c', 'work:b'] })
+  act(ws => { ws.panes = ['work:c', 'work:e']; ws.focus = 1 })
+  back()
+  act(ws => { ws.focus = 0 })
+  back()
+  assert.equal(ws.panes.join(','), 'work:a,work:b')
+  act(ws => { ws.panes = ['work:a', 'work:b']; ws.stack = true })
+  assert.equal(can(nav).forward, false)
+  act(ws => { ws.focus = 1 })
+  assert.equal(can(nav).forward, false, 'window 2 lost its undone step too')
+  console.log('ok B1233 a layout change drops every window\'s Forward')
+}
+{
+  // A stored layout never shows one tab twice.
+  const lib = loadHistory()
+  const fit = lib.fitSnap({ desk: 'work', selected: 'work:a', count: 3, stack: false, panes: ['work:a', 'work:b', 'work:a'], focus: 2 }, () => true, id => id.split(':')[0])
+  assert.deepEqual([...fit.panes], ['work:a', 'work:b'])
+  assert.equal(fit.count, 2)
+  assert.equal(fit.focus, 0)
+  console.log('ok B1233 a stored layout drops a repeated tab')
 }
