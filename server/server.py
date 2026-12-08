@@ -162,6 +162,7 @@ import ops_agent
 import undo_store
 import codex_level
 import commit_gate
+import agent_catalog
 import claude_advisor
 import optimizations
 import optimizations_metrics
@@ -4440,6 +4441,8 @@ class Handler(BaseHTTPRequestHandler):
                 commit_gate.get(self)
             elif claude_advisor.handles(path):
                 claude_advisor.get(self)
+            elif agent_catalog.handles(path):
+                self.respond(200, agent_catalog.build(usage_summary()))
             elif optimizations.handles(path):
                 optimizations.get(self)
             elif auto_merge.handles(path):
