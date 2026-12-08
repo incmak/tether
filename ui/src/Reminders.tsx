@@ -241,9 +241,9 @@ function ReminderTime({ item, now, reference }: { item: Reminder; now: number; r
 }
 
 /** One reminder: text, time, links and actions. Editing swaps the row for a small form. */
-function Row({ item, now, zone, zoneName, reference, panes, api, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onDelete, onError, onClock }: {
+function Row({ item, now, zone, zoneName, reference, panes, tabsReady, api, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onDelete, onError, onClock }: {
   item: Reminder; now: number; zone: string; zoneName: string; reference?: WallOffset | null
-  panes: Pane[]; api: Api; focus?: number; onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void
+  panes: Pane[]; tabsReady: boolean; api: Api; focus?: number; onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void
   onOpenNew?: (pane: string, note: string) => void; onOpenItem?: (ref: string) => void
   onDelete: (item: Reminder) => void; onError: (text: string) => void; onClock: (now: number) => void
 }) {
@@ -315,7 +315,9 @@ function Row({ item, now, zone, zoneName, reference, panes, api, focus, onOpenPa
   const who = byLabel(item.by)
   const label = repeatLabel(item.repeat, item)
   const openTab = pane && (onOpenWith ? () => onOpenWith(pane, reminderContext(item)) : onOpenPane && (() => onOpenPane(pane)))
-  const canStart = !done && !pane && !!onOpenNew
+  // Until the first tab list arrives, an open tab looks closed: show neither the closed label nor Start a tab.
+  const canStart = tabsReady && !done && !pane && !!onOpenNew
+  const closedKnown = tabsReady && tab.known
   return <li ref={rowRef} tabIndex={-1} className={`reminder-row ${item.state}${focus ? ' focused' : ''}`} aria-current={focus ? 'true' : undefined}>
     <div className="reminder-main">
       <p className="reminder-text">{item.text}</p>
@@ -327,11 +329,11 @@ function Row({ item, now, zone, zoneName, reference, panes, api, focus, onOpenPa
         {who && <span>{who}</span>}
         {item.source?.label && <span>From {item.source.label}</span>}
       </p>
-      {(tab.known || canStart || item.link?.item || item.link?.project) && <p className="reminder-links">
+      {(closedKnown || !!openTab || canStart || item.link?.item || item.link?.project) && <p className="reminder-links">
         {openTab
           ? <button type="button" className="link-button" onClick={openTab} title={onOpenWith ? 'Open this tab with the reminder in its message box' : undefined}>
             <SquareTerminal size={13} aria-hidden="true" />{chatTitle(pane)}</button>
-          : tab.known && <span title={tab.linked ? 'No open tab shows this conversation' : 'The tab that set this reminder is closed'}>
+          : closedKnown && <span title={tab.linked ? 'No open tab shows this conversation' : 'The tab that set this reminder is closed'}>
             <SquareTerminal size={13} aria-hidden="true" />{tab.linked ? 'Conversation closed' : 'Its tab is closed'}</span>}
         {canStart && <button type="button" className="link-button" aria-expanded={starting} onClick={() => setStarting(!starting)}>
           <Plus size={13} aria-hidden="true" />Start a tab</button>}
@@ -375,8 +377,8 @@ function Section<T extends Reminder>({ title, items, children, folded = false, n
 }
 
 /** Reminders: add one, and see what is due, upcoming and done in the Tether time zone. */
-export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onClose }: {
-  api: Api; polled: Polled; panes: Pane[]; current?: Pane; focus?: { id: string; seq: number }
+export function RemindersSheet({ api, polled, panes, tabsReady = true, current, focus, onOpenPane, onOpenWith, onOpenNew, onOpenItem, onClose }: {
+  api: Api; polled: Polled; panes: Pane[]; tabsReady?: boolean; current?: Pane; focus?: { id: string; seq: number }
   onOpenPane?: (pane: Pane) => void; onOpenWith?: (pane: Pane, context: string) => void; onOpenNew?: (pane: string, note: string) => void
   onOpenItem?: (ref: string) => void; onClose: () => void
 }) {
@@ -480,7 +482,7 @@ export function RemindersSheet({ api, polled, panes, current, focus, onOpenPane,
   const older = focused && !groups.done.some(item => item.id === focused.id) && data?.reminders.find(item => item.id === focused.id && item.state === 'done')
   const done = older ? [...groups.done, older] : groups.done
   const has = (items: Reminder[]) => focused && items.some(item => item.id === focused.id) ? focused.seq : undefined
-  const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zone={zone} zoneName={zoneName} reference={reference} panes={panes} api={api} onDelete={item => void remove(item)} onError={setProblem} onClock={setNow}
+  const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zone={zone} zoneName={zoneName} reference={reference} panes={panes} tabsReady={tabsReady} api={api} onDelete={item => void remove(item)} onError={setProblem} onClock={setNow}
     focus={focused?.id === item.id ? focused.seq : undefined}
     onOpenPane={onOpenPane && (pane => { onClose(); onOpenPane(pane) })} onOpenItem={onOpenItem && (ref => { onClose(); onOpenItem(ref) })}
     onOpenWith={onOpenWith && ((pane, context) => { onClose(); onOpenWith(pane, context) })}

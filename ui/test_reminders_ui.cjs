@@ -83,7 +83,7 @@ async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
   nowLocal, browserZone, skew = 0, dated, pausedClock = false, instantOffset = () => nowLocal?.offset ?? 19800,
-  removed = [], editFails = false,
+  removed = [], editFails = false, sessionsGate,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -221,6 +221,7 @@ async function open(t, browser, origin, viewport, {
       }
       if (endpoint === 'stream') return route.fulfill({ status: 204 })
       if (endpoint === 'delegate') { delegated.push(request.postDataJSON()); return route.fulfill({ json: STARTED }) }
+      if (endpoint === 'sessions') { if (sessionsGate) await sessionsGate; if (closing) return route.abort().catch(() => {}) }
       if (endpoint === 'sessions') return route.fulfill({ json: { sessions: panes, default_thread: panes[0]?.thread ?? null } })
       if (endpoint === 'chat') {
         const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? panes[0]
@@ -1195,6 +1196,20 @@ test('Reminders in Chromium', async t => {
     await box.waitFor()
     assert.match(await box.inputValue(), /^Tether reminder R5 \(.+\): Check the QA job$/)
     await page.getByText(`Added the reminder to the message for ${PANE.pane_name}. Nothing is sent.`).waitFor()
+  })
+
+  await t.test('before the tab list loads, a reminder shows neither Start a tab nor a closed tab', async t => {
+    const set = reminder('R5', 'Check the QA job', { by: byTab(PANE.thread) })
+    let release
+    const sessionsGate = new Promise(resolve => { release = resolve })
+    t.after(() => release())
+    const { sheet } = await open(t, browser, origin, phone, { records: [set], panes: [PANE], sessionsGate, go: '?go=reminders&reminder=R5' })
+    const row = sheet.getByRole('listitem').filter({ hasText: set.text })
+    await row.and(sheet.locator('.reminder-row.focused')).waitFor()
+    assert.equal(await row.locator('.reminder-links').count(), 0)
+    release()
+    await button(row, PANE.pane_name).waitFor()
+    assert.equal(await button(row, 'Start a tab').count(), 0)
   })
 
   for (const [name, by, closed] of [['a closed tab', byTab('gone'), true], ['a cron job', 'claude', false]]) {
