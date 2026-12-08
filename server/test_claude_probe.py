@@ -134,8 +134,27 @@ class UsageTests(unittest.TestCase):
                          'Claude Code 2.1.339 sent no plan usage. Plan limits apply to claude.ai subscriptions only.')
         self.assertIsNone(entry['report'])
 
+    def test_model_reply_stops_the_check_at_its_first_message(self):
+        # A future version that sends /usage to the model: the first assistant message has no usage_report.
+        self.messages[1:] = [
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'name': 'Bash'}]}},
+            {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result'}]}},
+            {'type': 'assistant', 'usage_report': {'rate_limits': {'limits': []}}},
+            {'type': 'result', 'subtype': 'success', 'num_turns': 2},
+        ]
+        lines = []
+        stdout = io.StringIO('noise\n' + ''.join(json.dumps(row) + '\n' for row in self.messages))
+        self.popen.return_value = mock.Mock(stdin=io.StringIO(), stdout=mock.Mock(
+            readline=lambda: lines.append(stdout.readline()) or lines[-1], close=stdout.close))
+        entry = claude_probe.check_usage(60)
+        self.assertEqual(entry['error'],
+                         'Claude Code 2.1.339 sent no plan usage. Plan limits apply to claude.ai subscriptions only.')
+        self.assertIsNone(plan_usage.latest('claude'))
+        self.assertEqual(len(lines), 3)  # noise, init, the model's first message; then the process is killed
+        self.popen.return_value.kill.assert_called_once()
+
     def test_eof_before_result_is_an_error(self):
-        self.messages.pop()
+        del self.messages[1:]
         entry, _ = self.reply()
         self.assertEqual(entry['error'], 'Claude stopped before it answered /usage.')
         self.assertIsNone(plan_usage.latest('claude'))

@@ -1,6 +1,8 @@
 """Ask Claude Code itself what it offers through `claude -p` in SDK mode.
 
-These requests make no model turn. Hooks are off, MCP servers are off and the session is not saved.
+Claude Code 2.1.339 answers both locally, with no model turn (fixtures in fixtures/claude_2.1.339_usage). If a later
+version sends /usage to the model, the check stops at its first assistant message. Hooks are off, MCP servers are off
+and the session is not saved.
 - initialize -> the exact slash commands and skills for a folder, and the signed-in account.
 - /usage -> the structured plan limits from Claude Code's own command.
 """
@@ -219,8 +221,13 @@ def _read_usage():
             kind = message.get('type')
             if kind == 'system' and message.get('subtype') == 'init':
                 version = message.get('claude_code_version') or version
-            elif kind == 'assistant' and received_at is None and 'usage_report' in message:
-                usage, received_at = message['usage_report'], time.time()
+            elif kind == 'assistant':
+                # The /usage answer is the first assistant message, and it carries usage_report (SDKUsageReport).
+                # Any other assistant message means this version sent /usage to the model: stop here, so a check
+                # never runs further model turns, and report that no plan usage came.
+                if 'usage_report' in message:
+                    usage, received_at = message['usage_report'], time.time()
+                return usage, received_at, version
             elif kind == 'control_response':
                 _control_response(message, 'initialize')
             elif kind == 'result':
