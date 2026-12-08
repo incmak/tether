@@ -167,7 +167,15 @@ def execute(argv, run=subprocess.run):
     return run(command, stdin=subprocess.DEVNULL, timeout=15).returncode
 
 
+def usage():
+    return ('Allowed read commands (put them after this program; replace * with the repository folder):\n'
+            + ''.join(f"  {' '.join(prefix)}\n" for prefix in PREFIXES))
+
+
 def main():
+    if sys.argv[1:] in (['--help'], ['-h']):
+        print(usage(), end='')
+        return 0
     try:
         return execute(sys.argv[1:])
     except Refused:

@@ -38,16 +38,15 @@ CLEAR_FAILED = 'Claude could not start a fresh chat for this call.'
 NO_REPLY = 'Claude did not answer in 3 minutes.'
 
 # Keep the prompt on one line for the verified shell launch.
+# The launch is typed into a shell and must fit an 80x24 pane, so the command list lives in the guard's --help.
 ASK_RULES = (
     "Answer Mak’s questions about the Tether environment: tabs, reviews, deploys, backlog, files and logs. "
-    "Friday, a voice assistant, relays speech-to-text, so expect transcription errors. "
-    "You can only read. Never try to change anything. If asked to make a change, say Friday must do it. "
-    "Use Read, Grep or Glob for files. For Bash, start every command with "
-    + friday_ask_read.LAUNCH + " followed by one of the following. The Tether CLI names are listed by "
-    "tether tools. Replace * in git -C with the repository folder. "
-    + '; '.join(' '.join(prefix) for prefix in friday_ask_read.PREFIXES) + '. '
-    "Keep answers short. End every reply with exactly one fenced block tagged tether-speak containing plain "
-    "text of at most 40 words for Friday to read aloud."
+    "Questions come from speech-to-text, so expect transcription errors. "
+    "You can only read. If asked to change anything, say Friday must do it. "
+    "Use Read, Grep or Glob for files. Start every Bash command with " + friday_ask_read.LAUNCH
+    + "; run it with --help first to list the allowed read commands. "
+    "Keep answers short. End every reply with exactly one fenced block tagged tether-speak: "
+    "plain text, at most 40 words, for Friday to read aloud."
 )
 # Spoken answers leave the machine (Friday's voice model). These rules keep Read, Grep and Glob off the usual
 # credential files. They do not cover what read commands can print, such as ps, capture-pane or git show.

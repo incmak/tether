@@ -4,11 +4,13 @@ from contextlib import nullcontext
 from io import BytesIO, StringIO
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
@@ -16,6 +18,7 @@ import friday_ask as ask
 import friday_ask_read as read
 import friday_drafts as drafts
 import friday_notes as notes
+import friday_think
 import paths
 import restart_tab
 import server
@@ -297,6 +300,22 @@ class AskTests(unittest.TestCase):
             restart_tab.restart(dict(pane=PANE, thread=THREAD, session='Friday chats', project=''),
                                 sessions=lambda: [row], forget_sessions=Mock(), run=self.run)
         self.run.assert_not_called()
+
+
+class LaunchBudgetTests(unittest.TestCase):
+    def test_friday_launch_commands_fit_a_new_80_by_24_pane(self):
+        # start_agent confirms the typed command from the visible screen. A new Friday chats session is
+        # 80x24, so a command that wraps past the top cannot be confirmed and the helper never starts.
+        for name, arguments in (('ask', ask.ASK_ARGS), ('think', friday_think.THINK_ARGS)):
+            command = 'claude ' + shlex.join((*arguments, '--session-id', str(uuid.uuid4())))
+            with self.subTest(name=name):
+                self.assertLessEqual(len(command) + 200, 80 * 23)  # 200: room for the shell prompt
+
+    def test_guard_help_lists_every_prefix(self):
+        text = read.usage()
+        for prefix in read.PREFIXES:
+            self.assertIn(' '.join(prefix), text)
+        self.assertIn('--help', ask.ASK_RULES)
 
 
 class ReadToolsTests(unittest.TestCase):
