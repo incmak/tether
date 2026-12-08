@@ -301,7 +301,11 @@ class AskTests(unittest.TestCase):
 
 class ReadToolsTests(unittest.TestCase):
     def test_safe_prefixes_and_options(self):
-        run = Mock(return_value=subprocess.CompletedProcess([], 0, b'', b''))
+        def answer(command, **kwargs):
+            output = b'true\n' if 'rev-parse' in command else b''
+            return subprocess.CompletedProcess(command, 0, output, b'')
+
+        run = Mock(side_effect=answer)
         for args in (['git', '-C', '/some repo', 'log', '-5', '--oneline'],
                      ['git', 'diff', '--', 'server/file.py'],
                      ['tmux', 'list-panes', '-a', '-F', '#{pane_id} #{pane_current_path}'],
@@ -324,6 +328,25 @@ class ReadToolsTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(read.Refused):
                 read.execute(args, run)
         run.assert_not_called()
+
+    def test_git_paths_outside_the_work_tree_fail_closed(self):
+        run = Mock()
+        for args in (['git', 'diff', '/srv/user/.ssh/id_ed25519', '/dev/null'],
+                     ['git', '-C', '/repo', 'diff', 'id_ed25519', '/dev/null'],
+                     ['git', 'diff', '--', '../../.aws/credentials', 'file'], ['git', 'diff', '~/.netrc', 'file'],
+                     ['git', 'show', 'HEAD:../secret'], ['git', 'log', '--', '/etc/passwd']):
+            with self.subTest(args=args), self.assertRaises(read.Refused):
+                read.execute(args, run)
+        run.assert_not_called()
+
+    def test_git_outside_a_work_tree_runs_only_the_check(self):
+        for code, output in ((128, b''), (0, b'false\n')):
+            run = Mock(return_value=subprocess.CompletedProcess([], code, output, b''))
+            with self.subTest(code=code), self.assertRaises(read.Refused):
+                read.execute(['git', '-C', '/srv/user/.ssh', 'diff', 'id_ed25519', 'other'], run)
+            command, = run.call_args.args
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(command[-2:], ['rev-parse', '--is-inside-work-tree'])
 
     def test_saved_report_command_does_not_rescan_or_write(self):
         saved = {'version': worktree_release.VERSION}

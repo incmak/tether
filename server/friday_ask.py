@@ -26,7 +26,8 @@ RESERVED = drafts.ASK_TARGET
 TEXT_LIMIT = 1000
 REPLY_WAIT = 180
 CLEAR_WAIT = 15
-STALE = REPLY_WAIT + 60
+# The first question of a call can wait for a launch or a /clear before its reply.
+STALE = drafts.START_WAIT + CLEAR_WAIT + REPLY_WAIT + 60
 STORE_ERROR = 'Saved Claude questions could not be read.'
 PLAIN_QUESTION = 'I can only ask Claude a plain question.'
 PENDING = 'Claude is still looking at the last question.'
@@ -48,7 +49,8 @@ ASK_RULES = (
     "Keep answers short. End every reply with exactly one fenced block tagged tether-speak containing plain "
     "text of at most 40 words for Friday to read aloud."
 )
-# Spoken answers leave the machine (Friday's voice model), so the helper never reads credentials.
+# Spoken answers leave the machine (Friday's voice model). These rules keep Read, Grep and Glob off the usual
+# credential files. They do not cover what read commands can print, such as ps, capture-pane or git show.
 # Deny rules win over the Read(~/**) allow rule; Claude Code applies Read rules to Grep and Glob too.
 SECRET_DENY = tuple(f'Read({path})' for path in (
     '~/.ssh/**', '~/.gnupg/**', '~/.aws/**', '~/.config/gcloud/**', '~/.config/gh/**', '~/.netrc',

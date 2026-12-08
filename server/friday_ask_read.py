@@ -79,8 +79,20 @@ def _git(args, run):
     else:
         raise Refused()
 
+    # Git diff turns into diff --no-index outside a work tree or when a path points outside it, and then
+    # prints any file. So every path must stay inside the repository, and the folder must be a work tree.
+    for arg in options:
+        if arg.startswith('-'):
+            continue
+        for part in arg.split(':'):
+            if part.startswith(('/', '~')) or '..' in part.split('/'):
+                raise Refused()
     env = worktree_release._env()
     command = worktree_release.read_git_command(folder)
+    inside = run([*command, 'rev-parse', '--is-inside-work-tree'], capture_output=True, env=env,
+                 stdin=subprocess.DEVNULL, timeout=5)
+    if inside.returncode != 0 or inside.stdout.strip() != b'true':
+        raise Refused()
     filters = ()
     if action in ('status', 'diff'):
         result = run([*command, 'config', '-z', '--name-only', '--get-regexp', r'^filter\..*\.(clean|process)$'],
