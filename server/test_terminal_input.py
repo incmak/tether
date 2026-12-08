@@ -556,6 +556,67 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                 self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                                      call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
 
+    slash126 = FIXTURES / 'antigravity_1.5.26_slash'
+
+    def test_agy_1_5_26_commands_get_one_enter(self):
+        # Live agy 1.5.26 on Vertex AI: the same composer, menu and footer layout as 1.5.25.
+        for name, message in (('args_settled_w120', '/rename b878 probe name'),
+                              ('args_settled_w50', '/rename b878 probe name'), ('help_settled_w50', '/help')):
+            with self.subTest(name=name):
+                self.submit(message, self.empty, self.slash126 / f'{name}.ansi', self.help_panel)
+                self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                                     call.sleep(.3), self.capture)
+
+    def test_refuses_extra_spaces_after_the_prompt_separator(self):
+        # Confirm round: the shared draft reader strips each row, so '>   /rename …' read as '/rename …' and got
+        # one Enter. Live agy 1.5.26 opens no menu for it. The 1.5.25 neighbor adds one space to a real capture.
+        screens = [self.slash126 / f'lead{n}_settled_w{width}.ansi' for n in (1, 2) for width in (120, 50)]
+        plain = terminal.ANSI_SGR.sub('', (self.slash / 'args_settled_w50.ansi').read_text())
+        self.assertIn('> /rename', plain)
+        screens.append(plain.replace('> /rename', '>  /rename'))
+        for screen in screens:
+            with self.subTest(screen=getattr(screen, 'name', '1.5.25 args + 1 space')):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/rename b878 probe name', self.empty, screen)
+                self.assert_refused(error, 'The agent input changed during delivery')
+
+    def test_refuses_a_command_after_a_leading_space_before_the_paste(self):
+        # submit takes ' /help' as a command, but agy opens no menu for it (live 1.5.26), so no screen proves what
+        # Enter does.
+        for message in (' /rename b878 probe name', '  /help', '\t/help'):
+            with self.subTest(message=message):
+                self.assertEqual(self.unsent(message), terminal.AGY_LEADING_SPACE)
+
+    def test_plain_composer_refuses_an_unknown_footer(self):
+        # Confirm round: without a menu the footer took free text ('Confirm with Return'), and Enter went.
+        for base, status in ((self.slash / 'args_settled_w50.ansi', 'Gemini 4 Hydrogen · high'),
+                             (self.slash126 / 'args_settled_w50.ansi', 'Gemini 4 Carbon · medium')):
+            screen = terminal.ANSI_SGR.sub('', base.read_text())
+            head, tail = screen.rsplit(status, 1)
+            # ('Press Enter to confirm · high' already hides the box: INPUT_HINT in antigravity_input_box.)
+            for footer in ('Confirm with Return', 'Workspace selection is active', 'Gemini 4 Neon · medium',
+                           status + ' · enter to run'):
+                with self.subTest(base=base.parent.name, footer=footer):
+                    with self.assertRaises(terminal.DraftError) as error:
+                        self.submit('/rename b878 probe name', self.empty, head + footer + tail)
+                    self.assert_refused(error, 'Tether cannot verify the Antigravity screen under the input box')
+                    self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+            with self.subTest(base=base.parent.name, footer='hint before the status'):
+                # No capture shows the idle hint beside a draft, so it refuses too.
+                with self.assertRaises(terminal.DraftError):
+                    self.submit('/rename b878 probe name', self.empty, head.rstrip(' ') + '? for shortcuts' +
+                                ' ' * 10 + status + tail)
+
+    def test_plain_composer_accepts_the_known_status_forms(self):
+        # Neighbor: the accept-edits mode and a task count are known 1.5.25 footer forms.
+        screen = terminal.ANSI_SGR.sub('', (self.slash / 'args_settled_w50.ansi').read_text())
+        for status in ('accept-edits · Gemini 4 Hydrogen · high', 'Gemini 4 Hydrogen · high · 2 task(s) · /tasks'):
+            with self.subTest(status=status):
+                head, tail = screen.rsplit('Gemini 4 Hydrogen · high', 1)
+                self.submit('/rename b878 probe name', self.empty, head + status + tail, self.help_panel)
+                self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                                     call.sleep(.3), self.capture)
+
     def test_retries_if_the_fresh_read_still_shows_the_same_command(self):
         self.submit('/help', self.empty, *[self.help_draft] * 3, self.help_panel)
         self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,

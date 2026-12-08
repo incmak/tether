@@ -4855,14 +4855,23 @@ AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in ('', 'accep
 AGY_TASKS_STATUS = re.compile(r'(.+) · [1-9]\d* task\(s\) · /tasks')
 
 
+def _antigravity_known_status(status):
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    return (tasks[1] if tasks else status) in AGY_MENU_STATUS
+
+
 def _antigravity_menu_footer(row):
     if row == AGY_BUSY_HINT:
         return True
     if not row.startswith(AGY_BUSY_HINT + '  '):
         return False
-    status = row[len(AGY_BUSY_HINT):].strip()
-    tasks = AGY_TASKS_STATUS.fullmatch(status)
-    return (tasks[1] if tasks else status) in AGY_MENU_STATUS
+    return _antigravity_known_status(row[len(AGY_BUSY_HINT):].strip())
+
+
+def _antigravity_draft_footer(row):
+    """B878 confirm round: the footer under a composer that holds a command and no menu. The agy 1.5.25 and 1.5.26
+    captures show only the right-aligned status there (no hint), so nothing else passes."""
+    return row.startswith('  ') and _antigravity_known_status(row.strip())
 
 
 def _antigravity_slash_menu(rows, end):
@@ -4887,6 +4896,8 @@ def _antigravity_slash_menu(rows, end):
 
 AGY_UNCHECKABLE = ('Tether checks an Antigravity command on screen before it presses Enter, and it cannot check '
                    'line breaks or wide characters there. Tether sent nothing. Send this command from the tab.')
+AGY_LEADING_SPACE = ('Antigravity does not open its command menu for a command after a space, so Tether cannot check '
+                     'what Enter would do. Tether sent nothing. Remove the space before the slash and send again.')
 
 
 def antigravity_command_checkable(message):
@@ -4938,9 +4949,13 @@ def _antigravity_command_ready(entry, run, message):
                              'row instead of your text, so Tether did not press Enter. Choose in the tab.')
         return 'hidden'
     start, end = box
-    draft = _prompt_draft_rows(entry, styled, lines, start, end)
-    if not any(draft):
+    if not any(_prompt_draft_rows(entry, styled, lines, start, end)):
         return 'empty'
+    # B878 confirm round: compare the rows as drawn. The shared reader strips them, so a space after the '> '
+    # separator would look like no space. Only the separator itself is cut; any other text keeps its spaces.
+    if not rows[start].startswith('> '):
+        raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
+    draft = [rows[start][2:], *rows[start + 1:end]]
     # The content column of agy 1.5.25 is 3 narrower than the rule above the composer (47 at 50 columns).
     layout = _antigravity_draft_layout(draft, message, len(rows[start - 1]) - 3)
     if layout == 'ambiguous':
@@ -4949,7 +4964,12 @@ def _antigravity_command_ready(entry, run, message):
                          'tab, or make it shorter.')
     if layout != 'match':
         raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
-    if _antigravity_composer(rows) is None:
+    if plain := _antigravity_composer(rows):
+        # No menu: Enter sends the composer text. The footer must be a known one too (B878 confirm round).
+        if not _antigravity_draft_footer(plain[2]):
+            raise DraftError('Tether cannot verify the Antigravity screen under the input box, so it did not press '
+                             'Enter. Check the tab before you retry.' + AGY_SCREEN_CHANGED)
+    else:
         # Only the slash menu branch found the box. Enter runs the menu's highlighted row.
         names = _antigravity_slash_menu(rows, end)
         if names is None:
@@ -5126,6 +5146,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if agent == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
         raise DraftError(AGY_UNCHECKABLE)
+    if agent == 'antigravity' and not agy_prompt and message[:1].isspace():
+        raise DraftError(AGY_LEADING_SPACE)
     if agent == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+{IMAGE_SUFFIX})(?=\s|$)'
