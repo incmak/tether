@@ -558,6 +558,8 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const mouseMove = (event: MouseEvent) => {
       const state = drag.current
       if (!state || state.touch) return
+      // The button came up where the window did not see it (outside the browser): the press is over.
+      if (!(event.buttons & 1)) { endAt(state, null); return }
       // The workspace strip lifts on a move in any direction: a tab can go straight down into a window slot.
       if (!state.lifted) { if ((latest.current.shared ? Math.hypot(event.clientX - state.startX, event.clientY - state.startY) : Math.abs(event.clientX - state.startX)) < 6) return; lift(state) }
       dragAt(state, { x: event.clientX, y: event.clientY })

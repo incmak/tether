@@ -12,6 +12,7 @@ const shot = (page, name) => process.env.SHOTS ? page.screenshot({ path: path.jo
 const states = { Alpha: 'Idle', Beta: 'Working', Gamma: 'Approval', Delta: 'Idle' }
 const panes = Object.entries(states).map(([name, state], i) => ({ id: `%${i + 1}`, tmux_session: '$a', label: 'Session A', pane_name: name,
   agent: 'claude', state, since: state === 'Working' ? Date.now() / 1000 - 60 : undefined, dir: '/srv/fixture', thread: `thread-${i}`, writable: true }))
+panes.push({ id: '%5', tmux_session: '$b', label: 'Session B', pane_name: 'Epsilon', agent: 'claude', state: 'Idle', dir: '/srv/fixture', thread: 'thread-4', writable: true })
 
 async function open(browser, width) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' })
@@ -54,7 +55,7 @@ async function open(browser, width) {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     if (!sessionStorage.getItem('seeded')) {
       sessionStorage.setItem('seeded', '1')
-      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', voiceOff: true, voiceSound: false, sidePins: [{ pane: '%4' }, { pane: '%2' }], recentTabs: ['%3', '%4'],
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', voiceOff: true, voiceSound: false, sidePins: [{ pane: '%4' }, { pane: '%2' }], recentTabs: ['%5', '%3', '%4'],
         layout: { desktop: { sidebar: false, inbox: false }, active: '$a', desks: { $a: { count: 1, panes: ['%1'], focus: 0 } } } }))
     }
     navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
@@ -134,6 +135,19 @@ async function main() {
       await page.mouse.up()
       await settle('Alpha|Beta')
       console.log('ok a strip tab back over the strip does not drop')
+      // A press whose mouse-up the window misses (released outside the browser) ends at the next move without a button.
+      // Wait until the strip has settled after the last drag: no tab is still sliding back.
+      await page.waitForFunction(() => [...document.querySelectorAll('.desktop-top-tabs [role="tab"]')].every(tab => !tab.style.transform && !tab.getAnimations().length))
+      await delta.hover()
+      await page.mouse.down()
+      assert.equal(await page.evaluate(() => 'paneDrag' in document.documentElement.dataset), true)
+      await page.evaluate(() => window.dispatchEvent(new MouseEvent('mousemove', { clientX: 5, clientY: 400, buttons: 0 })))
+      assert.equal(await page.evaluate(() => 'paneDrag' in document.documentElement.dataset), false, 'frames take clicks again')
+      // Release away from the tab, as the user did: no click opens it.
+      await page.mouse.move(start.x, start.y + 300)
+      await page.mouse.up()
+      await settle('Alpha|Beta')
+      console.log('ok a strip press with a lost mouse-up lets go of the frames')
 
       // 3. Agents popover: drag the Gamma row onto window 2. It replaces Beta there; the popover closes.
       await page.locator('.agent-bubble').first().click()
@@ -200,6 +214,50 @@ async function main() {
       await menu.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.activeElement?.classList.contains('recent-picker-toggle'))
       console.log('ok Shift+F10 in the Recent dropdown opens the tab menu; Escape returns to the toggle')
+
+      // 9. A dragged row leaves the list during the drag: Beta ends its turn, so the Agents list drops it.
+      // The removed row gets no dragend. The drag must still clean up: frames take clicks again, the popover goes.
+      const dragFlag = () => page.evaluate(() => 'paneDrag' in document.documentElement.dataset)
+      const dragRow = async (row, to) => {
+        const from = center(await row.boundingBox())
+        await page.mouse.move(from.x, from.y)
+        await page.mouse.down()
+        await page.mouse.move(from.x - 10, from.y, { steps: 3 })
+        assert.equal(await dragFlag(), true, 'the drag started')
+        panes[1].state = 'Idle'
+        await row.waitFor({ state: 'detached', timeout: 10000 })
+        await page.mouse.move(to.x, to.y, { steps: 6 })
+        await page.mouse.up()
+      }
+      await page.locator('.agent-bubble').first().click()
+      const slotBox = await slot(0).boundingBox()
+      await dragRow(page.locator('.agent-pop .running-list button').filter({ hasText: 'Beta' }), { x: slotBox.x + slotBox.width / 2, y: slotBox.y + 300 })
+      await page.waitForFunction(() => !('paneDrag' in document.documentElement.dataset))
+      await page.locator('.agent-pop').waitFor({ state: 'detached' })
+      await settle('Beta|Alpha|Gamma')
+      console.log('ok a row that leaves the list mid-drag still drops and cleans up')
+      // The same, cancelled: the drop lands on no target. The next pointer move cleans up; the popover shows again.
+      panes[1].state = 'Working'
+      await page.locator('.agent-bubble').first().click()
+      const bubbleBox = center(await page.locator('.agent-bubble').first().boundingBox())
+      await page.locator('.agent-pop .running-list button').filter({ hasText: 'Beta' }).waitFor({ timeout: 10000 })
+      await dragRow(page.locator('.agent-pop .running-list button').filter({ hasText: 'Beta' }), bubbleBox)
+      await page.mouse.move(bubbleBox.x - 40, bubbleBox.y)
+      await page.waitForFunction(() => !('paneDrag' in document.documentElement.dataset))
+      assert.equal(await page.locator('.agent-pop.drag-away').count(), 0, 'the popover shows again')
+      await page.keyboard.press('Escape')
+      await page.locator('.agent-pop').waitFor({ state: 'detached' })
+      console.log('ok a cancelled drag of a row that left the list cleans up on the next move')
+
+      // 10. Recent tabs in the tab row: a chip drags into a window like a popover row.
+      await page.locator('.desktop-top-tabs .recent-picker-toggle').click({ button: 'right' })
+      await page.getByRole('dialog', { name: 'Recent tabs mode' }).getByRole('menuitemradio', { name: 'Tab row', exact: true }).click()
+      const chip = page.locator('.desktop-top-tabs .recent-inline .recent-open').filter({ hasText: 'Epsilon' })
+      assert.equal(await chip.getAttribute('draggable'), 'true')
+      await chip.dragTo(slot(2), { targetPosition: { x: (await slot(2).boundingBox()).width - 12, y: 300 } })
+      await settle('Beta|Alpha|Gamma|Epsilon')
+      assert.equal(await dragFlag(), false)
+      console.log('ok a Recent chip in the tab row drops beside a window')
       assert.deepEqual(errors, [])
     } finally { await context.close() }
   }
@@ -223,4 +281,5 @@ async function main() {
   await browser.close()
 }
 
-main().catch(error => { console.error(error); process.exit(1) })
+if (require.main === module) main().catch(error => { console.error(error); process.exit(1) })
+module.exports = { open, panes }

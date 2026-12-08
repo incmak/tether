@@ -54,7 +54,29 @@ export interface PaneRowProps {
   onKeyDown?: (event: KeyboardEvent<HTMLElement>) => void
   draggable?: boolean
   onDragStart?: (event: DragEvent<HTMLElement>) => void
-  onDragEnd?: (event: DragEvent<HTMLElement>) => void
+}
+
+/**
+ * Call `end` once when the native drag that starts now ends. `dropped`: a drop target took the pane.
+ * The row's own dragend is not enough: a row can leave the list during the drag (an agent ends its turn, a pin goes),
+ * and a removed row's dragend reaches no listener. So the window listens: a drop, a dragend, or else the first
+ * pointer move with no button down, which comes only after the drag.
+ */
+export function followDrag(end: (dropped: boolean) => void) {
+  let done = false
+  const finish = (dropped: boolean) => {
+    if (done) return
+    done = true
+    for (const name of ['drop', 'dragend', 'pointermove', 'mousemove'] as const) window.removeEventListener(name, listener, true)
+    end(dropped)
+  }
+  const listener = (event: Event) => {
+    // A drop: let the target handle it first, then close the popover.
+    if (event.type === 'drop') window.setTimeout(() => finish(true))
+    else if (event.type === 'dragend') finish((event as globalThis.DragEvent).dataTransfer?.dropEffect !== 'none')
+    else if (!(event as globalThis.MouseEvent).buttons) finish(false)
+  }
+  for (const name of ['drop', 'dragend', 'pointermove', 'mousemove'] as const) window.addEventListener(name, listener, true)
 }
 
 export function paneRowProps(id: string, source: PaneSource | undefined, popover: () => HTMLElement | null, close: () => void, back: () => HTMLElement | null): PaneRowProps {
@@ -77,15 +99,15 @@ export function paneRowProps(id: string, source: PaneSource | undefined, popover
         holdFrames(true)
         // Hide the popover one frame later: the browser takes the drag image from the row first.
         const box = popover()
-        if (!box) return
-        box.dataset.dragFrom = id
-        requestAnimationFrame(() => { if (box.dataset.dragFrom === id) box.classList.add('drag-away') })
-      },
-      onDragEnd: (event: DragEvent<HTMLElement>) => {
-        holdFrames(false)
-        const box = popover()
-        if (box) { delete box.dataset.dragFrom; box.classList.remove('drag-away') }
-        if (event.dataTransfer.dropEffect !== 'none') close()
+        if (box) {
+          box.dataset.dragFrom = id
+          requestAnimationFrame(() => { if (box.dataset.dragFrom === id) box.classList.add('drag-away') })
+        }
+        followDrag(dropped => {
+          holdFrames(false)
+          if (box?.dataset.dragFrom === id) { delete box.dataset.dragFrom; box.classList.remove('drag-away') }
+          if (dropped) close()
+        })
       },
     } : {}),
   }
