@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CircleCheck, ClipboardList, CornerDownLeft, ListPlus, MapPin, Search, SquareKanban, SquarePlus, SquareTerminal, Zap } from 'lucide-react'
+import { CircleCheck, ClipboardList, CornerDownLeft, LayoutTemplate, ListPlus, MapPin, Search, SquareKanban, SquarePlus, SquareTerminal, Zap } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { useModal } from './hooks'
 import { keyLabel } from './keys'
@@ -18,6 +18,7 @@ import { projectGroups, queryScore } from './backlogView'
 import { itemTabs } from './factoryModel'
 import { SelectMenu } from './SelectMenu'
 import type { MenuOption } from './SelectMenu'
+import { layoutScore, tabNames, type SavedLayout } from './savedLayouts'
 import { DEFAULT_SESSION, DEFAULT_STACK, placeName, placeValue, places } from './quickTab'
 import type { Choice, Place } from './quickTab'
 import './CommandMenu.css'
@@ -25,7 +26,7 @@ import './CommandMenu.css'
 /** One command of the menu. Leave a command out when its action does not apply now. */
 export interface Command { label: string; key?: string; run: () => void }
 
-type Group = 'Panes' | 'Commands' | 'Work' | 'Backlog' | 'Create'
+type Group = 'Panes' | 'Layouts' | 'Commands' | 'Work' | 'Backlog' | 'Create'
 type Filter = 'all' | Exclude<Group, 'Create'>
 /** keep: the row changes the menu and does not close it. marked: the label's words to mark; none: the query's words. */
 interface Row { id: string; group: Group; label: string; hint?: string; key?: string; dot?: string; done?: boolean; keep?: boolean; marked?: string[]; run: () => void }
@@ -54,13 +55,15 @@ interface Props {
   /** Search the work board's items too. `open` shows the board on this search, with this item open. */
   work?: { board?: WorkBoard; error: string; open: (query: string, item?: string) => void }
   create?: Create
+  /** Saved layouts (B1211, desktop only): found by name and by their tabs' names. */
+  layouts?: { list: SavedLayout[]; panes: Pane[]; open: (layout: SavedLayout) => void }
 }
 
 interface BacklogHit { ref: string; text: string; project: string; done: boolean; score: number }
 const ROW_LIMIT = 6
 const FILTERED_ROW_LIMIT = 50
-const FILTERS = ['all', 'Panes', 'Work', 'Backlog', 'Commands'] as const
-const GROUP_LABEL = { all: 'All', Panes: 'Tabs', Work: 'Work', Backlog: 'Backlog', Commands: 'Commands', Create: 'Create' }
+const FILTERS = ['all', 'Panes', 'Layouts', 'Work', 'Backlog', 'Commands'] as const
+const GROUP_LABEL = { all: 'All', Panes: 'Tabs', Layouts: 'Layouts', Work: 'Work', Backlog: 'Backlog', Commands: 'Commands', Create: 'Create' }
 const ITEM_LINK_LABEL = { doing: 'Doing', reviews: 'Reviews', named: 'Works on', notes: 'Works on' }
 
 /** The backlog, read once when the menu opens. text null: still loading; failed: why it did not load. */
@@ -78,7 +81,7 @@ function useBacklogText(api: Api | undefined) {
   return { text, failed }
 }
 
-const TYPE: Record<Group, string> = { Panes: 'Tab', Commands: 'Command', Work: 'Work item', Backlog: 'Backlog', Create: 'New' }
+const TYPE: Record<Group, string> = { Panes: 'Tab', Layouts: 'Layout', Commands: 'Command', Work: 'Work item', Backlog: 'Backlog', Create: 'New' }
 const defaultName = `${DEFAULT_SESSION} · ${DEFAULT_STACK}`
 
 /** The picker's rows: Tether's choice, the default, then each session with its stacks. */
@@ -97,7 +100,7 @@ function placeOptions(sessions: Session[]): { options: MenuOption[]; byValue: Ma
 }
 
 /** ⌘K or ⌥Space: go to a pane or session, run a command, or find a backlog item. Each command row shows its key, so the menu teaches the keys. */
-export function CommandMenu({ sessions, seen, selected, slots, commands, onPane, onSession, onClose, groups, stacks, backlog, work, create }: Props) {
+export function CommandMenu({ sessions, seen, selected, slots, commands, onPane, onSession, onClose, groups, stacks, backlog, work, create, layouts }: Props) {
   // Opening the menu keeps the Forward steps, so its Forward command can use them.
   const modal = useModal(true, onClose, undefined, { keepForward: true })
   const [query, setQuery] = useState('')
@@ -144,7 +147,15 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
       return one ? paneRows : [{ id: `session:${session.id}`, group: 'Panes' as const, label: session.name, hint: `Show all ${Math.min(4, session.panes.length)} tabs`, run: () => onSession(session) }, ...paneRows]
     })
     const commandRows: Row[] = commands.map(command => ({ id: `command:${command.label}`, group: 'Commands', ...command }))
-    if (!words) return { rows: [...commandRows, ...panes], counts: null }
+    const layoutRow = (layout: SavedLayout): Row => {
+      const tabs = tabNames(layout, layouts!.panes)
+      const open = tabs.filter(tab => tab.open).length
+      return { id: `layout:${layout.id}`, group: 'Layouts', label: layout.name, marked: wordList,
+        hint: [tabs.map(tab => tab.name).join(', '), open === tabs.length ? '' : open ? `${open} of ${tabs.length} open` : 'No tab open'].filter(Boolean).join(' · '),
+        run: () => layouts!.open(layout) }
+    }
+    // With no search: the recently used layouts, so a saved one is two keys away.
+    if (!words) return { rows: [...commandRows, ...(layouts?.list ?? []).slice(0, ROW_LIMIT).map(layoutRow), ...panes], counts: null }
     // Panes rank by the sidebar's scores: a session row by its own fields, a pane row by its tab and session.
     // For a backlog ID, the Doing tab comes before its reviewers and other matches.
     const found = matchSessions(index, wordList)
@@ -156,6 +167,9 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
       .sort((a, b) => Number(doing.has(b.row.id)) - Number(doing.has(a.row.id)) || b.score - a.score)
       .map(item => item.row)
     const paneRows = ranked(panes, paneScore)
+    const layoutHits = (layouts?.list ?? []).flatMap(layout => { const score = layoutScore(layout, layouts!.panes, words); return score === null ? [] : [{ layout, score }] })
+      .sort((a, b) => b.score - a.score)
+    const layoutRows = layoutHits.slice(0, filter === 'Layouts' ? FILTERED_ROW_LIMIT : ROW_LIMIT).map(hit => layoutRow(hit.layout))
     const matchedCommands = ranked(commandRows, row => scoreWords([field(2, row.label)], wordList))
     // Backlog items match on every word, like the backlog's own search. Open items rank above done ones.
     const hits: BacklogHit[] = !backlog ? [] : backlogItems.flatMap(({ item, project }) => {
@@ -180,11 +194,11 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
       { id: 'create:tab', group: 'Create', label: `Start a new tab for “${words}”`, hint: 'Tether picks the place', run: () => create.onTab(words, { kind: 'auto' }) },
       { id: 'create:place', group: 'Create', label: `Start a new tab for “${words}” in…`, hint: 'Choose the session and stack', keep: true, run: () => setPicking(true) },
     ]
-    const grouped = { Panes: paneRows, Commands: matchedCommands, Work: workRows, Backlog: backlogRows }
-    const counts = { Panes: paneRows.length, Commands: matchedCommands.length, Work: workHits.length, Backlog: hits.length,
-      all: paneRows.length + matchedCommands.length + workHits.length + hits.length }
+    const grouped = { Panes: paneRows, Layouts: layoutRows, Commands: matchedCommands, Work: workRows, Backlog: backlogRows }
+    const counts = { Panes: paneRows.length, Layouts: layoutHits.length, Commands: matchedCommands.length, Work: workHits.length, Backlog: hits.length,
+      all: paneRows.length + layoutHits.length + matchedCommands.length + workHits.length + hits.length }
     return { rows: [...(filter === 'all' ? Object.values(grouped).flat() : grouped[filter]), ...createRows], counts }
-  }, [sessions, seen, selected, slots, commands, onPane, onSession, stacks, tabLinks, query, filter, backlog, backlogItems, backlogText, index, work, now, create])
+  }, [sessions, seen, selected, slots, commands, onPane, onSession, stacks, tabLinks, query, filter, backlog, backlogItems, backlogText, index, work, now, create, layouts])
   // Backlog results can arrive while the person moves through the list.
   const at = Math.max(0, rows.findIndex(row => row.id === activeId))
   const rowId = rows[at]?.id
@@ -217,13 +231,15 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
     document.getElementById(`command-${next}`)?.scrollIntoView({ block: 'nearest' })
   }
   const icon = (row: Row) => row.group === 'Panes' ? (row.dot ? <span className={`state-dot ${row.dot}`} /> : <SquareTerminal size={16} />)
+    : row.group === 'Layouts' ? <LayoutTemplate size={16} />
     : row.group === 'Work' ? (row.id === 'work:search' ? <Search size={16} /> : row.done ? <CircleCheck size={16} /> : <SquareKanban size={16} />)
     : row.group === 'Backlog' ? (row.id === 'backlog:search' ? <Search size={16} /> : row.done ? <CircleCheck size={16} /> : <ClipboardList size={16} />)
     : row.group === 'Create' ? (row.id === 'create:backlog' ? <ListPlus size={16} /> : row.id === 'create:place' ? <MapPin size={16} /> : <SquarePlus size={16} />)
     : <Zap size={16} />
   const searching = !!words
   const matched = counts ? counts[filter] > 0 : rows.length > 0
-  const placeholder = backlog && work ? 'Search tabs, commands, work and backlog' : backlog ? 'Search tabs, commands and backlog' : 'Search tabs and commands'
+  const tabsWord = layouts ? 'tabs, layouts' : 'tabs'
+  const placeholder = backlog && work ? `Search ${tabsWord}, commands, work and backlog` : backlog ? `Search ${tabsWord}, commands and backlog` : `Search ${tabsWord} and commands`
   const wordList = searchWords(words)
   return <dialog {...modal} className="sheet command-menu" aria-label="Search">
     <label className="command-search"><Search size={20} aria-hidden="true" />

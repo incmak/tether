@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
   AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Folder,
-  Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
-  Rows2, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
+  FolderCog, Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, LayoutTemplate, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
+  Rows2, Save, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
 } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { ASSISTANT } from './assistant'
@@ -15,6 +15,7 @@ import { useOutbox } from './outbox'
 import { PopMenu } from './PanelColumn'
 import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } from './panels'
 import type { DesktopLayout, PanelKind } from './prefs'
+import type { SavedLayout } from './savedLayouts'
 import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
 import { planUsageMeters, usePlanUsage } from './usage'
 import { useWords } from './words'
@@ -48,6 +49,8 @@ interface RailWorkspace {
   onSplit: (direction: 'right' | 'down') => void
   setPanels: SetPanels
   onSideChat: () => void
+  /** Saved layouts (B1211): the recent ones open from the menu; the sheet saves and manages them. */
+  saved?: { list: SavedLayout[]; onOpen: (layout: SavedLayout) => void; onSave: () => void; onManage: () => void }
 }
 
 interface RailProps {
@@ -180,8 +183,10 @@ export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' 
   </div>
 }
 
+const SAVED_SHOWN = 5
+
 function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: RailWorkspace; desk: DesktopLayout; close: () => void }) {
-  const { zoomed, showSession, onCount, onSplit, recent } = workspace
+  const { zoomed, showSession, onCount, onSplit, recent, saved } = workspace
   const { newRight, newBelow, tmux } = useWords()
   const button = (direction: 'right' | 'down', name: string, title: string, icon: ReactNode) =>
     <button type="button" aria-label={name} title={title} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
@@ -194,6 +199,17 @@ function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
         onClick={() => { close(); showSession.onOpen() }}><LayoutDashboard size={17} aria-hidden="true" />Show all panes of {showSession.name}</button>}
       {button('right', newRight, tmux ? 'New pane right (tmux split, opens in a new slot)' : 'New tab, opens in a new slot', <SquareSplitHorizontal size={17} aria-hidden="true" />)}
       {button('down', newBelow, tmux ? 'New pane below (tmux split, opens in a new slot)' : 'New tab below, opens in a new slot', <SquareSplitVertical size={17} aria-hidden="true" />)}
+      {saved && <>
+        <hr />
+        <p className="rail-menu-label" id="rail-saved-layouts">Saved layouts</p>
+        <div role="group" aria-labelledby="rail-saved-layouts" className="rail-saved-layouts">
+          {saved.list.slice(0, SAVED_SHOWN).map(layout => <button key={layout.id} type="button" title={`Open ${layout.name}`} onClick={() => { close(); saved.onOpen(layout) }}>
+            <LayoutTemplate size={16} aria-hidden="true" /><span className="rail-saved-name">{layout.name}</span></button>)}
+          <button type="button" onClick={() => { close(); saved.onSave() }}><Save size={16} aria-hidden="true" /><span>Save this layout…</span></button>
+          <button type="button" onClick={() => { close(); saved.onManage() }}><FolderCog size={16} aria-hidden="true" />
+            <span>{saved.list.length > SAVED_SHOWN ? `All ${saved.list.length} saved layouts…` : 'Manage saved layouts…'}</span></button>
+        </div>
+      </>}
       {recent && <>
         <hr />
         <button type="button" aria-pressed={recent.open} onClick={() => { close(); recent.onToggle() }}>
