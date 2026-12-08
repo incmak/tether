@@ -1,10 +1,12 @@
 import unittest_isolated  # noqa: F401
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from own_time import own_time
 import terminal_input as terminal
 from prompt_actions import plain
 
@@ -153,10 +155,16 @@ class AntigravityInputBoxTests(unittest.TestCase):
             'working_tip_narrow50': (42, 43),
             'working_tool': (15, 16),
             'working_tool_9s': (15, 16),
+            'busy_after_clear': (37, 38),
             'busy_before_send': (11, 12),
+            'busy_capped_draft': (17, 38),
             'busy_draft': (12, 13),
             'busy_narrow50': (19, 20),
+            'busy_paste_chars': (37, 38),
+            'busy_paste_lines': (37, 38),
+            'busy_paste_lines_narrow50': (37, 38),
             'queued': (13, 14),
+            'queued_draft': (36, 38),
             'queued_long': (13, 14),
             'queued_multiline': (13, 14),
             'queued_narrow50': (20, 21),
@@ -206,6 +214,201 @@ class AntigravityInputBoxTests(unittest.TestCase):
             terminal.submit(entry, 'Keep working.', run)
         self.assertFalse(any(call.args[0][1] in ('paste-buffer', 'send-keys') for call in run.call_args_list))
 
+
+class AntigravityBusyCleanupTests(unittest.TestCase):
+    entry = {'id': '%agy', 'agent': 'antigravity'}
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(own_time(terminal, sleep=Mock()))
+
+    def pane(self, *frames):
+        reads = iter(frames)
+        return Mock(side_effect=lambda argv, **_: Mock(stdout=next(reads) if argv[1] == 'capture-pane' else ''))
+
+    def assert_keys(self, run, *keys):
+        self.assertEqual([call.args[0][2:] for call in run.call_args_list if call.args[0][1] == 'send-keys'],
+                         [['-t', self.entry['id'], key] for key in keys])
+
+    def test_clear_draft_clears_verified_busy_composers(self):
+        for draft, empty in (
+            ('busy_draft', 'busy_after_clear'),
+            ('busy_paste_lines', 'busy_after_clear'),
+            ('busy_paste_chars', 'busy_after_clear'),
+            ('queued_draft', 'queued'),
+        ):
+            with self.subTest(frame=draft):
+                run = self.pane(capture(draft, BUSY_FIXTURES), capture(empty, BUSY_FIXTURES))
+                terminal.clear_draft(self.entry, run)
+                self.assert_keys(run, 'C-e', 'C-u')
+
+    def test_clear_draft_rechecks_busy_composer_after_backspace(self):
+        tall = capture('busy_capped_draft', BUSY_FIXTURES)
+        short = capture('busy_draft', BUSY_FIXTURES)
+        run = self.pane(tall, short, short, capture('busy_after_clear', BUSY_FIXTURES))
+        terminal.clear_draft(self.entry, run)
+        self.assert_keys(run, 'C-e', 'C-u', 'BSpace', 'C-u')
+
+    def test_clear_draft_refuses_busy_composer_with_unverified_spinner(self):
+        rows = plain(capture('busy_draft', BUSY_FIXTURES)).rstrip().splitlines()
+        rows[-6] = '  ' + rows[-6]
+        run = self.pane('\n'.join(rows))
+        with self.assertRaisesRegex(RuntimeError, 'Cannot verify the Antigravity input box'):
+            terminal.clear_draft(self.entry, run)
+        self.assert_keys(run)
+
+    def test_clear_draft_stops_when_approval_appears_after_ctrl_u(self):
+        run = self.pane(capture('busy_draft', BUSY_FIXTURES), capture('approval_command'))
+        with self.assertRaisesRegex(RuntimeError, 'pending approval'):
+            terminal.clear_draft(self.entry, run)
+        self.assert_keys(run, 'C-e', 'C-u')
+
+    def test_clear_unsent_never_reads_or_sends_keys(self):
+        # Tether cannot prove which draft is in the box, so it keeps any text (coordinator cut, B1038).
+        run = Mock(side_effect=AssertionError('no tmux call'))
+        for message in ('another line\n' * 19 + 'last line', 'é' * 1489,
+                        'After that, reply with the single word banana.'):
+            terminal.clear_unsent(self.entry, message, run)
+        run.assert_not_called()
+
+    def fail_after_paste(self, message, *frames, failure=None):
+        failure = failure or RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        empty = capture('busy_before_send', BUSY_FIXTURES)
+        # Reads: empty_prompt, the paste check, submit's approval check (frames[0]), then the note's read.
+        run = self.pane(empty, empty, frames[0], *frames)
+        with patch.object(terminal, 'antigravity_submit', side_effect=failure), \
+                self.assertRaises(type(failure)) as caught:
+            terminal.submit(self.entry, message, run)
+        self.assertIs(caught.exception, failure)
+        self.assert_keys(run)  # the paste only: no clear key
+        return failure, run
+
+    def test_failure_after_paste_reports_kept_text_without_keys(self):
+        lines = 'another line\n' * 19
+        for name, message in (
+            ('busy_paste_lines', lines + 'last line'),
+            ('busy_paste_lines_narrow50', lines + 'last line'),
+            ('busy_paste_chars', 'é' * 1489),
+            ('busy_capped_draft', 'word ' * 400),
+            ('busy_draft', 'After that, reply with the single word banana.'),
+            ('queued_draft', 'Draft under a queued row.\nSecond line.'),
+        ):
+            with self.subTest(frame=name):
+                failure, _ = self.fail_after_paste(message, capture(name, BUSY_FIXTURES))
+                self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
+                self.assertEqual(str(failure), 'An approval appeared during delivery. Check Termius before retrying. '
+                                 + terminal.UNSENT_KEPT)
+
+    def test_reviewer_counterexamples_send_zero_keys(self):
+        # 1. Our 20-line paste, a failure before Enter, then a different 20-line paste: kept and reported.
+        failure, _ = self.fail_after_paste('another line\n' * 19 + 'other text',
+                                           capture('busy_paste_lines', BUSY_FIXTURES))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
+        # 2. A two-line draft that becomes other text: no clear loop runs, so no key can follow.
+        failure, _ = self.fail_after_paste('Draft under a queued row.\nSecond line.',
+                                           capture('busy_draft', BUSY_FIXTURES))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_KEPT)
+
+    def test_failure_after_paste_with_an_empty_or_unreadable_box(self):
+        failure, _ = self.fail_after_paste('Short.', capture('busy_before_send', BUSY_FIXTURES))
+        self.assertEqual((failure.unsent_note, str(failure)), ('', 'An approval appeared during delivery. '
+                                                                   'Check Termius before retrying.'))
+        rows = plain(capture('busy_draft', BUSY_FIXTURES)).rstrip().splitlines()
+        rows[-6] = '  ' + rows[-6]
+        failure, _ = self.fail_after_paste('Short.', '\n'.join(rows))
+        self.assertEqual(failure.unsent_note, terminal.UNSENT_UNCHECKED)
+        failure, _ = self.fail_after_paste('Short.', capture('busy_draft', BUSY_FIXTURES), failure=OSError(5, 'pipe'))
+        self.assertEqual((failure.unsent_note, failure.args), (terminal.UNSENT_KEPT, (5, 'pipe')))
+
+    def test_approval_after_paste_reports_an_unchecked_box_without_keys(self):
+        # submit's own approval check after the paste (origin/main B350): the note cannot read the box under it.
+        empty, ask = capture('busy_before_send', BUSY_FIXTURES), capture('approval_command')
+        run = self.pane(empty, empty, ask, ask)
+        with patch.object(terminal, 'antigravity_submit') as enter, \
+                self.assertRaisesRegex(RuntimeError, 'An approval appeared during delivery') as caught:
+            terminal.submit(self.entry, 'Keep working.', run)
+        enter.assert_not_called()
+        self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_UNCHECKED)
+        self.assertTrue(str(caught.exception).endswith(terminal.UNSENT_UNCHECKED))
+        self.assert_keys(run)
+
+    def test_command_failure_after_its_enter_has_no_note(self):
+        # antigravity_command_submit presses Enter first: the command may have run, so the chat must not offer Clear.
+        idle = capture('idle_start')
+        for failure in (RuntimeError('An approval appeared during delivery. Check Termius before retrying.'),
+                        terminal.PaneTooSmall(terminal.SIZE_HELP), subprocess.TimeoutExpired('tmux', 5)):
+            with self.subTest(failure=type(failure).__name__):
+                run = self.pane(idle, idle, idle)
+                with patch.object(terminal, 'antigravity_command_submit', side_effect=failure), \
+                        self.assertRaises(type(failure)) as caught:
+                    terminal.submit(self.entry, '/help', run)
+                self.assertFalse(hasattr(caught.exception, 'unsent_note'))
+                self.assert_keys(run)
+
+    def test_command_failure_between_paste_and_enter_has_the_note(self):
+        idle, ask = capture('idle_start'), capture('approval_command')
+        run = self.pane(idle, idle, ask, ask)
+        with patch.object(terminal, 'antigravity_command_submit') as enter, \
+                self.assertRaisesRegex(RuntimeError, 'An approval appeared during delivery') as caught:
+            terminal.submit(self.entry, '/help', run)
+        enter.assert_not_called()
+        self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_UNCHECKED)
+        self.assert_keys(run)
+
+    def test_paste_timeout_reads_the_box(self):
+        # tmux may take a paste and still time out: the note reads the box instead of assuming either way.
+        empty, draft = capture('busy_before_send', BUSY_FIXTURES), capture('busy_draft', BUSY_FIXTURES)
+        reads = iter((empty, empty, draft, draft))
+
+        def run(argv, **_):
+            if argv[1] == 'paste-buffer':
+                raise subprocess.TimeoutExpired('tmux', 5)
+            return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+        run = Mock(side_effect=run)
+        with patch.object(terminal, 'antigravity_submit') as enter, \
+                self.assertRaises(subprocess.TimeoutExpired) as caught:
+            terminal.submit(self.entry, 'Keep working.', run)
+        enter.assert_not_called()
+        self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_KEPT)
+        self.assert_keys(run)
+
+    def test_failed_buffer_cleanup_keeps_the_send_error(self):
+        # Codex review %1622: a slash command's paste timed out, then delete-buffer timed out too. The cleanup error
+        # replaced the send error and its note: a 503 without `unsent`. A cleanup failure never replaces it.
+        idle, draft = capture('idle_start'), capture('busy_draft', BUSY_FIXTURES)
+        for message, frames in (('/help', (idle, idle, draft, draft)),
+                                ('Keep working.', (capture('busy_before_send', BUSY_FIXTURES),) * 2 + (draft,) * 2)):
+            with self.subTest(message=message):
+                reads, paste = iter(frames), subprocess.TimeoutExpired('tmux', 5)
+
+                def run(argv, **_):
+                    if argv[1] == 'paste-buffer':
+                        raise paste
+                    if argv[1] == 'delete-buffer':
+                        raise subprocess.TimeoutExpired('tmux delete-buffer', 5)
+                    return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+                run = Mock(side_effect=run)
+                with patch.object(terminal, 'antigravity_submit') as enter, \
+                        patch.object(terminal, 'antigravity_command_submit') as command, \
+                        self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    terminal.submit(self.entry, message, run)
+                enter.assert_not_called()
+                command.assert_not_called()
+                self.assertIs(caught.exception, paste)
+                self.assertEqual(caught.exception.unsent_note, terminal.UNSENT_KEPT)
+                self.assertIn('delete-buffer', [call.args[0][1] for call in run.call_args_list])
+                self.assert_keys(run)
+
+    def test_failure_before_paste_or_after_enter_has_no_note(self):
+        draft = capture('busy_draft', BUSY_FIXTURES)
+        with self.assertRaises(terminal.DraftError) as caught:
+            terminal.submit(self.entry, 'Keep working.', self.pane(draft, draft))
+        self.assertFalse(hasattr(caught.exception, 'unsent_note'))
+        empty = capture('busy_before_send', BUSY_FIXTURES)
+        with patch.object(terminal, 'antigravity_submit', side_effect=terminal.DeliveryUnknown({})), \
+                self.assertRaises(terminal.DeliveryUnknown) as caught:
+            terminal.submit(self.entry, 'Keep working.', self.pane(empty, empty, empty))
+        self.assertFalse(hasattr(caught.exception, 'unsent_note'))
 
 class AntigravityTaskPanel1525Tests(unittest.TestCase):
     def test_captured_task_panels(self):

@@ -14,7 +14,7 @@ import subprocess
 from ask_bridge import ScreenReplyBlocked
 import pane_transition
 import sleep_state
-from terminal_input import DeliveryUncertain, DraftError, DraftUnverified
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, with_unsent_note
 
 MAX_TEXT = 20000
 MAX_PANES = 100
@@ -95,8 +95,9 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         if 'pick an option' in message:
             return row(pane, entry, 'skipped', WAITING['Input needed'])
         return row(pane, entry, 'failed', message)
-    except (OSError, subprocess.SubprocessError):
-        return row(pane, entry, 'failed', 'Could not confirm delivery. Check the terminal.')
+    except (OSError, subprocess.SubprocessError) as exc:
+        # An Antigravity send that failed after its paste may have left text in the input box (B1038).
+        return row(pane, entry, 'failed', with_unsent_note('Could not confirm delivery. Check the terminal.', exc))
     return row(pane, entry, 'sent_busy' if delivery == 'queued' else 'sent')
 
 

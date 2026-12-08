@@ -221,6 +221,33 @@ class ReviewDraftTests(unittest.TestCase):
             clear.assert_not_called()
             clear_unsent.assert_called_once_with(dict(self.entry, _review=True), self.message)
 
+    def test_review_send_keeps_the_unsent_note_when_it_wraps_io_errors(self):
+        entry = dict(self.entry, agent='antigravity')
+        for note in (terminal.UNSENT_KEPT, terminal.UNSENT_UNCHECKED, ''):
+            with self.subTest(note=note):
+                failure = OSError('pipe')
+                failure.unsent_note = note
+                with patch.object(server, 'send_text', side_effect=failure):
+                    with self.assertRaises(RuntimeError) as caught:
+                        server.review_send(entry, self.message, 'Working')
+                self.assertEqual(str(caught.exception), ' '.join(
+                    filter(None, ('Could not deliver the review message.', note))))
+
+    def test_review_send_sends_no_cleanup_key_to_antigravity(self):
+        entry = dict(self.entry, agent='antigravity')
+        for failure in (terminal.DraftError('The message reached the agent input but was not submitted.'),
+                        RuntimeError('failed'), OSError('pipe')):
+            with self.subTest(failure=failure):
+                with patch.object(server, 'send_text', side_effect=failure), \
+                        patch.object(server, 'terminal_clear_draft') as terminal_clear, \
+                        patch.object(terminal, 'prompt_draft') as read, \
+                        patch.object(terminal, 'clear_draft') as clear_draft:
+                    with self.assertRaises((type(failure), RuntimeError)):
+                        server.review_send(entry, self.message, 'Working')
+                terminal_clear.assert_not_called()
+                read.assert_not_called()
+                clear_draft.assert_not_called()
+
     def test_multiline_submit_preserves_preexisting_stash(self):
         # Claude restores a stashed draft after the send; a second Enter would submit the person's text.
         for review in (True, False):

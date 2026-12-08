@@ -234,6 +234,43 @@ class Routes(unittest.TestCase):
                                         into=target['id'] if target else None,
                                         into_thread=target['thread'] if target else None))
 
+    def test_antigravity_answer_failures_after_the_paste_keep_the_unsent_note(self):
+        # B1038: an IO error after the paste and a paste that timed out both leave text in agy's input box. The task
+        # board's 503 must say so, as /mobile/api/message does.
+        import terminal_input
+        from own_time import own_time
+        busy = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.25_busy'
+        empty = (busy / 'busy_before_send.ansi').read_text(encoding='utf-8')
+        draft = (busy / 'busy_draft.ansi').read_text(encoding='utf-8')
+        entry = {'id': '%2', 'agent': 'antigravity'}
+        cases = {
+            'io error after the paste': (OSError(5, 'pipe'), False),
+            'paste timeout': (None, True),
+        }
+        for label, (after_paste, paste_times_out) in cases.items():
+            with self.subTest(label):
+                reads = iter((empty, empty, draft, draft))
+
+                def run(argv, **_):
+                    if argv[1] == 'paste-buffer' and paste_times_out:
+                        raise subprocess.TimeoutExpired('tmux', 5)
+                    return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+
+                def answer(body, tree, **_):
+                    terminal_input.submit(entry, body['text'], Mock(side_effect=run))
+
+                with patch.object(server, 'task_answer', side_effect=answer), \
+                        patch.object(terminal_input, 'verify'), own_time(terminal_input, sleep=Mock()), \
+                        patch.object(terminal_input, 'antigravity_submit', side_effect=after_paste) as enter:
+                    status, response = self.request('answer', {'pane': '%2', 'thread': self.worker['thread'],
+                                                               'text': 'Keep working.'})
+                if paste_times_out:
+                    enter.assert_not_called()
+                self.assertEqual(status, 503)
+                self.assertEqual(response['unsent'], terminal_input.UNSENT_KEPT)
+                self.assertEqual(response['error'], 'Tether could not complete the task change. Reload its tabs. '
+                                 + terminal_input.UNSENT_KEPT)
+
     def test_writes_require_cookie_origin_and_header(self):
         payload = {'pane': '%1', 'thread': self.root['thread'], 'done': True}
         self.assertIsNone(self.request('done', payload, deny=True))

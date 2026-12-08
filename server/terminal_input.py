@@ -17,6 +17,7 @@ import stat
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
@@ -3217,8 +3218,22 @@ def restore_check(entry, stashed, run=subprocess.run, sleep=time.sleep):
         return
 
 
+UNSENT_KEPT = ('There is text in the Antigravity input box after the failed send. It may be Tether\'s message. '
+               'Check it in the terminal before you send again.')
+UNSENT_UNCHECKED = ('Tether could not check the Antigravity input box after the failed send. '
+                    'Open the terminal: its text may still be there.')
+
+
+def with_unsent_note(text, exc):
+    """Add the note that submit puts on an Antigravity failure after its paste (B1038), when the text lacks it."""
+    note = getattr(exc, 'unsent_note', '')
+    return f'{text} {note}' if note and note not in text else text
+
+
 def clear_unsent(entry, message, run=subprocess.run):
     """Remove a failed send only if the complete draft still matches it."""
+    if entry['agent'] == 'antigravity':
+        return  # No key: Tether cannot prove the text in the box is its own paste; submit reports it (B1038).
     try:
         draft = prompt_draft(entry, run, verified_box=True)
         if getattr(draft, 'complete', True) and _pending_draft(draft, message):
@@ -4314,6 +4329,8 @@ class DraftChanged(DraftError):
 def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None, input_token=None):
     """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
     verify(entry, run)
+    # The chat's Clear button, on request: live probes verified these keys in agy's busy composer (B1038).
+    busy_ok = entry['agent'] == 'antigravity'
     if input_token is not None:
         current = input_draft(entry, run, strict=True)
         if current is None or current['token'] != input_token or not current['complete']:
@@ -4321,7 +4338,7 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
         draft = current['rows']
     else:
         try:
-            draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex)
+            draft = prompt_draft(entry, run, verified_box=expect is not None, raw_codex=raw_codex, busy_ok=busy_ok)
         except RuntimeError as exc:
             if expect is None:
                 raise
@@ -4337,7 +4354,7 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     # Ctrl+U clears to the start of the line; Backspace joins the previous line of a multi-line draft.
     def still_has_draft():
         if input_token is None:
-            return any(prompt_draft(entry, run))
+            return any(prompt_draft(entry, run, busy_ok=busy_ok))
         current = prompt_draft(_input_draft_entry(entry), run, _size_retry=False, _known_box=True)
         if not _input_draft_complete(entry['agent'], current):
             raise DraftError('Could not verify the remaining draft. Check the terminal.')
@@ -4561,10 +4578,19 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
 
 
 def antigravity_command_submit(entry, message, run):
-    """Keep the fixed waits and menu handling for Antigravity slash commands."""
+    """Keep the fixed waits and menu handling for Antigravity slash commands. B878: every Enter follows a fresh read
+    that shows this command (_antigravity_wait_ready); a retry reads once."""
     time.sleep(.2)
     sent = ''.join(message.split())
     for attempt in range(4):
+        ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
+        if ready != 'ours':
+            if attempt:
+                return  # The earlier Enter took effect during the retry pause.
+            if ready == 'hidden':
+                raise RuntimeError(AGY_UNVERIFIED_BOX)
+            raise DraftError('The command did not reach the Antigravity input box, '
+                             'so Tether did not press Enter. Send it again.')
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         time.sleep(.3)
         try:
@@ -4829,6 +4855,183 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
         time.sleep(min(.05, remaining))
 
 
+AGY_MENU_HINT = '  ↑/↓ Navigate · enter Select'
+# B878: a slash command can open a list under the composer. Enter picks the list's highlighted row, not the typed text.
+# The slash menu of agy 1.5.25: one highlighted row, other rows, "↓ N more" rows, the key legend, then the footer.
+AGY_MENU_LEGEND = AGY_MENU_HINT + ' · tab Complete'
+AGY_MENU_ROW = re.compile(r'(> |  )(/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
+AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
+# The footer under the menu: the hint alone, or the hint and agy's status column in a form the 1.5.25 captures show
+# (B878 review 3: a closed list, never free text). A new model or mode refuses with the version hint.
+# Gemini 4 Carbon: the default model of the Vertex AI test tabs (B1145), captured in carbon_help_settled_w*.
+AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon')
+AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in ('', 'accept-edits · ')
+                            for model in AGY_KNOWN_MODELS for effort in AGY_KNOWN_EFFORTS)
+AGY_TASKS_STATUS = re.compile(r'(.+) · [1-9]\d* task\(s\) · /tasks')
+
+
+def _antigravity_known_status(status):
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    return (tasks[1] if tasks else status) in AGY_MENU_STATUS
+
+
+def _antigravity_menu_footer(row):
+    if row == AGY_BUSY_HINT:
+        return True
+    if not row.startswith(AGY_BUSY_HINT + '  '):
+        return False
+    return _antigravity_known_status(row[len(AGY_BUSY_HINT):].strip())
+
+
+def _antigravity_draft_footer(row):
+    """B878 confirm round: the footer under a composer that holds a command and no menu. The agy 1.5.25 and 1.5.26
+    captures show only the right-aligned status there (no hint), so nothing else passes."""
+    return row.startswith('  ') and _antigravity_known_status(row.strip())
+
+
+def _antigravity_slash_menu(rows, end):
+    """The highlighted command names (the name and its aliases) of the slash menu below the composer's bottom rule
+    at rows[end], or None when the rows below are not exactly that menu."""
+    below = [row for row in rows[end + 1:] if row]  # agy draws a blank row above the legend
+    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not _antigravity_menu_footer(below[-1]):
+        return None
+    names = None
+    for row in below[:-2]:
+        if AGY_MENU_MORE.fullmatch(row):
+            continue
+        match = AGY_MENU_ROW.fullmatch(row)
+        if not match:
+            return None
+        if match[1] == '> ':
+            if names is not None:
+                return None
+            names = [match[2]] + ['/' + alias.strip() for alias in (match[3] or '').split(',') if alias.strip()]
+    return names
+
+
+AGY_UNCHECKABLE = ('Tether checks an Antigravity command on screen before it presses Enter, and it cannot check '
+                   'line breaks or wide characters there. Tether sent nothing. Send this command from the tab.')
+AGY_LEADING_SPACE = ('Antigravity does not open its command menu for a command after a space, so Tether cannot check '
+                     'what Enter would do. Tether sent nothing. Remove the space before the slash and send again.')
+
+
+def antigravity_command_checkable(message):
+    """B878: agy draws a wrapped row and a line break alike, and wraps by terminal columns. Only a one-line command
+    of one-column characters can be checked on screen (East Asian width W, F or A, combining and format characters
+    refuse)."""
+    return '\n' not in message and not any(
+        unicodedata.east_asian_width(char) in 'WFA' or unicodedata.combining(char)
+        or unicodedata.category(char) in ('Mn', 'Me', 'Cf') for char in message)
+
+
+def _antigravity_draft_layout(rows, message, width):
+    """B878: compare the composer rows with a one-line command of one-column characters: 'match', 'differs', or
+    'ambiguous' when the command is wider than the composer, so agy wraps it and a wrap looks like a line break."""
+    text = message.rstrip()
+    if len(text) > width:
+        return 'ambiguous'
+    return 'match' if rows == [text] else 'differs'
+
+
+def _antigravity_choice_list(rows, command):
+    """True when agy 1.5.25 shows a list of argument choices (`/model gemini`) under a composer that starts with command."""
+    end = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'─{3,}', rows[i])), None)
+    if end is None:
+        return False
+    below = [row for row in rows[end + 1:] if row]
+    if not (len(below) >= 3 and below[0].startswith('> ') and not below[0].startswith('> /')
+            and below[-2].startswith(AGY_MENU_HINT) and below[-1].startswith(AGY_BUSY_HINT)):
+        return False
+    box = _antigravity_composer(rows[:end + 1])
+    return bool(box and box[1] == end and rows[box[0]].split()[1:2] == [command])
+
+
+def _antigravity_command_ready(entry, run, message):
+    """B878: read one screen right before Enter on a slash command. 'ours' when the composer holds exactly this
+    command and Enter runs it, 'hidden' when the composer is hidden or unknown, 'empty' when it is empty. Raises
+    when the composer holds other text, or when Enter would pick a different row from a list under the composer."""
+    styled = capture(entry, run, styled=True, join_wrapped=True)
+    screen = ANSI_SGR.sub('', styled)
+    if approval(screen):
+        raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+    lines = screen.splitlines()
+    rows = [line.rstrip() for line in lines]
+    command = message.split()[0]
+    box = antigravity_input_box(lines)
+    if box is None:
+        if _antigravity_choice_list(rows, command):
+            raise DraftError(f'Antigravity shows a list of choices for {command}. Enter would pick its highlighted '
+                             'row instead of your text, so Tether did not press Enter. Choose in the tab.')
+        return 'hidden'
+    start, end = box
+    if not any(_prompt_draft_rows(entry, styled, lines, start, end)):
+        return 'empty'
+    # B878 confirm round: compare the rows as drawn. The shared reader strips them, so a space after the '> '
+    # separator would look like no space. Only the separator itself is cut; any other text keeps its spaces.
+    if not rows[start].startswith('> '):
+        raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
+    draft = [rows[start][2:], *rows[start + 1:end]]
+    # The content column of agy 1.5.25 is 3 narrower than the rule above the composer (47 at 50 columns).
+    layout = _antigravity_draft_layout(draft, message, len(rows[start - 1]) - 3)
+    if layout == 'ambiguous':
+        raise DraftError('This command is too long for Tether to check on screen: Antigravity wraps it, and a '
+                         'wrapped row looks the same as a line break. Tether did not press Enter. Send it from the '
+                         'tab, or make it shorter.')
+    if layout != 'match':
+        raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
+    if plain := _antigravity_composer(rows):
+        # No menu: Enter sends the composer text. The footer must be a known one too (B878 confirm round).
+        if not _antigravity_draft_footer(plain[2]):
+            raise DraftError('Tether cannot verify the Antigravity screen under the input box, so it did not press '
+                             'Enter. Check the tab before you retry.' + AGY_SCREEN_CHANGED)
+    else:
+        # Only the slash menu branch found the box. Enter runs the menu's highlighted row.
+        names = _antigravity_slash_menu(rows, end)
+        if names is None:
+            raise DraftError('Tether cannot verify the Antigravity command menu, so it did not press Enter. '
+                             'Check the tab before you retry.' + AGY_SCREEN_CHANGED)
+        if command not in names:
+            raise DraftError(f'Antigravity’s command menu highlights {names[0]}, not {command}, so Tether did not '
+                             'press Enter. Check the tab before you retry.')
+    return 'ours'
+
+
+AGY_LATE_READ = ('Tether could not read the Antigravity input box in time, so it did not press Enter. '
+                 'Check the tab before you retry.')
+
+
+def _antigravity_wait_ready(entry, run, message, *, poll):
+    """Read the composer before an Enter. A read counts only when it starts and ends within AGY_COMMAND_BUDGET of
+    the call (B878 review 3). With poll, read again until the command shows (a loaded host can draw the paste
+    late); the last read that counts decides. Without one that counts, refuse."""
+    deadline = time.monotonic() + AGY_COMMAND_BUDGET
+    outcome = None
+    while time.monotonic() < deadline:
+        verify(entry, run)
+        if time.monotonic() >= deadline:
+            break
+        try:
+            result = _antigravity_command_ready(entry, run, message)
+        except DraftError as exc:
+            result = exc
+        if time.monotonic() > deadline:
+            break  # it ended late, so it does not count
+        outcome = result
+        if outcome == 'ours' or not poll:
+            break
+        time.sleep(max(0., min(.05, deadline - time.monotonic())))
+    if outcome is None:
+        raise DraftError(AGY_LATE_READ)
+    if isinstance(outcome, DraftError):
+        raise outcome
+    return outcome
+
+
+# B878: how long the first Enter on an Antigravity slash command waits for the paste to show after the pause.
+AGY_COMMAND_BUDGET = .8
+
+
 def send_input_draft(entry, expected_rows, run=subprocess.run):
     """Submit a verified, unchanged draft. The caller holds the screen write reservation."""
     verify(entry, run)
@@ -4854,8 +5057,26 @@ def send_input_draft(entry, expected_rows, run=subprocess.run):
 # 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
 # The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
-# Agents whose input box is polled around Enter (live-tested in B826). Antigravity commands keep the fixed waits.
+# Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
+# waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
+
+
+def _note_unsent(exc, entry, run):
+    """After an Antigravity paste and before Enter, say whether Tether's text stayed in the box. No key is sent:
+    Tether cannot prove which draft is there (B1038). The note goes on `unsent_note` and, for a plain message,
+    at the end of the error text, so the chat, the work board and review_send all show it."""
+    if hasattr(exc, 'unsent_note'):
+        return
+    try:
+        verify(entry, run)
+        note = UNSENT_KEPT if any(prompt_draft(entry, run, busy_ok=True)) else ''
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        note = UNSENT_UNCHECKED
+    exc.unsent_note = note
+    if note and not isinstance(exc, (OSError, subprocess.SubprocessError)) and len(exc.args) == 1 \
+            and isinstance(exc.args[0], str):
+        exc.args = (f'{exc.args[0]} {note}',)
 
 
 _CLAUDE_PASTE_WRAPPER = re.compile(
@@ -4956,6 +5177,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         expected_restore = None
     parts = [message]
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
+    if agent == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
+        raise DraftError(AGY_UNCHECKABLE)
+    if agent == 'antigravity' and not agy_prompt and message[:1].isspace():
+        raise DraftError(AGY_LEADING_SPACE)
     if agent == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+{IMAGE_SUFFIX})(?=\s|$)'
@@ -4969,6 +5194,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         expected_restore = None
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
     buffer_pending = False
+    # B1038: a failure after the paste and before Enter can leave our text in the Antigravity input.
+    pasted = entered = False
+
     def confirmed(delivery=None):
         if proof is not None:
             proof['delivered'] = True
@@ -4989,10 +5217,12 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']],
                         check=True, capture_output=True, timeout=5)
                 except subprocess.TimeoutExpired:
+                    pasted = True  # tmux may have taken the paste before timing out; the note reads the box.
                     if pastes is not None:
                         pastes.add((entry['id'], message))  # tmux may have taken the paste before timing out.
                     raise
                 buffer_pending = False
+                pasted = True
                 if pastes is not None:
                     pastes.add((entry['id'], message))
         verify(entry, run)
@@ -5000,6 +5230,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             if not agy_prompt:
+                entered = True  # it presses Enter first: a later failure may follow a sent command
                 return antigravity_command_submit(entry, message, run)
             delivery = antigravity_submit(entry, message, run, **({'idle_only': True} if idle_only else {}))
             if proof is not None:
@@ -5074,13 +5305,22 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             if enter_attempted and not isinstance(exc, DeliveryUncertain):
                 raise DeliveryUncertain() from exc
             raise
+    except (DraftError, UnconfirmedDelivery):
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        # After agy's Enter there is no note: a prompt's failure is DeliveryUnknown (UnconfirmedDelivery), and a
+        # command (entered) may have run. Other failures read the box and report what is there, with no key (B1038).
+        if agent == 'antigravity' and pasted and not entered:
+            _note_unsent(exc, entry, run)
+        raise
     finally:
-        if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
+        # paste-buffer -d already deletes a successfully pasted buffer, so a pending buffer means a send error is in
+        # flight. A failed cleanup must not replace that error or its unsent note (B1038).
+        if buffer_pending:
             try:
                 run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
             except (OSError, subprocess.SubprocessError):
-                if not agy_prompt:
-                    raise
+                pass
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}

@@ -43,7 +43,7 @@ import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
-from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery
+from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
@@ -3069,7 +3069,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
         except Exception as exc:
             if delivery is not None:
                 try:
-                    clear_unsent(config, delivery)
+                    clear_unsent(config, delivery)  # sends no key to Antigravity (B1038)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
             if stashed:
@@ -3081,7 +3081,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
             if (stashed or delivery is not None) and isinstance(exc, (OSError, subprocess.SubprocessError)):
-                raise RuntimeError('Could not deliver the review message.') from exc
+                raise RuntimeError(with_unsent_note('Could not deliver the review message.', exc)) from exc
             raise
         if stashed:
             restore_check(config, stashed)
@@ -5759,10 +5759,11 @@ class Handler(BaseHTTPRequestHandler):
                     resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                 try:
                     delivery = send_text(config, message, user=True, **resume)
-                except ConversationChanged:
+                except ConversationChanged as exc:
                     if self.path != '/mobile/api/message':
                         raise
-                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    unsent = {'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {}
+                    self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc), **unsent})
                     return
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
@@ -5784,9 +5785,10 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
-            self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError)
-                               else 'Could not confirm delivery. Check the terminal before retrying.',
-                               'draft': isinstance(exc, DraftError)})
+            self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError) else with_unsent_note(
+                                   'Could not confirm delivery. Check the terminal before retrying.', exc),
+                               'draft': isinstance(exc, DraftError),
+                               **({'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {})})
 
     def do_PUT(self):
         self.respond(404, {'error': 'Not found'})

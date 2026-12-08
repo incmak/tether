@@ -396,12 +396,18 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return () => { window.removeEventListener('online', up); window.removeEventListener('offline', down) }
   }, [refresh])
   const [sendError, setSendError] = useState('')
-  const [draftBlocked, setDraftBlocked] = useState(false)
+  // Clear belongs to the conversation whose send failed: a new conversation's input is not that draft (B1038).
+  const [blockedMount, setBlockedMount] = useState<number | null>(null)
+  const draftBlocked = blockedMount === draftMount
+  const setDraftBlocked = (on: boolean) => setBlockedMount(on ? draftMount : null)
   const [errorScope, setErrorScope] = useState(draftMount)
+  // A failed Antigravity paste may leave text in its input box (B1038). The note stays when the pane opens a new
+  // conversation, such as after a 409 refresh. Clear is not offered there: it would clear the new conversation's input.
+  const [unsentNote, setUnsentNote] = useState('')
   if (errorScope !== draftMount) {
     setErrorScope(draftMount)
-    setSendError('')
-    setDraftBlocked(false)
+    setSendError(unsentNote && sendError.includes(unsentNote) ? unsentNote : '')  // only while the note is still shown
+    setUnsentNote('')
   }
   const [toast, setToast] = useState<string | { fullText: string }>('')
   const [bridgeNotice, setBridgeNotice] = useState<(BridgeNotice & { pane: string }) | null>(null)
@@ -1179,17 +1185,25 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
   async function write(path: string, body: object, reply?: (value: unknown) => void) {
-    setSendError(''); setDraftBlocked(false); lastFailure.current = null; cardError.current = false
+    setSendError(''); setDraftBlocked(false); setUnsentNote(''); lastFailure.current = null; cardError.current = false
     try {
       const value = await api(path, body)
       reply?.(value)
     } catch (error) {
+      // An Antigravity send that failed after its paste may have left text in its input box (B1038). This composer
+      // shows the note and offers Clear. A new conversation's composer shows the note without Clear (see unsentNote).
+      const unsent = error instanceof ApiError ? error.unsent ?? '' : ''
       if (error instanceof ApiError && error.status === 409) {
         await refresh()
-        if (shownDraft.current === draftMount) setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type', 'input-draft'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+        if (shownDraft.current === draftMount) {
+          setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type', 'input-draft'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+          if (unsent) { setSendError(unsent); setDraftBlocked(true); setUnsentNote(unsent) }
+        } else if (unsent && shownDraft.current !== null) setSendError(unsent)
       } else {
         lastFailure.current = error
-        if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
+        if (shownDraft.current === draftMount) {
+          setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && (error.draft || !!unsent)); setUnsentNote(unsent)
+        } else if (unsent && shownDraft.current !== null) setSendError(unsent)
       }
       return false
     }
@@ -1307,7 +1321,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const deliveryUnknown = activePane.agent !== 'antigravity' || !failure ? undefined
       : failure instanceof ApiError ? failure.deliveryUnknown : null
     // No answer from the server (offline, timeout, server down): keep the message as a "Not sent" bubble with Retry, and clear the box.
-    const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft))
+    // A failed Antigravity paste (unsent) keeps the message here with the error and Clear, like a terminal draft (B1038).
+    const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft && !failure.unsent))
     const keep = lost || deliveryUnknown !== undefined
     if (keep) setSendError('')
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {
@@ -1482,7 +1497,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const codexTrust = useCodexTrust(api, activePane.agent === 'codex' ? { mode: 'running', session: activePane.id } : null, activePane.thread ?? '')
   // A card key that Claude did not take leaves its error under the message box. Clear it when the card changes or closes.
   const card = headsUp ? `${headsUp.state}|${headsUp.text}` : ''
-  useEffect(() => { if (cardError.current) { cardError.current = false; setSendError(''); setDraftBlocked(false) } }, [card, pane.id])
+  useEffect(() => { if (cardError.current) { cardError.current = false; setSendError(''); setBlockedMount(null) } }, [card, pane.id])
   // A list action names a row or submits the numbered question identified by its revision.
   async function pickRow(row: number | undefined, labels: string[] | undefined, then: PickKey, revision?: string, ticked?: boolean) {
     if (acting || (!revision && !allowsKey(then))) return false
