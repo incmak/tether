@@ -27,6 +27,7 @@ ICON = re.compile(r"[a-z0-9][a-z0-9-]{0,43}")  # tmux option @chat_icon: a lucid
 METRICS = paths.CACHE / 'usage'
 FRIDAY_DRAFT_ROLE = 'friday-draft'  # Internal only: a temporary chat must keep its read-only launch options.
 FRIDAY_THINK_ROLE = 'friday-think'
+FRIDAY_ASK_ROLE = 'friday-ask'
 
 
 def records(path):
@@ -822,6 +823,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['friday_draft'] = True
             elif role == FRIDAY_THINK_ROLE:
                 entry['friday_think'] = True
+            elif role == FRIDAY_ASK_ROLE:
+                entry['friday_ask'] = True
             elif role == 'canary':
                 entry['canary'] = True
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
@@ -832,6 +835,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry.update(agent='claude', thread=live['sessionId'], transcript=str(transcript),
                              registry=live['registry'], writable=True, owner_pid=owner, process_start=started,
                              busy=live.get('status') == 'busy', agent_version=live.get('version'))
+                if role == FRIDAY_ASK_ROLE:
+                    entry['registry_proc_start'] = live.get('procStart')
                 # A name the user gave (/rename or claude --name). Claude's own derived names ("projects-40") are not shown.
                 if live.get('nameSource') == 'user' and isinstance(live.get('name'), str) and live['name'].strip():
                     entry['agent_name'] = ' '.join(live['name'].split())

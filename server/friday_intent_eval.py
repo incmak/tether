@@ -21,7 +21,7 @@ else:
     import friday_agent as friday
 
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'friday_intent' / 'cases.json'
-GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do close_chats confirm deny event '
+GROUPS = frozenset('approval ask_claude backlog_add backlog_list backlog_send cant_do close_chats confirm deny event '
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
                    'show split_turn status switch topic_notes thinking'.split())
 STANDARD_LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}

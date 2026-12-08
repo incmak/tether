@@ -284,7 +284,7 @@ def _eligible(entry):
             and (entry.get('writable') is True or bool(entry.get('sleeping')))
             and isinstance(thread, str) and UUID.fullmatch(thread)
             and not entry.get('pending_conversation') and not entry.get('friday_draft') and not entry.get('canary')
-            and not entry.get('friday_think')
+            and not entry.get('friday_think') and not entry.get('friday_ask')
             and _session(entry) != side_shells.SESSION)
 
 

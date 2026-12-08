@@ -39,6 +39,7 @@ NO_REPLY = ('The draft chat did not answer in 6 minutes. If it shows a Claude qu
 NO_BLOCK = "The draft chat's answer had no prompt block."
 INVALID_REPLY = "The draft chat's prompt block was invalid."
 COMMAND_PREFIX = 'The draft started with a command character.'
+ASK_TARGET = 'Friday Ask is reserved for questions to Claude.'
 CLOSE_FAILED = 'The draft chat could not be closed. Try again.'
 
 
@@ -104,7 +105,7 @@ def chat_name(entry):
 
 def _matches(chat, entries):
     wanted = notes._title(chat).casefold()
-    return [entry for entry in entries if wanted and entry.get('agent') in AGENT_NAMES
+    return [entry for entry in entries if wanted and entry.get('agent') in AGENT_NAMES and not entry.get('friday_ask')
             and notes.PANE.fullmatch(entry['id']) and notes._title(chat_name(entry)).casefold() == wanted]
 
 
@@ -122,6 +123,8 @@ def resolve(chat, *, runtime, check=None):
         names = ', '.join(chat_name(entry) for entry in matches)
         raise notes.NotesError(f'Several chats are called {chat}: {names}. Which one?', 409)
     entry = matches[0]
+    if entry.get('friday_ask'):
+        raise notes.NotesError(ASK_TARGET, 409)
     name = chat_name(entry)
     thread = helper_tabs.verified_thread(entry)
     if thread is None:
@@ -142,7 +145,9 @@ def resolve_close_member(chat, pane, thread, *, runtime, check):
         if entry['id'] != pane or entry.get('agent') not in AGENT_NAMES:
             continue
         name = chat_name(entry)
-        if helper_tabs.verified_thread(entry) != thread:
+        if entry.get('friday_ask'):
+            refusal = ASK_TARGET
+        elif helper_tabs.verified_thread(entry) != thread:
             refusal = f'{name} changed or is not confirmed yet, so it stays open.'
         else:
             refusal = check(entry) if check is not None else f'{name} could not be checked, so it stays open.'
@@ -395,8 +400,8 @@ def _unique_object(pairs):
     return result
 
 
-def _check_prefix(prompt, *, error=COMMAND_PREFIX):
-    if prompt.lstrip().startswith(('/', '!', '#', '@', '?', '$')):
+def _check_prefix(prompt, *, error=COMMAND_PREFIX, extra=()):
+    if prompt.lstrip().startswith(('/', '!', '#', '@', '?', '$', *extra)):
         raise notes.NotesError(error)
 
 

@@ -146,6 +146,11 @@ def friday_think():
     return Path(os.environ.get('TETHER_FRIDAY_THINK') or TETHER / 'projects' / 'friday-think')
 
 
+def friday_ask():
+    """The private workspace for Friday's read-only Claude helper."""
+    return Path(os.environ.get('TETHER_FRIDAY_ASK') or TETHER / 'projects' / 'friday-ask')
+
+
 def shared_roots():
     """The data folders the Friday worker shares with the server. Compared at each Live start (friday_proxy)."""
     return {name: str(os.path.realpath(path)) for name, path in

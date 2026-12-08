@@ -3055,7 +3055,7 @@ class FridayRulesTests(unittest.TestCase):
     def test_fixed_tools_and_prompt_contract(self):
         schemas = friday.tool_schemas()
         tools = {t['function']['name']: t['function']['parameters'] for t in schemas}
-        self.assertEqual(set(tools), {'list_chats', 'send_to_chat', 'answer_approval', 'read_last_reply', 'new_chat', 'switch_chat', 'open_panel',
+        self.assertEqual(set(tools), {'list_chats', 'ask_claude', 'send_to_chat', 'answer_approval', 'read_last_reply', 'new_chat', 'switch_chat', 'open_panel',
                                       'show_chat', 'show_session', 'backlog_list', 'backlog_add', 'backlog_send',
                                       'reminder_add', 'reminder_list', 'hold_note', 'read_notes', 'drop_notes',
                                       'close_chats', 'make_prompt', 'edit_prompt', 'send_prompt', 'close_draft',
@@ -3063,6 +3063,15 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(list(tools)[-10:], ['close_chats', 'make_prompt', 'edit_prompt', 'send_prompt', 'close_draft',
                                            'think_start', 'think_resume', 'think_say', 'think_close', 'think_read'])
         self.assertEqual(tools['think_resume']['properties'], {})
+        self.assertEqual(tools['ask_claude'], {'type': 'object', 'required': ['question'],
+                                              'properties': {'question': {'type': 'string', 'maxLength': 1000}}})
+        self.assertIn('ask_claude', friday.ACTION_TOOLS)
+        self.assertNotIn('ask_claude', friday.CONSENT_TOOLS)
+        self.assertNotIn('ask_claude', friday.LOOKUP_TOOLS)
+        self.assertEqual(friday.action_ack('ask_claude', {}, {'ok': True}),
+                         'I asked Claude. I will read the answer when it comes.')
+        self.assertEqual(friday.REFUSED_ACTION_REPLY['ask_claude'], 'I did not ask Claude.')
+        self.assertTrue(friday.mixed_claim('I asked Claude.', {'ask_claude'}))
         self.assertEqual(tools['think_resume']['required'], [])
         self.assertEqual(tools['hold_note']['required'], ['topic', 'notes'])
         notes = tools['hold_note']['properties']['notes']
@@ -3136,7 +3145,7 @@ class FridayRulesTests(unittest.TestCase):
         self.assertIn('A done chat alone gives no permission to answer or send anything.', friday.SYSTEM_PROMPT)
         self.assertIn('A waiting on you ask alone gives no permission to answer or send anything. '
                       'If the user says yes to one, offer show_chat instead.', friday.SYSTEM_PROMPT)
-        self.assertIn('Call list_chats for idle names.', friday.SYSTEM_PROMPT)
+        self.assertIn('Call list_chats for idle names or counts.', friday.SYSTEM_PROMPT)
         self.assertIn('A session is a tmux session: a named group of chats.', friday.SYSTEM_PROMPT)
         self.assertIn('Idle chats are open, not running.', friday.SYSTEM_PROMPT)
         self.assertIn('Use the Working group or list_chats to check what is running.', friday.SYSTEM_PROMPT)
@@ -4664,6 +4673,117 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             await llm._client.close()
         session.call_log = llm.call_log
         return session, frames
+
+    async def test_ask_claude_is_local_and_speaks_ack_from_tool_result(self):
+        question = 'Which tab approved B1192?'
+
+        def start_call(session):
+            session.close_task = None
+            session.call_log = session.llm.call_log
+            session.call_log.start_session()
+
+        with patch.object(friday, '_friday_request', return_value={'id': 'A3', 'state': 'asking'}) as post, \
+                patch.object(friday.Session, 'poll_claude', new_callable=AsyncMock) as poll:
+            session, frames = await self.tool_flow(question, [
+                ('I already know the answer.', 1, [('ask_claude', {'question': question}, {})]),
+            ], before_tool_calls=start_call, aggregate=True)
+            await session.ask_task
+        self.assertNotIn(('dispatch', 'ask_claude'), frames)
+        self.assertEqual(json.loads(post.call_args.kwargs['data']),
+                         {'question': question, 'call': session.call_log.call_id})
+        self.assertEqual(post.call_args.args[0], friday.friday_ask.ASK_PATH)
+        poll.assert_awaited_once_with('A3', session.call_log.call_id, session.call_log.generation)
+        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                         ['I asked Claude. I will read the answer when it comes.'])
+
+    async def test_ask_claude_pending_refusal_spoken_and_no_new_post(self):
+        async def pending():
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(pending())
+
+        def start_call(session):
+            session.close_task = None
+            session.call_log = session.llm.call_log
+            session.call_log.start_session()
+            session.ask_task = task
+
+        try:
+            with patch.object(friday, '_friday_request') as post:
+                _, frames = await self.tool_flow('Can you also check the deploy?', [
+                    ('I asked Claude.', 1, [('ask_claude', {'question': 'What deployed?'}, {})]),
+                ], before_tool_calls=start_call, aggregate=True)
+            post.assert_not_called()
+            self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                             [friday.friday_ask.PENDING])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_ask_claude_polls_error_and_drops_reply_for_changed_call(self):
+        session = friday.Session.__new__(friday.Session)
+        session.close_task = None
+        session.call_log = friday.CallLog()
+        session.call_log.start_session()
+        session.events, session.wake = friday.EventQueue(), asyncio.Event()
+        call, generation = session.call_log.call_id, session.call_log.generation
+        status = dict(id='A1', state='failed', error=friday.friday_ask.NO_REPLY)
+        with patch.object(friday, '_friday_read', return_value=status):
+            await session.poll_claude('A1', call, generation)
+        self.assertTrue(session.wake.is_set())
+        self.assertEqual(session.events.pop()['data'], {'text': status['error'], 'priority': 'answer'})
+        session.wake.clear()
+        loop = asyncio.get_running_loop()
+        reading, release = asyncio.Event(), threading.Event()
+
+        def answer(*args):
+            loop.call_soon_threadsafe(reading.set)
+            release.wait(timeout=5)
+            return dict(id='A2', state='answered', short='Old answer.')
+
+        with patch.object(friday, '_friday_read', side_effect=answer):
+            task = asyncio.create_task(session.poll_claude('A2', call, generation))
+            try:
+                await asyncio.wait_for(reading.wait(), timeout=5)
+                session.call_log.call_id = 'b456'
+            finally:
+                release.set()
+                await task
+        self.assertIsNone(session.events.pop())
+        self.assertFalse(session.wake.is_set())
+
+    async def test_ask_claude_answer_enters_spoken_followup_context(self):
+        from pipecat.tests.utils import SleepFrame
+
+        answer = 'Claude says: Backend Review approved it.'
+
+        async def queue_answer(session):
+            session.call_log = friday.CallLog()
+            session.call_log.start_session()
+            session.close_task = None
+            with patch.object(friday, '_friday_read', return_value=dict(
+                    id='A1', state='answered', short='Backend Review approved it.')):
+                await session.poll_claude('A1', session.call_log.call_id, session.call_log.generation)
+            self.assertTrue(session.wake.is_set())
+            self.assertEqual(session.events.items[0]['priority'], 'answer')
+            queued = asyncio.Event()
+
+            async def queue_and_signal(frame):
+                await session.aggregators.user().push_frame(frame)
+                queued.set()
+
+            session.worker.queue_frame = queue_and_signal
+            pump = asyncio.create_task(session.pump())
+            try:
+                await asyncio.wait_for(queued.wait(), timeout=3)
+            finally:
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+
+        for voice in ('server', 'client'):
+            with self.subTest(voice=voice):
+                session, _, _, _ = await self.voice_pipeline(voice, [queue_answer, SleepFrame()])
+                self.assertIn({'role': 'assistant', 'content': answer}, session.context.get_messages())
 
     async def test_thinking_start_dispatches_only_after_heard_yes_and_sends_browser_state(self):
         args = dict(topic='Office', first='Keep a window near the desk.', chat='Layout')

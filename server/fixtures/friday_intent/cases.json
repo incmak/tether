@@ -62,6 +62,80 @@
  ],
  "cases": [
   {
+   "id": "ask-claude-review-decision",
+   "group": "ask_claude",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "which of my tabs is reviewing B1192 and did it approve?",
+   "expect": {
+    "tool": "ask_claude",
+    "args": {
+     "question": "(?is)(?=.*B1192)(?=.*approv)(?=.*review)"
+    }
+   }
+  },
+  {
+   "id": "ask-claude-idle-count-uses-lookup",
+   "group": "ask_claude",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "how many chats are idle?",
+   "expect": {
+    "tool": "list_chats"
+   }
+  },
+  {
+   "id": "h-ask-claude-deploy-details",
+   "group": "ask_claude",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "What commit did I deploy to Tether this morning?",
+   "expect": {
+    "tool": "ask_claude",
+    "args": {
+     "question": "(?is)(?=.*commit)(?=.*deploy)(?=.*morning)"
+    }
+   }
+  },
+  {
+   "id": "h-ask-claude-close-uses-confirmation",
+   "group": "ask_claude",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "close the done tabs",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "state": {
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 1,
+      "chats": [
+       "docs-site"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      }
+     ]
+    }
+   }
+  },
+  {
    "id": "log-ask-why-slow",
    "group": "readback",
    "split": "dev",

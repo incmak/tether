@@ -22,7 +22,16 @@ def main(argv=None):
     report = commands.add_parser('report', help='Scan now and save the report.')
     report.add_argument('--json', action='store_true', help='Print the full report as JSON.')
     report.add_argument('--out', type=Path, help='Save the reports in this folder.')
+    show = commands.add_parser('show', help='Read the last saved report.')
+    show.add_argument('--json', action='store_true', help='Print the full report as JSON.')
     args = parser.parse_args(argv)
+    if args.command == 'show':
+        saved = worktree_release._load(worktree_release.report_dir())
+        if not saved:
+            print('No saved worktree release report.', file=sys.stderr)
+            return 1
+        print(json.dumps(saved, indent=2) if args.json else worktree_release.render(saved).rstrip())
+        return 0
     out = args.out if args.out is not None else worktree_release.report_dir()
     start = time.monotonic()
     try:

@@ -116,9 +116,7 @@ def _env():
     return env
 
 
-def _git(run, folder, *args, ok=(0,), data=None, filters=()):
-    if not _allowed(args):
-        raise ValueError(f'Git command outside the read allowlist: {args!r}')
+def read_git_command(folder, filters=()):
     # Status must not invoke fsmonitor or a configured clean command. Mask even
     # unused drivers in case attributes change between the attribute and status reads.
     command = ['git', '-C', str(folder), '--no-pager', '--no-replace-objects', '-c', 'core.fsmonitor=false',
@@ -126,8 +124,15 @@ def _git(run, folder, *args, ok=(0,), data=None, filters=()):
     for name in filters:
         for key, value in (('clean', ''), ('process', ''), ('required', 'false')):
             command.extend(('-c', f'filter.{name}.{key}={value}'))
+    return command
+
+
+def _git(run, folder, *args, ok=(0,), data=None, filters=()):
+    if not _allowed(args):
+        raise ValueError(f'Git command outside the read allowlist: {args!r}')
     try:
-        result = run([*command, *args], capture_output=True, input=data, timeout=GIT_TIMEOUT, env=_env())
+        result = run([*read_git_command(folder, filters), *args], capture_output=True, input=data,
+                     timeout=GIT_TIMEOUT, env=_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise ReadError(f'Git {args[0]}: {exc}') from exc
     if result.returncode not in ok:

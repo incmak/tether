@@ -97,6 +97,7 @@ import friday_proxy
 import live_mode
 import attention
 import friday_notes
+import friday_ask
 import friday_drafts
 import friday_think
 import reminders
@@ -875,7 +876,8 @@ def blocking_ask_owners():
     def owner(entry):
         """True for a personal Full-auto tab, False for other tabs, None for unreadable context."""
         nonlocal contexts
-        if entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer' or entry.get('friday_draft'):
+        if (entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer'
+                or entry.get('friday_draft') or entry.get('friday_ask')):
             return False
         if not helper_tabs.verified_thread(entry):
             return None
@@ -4080,6 +4082,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == friday_think.FRIDAY_GRANT:
             friday_think.friday_grant(self, runtime_factory=friday_draft_runtime)
             return
+        if path == friday_ask.STATUS_PATH:
+            friday_ask.serve(self, runtime_factory=friday_draft_runtime)
+            return
         if path not in ('/mobile/manifest.webmanifest', '/mobile/icon-192.png', '/mobile/icon-512.png', '/mobile/apple-touch-icon.png') and self.deny():
             return
         try:
@@ -4579,6 +4584,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == friday_think.FRIDAY_TICKET:
             friday_think.friday_ticket(self, runtime_factory=friday_draft_runtime)
+            return
+        if self.path == friday_ask.ASK_PATH:
+            friday_ask.serve(self, runtime_factory=friday_draft_runtime)
             return
         if self.path == '/mobile/login':
             self.do_login()
