@@ -108,7 +108,8 @@ export function takeBack(all: Histories, desk: string, step: Step, current: Snap
       // Steps above it that cannot show go with it.
       let at = own.layout.back.length - 1
       while (at >= 0 && own.layout.back[at].at !== step.at) at--
-      const back = own.layout.back.slice(0, Math.max(0, at))
+      if (at < 0) return own
+      const back = own.layout.back.slice(0, at)
       return { windows: own.windows, layout: { back, forward: [{ snap: current, at: step.at }, ...own.layout.forward].slice(0, MAX_STEPS) } }
     }
     const windows = { ...own.windows }
@@ -126,7 +127,9 @@ export function takeBack(all: Histories, desk: string, step: Step, current: Snap
 export function takeForward(all: Histories, desk: string, step: Step, current: Snap): Histories {
   return withDesk(all, desk, own => {
     if (step.kind === 'layout') {
-      const forward = own.layout.forward.slice(own.layout.forward.findIndex(item => item.at === step.at) + 1)
+      const at = own.layout.forward.findIndex(item => item.at === step.at)
+      if (at < 0) return own
+      const forward = own.layout.forward.slice(at + 1)
       return { windows: own.windows, layout: { back: [...own.layout.back, { snap: current, at: step.at }].slice(-MAX_STEPS), forward } }
     }
     const windows = { ...own.windows }

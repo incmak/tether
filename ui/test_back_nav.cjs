@@ -990,3 +990,13 @@ const layoutOf = ws => `${ws.desk} ${ws.panes.join(',')}${ws.stack ? ' stacked' 
   assert.equal(fit.focus, 0)
   console.log('ok B1233 a stored layout drops a repeated tab')
 }
+{
+  // A layout step that is not in the history changes nothing.
+  const lib = loadHistory()
+  const snap = panes => ({ desk: 'work', selected: panes[0], count: panes.length, stack: false, panes, focus: 0 })
+  const all = lib.recordLayout({}, 'work', snap(['work:a']), 10)
+  const ghost = { kind: 'layout', snap: snap(['work:z']), at: 99 }
+  assert.deepEqual(lib.takeBack(all, 'work', ghost, snap(['work:b'])).work, all.work)
+  assert.deepEqual(lib.takeForward(all, 'work', ghost, snap(['work:b'])).work, all.work)
+  console.log('ok B1233 an unknown layout step changes nothing')
+}
