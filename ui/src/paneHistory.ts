@@ -52,30 +52,37 @@ export function recordPane(all: Histories, desk: string, from: string, to: strin
   })
 }
 
-/** The layout changed. `before` is the layout as it was. */
+const noForward = (windows: DeskHistory['windows']) => Object.fromEntries(Object.entries(windows).map(([id, stack]) => [id, { back: stack.back, forward: [] }]))
+
+/** The layout changed. `before` is the layout as it was. The change touches every window, so it drops each window's
+ * undone steps, as a new browser entry does. */
 export function recordLayout(all: Histories, desk: string, before: Snap, at: number): Histories {
-  return withDesk(all, desk, own => ({ windows: own.windows, layout: { back: [...own.layout.back, { snap: before, at }].slice(-MAX_STEPS), forward: [] } }))
+  return withDesk(all, desk, own => ({ windows: noForward(own.windows), layout: { back: [...own.layout.back, { snap: before, at }].slice(-MAX_STEPS), forward: [] } }))
 }
 
 function dropForward(all: Histories, desk: string): Histories {
   const own = all[desk]
   if (!own) return all
-  const windows = Object.fromEntries(Object.entries(own.windows).map(([id, stack]) => [id, { back: stack.back, forward: [] }]))
-  return { ...all, [desk]: { windows, layout: { back: own.layout.back, forward: [] } } }
+  return { ...all, [desk]: { windows: noForward(own.windows), layout: { back: own.layout.back, forward: [] } } }
 }
 
 export type Step = { kind: 'pane'; window: string; pane: string; at: number } | { kind: 'layout'; snap: Snap; at: number }
 
-/** The newest step that Back may undo from the focused window `pane`. Steps to closed tabs do not count. */
+// A step counts only when it can show. A window step needs its tab open and in no window now: windows is keyed by
+// the tab, and two windows cannot show one tab. A layout step needs one of its tabs open (fitSnap).
+const canShowPane = (id: string, visible: string[], live: (id: string) => boolean) => live(id) && !visible.includes(id)
+const canShowLayout = (snap: Snap, live: (id: string) => boolean) => snap.panes.some(live)
+
+/** The newest step that Back may undo from the focused window `pane`. Steps that cannot show do not count. */
 export function nextBack(all: Histories, desk: string, pane: string, visible: string[], live: (id: string) => boolean, model: HistoryModel = HISTORY_MODEL): Step | null {
   const own = all[desk]
   if (!own) return null
   const steps: Step[] = []
   for (const window of model === 'screen' ? visible : [pane]) {
-    const step = [...(own.windows[window]?.back ?? [])].reverse().find(item => live(item.pane))
+    const step = [...(own.windows[window]?.back ?? [])].reverse().find(item => canShowPane(item.pane, visible, live))
     if (step) steps.push({ kind: 'pane', window, pane: step.pane, at: step.at })
   }
-  const layout = own.layout.back[own.layout.back.length - 1]
+  const layout = [...own.layout.back].reverse().find(item => canShowLayout(item.snap, live))
   if (layout) steps.push({ kind: 'layout', snap: layout.snap, at: layout.at })
   return steps.reduce<Step | null>((best, step) => !best || step.at > best.at ? step : best, null)
 }
@@ -86,10 +93,10 @@ export function nextForward(all: Histories, desk: string, pane: string, visible:
   if (!own) return null
   const steps: Step[] = []
   for (const window of model === 'screen' ? visible : [pane]) {
-    const step = own.windows[window]?.forward.find(item => live(item.pane))
+    const step = own.windows[window]?.forward.find(item => canShowPane(item.pane, visible, live))
     if (step) steps.push({ kind: 'pane', window, pane: step.pane, at: step.at })
   }
-  const layout = own.layout.forward[0]
+  const layout = own.layout.forward.find(item => canShowLayout(item.snap, live))
   if (layout) steps.push({ kind: 'layout', snap: layout.snap, at: layout.at })
   return steps.reduce<Step | null>((best, step) => !best || step.at < best.at ? step : best, null)
 }
@@ -98,12 +105,16 @@ export function nextForward(all: Histories, desk: string, pane: string, visible:
 export function takeBack(all: Histories, desk: string, step: Step, current: Snap): Histories {
   return withDesk(all, desk, own => {
     if (step.kind === 'layout') {
-      const back = own.layout.back.slice(0, -1)
+      // Steps above it that cannot show go with it.
+      let at = own.layout.back.length - 1
+      while (at >= 0 && own.layout.back[at].at !== step.at) at--
+      if (at < 0) return own
+      const back = own.layout.back.slice(0, at)
       return { windows: own.windows, layout: { back, forward: [{ snap: current, at: step.at }, ...own.layout.forward].slice(0, MAX_STEPS) } }
     }
     const windows = { ...own.windows }
     const stack = windows[step.window] ?? { back: [], forward: [] }
-    // Closed tabs above the step go with it.
+    // Steps above it that cannot show go with it.
     let at = stack.back.length - 1
     while (at >= 0 && !(stack.back[at].pane === step.pane && stack.back[at].at === step.at)) at--
     delete windows[step.window]
@@ -116,7 +127,9 @@ export function takeBack(all: Histories, desk: string, step: Step, current: Snap
 export function takeForward(all: Histories, desk: string, step: Step, current: Snap): Histories {
   return withDesk(all, desk, own => {
     if (step.kind === 'layout') {
-      const forward = own.layout.forward.slice(1)
+      const at = own.layout.forward.findIndex(item => item.at === step.at)
+      if (at < 0) return own
+      const forward = own.layout.forward.slice(at + 1)
       return { windows: own.windows, layout: { back: [...own.layout.back, { snap: current, at: step.at }].slice(-MAX_STEPS), forward } }
     }
     const windows = { ...own.windows }
@@ -158,9 +171,9 @@ export function classify(before: Shown, after: Shown, live: (id: string) => bool
   return steps.length ? { kind: 'panes', moves: steps } : { kind: 'none' }
 }
 
-/** A stored layout as it can show now: closed tabs drop out. null when none of its tabs is open. */
+/** A stored layout as it can show now: closed tabs and repeats drop out. null when none of its tabs is open. */
 export function fitSnap(snap: Snap, live: (id: string) => boolean, sessionOf: (id: string) => string | undefined): Snap | null {
-  const open = snap.panes.filter(live).slice(0, 4)
+  const open = snap.panes.filter((id, at, all) => live(id) && all.indexOf(id) === at).slice(0, 4)
   if (!open.length) return null
   const selected = open.includes(snap.selected) ? snap.selected : open[Math.min(snap.focus, open.length - 1)]
   return { ...snap, selected, panes: open, count: open.length as Snap['count'], stack: snap.stack && open.length === 2, focus: open.indexOf(selected), guests: open.filter(id => sessionOf(id) !== snap.desk) }

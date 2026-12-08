@@ -7,8 +7,8 @@ const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_hel
 
 const origin = 'http://127.0.0.1:5142'
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
-const names = { $a: 'Session A', $b: 'Session B', $c: 'Session C' }
-const panes = [['Alpha', '$a'], ['Beta', '$a'], ['Gamma', '$a'], ['Epsilon', '$a'], ['Delta', '$b'], ['Zeta', '$c']].map(([name, session], i) => ({ id: `%${i + 1}`, tmux_session: session,
+const names = { $a: 'Session A', $b: 'Session B', $c: 'Session C', $d: 'Session D' }
+const panes = [['Alpha', '$a'], ['Beta', '$a'], ['Gamma', '$a'], ['Epsilon', '$a'], ['Delta', '$b'], ['Zeta', '$c'], ['Eta', '$a'], ['Pi', '$d'], ['Rho', '$d'], ['Sigma', '$d']].map(([name, session], i) => ({ id: `%${i + 1}`, tmux_session: session,
   label: names[session], pane_name: name, agent: 'claude', state: 'Idle', dir: '/srv/fixture', thread: `thread-${i}`, writable: true }))
 
 async function main() {
@@ -156,6 +156,78 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll('.slot:not([hidden])').length === 4)
     assert.equal(await count(), 4)
     console.log('ok the steps survive a reload')
+
+    // 7. B1233: Back never shows one tab in two windows. Window 2 now shows Beta, so window 1's Back passes its step
+    // to Beta and goes to Alpha. Window 2 keeps its own history.
+    await back.click()
+    await settle('Alpha|Epsilon|Gamma')
+    await page.locator('.slot[data-slot="0"] .slot-badge').click()
+    await sidebar('Beta').click()
+    await settle('Beta|Epsilon|Gamma')
+    await sidebar('Eta').click()
+    await settle('Eta|Epsilon|Gamma')
+    await page.locator('.slot[data-slot="1"] .slot-badge').click()
+    await sidebar('Beta').click()
+    await settle('Eta|Beta|Gamma')
+    await page.locator('.slot[data-slot="0"] .slot-badge').click()
+    await back.click()
+    await settle('Alpha|Beta|Gamma')
+    await page.locator('.slot[data-slot="1"] .slot-badge').click()
+    await back.click()
+    await settle('Alpha|Epsilon|Gamma')
+    console.log('ok Back skips a tab that another window shows')
+
+    // 8. B1233: a layout change drops the windows' undone steps. Window 2 could redo Beta; after the switch to 4
+    // windows Forward is off, and Forward after Back redoes the switch.
+    assert.equal(await forward.isDisabled(), false)
+    await page.evaluate(() => document.activeElement?.blur())
+    await page.keyboard.press('Control+Shift+Backslash')
+    await page.waitForFunction(() => document.querySelectorAll('.slot:not([hidden])').length === 4)
+    assert.equal(await forward.isDisabled(), true, 'the old window step is not Forward after a layout change')
+    await back.click()
+    await settle('Alpha|Epsilon|Gamma')
+    await forward.click()
+    await page.waitForFunction(() => document.querySelectorAll('.slot:not([hidden])').length === 4)
+    assert.equal(await count(), 4, 'Forward redoes the layout change')
+    console.log('ok a layout change drops the windows\' Forward')
+
+    // 9. B1233: a layout step whose tabs all closed is not a step. Forward and Back step over it to the next browser
+    // entry. Before, the dead step stayed on top, and each press did nothing.
+    const slotCount = want => page.waitForFunction(want => document.querySelectorAll('.slot:not([hidden])').length === want, want)
+    await sidebar('Session C').click()
+    await settle('Zeta')
+    const foldedD = page.locator('.sidebar-inner .session-main[aria-expanded="false"]').filter({ hasText: 'Session D' })
+    if (await foldedD.count()) await foldedD.click()
+    await sidebar('Pi').click()
+    await settle('Pi')
+    await page.evaluate(() => document.activeElement?.blur())
+    await page.keyboard.press('Control+Backslash')
+    await slotCount(2)
+    await page.keyboard.press('Control+Backslash')
+    await settle('Pi|Rho|Sigma')
+    await page.locator('.slot[data-slot="2"] .slot-badge').click()
+    await page.evaluate(() => document.activeElement?.blur())
+    await page.keyboard.press('Alt+KeyX')
+    await settle('Pi|Rho')
+    await sidebar('Session C').click()
+    await settle('Zeta')
+    await back.click()
+    await settle('Pi|Rho')
+    await back.click()
+    await settle('Pi|Rho|Sigma')
+    // Pi and Rho close. Forward's next layout step, Pi|Rho, has no open tab now.
+    for (const name of ['Pi', 'Rho']) panes.splice(panes.findIndex(item => item.pane_name === name), 1)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await settle('Sigma')
+    await forward.click()
+    await settle('Zeta')
+    console.log('ok Forward steps over a layout whose tabs all closed')
+    // Session D's Back steps are Pi|Rho and Pi: both closed. Back goes on to the Session C entry before them.
+    await back.click()
+    await settle('Sigma')
+    await back.click()
+    await settle('Zeta')
+    console.log('ok Back steps over a layout whose tabs all closed')
     assert.deepEqual(errors, [])
   } catch (error) {
     if (process.env.SHOT) await context.pages()[0]?.screenshot({ path: process.env.SHOT }).catch(() => {})
