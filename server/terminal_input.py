@@ -3518,13 +3518,15 @@ def _draft_picker_title(agent, screen, styled, lines):
 class _DraftRows(list):
     """Visual rows, with the bounds the same snapshot could prove."""
 
-    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False):
+    def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False,
+                 claude_wrap=False):
         super().__init__(rows)
         self.complete = complete
         self.height = height
         self.width = width
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
+        self.claude_wrap = claude_wrap
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
@@ -3796,7 +3798,8 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     aligned = aligned and all(not row or row.startswith('  ') for row in continuation)
     draft = _DraftRows([first, *(row.removeprefix('  ') for row in continuation)],
                        complete=complete and aligned, width=width, height=len(lines),
-                       scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap)
+                       scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap,
+                       claude_wrap=agent == 'claude')
     complete = draft.complete
     if scroll_margin and not any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
@@ -4622,8 +4625,13 @@ def _pending_draft(draft, message):
     if getattr(draft, 'exact_codex_wrap', False):
         return _codex_draft_matches(draft, message)
     width = getattr(draft, 'width', None)
+    # Claude wraps with wrap-ansi {hard: true, trim: false}. After a row that fills the width, the break space opens the
+    # next row. capture-pane does not show it, but it takes one cell, so that row holds width - 1 (B1204).
+    claude_wrap = getattr(draft, 'claude_wrap', False)
     offset = 0
+    lead = 0
     for index, row in enumerate(draft):
+        row_lead, lead = lead, 0
         if not message.startswith(row, offset):
             return False
         offset += len(row)
@@ -4637,12 +4645,13 @@ def _pending_draft(draft, message):
         following = draft[index + 1]
         if width is None or width <= 0 or not row or not following:
             return False
-        cells = _terminal_columns(row)
+        cells = _terminal_columns(row) + row_lead
         if separator == ' ':
             word = re.split(r'[ \n]', message[offset + 1:], maxsplit=1)[0]
             if not word or cells + 1 + _terminal_columns(word) <= width:
                 return False
             offset += 1
+            lead = int(claude_wrap and cells == width)
         # A wide character that does not fit moves to the next row and leaves the last cell empty.
         elif (not separator or row[-1].isspace() or following[0].isspace()
               or cells > width or cells + _terminal_columns(following[0]) <= width):

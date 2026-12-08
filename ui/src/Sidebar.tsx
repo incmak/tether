@@ -36,7 +36,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { contextWarning, percentLeft, usePlanUsage, useSharedUsage } from './usage'
+import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, usageTone, usePlanUsage, useSharedUsage, windowName } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -1090,14 +1090,21 @@ export function resetsIn(resets: number | null) {
 }
 
 function Meter({ name, window }: { name: string; window: UsageWindow }) {
-  const percent = Math.max(0, Math.min(100, Math.round(window.percent)))
+  const percent = percentUsed(window.percent)
   const reset = resetsIn(window.resets_at)
-  const level = percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''
-  return <li className="meter" aria-label={`${name} ${window.label} limit: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
-    <span className="meter-name">{name}</span><span className="meter-window">{window.label}</span>
-    <span className={`meter-bar ${level}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+  const label = windowName(window)
+  return <li className="meter" aria-label={`${name} ${label}: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
+    <span className="meter-name">{name}</span><span className="meter-window">{shortWindow(window)}</span>
+    <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
     <span className="meter-value">{percent}%</span><span className="meter-reset">{reset}</span>
   </li>
+}
+
+// A short window name for the sidebar meter: "Week", "Session", "5h", or a scoped row's model ("Fable").
+function shortWindow(window: UsageWindow) {
+  const scoped = /\(([^)]+)\)$/.exec(windowName(window))?.[1]
+  if (window.period === 'weekly_scoped' && scoped) return scoped
+  return ({ weekly: 'Week', session: 'Session', five_hour: '5h' } as Record<string, string>)[window.period ?? ''] ?? window.label
 }
 
 function UsageMeters({ data, onOpen }: { data: UsageData; onOpen: () => void }) {
@@ -1135,7 +1142,6 @@ export function PlanUsage({ api, onClose }: { api: Api; onClose: () => void }) {
   return <UsageSheet data={data} api={api} onDone={() => load(false)} onClose={onClose} />
 }
 
-const WINDOW_NAMES: Record<string, string> = { '5h': '5-hour limit', '7d': 'Weekly limit' }
 const when = (seconds: number) => fmtDateTime(seconds * 1000, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Session; target: Session; marks?: ProjectMarks; onMerge: (keep?: Keep) => void; onCancel: () => void }) {
   const modal = useModal(true, onCancel)
@@ -1150,44 +1156,45 @@ function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Se
   </dialog>
 }
 
-function reportedAgo(value: string | number | null) {
-  if (value === null) return ''
-  const time = typeof value === 'number' ? value * 1000 : Date.parse(value)
-  if (Number.isFinite(time) && Date.now() - time < 60000) return 'just now'
-  return Number.isFinite(time) ? ago(new Date(time).toISOString()) : ''
-}
-
 export function UsageSheet({ data, api, onDone, onClose, error, pending }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void; error?: string; pending?: boolean }) {
   useTetherZone()
   const modal = useModal(true, onClose)
   const [loading, setLoading] = useState(false)
-  // Refresh asks the server for a live Codex check (at most 30 s old), then redraws the meters from it.
-  // Claude's live check asks Claude Code in SDK mode (no prompt, about 15 s).
+  // Refresh asks the server for a live check of both agents (at most 30 s old), then redraws the meters from it.
+  // Claude's check sends /usage to Claude Code in SDK mode (no prompt, no cost, about 10 s); Codex's reads its app-server.
   const reload = () => { setLoading(true); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
-  const section = (name: string, report: UsageReport | null, missing: React.ReactNode, agent: 'claude' | 'codex') => <section className="usage-detail">
-    <h3>{name}{report?.reported_at != null && <small>{report.source === 'live' ? 'Live' : 'Saved report'} · {reportedAgo(report.reported_at)}</small>}</h3>
-    {data.live_errors?.[agent] && <p className="hint">{data.live_errors[agent]}</p>}
-    {/* A sign-in or account switch changes whose limits these are: check live at once. */}
-    <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
-    {agent === 'codex' && <CodexProviderSwitch api={api} />}
-    {report?.windows.length ? [...report.windows.map(window => {
-      const left = percentLeft(window.percent)
-      const percent = 100 - left
-      return <div key={window.label} className="usage-row">
-        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used · {left}% left</span></div>
-        <span className={`meter-bar ${percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-        <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
-      </div>
-    }), !report.windows.some(window => window.label === '5h') && <p key="no-5h" className="hint">No 5-hour limit reported. {name} sends only the weekly limit for this plan.</p>] : <p className="hint">{missing}</p>}
-  </section>
+  const now = Date.now() / 1000
+  const section = (name: string, report: UsageReport | null, missing: string, agent: 'claude' | 'codex', noSession: string) => {
+    const age = report ? reportAge(report, now) : null
+    // live: Tether asked the agent; saved: the agent's last reply in a chat; account: the saved account list.
+    const source = report?.source === 'saved' ? `Last ${name} reply ${ageText(age) ?? 'time unknown'}`
+      : report?.source === 'account' ? `Saved account · ${ageText(age) ?? 'time unknown'}` : checkedLabel(age)
+    return <section className="usage-detail">
+      <h3>{name}{report?.reported_at != null && <small>{source}</small>}</h3>
+      {data.live_errors?.[agent] && <p className="hint">{data.live_errors[agent]}</p>}
+      {report && (age === null || age > STALE_AFTER) && <p className="hint">These figures may be out of date. Refresh to check again.</p>}
+      {/* A sign-in or account switch changes whose limits these are: check live at once. */}
+      <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
+      {agent === 'codex' && <CodexProviderSwitch api={api} />}
+      {report?.windows.length ? report.windows.map(window => {
+        const percent = percentUsed(window.percent)
+        return <div key={window.label + windowName(window)} className="usage-row">
+          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
+          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
+        </div>
+      }) : <p className="hint">{report ? `${name} reports no plan limits for this account.` : missing}</p>}
+      {report?.session_limit === false && report.windows.length > 0 && <p className="hint">{noSession}</p>}
+    </section>
+  }
   return <dialog {...modal} className="sheet" aria-labelledby="usage-title">
     <div className="sheet-heading"><h2 id="usage-title">Plan usage</h2><button type="button" className="icon-button usage-refresh" aria-label="Refresh" aria-busy={loading} disabled={loading} onClick={reload}><RefreshCw className={loading ? 'spin' : undefined} /></button><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     <p className="sheet-sub sheet-note">Limits are for your whole account, not one session.</p>
     {error && <p className="hint" role="alert">{error}</p>}
     {pending && <p className="hint" role="status">Loading usage…</p>}
-    {section('Claude', data.claude, <>No report yet. In a Claude chat, send <code>! bash ~/apps/tmux-chat/tools/enable-claude-usage.sh</code> once. The meter fills in after the next Claude reply.</>, 'claude')}
-    {section('Codex', data.codex, 'No report yet. The meter fills in after the next Codex reply.', 'codex')}
-    <p className="hint">For Codex's full panel, send <code>/status</code> in a Codex chat. It opens in the terminal.</p>
+    {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
+    {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
+    <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
     <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} /></section>
     <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>

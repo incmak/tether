@@ -823,11 +823,19 @@ class LoginRouteTests(unittest.TestCase):
                 handler.respond.assert_called_once_with(403, {'error': 'Reload the page and try again.'})
 
     def test_passive_usage_requests_cached_reports(self):
+        # The 60 s rail poll never waits: it serves saved replies and starts a background check at most every 10 min.
         with patch.object(server, 'usage_summary', return_value={}) as summary:
             handler = self.handler('state', {})
             handler.path = '/mobile/api/usage'
             handler.do_GET()
-            summary.assert_called_once_with(live_age=float('inf'))
+            summary.assert_called_once_with(live_age=600, wait=False)
+
+    def test_refresh_usage_waits_for_a_live_check(self):
+        with patch.object(server, 'usage_summary', return_value={}) as summary:
+            handler = self.handler('state', {})
+            handler.path = '/mobile/api/usage?live=1'
+            handler.do_GET()
+            summary.assert_called_once_with(live_age=30, wait=True)
 
     def test_add_token_route_and_write_guards(self):
         token = 'fixture-token-not-a-secret'
