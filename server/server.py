@@ -294,6 +294,12 @@ def review_alert(title, body, session, review=None):
     notify(payload, True)
 
 
+def roles_alert(title, body):
+    """A role fell back to Auto because its agent is used up (B1203 decision 4A). Sent once per used-up period."""
+    notify({'title': title, 'body': body, 'tag': 'roles-auto', 'priority': 'important', 'silent': False,
+            'url': '/chat/'}, False)
+
+
 def auto_merge_alert(title, body, session):
     payload = {'title': title, 'body': body, 'tag': 'auto-merge-' + str(session), 'priority': 'important', 'silent': False}
     if session:
@@ -6097,6 +6103,7 @@ if __name__ == '__main__':
     threading.Thread(target=monitor_notices, daemon=True).start()
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     antigravity_models.warm()
+    roles.configure(usage=usage_summary, notify=roles_alert)
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     watch_runner = watches.Runner(watches.Store(), entries=current_sessions, fresh=fresh_sessions,
                                   tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,

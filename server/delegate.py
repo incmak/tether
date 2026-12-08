@@ -99,6 +99,38 @@ def _launch_credential(agent, entry, request=None):
     return None
 
 
+def _check_signin(agent, signin, role, review):
+    """A per-launch sign-in (B1203 2c). role comes from the server (agent_tabs, work_fix, canary_fix), never from a
+    browser body: check_place refuses a sign-in there. A paid sign-in needs roles.paid_allowed()."""
+    import roles
+    if agent == 'antigravity':
+        raise ValueError('Agents start Antigravity only as Vertex AI test tabs for now. Leave out --signin.')
+    if not isinstance(signin, str) or signin not in roles.SIGNINS[agent]:
+        raise ValueError('That sign-in does not belong to this agent.')
+    if roles.is_paid(agent, signin):
+        if review == 'new':
+            raise ValueError('A reviewer tab uses a free sign-in until the next update. Leave out --signin.')
+        if not roles.paid_allowed(role, agent, signin):
+            raise ValueError(f'{signin} is a paid sign-in, and paid is off for the {role or "new-tabs"} role. '
+                             'Mak turns it on in Settings, or chooses the sign-in in Plan usage.')
+
+
+def _launch_profile(agent, body):
+    """The Codex profile of this launch: a per-launch sign-in, checked again under the send lock (Mak can turn paid
+    off between validate and start), or else the Plan-usage choice."""
+    if agent != 'codex':
+        return None
+    if 'signin' not in body:
+        return codex_provider.launch_profile()
+    _check_signin(agent, body['signin'], body.get('launch_role'), normalize_review(body.get('review', False)))
+    if body['signin'] == 'plan':
+        return None
+    ready, hint, _ = codex_provider.readiness()
+    if not ready:
+        raise RuntimeError(hint)
+    return codex_provider.PROFILE
+
+
 def normalize_review(value):
     if value is False:
         return None
@@ -126,6 +158,8 @@ def validate(body, entries, models=None):
     credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
     _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
+    if 'signin' in body:
+        _check_signin(agent, body['signin'], body.get('launch_role'), review)
     if agent == 'antigravity' and review:
         raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
     if 'worktree' in body and review == 'new':
@@ -302,7 +336,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError('Choose an absolute path to an existing directory.')
         folder = cwd
-    profile = codex_provider.launch_profile() if agent == 'codex' else None
+    profile = _launch_profile(agent, body)
     _check_profile(profile)
     credential = _launch_credential(agent, entry, body)
     _check_launch_model(agent, body.get('model'), credential)
@@ -364,8 +398,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
 def check_place(body):
     """The place fields of POST /mobile/api/delegate (the New tab and New stack popovers): cwd or worktree, and a stack
     id (group) or a new stack name (stack). Agent tabs use other rules: there "group" is a --stack name."""
-    if 'credential' in body:
-        raise ValueError('Antigravity sign-in for new tasks comes from Plan usage.')
+    if 'credential' in body or 'signin' in body or 'launch_role' in body:
+        raise ValueError('The sign-in for new tasks comes from Plan usage.')
     if 'cwd' in body and 'worktree' in body:
         raise ValueError('Choose a folder or a new worktree, not both.')
     if 'stack' in body and 'group' in body:

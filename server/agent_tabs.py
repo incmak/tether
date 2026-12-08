@@ -17,6 +17,7 @@ import helper_tabs
 import optimizations
 import paths
 import review_links
+import roles
 import self_close
 import tab_tidy
 import task_tree
@@ -302,10 +303,47 @@ def _mark_done(body, tree_factory):
     return 200, {'done': True, 'pane': pane, 'by': 'agent'}
 
 
+# The role a start fills (B1203 2c). The server sets it; a body cannot choose the role whose paid switch applies.
+HELPER_ROLES = {'advisor': 'advisor', 'second-advisor': 'second'}
+
+
+def _role_choice(role, caller_agent):
+    try:
+        return roles.pick(role, caller_agent)
+    except roles.RoleError as exc:
+        raise ValueError(str(exc)) from None
+
+
 def _start_request(body, caller):
     request = dict(body, thread=caller.get('thread'))
     request.pop('credential', None)
-    request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
+    test = body.get('test') is True
+    request['launch_role'] = 'test' if test else HELPER_ROLES.get(body.get('role'), 'new-tabs')
+    caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude'
+    if 'agent' not in body:
+        if body.get('review') == 'new':
+            # Auto reviewer (3A): another agent than the worker, neither used up nor paid.
+            try:
+                request['agent'] = roles.auto_agent('normal', caller.get('agent'))
+            except roles.RoleError as exc:
+                raise ValueError(str(exc)) from None
+        elif test:
+            request['agent'], signin = _role_choice('test', caller_agent)
+            if signin is not None and 'signin' not in body:
+                request['signin'] = signin
+        else:
+            request['agent'] = caller_agent
+    elif request['launch_role'] in ('advisor', 'second') and 'signin' not in body:
+        choice = roles.read()['roles'][request['launch_role']]
+        if choice['agent'] == request['agent'] and choice['signin'] != 'auto':
+            request['signin'] = choice['signin']
+    if request['agent'] == 'antigravity' and 'agent' not in body:
+        # The Test role names Antigravity: its only agent route is Vertex, a paid one, so the role's paid switch rules.
+        if 'signin' not in body:
+            request.pop('signin', None)
+        if not roles.paid_allowed('test', 'antigravity', antigravity_provider.VERTEX):
+            raise ValueError('The Test role names Antigravity, which runs on Vertex AI, and paid is off for it. '
+                             'Mak turns it on in Settings, or name an agent with --agent.')
     if request['agent'] == 'antigravity':
         if body.get('test') is not True:
             raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
@@ -332,7 +370,11 @@ def _test_start_check(body):
 
 
 def _test_mark(request, body):
-    return {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+    mark = {'agent': request['agent'], 'model': body.get('model'), 'effort': body.get('effort'), 'cwd': body.get('cwd')}
+    if 'signin' in request:
+        # Only when given: test tabs started before 2c have no sign-in in their mark and stay reusable.
+        mark['signin'] = request['signin']
+    return mark
 
 
 def _test_tabs(caller, entries, run):

@@ -68,7 +68,7 @@ class ReadTests(Base):
         state = roles.read()
         self.assertEqual(list(state['roles']), list(roles.ROLES))
         self.assertEqual(state['roles']['new-tabs'], choice('last'))
-        self.assertEqual(state['roles']['test'], choice('auto'))
+        self.assertEqual(state['roles']['test'], choice('same'))
         self.assertEqual(state['roles']['background'], choice('auto'))
         self.assertEqual(state['roles']['advisor'], choice('claude', model='latest', effort='high'))
         self.assertEqual(state['roles']['second'], choice('codex', model='latest', effort='high'))

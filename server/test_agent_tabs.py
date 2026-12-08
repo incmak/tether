@@ -285,6 +285,7 @@ class AgentTabsTests(unittest.TestCase):
                 self.assertEqual(effect.mock_calls, [])
 
     def test_start_fills_thread_defaults_agent_and_holds_send_lock(self):
+        # A reviewer without --agent is Auto (B1203 3A): another agent than the Codex worker.
         def start(entry, body, folder, run, recent, cwd, owner, group, name):
             self.assertTrue(server.SEND_LOCK.locked())
             self.assertEqual(group, 'gabcdef12')  # from the auto stack rules
@@ -292,7 +293,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual((owner['owner_pane'], owner['root_pane']), (entry['id'], entry['id']))
             self.assertEqual(self.stack_calls[-1][2], {})
             self.assertIs(entry, self.entries[0])
-            self.assertEqual((body['thread'], body['agent']), (THREAD, 'codex'))
+            self.assertEqual((body['thread'], body['agent'], body['launch_role']), (THREAD, 'claude', 'new-tabs'))
             self.assertEqual((folder, cwd), (str(self.root), str(self.root)))
             self.assertIs(run, server.subprocess.run)
             self.assertEqual(recent(), [{'role': 'user', 'text': 'Recent task'}])

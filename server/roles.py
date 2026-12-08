@@ -16,11 +16,16 @@ a sign-in never applies to an agent it does not belong to. A read never calls an
 stored value; a write checks the choice against the role's own agent only.
 
 Phase 2 stores the daily limits but does not enforce them (limit_enforced is false); phase 3 adds the cost guard.
+
+Launches (2c): paid_allowed() is the one paid gate. pick() turns a role into the agent and sign-in of a tab that
+Tether starts: 'same' is the asking tab's agent, 'last' is Claude, a used-up route falls back to Auto and Mak hears
+it once, and Auto takes another agent, in ORDER, that is neither used up nor paid.
 """
 import copy
 import json
 import math
 import threading
+import time
 
 import advisor
 import antigravity_models
@@ -46,10 +51,11 @@ ROUTES = tuple(f'{agent}:{signin}' for agent, signin in sorted(PAID))
 LIMIT_USD = 10.0
 MAX_USD = 1000.0
 # Which agents each role takes in phase 2. Antigravity reviews and advises only after phase 3; the lane runs Codex
-# only until phase 5. 'last' is the agent of the last new tab; 'auto' lets Tether choose; 'none' turns the role off.
+# only until phase 5. 'last' is the agent of the last new tab; 'same' is the agent of the tab that asks; 'auto' lets
+# Tether choose; 'none' turns the role off.
 AGENTS = {
     'new-tabs': ('last', 'claude', 'codex', 'antigravity'),
-    'test': ('auto', 'claude', 'codex', 'antigravity'),
+    'test': ('same', 'claude', 'codex', 'antigravity'),
     'background': ('auto', 'claude', 'codex', 'none'),
     'lane': ('codex',),
     'advisor': ('claude', 'codex', 'none'),
@@ -58,11 +64,23 @@ AGENTS = {
 }
 CHOICE = ('agent', 'signin', 'model', 'effort', 'paid')
 OWN_DEFAULT = {'new-tabs': {'agent': 'last', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False},
-               'test': {'agent': 'auto', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False}}
+               'test': {'agent': 'same', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False}}
 # Tether starts some tabs itself (work fixes, canary fixes). It has no last tab to copy, so 'last' means Claude:
 # the agent those tabs use today.
 LAST_FALLBACK = 'claude'
+# Auto tries agents in the Agents-list order (decision 3A).
+ORDER = ('claude', 'codex', 'antigravity')
+# Agents start Antigravity only as test tabs on Vertex AI (B1145, 2026-12-07). Mak's 2A (paid routes off by default)
+# came later; whether it ends this route is his decision. Until he decides, the route stays as it was, and the roles
+# read says so instead of showing the Test role's paid switch as the whole truth.
+CARRIED_OVER = ({'route': f'antigravity:{antigravity_provider.VERTEX}', 'role': 'test',
+                 'what': 'Agent test tabs started with --agent antigravity run on Vertex AI (B1145), '
+                         'with the Test role paid switch off. No daily limit applies until the cost guard.',
+                 'until': 'Mak decides whether paid-off-by-default ends this route.'},)
 _LOCK = threading.RLock()
+# server.py sets these: the usage reader (used-up checks) and the push sender (the once-only notice).
+_USAGE = None
+_NOTIFY = None
 
 
 class RoleError(Exception):
@@ -148,7 +166,8 @@ def read():
         choice['paid'] = extra.get('paid') is True
         roles[role] = choice
     routes = {route: _route(stored['routes'].get(route)) for route in ROUTES}
-    return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': False}
+    return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': False,
+            'carried_over': [dict(row) for row in CARRIED_OVER]}
 
 
 def resolve_agent(role, *, roles=None):
@@ -159,6 +178,139 @@ def resolve_agent(role, *, roles=None):
 
 def is_paid(agent, signin):
     return (agent, signin) in PAID
+
+
+def plan_signin(agent):
+    """The sign-in that Mak chose in Plan usage for this agent's new tabs."""
+    if agent == 'codex':
+        return codex_provider.chosen()
+    if agent == 'antigravity':
+        return antigravity_provider.GEMINI_KEY if antigravity_provider._choice()[0] == 'gemini' else 'google'
+    return 'plan'
+
+
+def paid_allowed(role, agent, signin, *, roles=None):
+    """The one paid gate. A free sign-in passes; so does the sign-in Mak chose in Plan usage. Any other paid sign-in
+    passes only when the role names this agent and sign-in with its paid switch on. Only Mak turns that switch on
+    (passkey); a request cannot name its own way past it."""
+    if not is_paid(agent, signin) or plan_signin(agent) == signin:
+        return True
+    if role not in ROLES:
+        return False
+    choice = (roles or read()['roles'])[role]
+    return choice['paid'] is True and choice['agent'] == agent and choice['signin'] == signin
+
+
+def configure(*, usage=None, notify=None):
+    """usage(): the server's usage summary. notify(title, body): a push to Mak."""
+    global _USAGE, _NOTIFY
+    _USAGE, _NOTIFY = usage, notify
+
+
+def _used_up():
+    """{(agent, signin): until} for the plan sign-ins whose usage window is full now. Without the server's usage
+    reader nothing counts as used up: the launch then behaves as before 2c."""
+    if _USAGE is None:
+        return {}
+    import agent_catalog
+    usage, now = _USAGE() or {}, time.time()
+    found = {}
+    for agent in ('claude', 'codex'):
+        until = agent_catalog._used_up_until(((usage.get(agent) or {}).get('windows')), now)
+        if until is not None:
+            found[(agent, 'plan')] = until
+    return found
+
+
+def _notices():
+    return paths.CACHE / 'roles-notices.json'
+
+
+def _tell_once(role, agent, signin, until):
+    """Tell Mak once per used-up period that a role uses Auto (decision 4A). The marker is a file: a restart does
+    not repeat the notice."""
+    key, when = f'{role}|{agent}:{signin}', int(until)
+    with _LOCK:
+        try:
+            seen = json.loads(_notices().read_text(encoding='utf-8'))
+            seen = seen if isinstance(seen, dict) else {}
+        except (OSError, ValueError):
+            seen = {}
+        if seen.get(key) == when:
+            return
+        seen = {name: value for name, value in seen.items() if isinstance(value, int) and value > time.time()}
+        seen[key] = when
+        _notices().parent.mkdir(parents=True, exist_ok=True)
+        autonomy._write(_notices(), json.dumps(seen, sort_keys=True) + '\n')
+    import tether_zone
+    text = (f'{agent.capitalize()} ({signin}) is used up until {tether_zone.stamp(until, "%a %H:%M")}. '
+            f'The {role} role uses Auto until then.')
+    audit.record('setting.roles', f'Role {role} uses Auto', old=f'{agent} · {signin}', new='auto')
+    if _NOTIFY is not None:
+        _NOTIFY('Role uses Auto', text)
+
+
+def _route_of(agent, signin):
+    """The sign-in a launch uses: an agent-started Antigravity tab runs on Vertex (B1145); 'auto' is Plan usage."""
+    if agent == 'antigravity':
+        return antigravity_provider.VERTEX
+    return plan_signin(agent) if signin in (None, 'auto') else signin
+
+
+def _auto(role, exclude, used_up):
+    for agent in ORDER:
+        if agent == exclude or agent not in AGENTS[role]:
+            continue
+        signin = _route_of(agent, None)
+        if not is_paid(agent, signin) and (agent, signin) not in used_up:
+            return agent
+    raise RoleError(409, f'No agent is free for the {role} role: the others are used up or paid. '
+                         'Choose an agent with --agent, or wait for the usage to reset.')
+
+
+def auto_agent(role, exclude):
+    """Auto for one start: another agent than exclude, in ORDER, neither used up nor paid (decision 3A)."""
+    return _auto(role, exclude, _used_up())
+
+
+def pick(role, caller_agent):
+    """(agent, signin) for a tab that this role starts; signin None means the Plan-usage choice. The caller checks
+    a paid sign-in with paid_allowed() before the launch. Raises RoleError when the role is off or no agent is free."""
+    roles = read()['roles']
+    choice = roles[role]
+    agent = choice['agent']
+    if agent == 'none':
+        raise RoleError(409, f'The {role} role is off.')
+    agent = caller_agent if agent == 'same' else LAST_FALLBACK if agent == 'last' else agent
+    signin = None if choice['signin'] == 'auto' else choice['signin']
+    used_up = _used_up()
+    if agent == 'auto':
+        return _auto(role, caller_agent, used_up), None
+    route = _route_of(agent, signin)
+    if (agent, route) not in used_up:
+        return agent, signin
+    _tell_once(role, agent, route, used_up[(agent, route)])
+    return _auto(role, agent, used_up), None
+
+
+def tether_tab():
+    """Launch fields for a tab that Tether starts itself (work fix, triage, canary fix): the new-tabs role. These tabs
+    go through review, and Antigravity tabs get review links only after phase 3, so Antigravity becomes Claude."""
+    try:
+        agent, signin = pick('new-tabs', LAST_FALLBACK)
+    except RoleError as exc:
+        raise ValueError(str(exc)) from None
+    choice = read()['roles']['new-tabs']
+    fields = {'agent': agent, 'launch_role': 'new-tabs'}
+    if agent == 'antigravity':
+        return dict(fields, agent=LAST_FALLBACK)
+    if signin is not None:
+        fields['signin'] = signin
+    if choice['agent'] == agent:
+        for key in ('model', 'effort'):
+            if choice[key] != 'auto':
+                fields[key] = choice[key]
+    return fields
 
 
 # ---- writes ----
