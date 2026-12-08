@@ -70,22 +70,12 @@ def _agent_update(path, state, home, root):
 
 
 def leaks(before, after, root, home):
-    """Guarded paths that a test changed.
-
-    Shell rc files and .gitconfig: any change. ~/.local/bin: a link that leaves the account home or names root,
-    and a file that names root. A link to another folder of the account home and other file changes in
-    ~/.local/bin may come from a live agent update during the run, so they pass.
-    """
+    """Guarded paths that changed: any change to a shell rc file or .gitconfig, and any change in ~/.local/bin
+    except a launcher link that moved to another folder of the account home, as a live Claude update does."""
     found = []
     for path in sorted(set(before) | set(after)):
         old, new = before.get(path), after.get(path)
-        if old == new:
-            continue
-        if path.parent == home:
-            found.append(path)
-        elif new is None or _agent_update(path, new, home, root):
-            continue
-        elif new[0] == 'link' or _names_root(path, new, root):
+        if old != new and not (new is not None and _agent_update(path, new, home, root)):
             found.append(path)
     return found
 
@@ -144,9 +134,100 @@ def guarded_suite(run, home, root):
     return guarded_suite_run
 
 
+# (account home, test root) for the write hook. A test may patch it to check the hook on a fake home.
+_write_guard = None
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+# Audit event: indexes of (path, dir_fd) argument pairs that the event writes.
+_WRITE_EVENTS = {
+    'os.rename': ((1, 3), (0, 2)), 'os.link': ((1, 3),), 'os.symlink': ((1, 2),),
+    'os.remove': ((0, 1),), 'os.rmdir': ((0, 1),), 'os.mkdir': ((0, 2),), 'os.chmod': ((0, 2),),
+    'os.chown': ((0, 3),), 'os.utime': ((0, 3),), 'os.truncate': ((0, None),),
+    'shutil.copyfile': ((1, None),), 'shutil.copytree': ((1, None),), 'shutil.move': ((1, None), (0, None)),
+    'shutil.rmtree': ((0, 1),),
+}
+
+
+# Events that write through a final symlink to its target. The others act on the link itself.
+_FOLLOWS = {'open', 'os.open', 'os.chmod', 'os.chown', 'os.utime', 'os.truncate', 'shutil.copyfile'}
+
+
+def _resolve(path, dir_fd, follow):
+    """The path that the kernel writes: the full path resolved when the call follows a final link, else the
+    parent resolved plus the name. A literal ~ stays: the kernel does not expand it, so open('~/x') writes ./~/x.
+    """
+    if isinstance(path, int) or path is None:
+        return None
+    path = os.fsdecode(path)
+    if not os.path.isabs(path):
+        base = os.readlink(f'/proc/self/fd/{dir_fd}') if isinstance(dir_fd, int) else os.getcwd()
+        path = os.path.join(base, path)
+    parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
+    if follow or name in ('', '.', '..'):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(parent), name)  # the raw parent: a link before .. resolves first
+
+
+def _outside(home, root, path, dir_fd=None, follow=True):
+    spelling = _resolve(path, dir_fd, follow)
+    if spelling and (spelling == home or spelling.startswith(home + os.sep)) and not (
+            spelling == root or spelling.startswith(root + os.sep)):
+        return spelling
+    return None
+
+
+def _write_hook(event, args):
+    """Refuse a write by this process into the account home outside the test root (B1202)."""
+    if _write_guard is None:
+        return
+    if event == 'open':
+        path, mode, flags = args
+        if mode is None and not isinstance(path, int) and not os.path.isabs(path):
+            return  # os.open: the event leaves out dir_fd, so _guarded_os_open checks a relative name
+        writes = any(c in mode for c in 'wax+') if isinstance(mode, str) else bool((flags or 0) & _WRITE_FLAGS)
+        pairs = ((path, None),) if writes else ()
+    elif event in _WRITE_EVENTS:
+        pairs = tuple((args[i], args[j] if j is not None and j < len(args) else None) for i, j in _WRITE_EVENTS[event])
+    else:
+        return
+    home, root = _write_guard
+    for path, dir_fd in pairs:
+        try:
+            hit = _outside(home, root, path, dir_fd, event in _FOLLOWS)
+        except (OSError, TypeError, ValueError):
+            continue
+        if hit:
+            raise PermissionError(f'B1202: a test wrote outside its temp folder ({event} {hit}). Use the test HOME.')
+
+
+_os_open = os.open
+
+
+def _guarded_os_open(path, flags, mode=0o777, *, dir_fd=None):
+    """os.open with the relative-name check that the audit event cannot make: it does not pass dir_fd."""
+    if _write_guard is not None and flags & _WRITE_FLAGS:
+        _write_hook('os.open', (path, dir_fd))
+    return _os_open(path, flags, mode, dir_fd=dir_fd)
+
+
+_WRITE_EVENTS['os.open'] = ((0, 1),)
+
+
 def guard(home, root):
-    """Check each test and each top-level suite, and once more at exit for scripts that import unittest_isolated."""
+    """Keep tests out of the account home (B1202).
+
+    - Writes by this process: an audit hook refuses each write into the account home outside root.
+    - Writes by child processes: each test, each top-level suite and the exit of a script compare a snapshot of
+      ~/.local/bin, the shell rc files and .gitconfig.
+
+    Limit: a child process that writes elsewhere in the home (~/.config, ~/.cache) is not caught. Live jobs such
+    as Claude sessions and QA logs write there during a run, so a snapshot of them would fail tests at random.
+    Catching those writes needs a sandbox such as bubblewrap (B1217).
+    """
+    global _write_guard
     import unittest
+    _write_guard = (os.path.realpath(home), os.path.realpath(root))
+    sys.addaudithook(_write_hook)
+    os.open = _guarded_os_open
     start = snapshot(home)
 
     def at_exit():

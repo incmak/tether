@@ -3,12 +3,14 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import ast
 import json
 import os
+import shutil
 import threading
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from test_tmux_isolation import PrivateTmux
 import unittest_environment
@@ -148,9 +150,58 @@ class AccountHomeGuardTest(unittest.TestCase):
         def update():
             os.symlink(self.home / '.local/share/claude/versions/2.1.340', self.bin / 'claude.new')
             os.replace(self.bin / 'claude.new', self.bin / 'claude')
-            (self.bin / 'agy').write_text('#!/bin/sh\n')
         result = self.run_case(update)
         self.assertEqual((result.failures, result.errors), ([], []))
+
+    def test_an_overwritten_regular_launcher_fails_the_test(self):
+        (self.bin / 'agy').write_text('#!/bin/sh\nexec real-agy "$@"\n')
+        result = self.run_case(lambda: (self.bin / 'agy').write_text('#!/bin/sh\nexec test-agy "$@"\n'))
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn(str(self.bin / 'agy'), result.failures[0][1])
+
+    def test_an_in_process_write_into_the_account_home_is_refused(self):
+        self.assertIsNotNone(unittest_environment._write_guard, 'isolate() did not install the write hook')
+        config = self.home / '.config'
+        config.mkdir()
+        (Path(self.root) / 'into-home').symlink_to(config)
+        writes = {
+            'open': lambda: open(config / 'app.json', 'w'),
+            'Path.write_text': lambda: (config / 'app.json').write_text('{}'),
+            'os.open': lambda: os.open(config / 'app.json', os.O_WRONLY | os.O_CREAT),
+            'mkdir': lambda: (config / 'app').mkdir(),
+            'os.replace': lambda: os.replace(Path(self.root) / 'x', config / 'x'),
+            'os.symlink': lambda: os.symlink('/bin/true', self.bin / 'tool'),
+            'os.remove': lambda: os.remove(self.home / '.zshrc'),
+            'os.utime': lambda: os.utime(self.home / '.zshrc'),
+            'os.chmod': lambda: os.chmod(self.home / '.zshrc', 0o600),
+            'shutil.copyfile': lambda: shutil.copyfile(self.home / '.zshrc', config / 'zshrc'),
+            'link in the test folder': lambda: open(Path(self.root) / 'into-home' / 'app.json', 'w'),
+            'relative path': lambda: open('.config/app.json', 'w'),
+            'dir_fd': lambda: os.open('app.json', os.O_WRONLY | os.O_CREAT, dir_fd=folder),
+        }
+        folder = os.open(config, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.home)
+        with mock.patch.object(unittest_environment, '_write_guard', (str(self.home), self.root)):
+            for name, write in writes.items():
+                with self.subTest(name), self.assertRaisesRegex(PermissionError, 'B1202'):
+                    write()
+            with open(self.home / '.zshrc') as stream:  # reads pass
+                stream.read()
+            (Path(self.root) / 'ok').write_text('ok')  # the test folder passes
+            (Path(self.root) / 'link-to-zshrc').symlink_to(self.home / '.zshrc')
+            os.remove(Path(self.root) / 'link-to-zshrc')  # removes the link in the test folder, not its target
+            with self.assertRaisesRegex(PermissionError, 'B1202'):
+                open(Path(self.root) / 'into-home' / '..' / '.zshrc', 'a')
+            with self.assertRaisesRegex(PermissionError, 'B1202'):
+                os.remove(os.path.join(self.root, 'into-home', '..', '.zshrc'))
+            inside = os.open(self.root, os.O_RDONLY)
+            self.addCleanup(os.close, inside)
+            os.close(os.open('ok.lock', os.O_WRONLY | os.O_CREAT, dir_fd=inside))  # cwd is the home: dir_fd wins
+        self.assertEqual(sorted(path.name for path in config.iterdir()), [])
+        self.assertEqual((self.home / '.zshrc').read_text(), 'export EDITOR=vi\n')
 
     def test_each_test_that_leaks_fails(self):
         leaked = str(Path(self.root, 'home', '.local/share/claude/versions/2.1.339'))
@@ -192,4 +243,4 @@ class AccountHomeGuardTest(unittest.TestCase):
             done.set()
         threading.Thread(target=run, daemon=True).start()
         self.assertTrue(done.wait(10), 'the guard opened the pipe and blocked')
-        self.assertTrue(outcome[0].wasSuccessful())
+        self.assertEqual(len(outcome[0].failures), 1)  # a new entry in ~/.local/bin is a change
