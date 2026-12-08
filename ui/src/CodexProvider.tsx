@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { errorText } from './api'
+import { withApproval } from './approval'
 import type { Api, CodexProvider, FoundrySpend } from './api'
 import { useHost } from './host'
 import { fmtTime, useTetherZone } from './zone'
@@ -25,7 +26,8 @@ export function CodexProviderSwitch({ api }: { api: Api }) {
   async function choose(provider: CodexProvider['provider']) {
     if (pending) return
     setPending(true); setError('')
-    try { setData(await api<CodexProvider>('codex-provider', { provider })) } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
+    // Foundry makes every new Codex run paid, so the server asks for your passkey (B1223). The plan needs none.
+    try { setData(await (provider === 'foundry' ? withApproval<CodexProvider>(api, 'codex-provider', 'spend-raise', { provider }) : api<CodexProvider>('codex-provider', { provider }))) } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
   }
   const foundry = data.provider === 'foundry'
   return <fieldset className="choice codex-provider" aria-busy={pending}>

@@ -261,10 +261,16 @@ def pane_credential(pid):
 
 
 def post(handler, body):
+    import approval
     try:
         if not isinstance(body, dict):
             raise ValueError('Send a JSON object.')
-        if body.keys() == {'provider'}:
+        if body.keys() in ({'provider'}, {'provider', 'approval'}):
+            # The Gemini API key makes every new Antigravity tab paid, so choosing it needs Mak's passkey (B1223).
+            if body['provider'] == 'gemini':
+                if not _key_set():
+                    raise ValueError(MISSING_KEY)
+                approval.require(handler, 'spend-raise', {'provider': 'gemini'}, body.get('approval'))
             result = choose(body['provider'])
         elif body.keys() == {'key'}:
             result = save_key(body['key'])
@@ -272,6 +278,8 @@ def post(handler, body):
             result = clear_key()
         else:
             raise ValueError('Send exactly one of provider, key or clear: true.')
+    except approval.ApprovalError as exc:
+        approval.error(handler, exc)
     except ValueError as exc:
         handler.respond(400, {'error': str(exc)})
     except OSError:

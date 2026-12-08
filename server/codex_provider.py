@@ -160,6 +160,30 @@ def choose(provider, home=None):
     return status(home)
 
 
+def post(handler, body, home=None):
+    """POST /mobile/api/codex-provider. Foundry makes every new Codex run paid, so choosing it needs Mak's passkey (B1223).
+
+    The plan is always free to choose. The payload of the approval is the request without the approval itself.
+    """
+    import approval
+    try:
+        if not isinstance(body, dict) or not set(body) <= {'provider', 'approval'}:
+            raise ValueError('Send a provider.')
+        provider = body.get('provider')
+        if provider not in CHOICES:
+            raise ValueError('Choose ChatGPT plan or Azure Foundry.')
+        if provider == 'foundry':
+            ready, hint, _ = readiness(home)
+            if not ready:
+                raise ValueError(hint)
+            approval.require(handler, 'spend-raise', {'provider': provider}, body.get('approval'))
+        handler.respond(200, choose(provider, home))
+    except approval.ApprovalError as exc:
+        approval.error(handler, exc)
+    except ValueError as exc:
+        handler.respond(400, {'error': str(exc)})
+
+
 def launch_profile(home=None):
     """The profile for a new Codex pane: None for the plan. Refuses Foundry when its setup broke after it was chosen."""
     if chosen() != 'foundry':

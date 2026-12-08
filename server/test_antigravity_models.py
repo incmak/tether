@@ -301,7 +301,8 @@ class AntigravityModelsTests(unittest.TestCase):
     def test_successful_provider_posts_warm_after_the_response(self):
         handler = Mock()
         with patch.object(catalog, 'warm', side_effect=lambda: handler.respond.assert_called_once()), \
-                patch.object(provider, '_check_key', return_value=True) as check:
+                patch.object(provider, '_check_key', return_value=True) as check, \
+                patch('approval.require'):  # B1223: the Gemini key choice needs the spend passkey
             for body, choice in (({'key': KEY.decode()}, 'google'), ({'provider': 'gemini'}, 'gemini'),
                                  ({'clear': True}, 'google')):
                 with self.subTest(body=list(body)):

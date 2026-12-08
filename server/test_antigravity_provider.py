@@ -182,9 +182,33 @@ class AntigravityProviderTest(unittest.TestCase):
         self.assertEqual(set(saved), {'provider', 'key_set', 'key_checked', 'agy_installed', 'hint'})
         self.assertNotIn(FAKE_KEY, json.dumps(saved))
 
-    def test_choose_launch_refusal_and_clear(self):
+    def test_gemini_choice_needs_the_spend_passkey(self):
+        """B1223: the Gemini API key makes every new Antigravity tab paid. Google sign-in stays free."""
+        import approval
+        with patch.object(approval, 'require') as require:
+            self.assertEqual(self.request('POST', {'provider': 'gemini'}), (400, {'error': provider.MISSING_KEY}))
+            require.assert_not_called()  # No passkey prompt for a choice that cannot work.
         provider.save_key(FAKE_KEY)
-        self.assertEqual(self.request('POST', {'provider': 'gemini'})[0], 200)
+        with patch.object(approval, '_read', return_value={'passkeys': []}):
+            status, result = self.request('POST', {'provider': 'gemini'})
+        self.assertEqual((status, result['approval']), (403, 'no-passkey'))
+        self.assertEqual(provider.status()['provider'], 'google')
+        with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)):
+            self.assertEqual(self.request('POST', {'provider': 'gemini'})[1]['approval'], 'required')
+        self.assertEqual(provider.status()['provider'], 'google')
+        with patch.object(approval, 'require') as require:
+            self.assertEqual(self.request('POST', {'provider': 'gemini', 'approval': {'challenge_id': 'x'}})[0], 200)
+            self.assertEqual(require.call_args.args[1:], ('spend-raise', {'provider': 'gemini'}, {'challenge_id': 'x'}))
+            require.reset_mock()
+            self.assertEqual(self.request('POST', {'provider': 'google'})[0], 200)
+            require.assert_not_called()
+        self.assertEqual(provider.status()['provider'], 'google')
+
+    def test_choose_launch_refusal_and_clear(self):
+        import approval
+        provider.save_key(FAKE_KEY)
+        with patch.object(approval, 'require'):
+            self.assertEqual(self.request('POST', {'provider': 'gemini'})[0], 200)
         self.assertEqual(provider.launch({}), 'gemini-key')
         self.key.unlink()
         with self.assertRaisesRegex(RuntimeError, 'API key is missing'):

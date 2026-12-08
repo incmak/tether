@@ -4992,10 +4992,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, reply)
                 return
             if self.path == '/mobile/api/codex-provider':
-                try:
-                    self.respond(200, codex_provider.choose(body.get('provider')))
-                except ValueError as exc:
-                    self.respond(400, {'error': str(exc)})
+                codex_provider.post(self, body)
                 return
             if self.path == antigravity_provider.PATH:
                 antigravity_provider.post(self, body)

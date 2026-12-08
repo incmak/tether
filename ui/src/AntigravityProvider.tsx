@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { errorText } from './api'
+import { withApproval } from './approval'
 import type { AntigravityProvider, Api } from './api'
 import { FoundryTag } from './CodexProvider'
 import { useHost } from './host'
@@ -80,7 +81,10 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
     setPending(true)
     setError('')
     try {
-      const result = await api<AntigravityProvider>('antigravity-provider', body, undefined, undefined, 20_000)
+      // The Gemini API key makes every new Antigravity tab paid, so the server asks for your passkey (B1223).
+      const result = 'provider' in body && body.provider === 'gemini'
+        ? await withApproval<AntigravityProvider>(api, 'antigravity-provider', 'spend-raise', body)
+        : await api<AntigravityProvider>('antigravity-provider', body, undefined, undefined, 20_000)
       if ('key' in body || 'clear' in body) {
         restoreFocus.current = result.key_set ? 'replace' : 'input'
         setKey('')

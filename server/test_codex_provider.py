@@ -114,6 +114,47 @@ class CodexProviderTest(unittest.TestCase):
             self.assertEqual(typed, [expected])
 
 
+class ProviderPostTest(CodexProviderTest):
+    """B1223: Foundry makes every new Codex run paid, so the switch to it needs Mak's spend passkey. The plan stays free."""
+
+    def post(self, body):
+        handler = Mock()
+        codex_provider.post(handler, body, self.home)
+        handler.respond.assert_called_once()
+        return handler.respond.call_args.args
+
+    def test_foundry_needs_the_passkey_and_the_plan_does_not(self):
+        import approval
+        with patch.object(approval, 'require') as require:
+            status, result = self.post({'provider': 'foundry'})
+            self.assertEqual(status, 400)  # Not set up: refused before any passkey prompt.
+            require.assert_not_called()
+        self.set_up_foundry()
+        with patch.object(approval, '_read', return_value={'passkeys': []}), patch.object(approval, 'rp_id', return_value='h'):
+            status, result = self.post({'provider': 'foundry'})
+        self.assertEqual((status, result['approval']), (403, 'no-passkey'))
+        with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)):
+            self.assertEqual(self.post({'provider': 'foundry'})[1]['approval'], 'required')
+        self.assertEqual(codex_provider.chosen(), 'plan')
+        self.assertEqual(self.launch('codex'), 'codex')
+        with patch.object(approval, 'require') as require:
+            self.assertEqual(self.post({'provider': 'foundry', 'approval': {'challenge_id': 'x'}})[0], 200)
+            self.assertEqual(require.call_args.args[1:], ('spend-raise', {'provider': 'foundry'}, {'challenge_id': 'x'}))
+            self.assertEqual(codex_provider.chosen(), 'foundry')
+            require.reset_mock()
+            self.assertEqual(self.post({'provider': 'plan'})[0], 200)
+            require.assert_not_called()
+        self.assertEqual(codex_provider.chosen(), 'plan')
+
+    def test_bad_bodies_are_refused(self):
+        import approval
+        with patch.object(approval, 'require') as require:
+            for body in (None, [], {}, {'provider': 'azure'}, {'provider': 'plan', 'extra': 1}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post(body)[0], 400)
+            require.assert_not_called()
+
+
 class DefaultProviderTest(CodexProviderTest):
     def test_switch_sets_only_the_top_level_provider_line(self):
         self.set_up_foundry()
