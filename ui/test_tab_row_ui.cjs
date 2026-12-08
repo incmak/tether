@@ -529,8 +529,13 @@ test('Recent tabs show after Add in Tab row mode and remember the mode', async t
   const { width, height } = await chip.boundingBox()
   assert.equal(height, 28)
   assert.ok(width >= 96 && width <= 180, `chip width ${width} is within 96–180 px`)
+  // B1212: a right-click on a chip opens its tab menu ("Show in this window"), not the row's Tab row menu.
   await openChip.click({ button: 'right' })
+  const tabMenu = page.locator('dialog[open]').filter({ hasText: 'Show in this window' })
+  await tabMenu.waitFor()
   assert.equal(await page.getByRole('dialog', { name: 'Tab row', exact: true }).count(), 0)
+  await page.keyboard.press('Escape')
+  await tabMenu.waitFor({ state: 'detached' })
 
   const picker = page.getByRole('dialog', { name: 'Recent tabs', exact: true })
   await toggle.click()

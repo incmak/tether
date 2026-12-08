@@ -19,7 +19,7 @@ export function agentLists(sessions: Session[], seen: Seen, selected?: string) {
 // Open on what needs you first, then on what you missed.
 export const firstTab = (lists: ReturnType<typeof agentLists>): AgentTab => !lists.waiting && lists.unread.length ? 'unread' : 'active'
 
-export function AgentTabs({ sessions, seen, selected, tab, onTab, onOpen, onMarkRead }: { sessions: Session[]; seen: Seen; selected?: string; tab: AgentTab; onTab: (tab: AgentTab) => void; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void }) {
+export function AgentTabs({ sessions, seen, selected, tab, onTab, onOpen, onMarkRead, rowProps }: { sessions: Session[]; seen: Seen; selected?: string; tab: AgentTab; onTab: (tab: AgentTab) => void; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; rowProps?: (id: string) => object }) {
   const lists = agentLists(sessions, seen, selected)
   const strip = useRef<HTMLDivElement>(null)
   const tabs: { key: AgentTab; label: string; count: number }[] = [
@@ -41,7 +41,7 @@ export function AgentTabs({ sessions, seen, selected, tab, onTab, onOpen, onMark
     </div>
     <div className="agent-tab-panel" role="tabpanel" id="agent-tab-panel" aria-labelledby={`agent-tab-${tab}`}>
       {items.length
-        ? <RunningList running={items} selected={selected} seen={seen} onOpen={onOpen} />
+        ? <RunningList running={items} selected={selected} seen={seen} onOpen={onOpen} rowProps={rowProps} />
         : <p className="group-empty">{tab === 'active' ? 'No agent is working or waiting on you.' : 'Nothing unread. You saw every finished turn.'}</p>}
       {tab === 'unread' && lists.unread.length > 0 && <button type="button" className="agent-mark-read" onClick={() => onMarkRead(lists.unread.map(item => item.pane.id))}>Mark all read</button>}
     </div>

@@ -28,6 +28,7 @@ import type { TabFitChoice } from './TabMenus'
 import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
 import { useWorkspaceHold } from './useWorkspaceHold'
 import type { HeldDrag, StartWorkspaceHold } from './useWorkspaceHold'
+import { holdFrames, slotTarget } from './slotDrop'
 
 // Put panes in the saved order. Panes not in the list (new splits) keep tmux order at the end.
 export function orderPanes(panes: Pane[], order: string[] | undefined) {
@@ -145,8 +146,10 @@ function scrollTo(strip: HTMLElement, left: number, ms: number) {
   scrollTween.set(strip, requestAnimationFrame(step))
 }
 
-interface Drag { id: string; tab: HTMLElement; startX: number; startY: number; startLeft: number; scroll: number; x: number; lastAt: number; speed: number; lifted: boolean; moved: boolean; touch: boolean; timer: number; centers: { id: string; x: number }[] }
+interface Drag { id: string; tab: HTMLElement; startX: number; startY: number; startLeft: number; scroll: number; x: number; lastAt: number; speed: number; lifted: boolean; moved: boolean; touch: boolean; timer: number; centers: { id: string; x: number }[]; ghost: HTMLElement | null; frames: boolean }
 const REORDER_CURVE = 'cubic-bezier(.32,.72,0,1)'
+// B1212: a tab of the workspace strip dragged this far below the strip drops into a window slot instead of reordering.
+const SLOT_EXIT = 12
 
 // Tabs for the panes of one session. Reorder: long-press a tab, then drag it (a mouse drags at once).
 // A long press without a drag opens the pane actions, as before. Only Tether's order changes; tmux panes stay put.
@@ -396,13 +399,16 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     }
     const begin = (tab: HTMLElement, x: number, y: number, touch: boolean): Drag => ({
       id: tab.dataset.pane!, tab, startX: x, startY: y, startLeft: leftOf(tab) + stop(tab), scroll: box.scrollLeft,
-      x, lastAt: performance.now(), speed: 0, lifted: false, moved: false, touch, timer: 0, centers: [],
+      x, lastAt: performance.now(), speed: 0, lifted: false, moved: false, touch, timer: 0, centers: [], ghost: null, frames: false,
     })
+    // Frames in the slots (terminals) must not take the pointer while a workspace tab is dragged: see holdFrames.
+    const hold = (state: Drag) => { if (latest.current.shared && !state.frames) { holdFrames(true); state.frames = true } }
     // Tab centers in strip coordinates, so a scrolled strip still maps the finger to the right slot.
     const lift = (state: Drag) => {
       state.centers = tabSiblings(state.tab).map(tab => ({ id: tab.dataset.pane!, x: leftOf(tab) + tab.offsetWidth / 2 }))
       state.lifted = true
       box.dataset.tabDragging = ''
+      hold(state)
       if (state.touch) navigator.vibrate?.(15)
       setDragging(state.id)
       setPreview(state.centers.map(item => item.id))
@@ -438,6 +444,8 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       delete box.dataset.tabDragging
       if (!state) return
       window.clearTimeout(state.timer)
+      if (state.frames) holdFrames(false)
+      if (state.ghost) { state.ghost.remove(); state.ghost = null; slotTarget()?.clear() }
       if (commit && state.moved && !reduced() && performance.now() - state.lastAt < 80 && Math.abs(state.speed) > .4 && Math.sign(state.speed) === Math.sign(state.x - state.startX)) {
         const direction = Math.sign(state.speed)
         const neighbor = state.centers[state.centers.findIndex(item => item.id === state.id) + direction]
@@ -490,6 +498,9 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const tab = tabOf(event.target)
       if (!tab || event.button !== 0) return
       drag.current = begin(tab, event.clientX, event.clientY, false)
+      // From the press, not the lift: a fast move reaches a terminal frame before the tab lifts, and the frame would
+      // take the rest of the drag.
+      hold(drag.current)
     }
     const inChat = (element: Element | null | undefined) => !!element && element.closest('.chat-panel') === box.closest('.chat-panel')
     const tabIsGuest = (tab: HTMLElement) => !!tab.closest('.workspace-guests')
@@ -502,13 +513,39 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     }
     let over: HTMLElement | null = null
     const hover = (target: HTMLElement | null) => { if (over === target) return; over?.classList.remove('drop-over'); over = target; over?.classList.add('drop-over') }
+    // B1212: below the workspace strip, the tab leaves the strip and drops into a window slot, with the slot's drop hint.
+    // The strip goes back to its first order and a label follows the pointer. Back over the strip, the reorder goes on.
+    const overSlot = (state: Drag, point: Anchor) => {
+      const target = latest.current.shared ? slotTarget() : null
+      const over = !!target && point.y > box.getBoundingClientRect().bottom + SLOT_EXIT && target.over(point.x, point.y, state.id)
+      if (over && !state.ghost) {
+        hover(null)
+        const ghost = document.createElement('div'), label = document.createElement('span')
+        ghost.className = 'touch-ghost'; ghost.setAttribute('aria-hidden', 'true')
+        label.textContent = state.tab.dataset.title ?? state.tab.textContent ?? ''
+        ghost.append(label); document.body.append(ghost); state.ghost = ghost
+        rearrange(state, () => setPreview(state.centers.map(item => item.id)))
+        settle(state.tab)
+      } else if (!over && state.ghost) {
+        state.ghost.remove(); state.ghost = null
+        target?.clear()
+      }
+      if (state.ghost) state.ghost.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`
+      return over
+    }
     const dragAt = (state: Drag, point: Anchor) => {
       state.moved = true
+      if (state.lifted && overSlot(state, point)) return
       const hit = document.elementFromPoint(point.x, point.y)
       hover(dropAt(hit, state.tab))
       track(state, point.x)
     }
     const endAt = (state: Drag, point: Anchor | null) => {
+      if (state.ghost && point) {
+        finish(false)
+        slotTarget()?.drop(point.x, point.y, state.id)
+        return
+      }
       const hit = point && document.elementFromPoint(point.x, point.y)
       const target = state.lifted ? dropAt(hit, state.tab) : null
       const source = tabListOf(state.tab)
@@ -521,7 +558,8 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const mouseMove = (event: MouseEvent) => {
       const state = drag.current
       if (!state || state.touch) return
-      if (!state.lifted) { if (Math.abs(event.clientX - state.startX) < 6) return; lift(state) }
+      // The workspace strip lifts on a move in any direction: a tab can go straight down into a window slot.
+      if (!state.lifted) { if ((latest.current.shared ? Math.hypot(event.clientX - state.startX, event.clientY - state.startY) : Math.abs(event.clientX - state.startX)) < 6) return; lift(state) }
       dragAt(state, { x: event.clientX, y: event.clientY })
     }
     const mouseUp = (event: MouseEvent) => {
@@ -553,6 +591,8 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       suppressClick.current = false
       for (const [tab, timer] of timers) { window.clearTimeout(timer); tab.style.transition = ''; tab.style.transform = '' }
       if (drag.current) { drag.current.tab.style.transition = ''; drag.current.tab.style.transform = '' }
+      if (drag.current?.frames) holdFrames(false)
+      if (drag.current?.ghost) { drag.current.ghost.remove(); slotTarget()?.clear() }
       drag.current = null
       startHeldDrag.current = null
       box.removeEventListener('pointerdown', armMouse)
@@ -609,7 +649,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         </span> : <>{item.from && <span className="tab-from">{from}</span>}{count}</>}
       </>
       const content = <><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
-      aria-label={accessible} title={cells ? accessible : undefined}
+      aria-label={accessible} title={cells ? accessible : undefined} data-title={title}
       tabIndex={item.id === tabStop ? 0 : -1} onFocus={() => setTabFocus(item.id)}
       onPointerDown={startHold && (event => {
         const tab = event.currentTarget

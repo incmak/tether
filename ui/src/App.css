@@ -232,6 +232,8 @@ label.broadcast-row:hover { background: var(--hover); }
 :is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) > :not(:has(.tag-dot), .tag-dot) { opacity: var(--carried); }
 .pane-children button { -webkit-touch-callout: none; user-select: none; }
 .touch-carrying .session-groups { overscroll-behavior-y: contain; }
+/* B1212: while a pane is dragged, frames in the slots (terminals, previews) do not take the pointer, so the drag keeps following it. */
+:root[data-pane-drag] iframe { pointer-events: none; }
 .touch-ghost { position: fixed; left: 0; top: 0; z-index: 60; pointer-events: none; transition: none; will-change: transform; }
 .touch-ghost > span { display: block; max-width: 220px; overflow: hidden; padding: 8px 12px; border-radius: var(--radius); background: var(--accent-fill); color: var(--accent-text); font-size: 14px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; box-shadow: 0 8px 24px rgb(0 0 0 / .25); transform: translate(-50%, calc(-100% - 18px)) scale(1.02); }
 .new-session-drop.over { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 12%, transparent); }
@@ -2459,3 +2461,5 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
 }
 .live-actions button.danger { background: var(--danger); border-color: transparent; color: #fff; }
 .live-actions button.danger:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 86%, #000); }
+/* B1212: a popover row dragged into a window slot: the popover steps aside so the slots under it take the drop. */
+.agent-pop.drag-away { opacity: 0; pointer-events: none; transition: none; }

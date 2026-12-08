@@ -15,6 +15,8 @@ import { MenuRadios } from './TabMenus'
 import { taskChildren, taskState, taskStateLabel } from './taskTree'
 import { WorkspaceTabIcon } from './WorkspaceTab'
 import type { StartWorkspaceHold } from './useWorkspaceHold'
+import { paneRowProps } from './slotDrop'
+import type { PaneSource } from './slotDrop'
 
 const below = (button: HTMLButtonElement): Anchor => {
   const box = button.getBoundingClientRect()
@@ -27,9 +29,11 @@ interface RecentItems {
   selected?: string
   onOpen: (pane: Pane) => void
   onRemove: (id: string) => void
+  /** B1212: Shift+F10 on a row opens its tab menu. The menu is modal, so its rows cannot be dragged. */
+  source?: PaneSource
 }
 
-function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, at, onClose }: RecentItems & { at: Anchor; onClose: () => void }) {
+function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, source, at, onClose, back }: RecentItems & { at: Anchor; onClose: () => void; back: () => HTMLElement | null }) {
   const [query, setQuery] = useState('')
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLUListElement>(null)
@@ -74,7 +78,8 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, at, onClo
         const state = taskState(pane, taskChildren(pane, owner?.panes ?? []))
         return <li key={pane.id}>
           <button type="button" className="recent-pick" aria-current={pane.id === selected ? 'true' : undefined}
-            aria-description={taskStateLabel[state]} aria-keyshortcuts="Delete" title={`${title} · ${session}`} onClick={() => open(pane)}>
+            aria-description={taskStateLabel[state]} title={`${title} · ${session}`} onClick={() => open(pane)}
+            {...paneRowProps(pane.id, source && { ...source, drag: false }, () => null, onClose, back)} aria-keyshortcuts={source ? 'Delete Shift+F10' : 'Delete'}>
             <WorkspaceTabIcon pane={pane} state={state} /><span>{title}</span><small>{session}</small>
           </button>
           <button type="button" className="recent-pick-remove icon-button" aria-label={`Remove ${title} from recent tabs`}
@@ -146,7 +151,7 @@ export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRe
       }}>
       <ChevronDown size={16} aria-hidden="true" />
     </button>
-    {popup?.kind === 'tabs' && !strip && <RecentDropdown {...items} at={popup.at} onClose={() => setPopup(null)} />}
+    {popup?.kind === 'tabs' && !strip && <RecentDropdown {...items} at={popup.at} onClose={() => setPopup(null)} back={() => buttonRef.current} />}
     {popup?.kind === 'mode' && <PopMenu at={popup.at} label="Recent tabs mode" onClose={() => setPopup(null)}>
       <div className="action-list" role="menu" aria-label="Recent tabs mode">
         <MenuRadios label="Show recent tabs as" options={RECENT_MODES} value={mode}

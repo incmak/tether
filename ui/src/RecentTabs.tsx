@@ -8,6 +8,8 @@ import type { Session } from './Sidebar'
 import { wheelSideways } from './wheelSideways'
 import { taskChildren, taskState, taskStateLabel } from './taskTree'
 import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
+import { paneRowProps } from './slotDrop'
+import type { PaneSource } from './slotDrop'
 import './RecentTabs.css'
 
 interface RecentTabsProps {
@@ -19,6 +21,8 @@ interface RecentTabsProps {
   fit?: TabFit
   /** Tab row mode (B1107): one-line chips after the workspace tabs, behind a dashed divider. */
   inline?: boolean
+  /** B1212: drag a chip into a window slot; Shift+F10 opens its tab menu. */
+  source?: PaneSource
 }
 
 /** Where focus goes when no chip is left: the strip's hide button, or the Recent tabs chevron of the tab row. */
@@ -48,7 +52,7 @@ function watchRoom(group: HTMLElement | null) {
 
 const scrollToChip = (button?: HTMLButtonElement) => button?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 
-export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, inline }: RecentTabsProps) {
+export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, inline, source }: RecentTabsProps) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
   const strip = useRef<HTMLDivElement>(null)
   const [lastFocused, setLastFocused] = useState<string>()
@@ -100,8 +104,9 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, i
       const owner = sessions.find(item => item.id === pane.tmux_session)
       const session = owner?.name ?? sessionName(pane)
       const state = fit || inline ? taskState(pane, taskChildren(pane, owner?.panes ?? [])) : undefined
+      const row = paneRowProps(pane.id, source, () => null, () => undefined, () => null)
       const content = <>
-        <button type="button" className="recent-open" aria-current={pane.id === current ? 'true' : undefined} aria-keyshortcuts="Delete"
+        <button type="button" className="recent-open" aria-current={pane.id === current ? 'true' : undefined}
           aria-label={fit || inline ? `${title}, ${session}` : undefined} aria-description={state ? taskStateLabel[state] : undefined}
           title={`${title} · ${session}`} tabIndex={pane.id === tabStop ? 0 : -1}
           ref={node => {
@@ -114,7 +119,8 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, i
             }
           }}
           onFocus={event => { setLastFocused(pane.id); scrollToChip(event.currentTarget) }}
-          onKeyDown={event => onKeyDown(event, index)} onClick={() => onOpen(pane)}>
+          {...row} aria-keyshortcuts={source ? 'Delete Shift+F10' : 'Delete'}
+          onKeyDown={event => { row.onKeyDown?.(event); if (!event.defaultPrevented) onKeyDown(event, index) }} onClick={() => onOpen(pane)}>
           {inline && state ? <><WorkspaceTabIcon pane={pane} state={state} /><span className="recent-name">{title}</span></>
             : state ? <WorkspaceTabContent><WorkspaceTabIcon pane={pane} state={state} />
             <span className="recent-tab-label"><span className="recent-name pane-tab-name">{title}</span><small>{session}</small></span>

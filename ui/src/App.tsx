@@ -12,6 +12,7 @@ import { useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
 import type { Anchor } from './hooks'
+import type { PaneSource } from './slotDrop'
 import { goBack, goForward, reloadPage, setLocalNav, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability, type Place as NavPlace } from './backNav'
 import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
@@ -1313,9 +1314,12 @@ function App() {
     const opener = recentButton.current ?? layoutButton.current
     opener?.focus({ preventScroll: true })
   }
+  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view || tablet ? at : undefined); setPaneClose(false); setPaneActions(id) }
+  // B1212: rows of the Agents, Pinned and Recent popovers drag into window slots; the tab menu is their keyboard path.
+  const paneSource: PaneSource = { drag: !!view, onActions: showPaneActions }
   const recentTabs = sharedTabs || (view && recentOpen) ? {
     panes: shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId), selected: shownPaneId, sessions,
-    onOpen: openPane, onRemove: (id: string) => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) })),
+    onOpen: openPane, onRemove: (id: string) => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) })), source: paneSource,
   } : null
   const commandList: Command[] = [
     ...(!home ? [{ label: 'Home', key: wide ? '⌥H' : undefined, run: () => chooseScreen('home') }] : []),
@@ -1365,12 +1369,11 @@ function App() {
   const showStatusChips = showTabletChips || showDesktopChips
   const showAgentControl = !home && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell'))
   const agentControl = (chip = false) => showAgentControl && <AgentBubble chip={chip} sessions={sessions} seen={prefs.seen} selected={readingId}
-    onOpen={openPane} onMarkRead={markRead} onPage={() => setAgentsPage('list')}
+    onOpen={openPane} onMarkRead={markRead} onPage={() => setAgentsPage('list')} source={paneSource}
     onHide={() => { update(() => ({ agentBubble: false })); setNotice(`Agents ${chip ? 'chip' : 'bubble'} hidden. Turn it on in Settings › Appearance.`) }} />
   const pinsControl = (chip = false) => livePins.length > 0 && <SidePins chip={chip} api={api} pins={prefs.sidePins} sessions={sessions}
-    seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} />
+    seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} source={paneSource} />
   const tabFit = { fit: prefs.tabFit, onFit: (tabFit: TabFit) => update(() => ({ tabFit })) }
-  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view || tablet ? at : undefined); setPaneClose(false); setPaneActions(id) }
   const reorderTabs = (session: Session, ids: string[]) => update(current => ({
     paneOrder: { ...current.paneOrder, [session.id]: reorderPanes(
       groupSessions(panes).find(item => item.id === session.id)?.panes ?? [], current.paneOrder[session.id], ids,

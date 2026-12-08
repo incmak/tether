@@ -7,8 +7,9 @@ import { useModal } from './hooks'
 import { agentNames, paneTitle, shownIndex } from './Sidebar'
 import { profileSuffix } from './provider'
 import type { Session } from './Sidebar'
-import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, panelCols, splitSlot, tracks } from './workspace'
+import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, edgeDrop, panelCols, tracks } from './workspace'
 import type { Side } from './workspace'
+import { setSlotTarget } from './slotDrop'
 
 const PAD = 8, GAP = 8
 
@@ -36,8 +37,6 @@ interface WorkspaceProps {
 }
 
 type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
-// How close to an edge (as a share of the slot) a drop must be to land beside the slot instead of in it.
-const EDGE = 0.28
 
 export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choices: ReactNode; onHide: () => void }) {
   return <div className="recent-tabs-row" id="tabs-and-layout-strip">
@@ -131,15 +130,9 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
     if (types.includes(DRAG_SLOT)) return { index, mode: 'swap' }
     if (types.includes(DRAG_SESSION)) return { index, mode: 'session' }
     if (!types.includes(DRAG_PANE) && !types.includes(DRAG_CHAT)) return null
-    if (zoomed) return { index, mode: 'replace' }
-    // The pane being dragged is unknown until the drop, so test each edge with a new pane. Nearest allowed edge wins.
+    // The pane being dragged is unknown until the drop, so edgeDrop tests each edge with a new pane.
     const box = event.currentTarget.getBoundingClientRect()
-    const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height
-    const ids = slots.map(item => item.id)
-    const edges = ([['left', x], ['right', 1 - x], ['top', y], ['bottom', 1 - y]] as [Side, number][])
-      .filter(([side, gap]) => gap < EDGE && splitSlot(ids, stacked, index, side, '\u0000'))
-      .sort((a, b) => a[1] - b[1])
-    return { index, mode: edges[0]?.[0] ?? 'replace' }
+    return { index, mode: edgeDrop(slots.map(item => item.id), stacked, zoomed, index, (event.clientX - box.left) / box.width, (event.clientY - box.top) / box.height) }
   }
   const dropProps = (index: number) => ({
     onDragOver: (event: React.DragEvent<HTMLElement>) => {
@@ -162,6 +155,30 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
       else onDropPane(data.getData(DRAG_PANE), index, next.mode === 'replace' ? null : next.mode)
     },
   })
+  // A pointer drag (the top tab strip) uses the same targets and hint. The real pane is known, so edges test it.
+  const pointer = useRef({ slots, stacked, zoomed, onDropPane })
+  useEffect(() => { pointer.current = { slots, stacked, zoomed, onDropPane } })
+  useEffect(() => {
+    if (bare) return
+    const at = (x: number, y: number, id: string): Drop | null => {
+      const slot = document.elementFromPoint(x, y)?.closest<HTMLElement>('.slot[data-slot]')
+      if (!slot || !grid.current?.contains(slot) || slot.hidden) return null
+      const index = Number(slot.dataset.slot), box = slot.getBoundingClientRect(), now = pointer.current
+      return { index, mode: edgeDrop(now.slots.map(item => item.id), now.stacked, now.zoomed, index, (x - box.left) / box.width, (y - box.top) / box.height, id) }
+    }
+    const show = (next: Drop | null) => setDrop(old => old?.index === next?.index && old?.mode === next?.mode ? old : next)
+    return setSlotTarget({
+      over: (x, y, id) => { const next = at(x, y, id); show(next); return !!next },
+      drop: (x, y, id) => {
+        const next = at(x, y, id)
+        show(null)
+        if (!next) return false
+        pointer.current.onDropPane(id, next.index, next.mode === 'replace' ? null : next.mode as Side)
+        return true
+      },
+      clear: () => show(null),
+    })
+  }, [bare])
   const hint = (mode: Drop['mode']) => ({ swap: 'Swap slots', session: 'Show all panes of this session', replace: 'Show here', left: 'Open on the left', right: 'Open on the right', top: 'Open above', bottom: 'Open below' })[mode]
 
   const divider = (kind: 'col' | 'row', j: number, share: number, cells: number) => {

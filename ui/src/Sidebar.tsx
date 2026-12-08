@@ -239,8 +239,9 @@ export function runningSummary(running: ReturnType<typeof runningPanes>) {
   return running.length ? [waiting && `${waiting} need you`, working && `${working} working`].filter(Boolean).join(' · ') : 'All idle'
 }
 
-export function RunningList({ running, selected, seen = {}, onOpen }: { running: ReturnType<typeof runningPanes>; selected?: string; seen?: Record<string, number>; onOpen: (pane: Pane) => void }) {
-  return <ul className="running-list">{running.map(({ pane, session }) => <li key={pane.id} data-ui-item><button type="button" className={pane.id === selected ? 'selected' : ''} aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)}>
+/** `rowProps`: B1212 drag and tab menu props for a row in a popover (paneRowProps). */
+export function RunningList({ running, selected, seen = {}, onOpen, rowProps }: { running: ReturnType<typeof runningPanes>; selected?: string; seen?: Record<string, number>; onOpen: (pane: Pane) => void; rowProps?: (id: string) => object }) {
+  return <ul className="running-list">{running.map(({ pane, session }) => <li key={pane.id} data-ui-item><button type="button" className={pane.id === selected ? 'selected' : ''} aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)} {...rowProps?.(pane.id)}>
     {dot(status([pane], seen, undefined))}
     <span className="running-name"><strong>{paneTitle(pane)}</strong><small>{session.name} · {agentNames[pane.agent]}</small></span>
     <ContextMark warning={contextWarning(pane)} />
