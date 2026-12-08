@@ -38,6 +38,8 @@ import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
 import { BacklogSheet, type BacklogHold } from './Backlog'
 import { RemindersSheet } from './Reminders'
+import { SavedLayoutsSheet } from './SavedLayouts'
+import { resolveSaved, useSavedLayouts, type SavedLayout } from './savedLayouts'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
 import { OUTBOX_REJECTED } from './outbox'
@@ -266,6 +268,8 @@ function App() {
   // The backlog: a sheet, or a full page with views and projects. `query` opens it on a search (the command menu does this).
   const [backlog, setBacklog] = useState<null | { mode: 'sheet' | 'page'; query?: string }>(null)
   const [remindersOpen, setRemindersOpen] = useState(false)
+  // Saved layouts (B1211): the sheet, opened on its list or on its name field.
+  const [savedSheet, setSavedSheet] = useState<null | 'list' | 'save'>(null)
   // The reminder a notification named (?go=reminders&reminder=R36): the sheet opens on that row. seq lets a second tap on
   // the same reminder scroll to it again.
   const [reminderFocus, setReminderFocus] = useState<{ id: string; seq: number } | null>(null)
@@ -510,6 +514,7 @@ function App() {
   const sameSession = deskSession ? deskSession.panes.map(item => item.id).filter(id => id !== pane?.id) : []
   const deskView = data && pane ? resolveSlots(desk, pane.id, live, sameSession) : null
   const view = wide ? deskView : null
+  const savedLayouts = useSavedLayouts(api, !!view)
   const shownPaneId = openId
   const dataLoaded = !!data
   useEffect(() => {
@@ -630,7 +635,8 @@ function App() {
     setPlace({ pane: pane?.id, screen: historyScreen, snap: snap ?? undefined }, write ?? { push: !focusOnly }, write?.at)
   }, [pane, historyScreen, requestMode, shownKey])
   useEffect(() => { if (historyScreen) previousPlace.current = { pane: pane?.id, screen: historyScreen, slots: view?.slots ?? [] } })
-  // Show a stored layout (Back or Forward). Closed tabs drop out; with none open, nothing changes.
+  // Show a stored layout (Back or Forward, or a saved layout). Closed tabs drop out; with none open, nothing changes.
+  const showSnap = useRef<((snap: Snap) => Snap | null) | null>(null)
   useLayoutEffect(() => {
     const isLive = (id: string) => live.has(id)
     const show = (snap: Snap) => {
@@ -645,6 +651,7 @@ function App() {
       return shown
     }
     workspaceHistory.connect({ show, live: isLive })
+    showSnap.current = show
     restoreLayout.current = place => !!place.snap && workspaceHistory.restore(place.snap as Snap, place.screen)
   })
   // The in-app Back and Forward (buttons, keys, mouse) first take the focused window's own steps (backNav drain).
@@ -816,6 +823,20 @@ function App() {
     const list = placePane(view.slots, target.id, index)
     update(current => { const stored = deskFor(current.layout, deskKey); return { selected: target.id, lastPane: { ...current.lastPane, [target.tmux_session]: target.id }, layout: withDesk(current.layout, deskKey, { ...stored, panes: storeSlots(stored.panes, list), focus: index, guests: guestsWith(stored, target.id) }) } })
   }
+  // Open a saved layout. It records a layout step, so Back returns to the layout before it.
+  const openSaved = (layout: SavedLayout) => {
+    if (!view) return
+    const { snap, missing } = resolveSaved(layout, panes)
+    const shown = snap && showSnap.current?.(snap)
+    if (!shown) { setNotice(`None of the tabs in “${layout.name}” is open.`); return }
+    setScreen(screenDestination('chats', shown.selected, true))
+    savedLayouts.run('opened', { id: layout.id }).catch(() => undefined)
+    const total = layout.snap.panes.length
+    const closed = missing.map(tab => tab.name || 'a tab')
+    setNotice(!closed.length ? `Opened “${layout.name}”.`
+      : `Opened “${layout.name}” with ${total - closed.length} of ${total} tabs. ${closed.length === 1 ? `${closed[0]} is` : `${closed.slice(0, -1).join(', ')} and ${closed[closed.length - 1]} are`} closed.`)
+  }
+  useEffect(() => { if (menu === 'commands' && view) void savedLayouts.load() }, [menu])  // eslint-disable-line react-hooks/exhaustive-deps
   const showSession = (target: Session, fromSearch = false) => {
     if (!view) {
       const tab = target.panes.find(item => item.id === prefs.lastPane[target.id]) ?? target.panes[0]
@@ -1313,6 +1334,8 @@ function App() {
     ...(undoNext.redo ? [{ label: `Redo: ${undoNext.redo}`, key: '⌘⇧Z', run: () => requestUndo('redo') }] : []),
     { label: 'Undo history', run: () => setUndoHistory(true) },
     ...(view ? [
+      ...(shownSnap ? [{ label: 'Save this layout…', run: () => setSavedSheet('save') }] : []),
+      { label: 'Saved layouts', run: () => setSavedSheet('list') },
       { label: 'Make a layout', key: '⌥L', run: () => setSettings('layout-maker') },
       { label: 'Restore the default layout', key: '⌥⇧L', run: restoreClassic },
     ] : []),
@@ -1514,6 +1537,7 @@ function App() {
         showSession: owner && owner.panes.length > 1 ? { name: owner.name, onOpen: () => showSession(owner) } : undefined,
         recent: { open: recentShown, onToggle: toggleRecent },
         onSplit: direction => void split(direction), setPanels, onSideChat: () => void sideChat(),
+        saved: { list: savedLayouts.layouts ?? [], onOpen: openSaved, onSave: () => setSavedSheet('save'), onManage: () => setSavedSheet('list') },
       } : undefined}
       waiting={waitingCount} now={now} inboxCount={inbox.length + decisionCount}
       oldest={waiting.length ? { count: waiting.length, onOpen: () => openPane(waiting[0].pane) } : undefined}
@@ -1625,7 +1649,9 @@ function App() {
     {resume && <ResumeChat api={api} chat={resume} sessions={sessions} onClose={() => setResume(null)} onOpened={id => { setResume(null); openById(id) }} />}
     {notice && <div className="toast app-toast" role="status">{notice}</div>}
     {planSheet && !tablet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
-    {menu === 'commands' && <CommandMenu sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} seen={prefs.seen} selected={readingId} slots={view && multi ? view.slots : []} commands={commands} onPane={target => openPane(target, 'chats', true)} onSession={target => showSession(target, true)} onClose={() => setMenu(null)} groups={prefs} stacks={data?.groups} backlog={menuBacklog} work={menuWork} create={quick.create} />}
+    {menu === 'commands' && <CommandMenu sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} seen={prefs.seen} selected={readingId} slots={view && multi ? view.slots : []} commands={commands} onPane={target => openPane(target, 'chats', true)} onSession={target => showSession(target, true)} onClose={() => setMenu(null)} groups={prefs} stacks={data?.groups} backlog={menuBacklog} work={menuWork} create={quick.create}
+      layouts={view && savedLayouts.layouts ? { list: savedLayouts.layouts, panes, open: openSaved } : undefined} />}
+    {savedSheet && view && <SavedLayoutsSheet saved={savedLayouts} panes={panes} current={shownSnap} saving={savedSheet === 'save'} onOpen={openSaved} onClose={() => setSavedSheet(null)} />}
     {quick.toast}
     {menu === 'shortcuts' && <Shortcuts onClose={() => setMenu(null)} />}
     <UndoCenter api={api} onChanged={() => void refresh()} history={undoHistory} onHistory={setUndoHistory} current={pane?.id}

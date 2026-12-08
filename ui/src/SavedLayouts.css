@@ -1,0 +1,46 @@
+/* Saved layouts sheet (SavedLayouts.tsx). One column from 320 px; long names wrap, the actions stay in view. */
+/* Field edges need 3:1 against the sheet (WCAG 2.2 SC 1.4.11); --line is about 1.3:1. */
+.saved-layouts-sheet { --saved-field-line: color-mix(in srgb, var(--text) 60%, var(--surface)); }
+.saved-layout-save, .saved-layout-row.editing form { display: grid; gap: 6px; }
+.saved-layout-save > label, .saved-layout-row.editing label { font-size: 13px; font-weight: 600; }
+.saved-layout-save-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.saved-layout-save-row input {
+  flex: 1 1 12em; min-width: 0; min-height: 44px; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--saved-field-line);
+  border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; font-size: 16px;
+}
+.saved-layout-save-row input:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: -1px; border-color: var(--accent); }
+.saved-layout-save-row input[aria-invalid="true"] { border-color: var(--error); }
+.saved-layout-save-row button { min-height: 44px; display: inline-flex; align-items: center; gap: 6px; }
+.saved-layout-tabs-line, .saved-layout-hint { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.saved-layout-clash { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px; border-radius: var(--radius); background: color-mix(in srgb, var(--attention) 12%, transparent); font-size: 14px; }
+.saved-layout-clash > span { flex-basis: 100%; }
+.saved-layout-none, .saved-layout-empty, .saved-layout-stale { color: var(--muted); font-size: 14px; }
+.saved-layout-error { margin: 8px 0 0; }
+.saved-layout-list { margin-top: 14px; }
+.saved-layout-list > ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.saved-layout-skeleton li { display: grid; gap: 6px; padding: 10px; }
+.saved-layout-load-error { display: grid; gap: 8px; justify-items: start; }
+.saved-layout-row { display: flex; align-items: center; gap: 4px; border-radius: var(--radius); }
+.saved-layout-row.editing { display: block; padding: 10px; border: 1px solid var(--line); }
+.saved-layout-open {
+  flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: var(--radius);
+  background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.saved-layout-open:hover:not(:disabled) { background: var(--hover); }
+.saved-layout-open:disabled { cursor: default; }
+.saved-layout-open:disabled .saved-layout-name { color: var(--muted); }
+.saved-layout-open > svg { flex: none; color: var(--muted); }
+.saved-layout-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.saved-layout-name { font-weight: 600; overflow-wrap: anywhere; }
+.saved-layout-meta { display: flex; flex-wrap: wrap; gap: 0 4px; color: var(--muted); font-size: 13px; }
+.saved-layout-meta > span { overflow-wrap: anywhere; }
+.saved-layout-meta > span:not(:last-child)::after { content: " ·"; }
+.saved-layout-meta > .closed { font-style: italic; }
+.saved-layout-count { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.saved-layout-actions { flex: none; display: flex; }
+.saved-layout-undo { position: sticky; bottom: 0; display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); font-size: 13px; }
+.saved-layout-undo > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* The Layout menu's "Saved layouts" section (Rail.tsx). */
+.rail-menu-label { margin: 2px 6px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.rail-saved-layouts { display: flex; flex-direction: column; }
+.rail-saved-name { min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

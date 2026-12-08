@@ -57,9 +57,13 @@ ALLOWED = {
         'browser/agents', 'browser/signed/access', 'ui-usage',
         # Settings › Command history reads the fixture's own command store (CONFIG is inside the fixture root).
         'command-history',
+        # Saved layouts (B1211) live in the fixture cache.
+        'saved-layouts',
     },
-    # Edits to the fixture's preferences, backlog, Factory history, UI usage log and command history.
-    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete'},
+    # Edits to the fixture's preferences, backlog, Factory history, UI usage log, command history and saved layouts.
+    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
+             'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
+             'saved-layouts/restore', 'saved-layouts/opened'},
 }
 def factory_fixture(_pane):
     import factory_history

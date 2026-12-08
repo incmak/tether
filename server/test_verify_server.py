@@ -349,6 +349,10 @@ COMPUTED_ROUTES = {
     ('fridayNotes.ts', 'POST', 'api', '`${PATH}/draft-close`'): ('friday-notes/draft-close',),
     ('fridayNotes.ts', 'POST', 'api', '`${PATH}/draft-asked`'): ('friday-notes/draft-asked',),
     ('fridayReminders.ts', 'GET', 'api', 'PATH'): ('reminders',),
+    ('savedLayouts.ts', 'GET', 'api', 'SAVED_PATH'): ('saved-layouts',),
+    ('savedLayouts.ts', 'POST', 'api', '`${SAVED_PATH}/${action}`'): (
+        'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
+        'saved-layouts/restore', 'saved-layouts/opened'),
     ('fridayReminders.ts', 'POST', 'api', '`${PATH}/add`'): ('reminders/add',),
     ('fridayThink.ts', 'GET', 'api', 'PATH'): ('friday-think',),
     ('fridayThink.ts', 'POST', 'api', '`${PATH}/start`'): ('friday-think/start',),
