@@ -484,30 +484,57 @@ def numbered_prompt(frame, agent):
     if agent != 'codex':
         return None
 
-    # Codex 0.172 app sign-in has its own title, description, URL, instructions, and footer.
-    # A bold line in the preceding chat cannot substitute for those rows.
     found = _read(frame, agent)
     if found is None or not found['numbered']:
         return None
     choice = found['choice']
     if choice['more_above'] or choice['more_below']:
         return None
-    if choice['hints'] != ['tab / ↑ ↓ move', 'enter select', 'esc close']:
-        return None
     header = [row for row in found['header'] if row[0]]
-    if len(header) != 5 or not _heading(header[0]) or any(not re.match(r'^  \S', text) for text, _ in header):
+    if not header or not _heading(header[0]) or any(not re.match(r'^  \S', text) for text, _ in header):
+        return None
+    reader = {('tab / ↑ ↓ move', 'enter select', 'esc close'): _codex_app_signin,
+              ('enter select', 'esc back'): _codex_rate_nudge}.get(tuple(choice['hints']))
+    prompt = reader(header, choice['items']) if reader else None
+    if prompt is None or '…' in prompt['question'] or '...' in prompt['question'] or any(
+            'checked' in item for item in prompt['options']):
+        return None
+    return prompt
+
+
+def _codex_app_signin(header, items):
+    # Codex 0.172 app sign-in has its own title, description, URL, instructions, and footer.
+    # A bold line in the preceding chat cannot substitute for those rows.
+    if len(header) != 5:
         return None
     app, description, url_label, url, instruction = (text.strip() for text, _ in header)
     if (description != f'Sign in to {app} on ChatGPT to use it in Codex.'
             or url_label != 'URL' or not re.fullmatch(r'https://\S+', url)
             or instruction != 'Sign in to this app in your browser, then return here.'
-            or [(item['id'], item['text']) for item in choice['items']] != [(1, 'Open sign-in URL'), (2, 'Back')]):
+            or [(item['id'], item['text']) for item in items] != [(1, 'Open sign-in URL'), (2, 'Back')]
+            or any(item.get('detail') for item in items)):
         return None
-    question = ' '.join(text.strip() for text, _ in header)
-    if '…' in question or '...' in question or any(
-            item.get('detail') or 'checked' in item for item in choice['items']):
+    return {'question': ' '.join(text.strip() for text, _ in header), 'options': items, 'dialog': 'app-signin'}
+
+
+RATE_NUDGE_TITLE = 'Approaching rate limits'
+RATE_NUDGE_QUESTION = re.compile(r'Switch to (?P<model>[A-Za-z0-9][A-Za-z0-9._:-]*) for lower credit usage\?')
+RATE_NUDGE_HIDE = 'Hide future rate limit reminders about switching models'
+
+
+def _codex_rate_nudge(header, items):
+    """Codex 0.172's rate-limit model nudge (fixtures/codex_0.172.0_rate_nudge). The model name and its description come
+    from the model catalog; every other row must match. Narrow panes drop the descriptions and wrap the question."""
+    title, *rest = (text.strip() for text, _ in header)
+    question = ' '.join(rest)
+    match = RATE_NUDGE_QUESTION.fullmatch(question)
+    if title != RATE_NUDGE_TITLE or match is None:
         return None
-    return {'question': question, 'options': choice['items']}
+    expected = [(1, 'Switch to ' + match['model']), (2, 'Keep current model'), (3, 'Keep current model (never show again)')]
+    if ([(item['id'], item['text']) for item in items] != expected or 'detail' in items[1]
+            or items[2].get('detail', RATE_NUDGE_HIDE) != RATE_NUDGE_HIDE):
+        return None
+    return {'question': f'{title}. {question}', 'options': items, 'dialog': 'rate-nudge'}
 
 
 def ask_current(frame, include_hints=False):

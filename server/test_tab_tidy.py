@@ -46,6 +46,10 @@ def signin(name='calling-bullet.ansi'):
     return read('codex_0.172.0_app_signin', name)
 
 
+def nudge(name='nudge_120.ansi'):
+    return read('codex_0.172.0_rate_nudge', name)
+
+
 class StuckScreenTests(unittest.TestCase):
     def test_known_screens(self):
         fixtures = (
@@ -56,6 +60,7 @@ class StuckScreenTests(unittest.TestCase):
             ('codex', 'codex-command-center', 'codex_0.172.0_command_center',
              ('no_thread_120.ansi', 'reference_no_thread_120.ansi')),
             ('codex', 'codex-app-signin', 'codex_0.172.0_app_signin', ('calling-bullet.ansi', 'calling-circle.ansi')),
+            ('codex', 'codex-rate-nudge', 'codex_0.172.0_rate_nudge', ('nudge_120.ansi', 'nudge_59.ansi', 'nudge_47.ansi')),
         )
         for agent, kind, folder, names in fixtures:
             for name in names:
@@ -184,7 +189,7 @@ class TidyTests(unittest.TestCase):
                             timeline=self.timeline, last_turn=self.last_turn, watching=self.watching,
                             user_prompt_at=self.user_prompt_at,
                             web_draft=self.web_draft, write_note=self.write_note, clock=lambda: 0,
-                            screen_write=self.screen_write)
+                            screen_write=self.screen_write, sleep=lambda _: None)
 
     def record_detail(self, outcome):
         rows = [row.kwargs for row in self.audit.call_args_list
@@ -531,6 +536,49 @@ class TidyTests(unittest.TestCase):
         self.close.assert_not_called()
         self.on_kill.assert_not_called()
 
+    def rate_nudge(self):
+        self.target.update(agent='codex', agent_version='0.172.0', codex_binding='open')
+        self.status.return_value = {'state': 'Input needed'}
+        self.capture.side_effect = lambda *_, **__: 'ready' if self.choose.called else nudge()
+
+    def test_close_keeps_the_model_on_the_rate_nudge_then_closes(self):
+        # B1214: a tab on Codex's rate-limit model question can still close. Only "Keep current model" is picked.
+        self.rate_nudge()
+        self.choose.side_effect = lambda *a, **kw: self.status.configure_mock(return_value={'state': 'Idle'})
+        self.assertEqual(self.act(), {'closed': '%2'})
+        menu = terminal_input.verified_numbered_menu(self.target, nudge(), dialog='rate-nudge')
+        args, kwargs = self.choose.call_args
+        self.assertEqual(args, (self.target, 2))
+        kwargs.pop('run')
+        self.assertEqual(kwargs, dict(label='Keep current model', revision=terminal_input.menu_digest(menu),
+                                      dialog='rate-nudge'))
+        self.assertEqual(self.events, ['screen lock', 'kill'])
+        self.assertEqual(self.record_detail('done')['case'], 'idle')
+
+    def test_close_on_the_rate_nudge_refuses_when_the_input_box_does_not_return(self):
+        self.rate_nudge()
+        with self.assertRaisesRegex(RuntimeError, 'input box did not come back'):
+            self.act()
+        self.choose.assert_called_once()
+        self.close.assert_not_called()
+        self.assertEqual(self.record_detail('refused')['screen'], 'codex-rate-nudge')
+
+    def test_close_presses_no_key_on_a_changed_rate_nudge(self):
+        self.rate_nudge()
+        changed = nudge().replace('Keep current model (never show again)', 'Keep current model (never ask again) ')
+        self.capture.side_effect = lambda *_, **__: changed
+        with self.assertRaises(RuntimeError):
+            self.act()
+        self.choose.assert_not_called()
+        self.close.assert_not_called()
+
+    def test_dismiss_on_the_rate_nudge_picks_keep_current_model(self):
+        self.rate_nudge()
+        self.assertEqual(self.act(action='dismiss'), {'accepted': True})
+        self.assertEqual(self.choose.call_args.args, (self.target, 2))
+        self.assertEqual(self.choose.call_args.kwargs['label'], 'Keep current model')
+        self.assertEqual(self.record_detail('done')['screen'], 'codex-rate-nudge')
+
     def test_close_refuses_signin_with_dismiss_instruction(self):
         self.app_signin()
         with self.assertRaisesRegex(RuntimeError, 'dismiss --pane %2'):
@@ -833,12 +881,12 @@ class TidyTests(unittest.TestCase):
                 self.choose.reset_mock()
                 self.clear.reset_mock()
                 self.assertEqual(self.act(action='dismiss', via=via), {'accepted': True})
-                menu = terminal_input.verified_numbered_menu(self.target, signin(), app_signin=True)
+                menu = terminal_input.verified_numbered_menu(self.target, signin(), dialog='app-signin')
                 self.choose.assert_called_once()
                 args, kwargs = self.choose.call_args
                 self.assertEqual(args, (self.target, 2))
                 self.assertTrue(callable(kwargs.pop('run')))
-                self.assertEqual(kwargs, dict(label='Back', revision=terminal_input.menu_digest(menu), app_signin=True))
+                self.assertEqual(kwargs, dict(label='Back', revision=terminal_input.menu_digest(menu), dialog='app-signin'))
                 self.clear.assert_called_once_with('%2', TARGET_THREAD)
                 self.assertEqual(self.record_detail('done')['screen'], 'codex-app-signin')
         self.assertEqual(self.events, ['screen lock', 'screen lock'])
@@ -906,24 +954,24 @@ class SigninMenuTests(unittest.TestCase):
                         frame = selected
                     return subprocess.CompletedProcess(args, 0)
 
-                menu = terminal_input.verified_numbered_menu(entry, initial, app_signin=True)
+                menu = terminal_input.verified_numbered_menu(entry, initial, dialog='app-signin')
                 self.assertIsNone(terminal_input.verified_numbered_menu(entry, initial))
                 with patch.object(terminal_input, 'verify'), \
                         patch.object(terminal_input, 'capture', side_effect=lambda *a, **kw: frame):
                     terminal_input.menu_choose(entry, 2, label='Back', revision=terminal_input.menu_digest(menu),
-                                               run=run, sleep=lambda _: None, app_signin=True)
+                                               run=run, sleep=lambda _: None, dialog='app-signin')
                 self.assertEqual(keys, ['Down', 'Enter'])
 
     def test_menu_redraw_before_cursor_move_refuses_without_keys(self):
         entry = {'agent': 'codex', 'id': '%2'}
         frame = signin()
-        menu = terminal_input.verified_numbered_menu(entry, frame, app_signin=True)
+        menu = terminal_input.verified_numbered_menu(entry, frame, dialog='app-signin')
         run = Mock()
         with patch.object(terminal_input, 'verify'), patch.object(terminal_input, 'capture',
                 side_effect=(frame, frame.replace('2. Back', '2. Continue'))):
             with self.assertRaises(terminal_input.MenuChanged):
                 terminal_input.menu_choose(entry, 2, label='Back', revision=terminal_input.menu_digest(menu),
-                                           run=run, app_signin=True)
+                                           run=run, dialog='app-signin')
         run.assert_not_called()
 
 

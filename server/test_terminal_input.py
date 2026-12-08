@@ -1602,6 +1602,27 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertFalse(self.enters)
 
 
+class SafeDialogChoiceTests(unittest.TestCase):
+    def test_rate_nudge_takes_only_keep_current_model(self):
+        # B1214: option 3 would write the user's Codex config, and option 1 would switch the model.
+        frame = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge/nudge_120.ansi').read_text()
+        entry = {'agent': 'codex', 'id': '%2'}
+        menu = terminal.verified_numbered_menu(entry, frame, dialog='rate-nudge')
+        self.assertIsNotNone(menu)
+        self.assertIsNone(terminal.verified_numbered_menu(entry, frame, dialog='app-signin'))
+        self.assertIsNone(terminal.verified_numbered_menu({'agent': 'claude', 'id': '%2'}, frame, dialog='rate-nudge'))
+        self.assertEqual(terminal.DIALOGS['rate-nudge'], (2, 'Keep current model'))
+        revision = terminal.menu_digest(menu)
+        run = Mock()
+        for choice, label in ((1, 'Switch to gpt-6-luna'), (3, 'Keep current model (never show again)'),
+                              (2, 'Back'), (3, 'Keep current model')):
+            with self.subTest(choice=choice, label=label), self.assertRaisesRegex(ValueError, 'safe option'):
+                terminal.menu_choose(entry, choice, label=label, revision=revision, run=run, dialog='rate-nudge')
+        with self.assertRaisesRegex(ValueError, 'safe option'):
+            terminal.menu_choose(entry, 2, label='Keep current model', revision=None, run=run, dialog='rate-nudge')
+        run.assert_not_called()
+
+
 class NumberedDraftTests(unittest.TestCase):
     entry = {'id': '%1', 'agent': 'claude'}
 

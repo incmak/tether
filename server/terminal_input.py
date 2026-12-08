@@ -1532,12 +1532,19 @@ def _open_claude_ask(entry):
         return None
 
 
-def verified_numbered_menu(entry, frame, *, parse_screen=None, app_signin=False):
-    """Keep numbered display parsing separate from the evidence required to write."""
+# Codex dialogs that Tether may dismiss, and the one (choice, label) it may pick in each. Never the choice that writes
+# config, such as the nudge's "never show again".
+DIALOGS = {'app-signin': (2, 'Back'), 'rate-nudge': (2, 'Keep current model')}
+
+
+def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
+    """Keep numbered display parsing separate from the evidence required to write. dialog: a DIALOGS name; the frame
+    must show that dialog."""
     parse_screen = parse_screen or _parse_screen
-    if app_signin:
-        if entry['agent'] == 'codex':
-            return parse_screen(choice_state.numbered_prompt, frame, 'codex')
+    if dialog is not None:
+        if entry['agent'] == 'codex' and dialog in DIALOGS:
+            menu = parse_screen(choice_state.numbered_prompt, frame, 'codex')
+            return menu if menu and menu.get('dialog') == dialog else None
         return None
     if entry['agent'] == 'codex':
         return parse_screen(choice_state.codex_numbered_menu, frame)
@@ -1601,13 +1608,13 @@ def menu_digest(menu):
 
 
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
-                current_prompt=None, revision=None, app_signin=False):
+                current_prompt=None, revision=None, dialog=None):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
     Claude's own-answer row, and then every later tap types more ("344"). So: read the cursor row, press Up or Down
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
     its old text is removed first. With a digest, verify the full prompt and preserve drafts."""
-    if app_signin and (choice != 2 or label != 'Back' or answer is not None or not revision):
-        raise ValueError('The app sign-in dialog can only be dismissed with Back.')
+    if dialog is not None and ((choice, label) != DIALOGS.get(dialog) or answer is not None or not revision):
+        raise ValueError('Tether can dismiss that dialog only with its safe option.')
 
     def confirm_cursor(index, typed=None):
         if not look(typed, writing=True)[0][index]['selected']:
@@ -1615,7 +1622,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
 
     def press(*keys, index, typed=None, check=False):
         with ask_bridge.screen_reply(entry):
-            if entry['agent'] == 'claude' or check or app_signin:
+            if entry['agent'] == 'claude' or check or dialog is not None:
                 confirm_cursor(index, typed)
             run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
@@ -1623,8 +1630,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if writing:
             verify(entry, run)
         frame = capture(entry, run, styled=True)
-        menu = (verified_numbered_menu(entry, frame, app_signin=True) if app_signin
-                else verified_numbered_menu(entry, frame))
+        menu = verified_numbered_menu(entry, frame, dialog=dialog)
         if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)

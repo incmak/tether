@@ -132,6 +132,27 @@ class MatchingPaneTests(unittest.TestCase):
         self.assertEqual((journal.pending, journal.closed), (pane, []))
 
 
+class QuietTests(unittest.TestCase):
+    def test_only_the_verified_codex_rate_nudge_counts_as_quiet_besides_idle(self):
+        # B1214: a helper on Codex's rate-limit model question is as quiet as an idle one; other prompts are not.
+        frame = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge/nudge_120.ansi').read_text()
+        signin = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        changed = frame.replace('2. Keep current model', '2. Keep current mode!')
+        codex, claude = {'id': '%2', 'agent': 'codex'}, {'id': '%2', 'agent': 'claude'}
+        for entry, state, screen, expected in (
+                (codex, 'Idle', None, True), (codex, 'Shell', None, True), (codex, 'Working', frame, False),
+                (codex, 'Approval', frame, False), (codex, 'Input needed', frame, True),
+                (codex, 'Input needed', changed, False), (codex, 'Input needed', signin, False),
+                (claude, 'Input needed', frame, False)):
+            with self.subTest(agent=entry['agent'], state=state, screen=screen is frame):
+                with patch.object(helper_close.terminal_input, 'capture', return_value=screen) as capture:
+                    self.assertIs(helper_close.quiet(entry, lambda _: {'state': state}, Mock()), expected)
+                if screen is None:
+                    capture.assert_not_called()
+        with patch.object(helper_close.terminal_input, 'capture', side_effect=subprocess.TimeoutExpired('tmux', 3)):
+            self.assertFalse(helper_close.quiet(codex, lambda _: {'state': 'Input needed'}, Mock()))
+
+
 class CloserTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.0]

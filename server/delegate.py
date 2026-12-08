@@ -261,7 +261,10 @@ def _check_profile(profile):
         raise ValueError('Choose a supported Codex provider.')
 
 
-def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None):
+def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
+                   agent_started=False):
+    """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
+    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
     if credential is not None and agent in ('claude', 'codex'):
         raise ValueError('Choose a supported Antigravity credential.')
     if agent == 'claude':
@@ -277,6 +280,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
             command += f' -m {shlex.quote(model)}'
         if effort is not None:
             command += f' -c {shlex.quote("model_reasoning_effort=" + effort)}'
+        if agent_started:
+            command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
         command = antigravity_command(credential)
         if model is not None:
@@ -339,7 +344,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
     path = write_prompt(prompt)
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=body.get('effort'), credential=credential)
+                             effort=body.get('effort'), credential=credential,
+                             agent_started=owner is not None or review == 'new')
     try:
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
