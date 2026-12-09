@@ -588,6 +588,87 @@ class LaunchTests(unittest.TestCase):
             add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=None,
                                         name='Fix the bug', agent='claude', source=True)
 
+    def folder(self, name, *, git=None, claude_md=None):
+        """git: 'dir' (a repository), 'file' (a linked worktree or submodule) or None. claude_md: its text."""
+        top = self.root / name
+        top.mkdir(parents=True)
+        if git == 'file':
+            (self.root / 'common' / name).mkdir(parents=True)
+            (top / '.git').write_text(f'gitdir: {self.root / "common" / name}\n')
+        elif git == 'dir':
+            (top / '.git').mkdir()
+            (top / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+        if claude_md is not None:
+            (top / 'CLAUDE.md').write_text(claude_md)
+            (top / 'AGENTS.md').write_text('# Guide\n')
+        return top
+
+    def launch(self, request, folder, **options):
+        """Start with mocks. Returns the new pane's folder and the prompt text."""
+        prompts = []
+        with patch.object(delegate, 'new_window_after', return_value='%13') as window, \
+                patch.object(delegate, 'write_prompt', side_effect=lambda text: prompts.append(text) or '/p.md'), \
+                patch.object(delegate.review_links, 'add'), \
+                patch.object(delegate, '_launch_credential', return_value=None):
+            delegate.start(entry(), request, folder, run=Mock(), **options)
+        return window.call_args.kwargs['cwd'], prompts[0]
+
+    def test_claude_below_an_importing_claude_md_starts_beside_it_and_names_the_work_folder(self):
+        # B1272: Claude Code asks "allow external imports" in each new folder below a CLAUDE.md that imports
+        # @AGENTS.md: the import is outside that folder. A tab that automation starts waits on that dialog.
+        # The workspace holds repositories but is not a repository itself.
+        workspace = self.folder('workspace', claude_md='@AGENTS.md\n\n# Claude Code\n')
+        review_folder = workspace / '.release-work' / '2026-11-29' / 'pr-review'
+        core = self.folder('workspace/core', git='dir', claude_md='See @AGENTS.md.\n')
+        tether = self.folder('tether', git='file', claude_md='@AGENTS.md\n')
+        for top, work in ((workspace, review_folder), (core, core / 'src' / 'lib'), (tether, tether / 'server')):
+            work.mkdir(parents=True)
+            for how, request, folder, options in (
+                    ('beside', body(), str(work), {}),
+                    ('--cwd', body(), '/project', {'cwd': str(work)}),
+                    ('reviewer', body(review='new', message='Check it'), str(work), {})):
+                with self.subTest(work=str(work.relative_to(self.root)), how=how):
+                    started, prompt = self.launch(request, folder, **options)
+                    self.assertEqual(started, str(top))
+                    self.assertIn(f'Work folder: {work}.', prompt)
+                    self.assertIn('Relative paths in this task start from the work folder.', prompt)
+
+    def test_claude_start_folder_is_unchanged_where_no_import_asks(self):
+        workspace = self.folder('workspace', claude_md='@AGENTS.md\n')
+        # A repository below the workspace: the tab stays in its own repository and keeps its .claude settings.
+        backend = self.folder('workspace/backend', git='dir', claude_md='# Backend\n')
+        (backend / 'api').mkdir()
+        wide = self.folder('wide', git='dir', claude_md='@AGENTS.md\n')  # imports, but above the repository
+        nested = self.folder('wide/inner', git='dir')
+        (nested / 'deep').mkdir()
+        quiet = self.folder('quiet', git='dir',
+                            claude_md='Mail a@b.example.\n`@inline`\n```\n@fenced.md\n```\n')
+        (quiet / 'sub').mkdir()
+        plain = self.folder('plain/deep/x/y')
+        # Not repositories: an empty .git folder (one sits in /tmp here) and a .git file with a missing gitdir.
+        (self.root / 'plain' / '.git').mkdir()
+        (self.root / 'plain' / 'deep' / 'x' / '.git').write_text('gitdir: /does/not/exist\n')
+        home = self.folder('home', claude_md='@AGENTS.md\n')  # a CLAUDE.md in the home folder: never start there
+        notes = self.folder('home/notes')
+        for name, request, folder, options, expected in (
+                ('workspace top', body(), str(workspace), {}, workspace),
+                ('repository below it', body(), str(backend / 'api'), {}, backend / 'api'),
+                ('repository top', body(), str(backend), {}, backend),
+                ('import above the repository', body(), str(nested / 'deep'), {}, nested / 'deep'),
+                ('no import', body(), str(quiet / 'sub'), {}, quiet / 'sub'),
+                ('no CLAUDE.md', body(), str(plain), {}, plain),
+                ('missing folder', body(), '/project', {}, '/project'),
+                ('home', body(), str(notes), {}, notes),
+                ('worktree', body(), '/project', {'cwd': str(workspace / 'tools'), 'worktree': 'feature/x'},
+                 workspace / 'tools'),
+                ('codex', body(agent='codex'), str(workspace / 'tools'), {}, workspace / 'tools'),
+                ('antigravity', body(agent='antigravity'), str(workspace / 'tools'), {}, workspace / 'tools')):
+            (workspace / 'tools').mkdir(exist_ok=True)
+            with self.subTest(name), patch.object(paths, 'HOME', home):
+                started, prompt = self.launch(request, folder, **options)
+                self.assertEqual(started, str(expected))
+                self.assertNotIn('Work folder:', prompt)
+
     def test_name_and_cwd_overrides_and_reviewer_default_names(self):
         for request, source, expected in (
                 (body(name='  Custom name  ', cwd='/ignored'), entry(), 'Custom name'),

@@ -318,7 +318,8 @@ def _claude_trusts(folder):
 def _launch_folder(target, cwd, *, scratch=None):
     homes = {paths.HOME.resolve(), Path.home().resolve()}
     if target and target['agent'] in ('claude', 'codex') and cwd:
-        folder = Path(cwd).resolve()
+        # The draft agent is Claude: below a CLAUDE.md that imports, it would wait on "allow external imports" (B1272).
+        folder = Path(delegate.claude_start_folder(str(Path(cwd).resolve()))[0])
         if folder not in homes and folder.is_dir() and _claude_trusts(folder):
             return str(folder)
     folder = paths.friday_drafts().resolve() if scratch is None else scratch

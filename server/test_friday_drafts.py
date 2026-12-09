@@ -350,6 +350,17 @@ class DraftTests(unittest.TestCase):
         drafts.start(self.hold(), runtime=self.runtime)
         self.assertEqual(self.panes['%12']['cwd'], str(nested))
 
+    def test_draft_below_an_importing_claude_md_starts_beside_it(self):
+        # B1272: the draft agent is Claude. In a subfolder of a project whose CLAUDE.md imports @AGENTS.md, Claude
+        # Code asks "allow external imports" and the unattended draft would never start.
+        (self.project / 'CLAUDE.md').write_text('@AGENTS.md\n')
+        notes_folder = self.project / '.release-work' / '2026-12-09' / 'review'
+        notes_folder.mkdir(parents=True)
+        self.target['cwd'] = str(notes_folder)
+        self.trust(self.project)
+        drafts.start(self.hold(), runtime=self.runtime)
+        self.assertEqual(self.panes['%12']['cwd'], str(self.project))
+
     def test_bad_claude_json_is_untrusted(self):
         for index, payload in enumerate((b'{bad', b'[]', b'{"projects":[]}', b'\xff')):
             with self.subTest(payload=payload):
