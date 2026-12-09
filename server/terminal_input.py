@@ -1061,6 +1061,34 @@ def claude_input_box_bottom(lines, row, *, draft_layout=False):
     return None
 
 
+# Claude Code 2.1.340 shell mode (server/fixtures/claude_2.1.340_shell_mode): a draft that starts with "!" turns the
+# input marker "❯" into "!", and the "!" leaves the typed text. The row is "!", a no-break space, then the text after the
+# "!" as typed ("! echo hi" shows "!\xa0 echo hi"). The hint "! for shell mode" replaces the mode row under the box.
+CLAUDE_SHELL_ROW = re.compile(r'!(?:\xa0|$)')
+CLAUDE_SHELL_HINT = '! for shell mode'
+
+
+def claude_shell_row(lines, row):
+    """True only for Claude's shell-mode input row: the "!" row in a verified input box (claude_input_box) with the
+    shell-mode hint as a row under its closing rule. A "! cmd" row in the chat has no rules around it."""
+    if row is None or not 0 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]):
+        return False
+    bottom = claude_input_box_bottom(lines, row)
+    if bottom is None:
+        return False
+    return any(line.strip() == CLAUDE_SHELL_HINT for line in lines[bottom + 1:])
+
+
+def claude_prompt_row(lines):
+    """The row of Claude's input marker: the last "❯" row, or a verified shell-mode row below it (claude_shell_row).
+    The caller still verifies the box around a "❯" row."""
+    row = next((i for i in reversed(range(len(lines))) if lines[i].startswith('❯')), None)
+    shell = next((i for i in reversed(range(len(lines))) if CLAUDE_SHELL_ROW.match(lines[i])), None)
+    if shell is not None and (row is None or shell > row) and claude_shell_row(lines, shell):
+        return shell
+    return row
+
+
 def menu_question(lines, agent=None):
     """Split a numbered terminal menu into its question and options so a phone can show it as a chat card, not a screen dump."""
     first = next((i for i, line in enumerate(lines) if NUMBERED_ITEM.match(line)), None)
@@ -2166,7 +2194,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         reason, tail = 'dialog', dialog['text'].splitlines()
     elif parse_screen(_has_input_hint, lines, entry['agent']):
         reason = 'prompt'
-    elif marker and not working and lines and not any(line.startswith(marker) for line in lines[-15:]):
+    elif (marker and not working and lines and not any(line.startswith(marker) for line in lines[-15:])
+          and not (entry['agent'] == 'claude' and (row := claude_prompt_row(lines)) is not None
+                   and row >= len(lines) - 15 and claude_shell_row(lines, row))):
         reason = 'no-input-box'
     key = entry['id']
     seen = _attention_seen.get(key)
@@ -3536,7 +3566,7 @@ class _DraftRows(list):
     """Visual rows, with the bounds the same snapshot could prove."""
 
     def __init__(self, rows, *, complete, height, width=None, scrolled=False, exact_codex_wrap=False,
-                 claude_wrap=False):
+                 claude_wrap=False, claude_shell=False):
         super().__init__(rows)
         self.complete = complete
         self.height = height
@@ -3544,6 +3574,8 @@ class _DraftRows(list):
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
+        # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
+        self.claude_shell = claude_shell
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
@@ -3682,7 +3714,12 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         raise _PickerOpen(f'Claude has the {title} picker open. Choose an item or press Esc in the card.', title=title)
     markers = PROMPT_MARKERS[agent]
     lines = screen.removesuffix('\n').split('\n') if agent != 'antigravity' else screen.splitlines()
-    start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
+    if agent == 'claude':
+        start = claude_prompt_row(lines)
+    else:
+        start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
+    # The "!" of a shell-mode draft is the marker; the rows below put it back so the draft reads as typed.
+    shell = agent == 'claude' and start is not None and lines[start].startswith('!')
     if start is None:
         # On a fresh Claude tab, the model picker has only indented markers and no chat history.
         if agent == 'claude' and model_picker.picker_open(agent, screen):
@@ -3783,28 +3820,28 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     if exact:
         if EXACT_DRAFT_PLACEHOLDER.search('\n'.join(lines[start:end])):
             raise DraftError('The terminal draft cannot be copied exactly.')
-        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only, shell=shell)
         nonempty = [row for row in rows if row]
         # Claude uses a nonbreaking space after the marker. Keep any whitespace after that separator.
         separators = (' ', '\xa0') if agent == 'claude' else (' ',)
         if nonempty and (len(nonempty) != 1 or lines[start][1:2] not in separators
-                         or lines[start][2:].rstrip() != nonempty[0]):
+                         or '!' * shell + lines[start][2:].rstrip() != nonempty[0]):
             raise DraftError('The terminal draft cannot be copied exactly.')
         return rows
 
     if read_only or agent == 'antigravity':
-        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only)
+        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only, shell=shell)
         if (known_box and agent == 'antigravity' and len(rows) == 1 and AGY_MODE_HINT.search(rows[0])
                 and placeholder_text(styled, '>', start=start, end=end, colour=90) is not None):
             return []
         return rows
     return _visual_draft_rows(styled, lines, start, end, complete=complete, width=width,
                               scrolled=scrolled, exact_codex_wrap=exact_codex_wrap,
-                              scroll_margin=scroll_margin, agent=agent)
+                              scroll_margin=scroll_margin, agent=agent, shell=shell)
 
 
 def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, exact_codex_wrap,
-                       scroll_margin, agent):
+                       scroll_margin, agent, shell=False):
     if agent == 'claude' and styled.split('\n')[end - 1].endswith('\x1b[7m \x1b[0m'):
         # Claude 2.1.337 draws a reverse-video cursor in a new cell at the end of the text.
         lines[end - 1] = lines[end - 1].removesuffix(' ')
@@ -3813,14 +3850,15 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     first = first[1:] if first.startswith((' ', '\xa0')) else first
     continuation = lines[start + 1:end]
     aligned = aligned and all(not row or row.startswith('  ') for row in continuation)
-    draft = _DraftRows([first, *(row.removeprefix('  ') for row in continuation)],
+    draft = _DraftRows(['!' * shell + first, *(row.removeprefix('  ') for row in continuation)],
                        complete=complete and aligned, width=width, height=len(lines),
                        scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap,
-                       claude_wrap=agent == 'claude')
+                       claude_wrap=agent == 'claude', claude_shell=shell)
     complete = draft.complete
     if scroll_margin and not any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-    if (any(draft) and not scroll_margin and not _collapsed_draft(draft)
+    # A shell-mode box is never empty: its "!" is a typed draft, and a plain message sent into it would run in the shell.
+    if (any(draft) and not shell and not scroll_margin and not _collapsed_draft(draft)
             and placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
         return _DraftRows([], complete=complete, height=len(lines))
     if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
@@ -3843,9 +3881,12 @@ def codex_draft_rows(entry, styled, lines, start, *, raw=False):
     return [row[2:].rstrip() for row in rows]
 
 
-def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False):
+def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, shell=False):
     agent = entry['agent']
-    draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
+    first = '!' + lines[start][2:].rstrip() if shell else lines[start][1:].strip()
+    draft = [first, *(line.strip() for line in lines[start + 1:end])]
+    if shell:
+        return draft  # A shell-mode box is never empty (see _visual_draft_rows).
     colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
     if has_text and placeholder_text(styled, lines[start][0], start=start, end=end, colour=colour) is not None:
@@ -4657,7 +4698,7 @@ def _pending_draft(draft, message):
     # next row. capture-pane does not show it, but it takes one cell, so that row holds width - 1 (B1204).
     claude_wrap = getattr(draft, 'claude_wrap', False)
     offset = 0
-    lead = 0
+    lead = -1 if getattr(draft, 'claude_shell', False) else 0
     for index, row in enumerate(draft):
         row_lead, lead = lead, 0
         if not message.startswith(row, offset):
@@ -5110,6 +5151,15 @@ def _transcript_prompt(agent, record):
     return text
 
 
+def _claude_shell_input(record):
+    """The typed "!" command of a Claude 2.1.340 shell-mode record: "!" plus the text inside <bash-input>."""
+    message = record.get('message') if record.get('type') == 'user' else None
+    content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
+    if isinstance(content, str) and content.startswith('<bash-input>') and content.endswith('</bash-input>'):
+        return '!' + content[len('<bash-input>'):-len('</bash-input>')]
+    return None
+
+
 def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
     """Require a new user prompt in this pane's transcript within the post-Enter budget."""
     from history import records
@@ -5148,6 +5198,9 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
                             queued = (allow_queue and entry['agent'] == 'claude' and record.get('type') == 'queue-operation'
                                       and record.get('operation') == 'enqueue')
                             text = record.get('content') if queued else _transcript_prompt(entry['agent'], record)
+                            if (text is None and not queued and entry['agent'] == 'claude'
+                                    and message.startswith('!') and isinstance(record, dict)):
+                                text = _claude_shell_input(record)  # Claude runs "!" drafts in its shell.
                             if queued and not isinstance(text, str):
                                 continue
                             if text is not None:

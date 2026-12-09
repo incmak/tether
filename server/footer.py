@@ -8,7 +8,8 @@ import time
 
 from model_picker import codex_effort_id
 from choice_state import terminal_columns
-from terminal_input import ANSI_SGR, claude_input_box_bottom, codex_composer_row, dim_prompt_text
+from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, claude_input_box_bottom, claude_shell_row, codex_composer_row,
+                            dim_prompt_text)
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -92,10 +93,12 @@ def codex(report):
 
 
 def input_anchor(plain):
-    """Require both borders so a sent ❯ message or a picker is not an input box."""
+    """Require both borders so a sent ❯ message or a picker is not an input box. A shell-mode box marks its input
+    row with "!" (terminal_input.claude_shell_row)."""
     for at in range(len(plain) - 1, 0, -1):
         border = plain[at - 1].strip()
-        if not plain[at].startswith('❯') or not border.startswith('─') and not border.endswith('─'):
+        if (not (plain[at].startswith('❯') or claude_shell_row(plain, at))
+                or not border.startswith('─') and not border.endswith('─')):
             continue
         if not any(RULE.match(line.strip()) for line in plain[at + 1:]):
             continue
@@ -198,9 +201,11 @@ def parse(styled, *, visible_keys=False):
     below = plain[at + 1:]
     while below and not RULE.match(below[0].strip()):
         below = below[1:]
+    shell = claude_shell_row(plain, at)
     for line in below[1:]:
         stripped = line.strip()
-        if not stripped or re.search(r'paste again to expand', stripped, re.I):
+        # In shell mode the hint takes the place of the mode row: it is not a notice, and the mode stays unread.
+        if not stripped or re.search(r'paste again to expand', stripped, re.I) or shell and stripped == CLAUDE_SHELL_HINT:
             continue
         agent = AGENT.match(line)
         # A narrow pane puts one space after the name; the row is still an agent, not a notice.

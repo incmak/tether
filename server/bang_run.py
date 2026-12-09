@@ -1,6 +1,8 @@
 """Read the live output of a Claude bang command from a pane capture."""
 import re
 
+from terminal_input import claude_shell_row
+
 
 RULE = re.compile(r'^\s*─{3,}')
 BACKGROUND = re.compile(r'^\s+\(ctrl\+b.*to run in background\)\s*$')
@@ -15,8 +17,9 @@ def extract(screen: str) -> dict | None:
     if not isinstance(screen, str):
         return None
     lines = screen.splitlines()
+    # The input row: "❯", or "!" while the next draft is a shell command (terminal_input.claude_shell_row).
     prompts = [i for i, line in enumerate(lines)
-               if line.startswith('❯') and i and RULE.match(lines[i - 1])]
+               if (line.startswith('❯') or claude_shell_row(lines, i)) and i and RULE.match(lines[i - 1])]
     if not prompts:
         return None
     stop = prompts[-1] - 1

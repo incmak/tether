@@ -57,6 +57,9 @@ def fingerprints():
                                                    # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
                                                    # test_tab_tidy and test_terminal_input check them.
                                                    'codex_0.172.0_rate_nudge',
+                                                   # B1286's Claude 2.1.340 shell-mode captures:
+                                                   # test_claude_shell_mode checks them.
+                                                   'claude_2.1.340_shell_mode',
                                                    # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
                                                    # checks them.
                                                    'claude_2.1.339_full_row_wrap',

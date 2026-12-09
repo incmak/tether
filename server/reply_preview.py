@@ -5,6 +5,7 @@ import threading
 import time
 
 import paths
+from terminal_input import claude_shell_row
 
 _samples = {}
 _lock = threading.Lock()
@@ -39,7 +40,7 @@ def normalized(text):
 
 def extract(screen, width, messages):
     lines = screen.splitlines()
-    prompts = [i for i, line in enumerate(lines) if line.startswith('❯')]
+    prompts = [i for i, line in enumerate(lines) if line.startswith('❯') or claude_shell_row(lines, i)]
     if not prompts:
         return None
     stops = [i for i, line in enumerate(lines[:prompts[-1]]) if SPINNER.match(line)]
