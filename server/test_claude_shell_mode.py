@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import agents
 import bang_run
 import footer
 import injected_prompts
@@ -42,12 +43,28 @@ class ClaudeShellDraftTests(unittest.TestCase):
                 self.assertEqual([row for row in draft if row], rows)
                 self.assertTrue(getattr(draft, 'complete', True))
 
+    def test_busy_shell_box_reads_the_draft(self):
+        # Live 2.1.340: while a "!" command runs, the "!" marker turns grey (246); the rules and the hint stay 211.
+        draft = self.draft('shell_draft_busy_120col')
+        self.assertEqual([row for row in draft if row], ['!echo during'])
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, '!echo during'))
+
     def test_wrapped_shell_draft_matches_only_the_typed_message(self):
         draft = self.draft('shell_long_120col')
         self.assertEqual(len(draft), 3)
         self.assertTrue(terminal._pending_draft(draft, LONG))
         self.assertFalse(terminal._pending_draft(draft, LONG[1:]))  # the "!" is part of the message
         self.assertFalse(terminal._pending_draft(draft, LONG + ' more'))
+
+    def test_narrow_pane_shell_draft_wraps_like_typed(self):
+        # Live 2.1.340 at 59 columns: three rows, each continuation indented two spaces.
+        message = '! echo n59-draft ' + ' '.join(str(n) for n in range(1, 41)) + ' end'
+        draft = self.draft('shell_long_59col')
+        self.assertEqual(len(draft), 3)
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, message))
+        self.assertFalse(terminal._pending_draft(draft, message.replace('1 2', '1  2')))
 
     def test_shell_marker_takes_no_text_cell(self):
         # Live 2.1.340 at 120 columns: 116 text cells fit after "!", and one more character wraps.
@@ -89,6 +106,28 @@ class ClaudeShellDraftTests(unittest.TestCase):
                 self.assertFalse(draft.complete)
                 self.assertFalse(terminal._pending_draft(draft, '!echo hi'))
 
+    def test_shell_row_refuses_a_partial_layout(self):
+        styled = screen('shell_draft_120col').split('\n')
+        lines = terminal.ANSI_SGR.sub('', '\n'.join(styled)).split('\n')
+        row = terminal.claude_prompt_row(lines)
+        hint = max(i for i, line in enumerate(lines) if line.strip() == terminal.CLAUDE_SHELL_HINT)
+        self.assertTrue(terminal.claude_shell_row(lines, row, '\n'.join(styled)))
+        cases = {
+            'extra rule above the hint': styled[:hint] + [styled[row + 1]] + styled[hint:],
+            'a row after the hint': styled[:hint + 1] + ['  more text'] + styled[hint + 1:],
+            'rules and hint not in the shell colour': [line.replace('38;5;211', '38;5;244') for line in styled],
+            'marker in another colour': styled[:row] + ['\x1b[38;5;196m' + styled[row]] + styled[row + 1:],
+        }
+        for name, broken in cases.items():
+            with self.subTest(name):
+                text = '\n'.join(broken)
+                broken_lines = terminal.ANSI_SGR.sub('', text).split('\n')
+                self.assertFalse(terminal.claude_shell_row(broken_lines, row, text))
+                with patch.object(terminal, 'capture', return_value=text):
+                    draft = terminal.prompt_draft(self.entry)
+                self.assertFalse(draft.complete)
+                self.assertFalse(terminal._pending_draft(draft, '!echo hi'))
+
     def test_sent_shell_command_in_history_is_not_the_box(self):
         lines = plain('shell_long_sent_120col').splitlines()
         row = terminal.claude_prompt_row(lines)
@@ -109,6 +148,18 @@ class ClaudeShellScreenTests(unittest.TestCase):
                 entry = {'id': '%1800', 'agent': 'claude'}
                 self.assertIsNone(terminal.attention(entry, text, False, now=0, styled_screen=screen(name),
                                                      read_only=True))
+
+    def test_stop_sees_a_working_turn_behind_the_shell_box(self):
+        # Live 2.1.340: Stop needs the spinner above the box; a shell draft must not hide it.
+        self.assertTrue(terminal.claude_screen_working(plain('shell_streaming_120col')))
+
+    def test_tall_shell_draft_needs_no_attention(self):
+        lines = plain('shell_long_120col').split('\n')
+        row = max(i for i, line in enumerate(lines) if line.startswith('!'))
+        tall = lines[:row + 1] + [f'  more{n:02}' for n in range(20)] + lines[row + 1:]
+        self.assertTrue(terminal.claude_shell_row(tall, row + 0))
+        entry = {'id': '%1800', 'agent': 'claude'}
+        self.assertIsNone(terminal.attention(entry, '\n'.join(tall), False, now=0, read_only=True))
 
     def test_reply_preview_and_bang_run_stop_at_the_shell_box(self):
         working = plain('shell_working_120col')
@@ -179,6 +230,14 @@ class ClaudeShellSendTests(unittest.TestCase):
 
 
 class ClaudeShellTranscriptTests(unittest.TestCase):
+    def setUp(self):
+        # A refused record waits out the 5 s confirm deadline: give the module a clock the test controls.
+        self.now = 0.0
+
+        def sleep(seconds):
+            self.now += seconds
+        self.enterContext(own_time(terminal, sleep=sleep, monotonic=lambda: self.now))
+
     def test_transcript_confirms_the_bash_input_record(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'session.jsonl'
@@ -191,6 +250,24 @@ class ClaudeShellTranscriptTests(unittest.TestCase):
             self.assertEqual(terminal._confirm_transcript(entry, '! echo hi', anchor), 'submitted')
             with self.assertRaises(terminal.DeliveryUncertain):
                 terminal._confirm_transcript(entry, '! echo bye', anchor)
+            # Records Claude writes itself, or from another source, are not the person's command.
+            for flag in ({'isMeta': True}, {'isSidechain': True}, {'isCompactSummary': True},
+                         {'turnOrigin': 'scheduled'}):
+                with self.subTest(flag=flag):
+                    path.write_text('')
+                    anchor = injected_prompts.anchor(entry)
+                    path.write_text(json.dumps({**record, **flag}) + '\n')
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal._confirm_transcript(entry, '! echo hi', anchor)
+
+
+class ClaudeShellHistoryTests(unittest.TestCase):
+    def test_chat_keeps_the_command_as_typed_and_decodes_only_output(self):
+        # Live 2.1.340: the input "echo \"a&b\" <<< x" is stored as typed; the output "a&b" as "a&amp;b".
+        command = agents.task_notice("<bash-input> echo '&lt;' \"a&b\"</bash-input>", 0, None)
+        self.assertEqual(command['text'], "! echo '&lt;' \"a&b\"")
+        output = agents.task_notice('<bash-stdout>&lt;\na&amp;b</bash-stdout><bash-stderr></bash-stderr>', 1, None)
+        self.assertEqual(output['text'], '<\na&b')
 
 
 if __name__ == '__main__':

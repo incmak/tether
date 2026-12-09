@@ -1005,7 +1005,9 @@ def task_notice(text, index, time):
         title = 'Subagent report' if peer[1] == 'agent-message' else 'From ' + (name[1] if name else 'another session')
         return {'id': str(index), 'role': 'assistant', 'kind': 'peer', 'title': title, 'text': peer_text(peer[3]), 'time': time}
     if text.lstrip().startswith('<bash-'):
-        parts = dict((kind, html.unescape(activity.ANSI.sub('', value)).strip()) for kind, value in BASH.findall(text))
+        # Claude 2.1.340 stores the typed command as typed and escapes only the output (&amp;, &lt;).
+        parts = dict((kind, (activity.ANSI.sub('', value) if kind == 'input' else html.unescape(activity.ANSI.sub('', value))).strip())
+                     for kind, value in BASH.findall(text))
         if 'input' in parts:
             return {'id': str(index), 'role': 'user', 'text': '! ' + parts['input'], 'time': time}
         output = '\n'.join(part for part in (parts.get('stdout'), parts.get('stderr')) if part)

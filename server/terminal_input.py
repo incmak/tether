@@ -1066,25 +1066,73 @@ def claude_input_box_bottom(lines, row, *, draft_layout=False):
 # "!" as typed ("! echo hi" shows "!\xa0 echo hi"). The hint "! for shell mode" replaces the mode row under the box.
 CLAUDE_SHELL_ROW = re.compile(r'!(?:\xa0|$)')
 CLAUDE_SHELL_HINT = '! for shell mode'
+CLAUDE_SHELL_COLOUR = 211  # 38;5;211: both box rules and the hint, in every state (a normal box has 244 rules)
+CLAUDE_MARKER_COLOURS = (211, 246)  # the "!" marker: 211 idle, 246 while Claude or a "!" command runs
 
 
-def claude_shell_row(lines, row):
-    """True only for Claude's shell-mode input row: the "!" row in a verified input box (claude_input_box) with the
-    shell-mode hint as a row under its closing rule. A "! cmd" row in the chat has no rules around it."""
+def _sgr_foreground(sequence, foreground):
+    """The foreground colour after one SGR sequence: a 256-colour index, a basic colour code, or None (default)."""
+    codes = [int(code or 0) for code in sequence[2:-1].split(';')]
+    at = 0
+    while at < len(codes):
+        code = codes[at]
+        if code in (38, 48, 58) and at + 1 < len(codes):
+            count = 2 if codes[at + 1] == 5 else 4 if codes[at + 1] == 2 else 0
+            if code == 38:
+                foreground = codes[at + 2] if count == 2 and at + 2 < len(codes) else None
+            at += count + 1
+            continue
+        if code in (0, 39):
+            foreground = None
+        elif 30 <= code <= 37 or 90 <= code <= 97:
+            foreground = code
+        at += 1
+    return foreground
+
+
+def _row_foreground(styled, row):
+    """The foreground colour of the first visible character on a styled row. SGR state crosses rows."""
+    foreground = None
+    for index, text in enumerate(styled.split('\n')[:row + 1]):
+        for part in re.split(r'(\x1b\[[0-9;]*m)', text):
+            if ANSI_SGR.fullmatch(part):
+                foreground = _sgr_foreground(part, foreground)
+            elif index == row and part.strip():
+                return foreground
+    return None
+
+
+def claude_shell_row(lines, row, styled=None):
+    """True only for Claude's shell-mode input row, in one layout: the "!" row right under the top rule, continuation
+    rows indented two spaces, the closing rule, then only status rows (no other rule) and the shell-mode hint as the
+    last row. With the styled capture, both rules and the hint must also be in the shell colour, and the "!" in a
+    marker colour. A "! cmd" row in the
+    chat has no rules around it; anything else is refused."""
     if row is None or not 0 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]):
         return False
-    bottom = claude_input_box_bottom(lines, row)
+    bottom = claude_input_box_bottom(lines, row, draft_layout=True)
     if bottom is None:
         return False
-    return any(line.strip() == CLAUDE_SHELL_HINT for line in lines[bottom + 1:])
+    below = lines[bottom + 1:]
+    while below and not below[-1].strip():
+        below.pop()
+    if not below or below[-1].rstrip() != '  ' + CLAUDE_SHELL_HINT:
+        return False
+    if any(line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')) for line in below[:-1]):
+        return False
+    if styled is not None:
+        top = max(i for i in range(row) if lines[i].strip())
+        return (_row_foreground(styled, row) in CLAUDE_MARKER_COLOURS
+                and all(_row_foreground(styled, at) == CLAUDE_SHELL_COLOUR for at in (top, bottom, bottom + len(below))))
+    return True
 
 
-def claude_prompt_row(lines):
+def claude_prompt_row(lines, styled=None):
     """The row of Claude's input marker: the last "❯" row, or a verified shell-mode row below it (claude_shell_row).
     The caller still verifies the box around a "❯" row."""
     row = next((i for i in reversed(range(len(lines))) if lines[i].startswith('❯')), None)
     shell = next((i for i in reversed(range(len(lines))) if CLAUDE_SHELL_ROW.match(lines[i])), None)
-    if shell is not None and (row is None or shell > row) and claude_shell_row(lines, shell):
+    if shell is not None and (row is None or shell > row) and claude_shell_row(lines, shell, styled):
         return shell
     return row
 
@@ -2195,8 +2243,7 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif parse_screen(_has_input_hint, lines, entry['agent']):
         reason = 'prompt'
     elif (marker and not working and lines and not any(line.startswith(marker) for line in lines[-15:])
-          and not (entry['agent'] == 'claude' and (row := claude_prompt_row(lines)) is not None
-                   and row >= len(lines) - 15 and claude_shell_row(lines, row))):
+          and not (entry['agent'] == 'claude' and claude_shell_row(lines, claude_prompt_row(lines)))):
         reason = 'no-input-box'
     key = entry['id']
     seen = _attention_seen.get(key)
@@ -3715,7 +3762,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     markers = PROMPT_MARKERS[agent]
     lines = screen.removesuffix('\n').split('\n') if agent != 'antigravity' else screen.splitlines()
     if agent == 'claude':
-        start = claude_prompt_row(lines)
+        start = claude_prompt_row(lines, styled)  # the shell row must also match its colours before any key
     else:
         start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
     # The "!" of a shell-mode draft is the marker; the rows below put it back so the draft reads as typed.
@@ -5153,6 +5200,9 @@ def _transcript_prompt(agent, record):
 
 def _claude_shell_input(record):
     """The typed "!" command of a Claude 2.1.340 shell-mode record: "!" plus the text inside <bash-input>."""
+    if (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
+            or record.get('turnOrigin') == 'scheduled'):
+        return None  # the same sources agents.person_prompt refuses
     message = record.get('message') if record.get('type') == 'user' else None
     content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
     if isinstance(content, str) and content.startswith('<bash-input>') and content.endswith('</bash-input>'):
