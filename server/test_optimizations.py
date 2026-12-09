@@ -310,36 +310,45 @@ class LauncherTests(unittest.TestCase):
 
     def test_claude_merges_settings_and_explicit_autocompact_takes_precedence(self):
         opts.compile_launch()
-        for args, cap in [(['--effort', 'xhigh', '--autocompact=300k'], None), (['--', '--autocompact'], 200000)]:
+        # B1268: no hard effort cap. A start without --effort begins at the default; its own --effort wins.
+        for args, cap, effort in [(['--effort', 'xhigh', '--autocompact=300k'], None, None),
+                                  (['--effort=max', 'prompt'], 200000, None),
+                                  (['--', '--autocompact', '--effort', 'max'], 200000, opts.DEFAULT_EFFORT)]:
             project = json.loads(launcher.claude_args(self.pid, args)[1])
             global_settings = json.loads(launcher.claude_plain_args(args)[1])
             for settings in (project, global_settings):
                 self.assertEqual(settings['advisorModel'], 'advisor')
                 self.assertEqual(settings.get('autoCompactWindow'), cap)
-                self.assertEqual(settings['maxEffortLevel'], 'high')
+                self.assertEqual(settings.get('effortLevel'), effort)
+                self.assertNotIn('maxEffortLevel', settings)
             self.assertIn('hooks', project)
             self.assertIn('permissions', project)
         with patch.object(opts, 'optimization_args', return_value=({'permissions': None, 'advisorModel': 'wrong'}, [])):
             project = json.loads(launcher.claude_args(self.pid, [])[1])
             self.assertIsInstance(project['permissions'], dict)
             self.assertEqual(project['advisorModel'], 'advisor')
-        self.assertEqual(metrics.recent_launches(datetime.now(timezone.utc))[0]['applied'], ['claude-effort-cap'])
+        # Each start records what Tether set: no effort row when the start named its own effort.
+        self.assertEqual([row['applied'] for row in metrics.recent_launches(datetime.now(timezone.utc))],
+                         [[], [], ['claude-trim'], ['claude-trim'], ['claude-trim', 'claude-effort-cap'],
+                          ['claude-trim', 'claude-effort-cap'], []])
 
-    def test_codex_caps_cli_profile_and_config_on_every_interactive_path(self):
+    def test_codex_lowers_config_effort_and_keeps_cli_effort_on_every_interactive_path(self):
         self.config('model_reasoning_effort = "max"\nplan_mode_reasoning_effort = "ultra"\n')
         # Codex 0.172.0 reads -p NAME from $CODEX_HOME/NAME.config.toml, not from [profiles.NAME].
         (paths.codex_mcp_path().parent / 'small.config.toml').write_text('model_reasoning_effort = "medium"\n')
         opts.compile_launch()
+        # B1268: an effort on the command line is the start's own choice and passes, also xhigh and max.
         cases = [
             (None, ['-p', 'small', 'prompt'],
-             ['-c', 'plan_mode_reasoning_effort="high"', '-c', 'developer_instructions="Rules"', '-p', 'small', 'prompt']),
+             ['-c', 'plan_mode_reasoning_effort="medium"', '-c', 'developer_instructions="Rules"', '-p', 'small',
+              'prompt']),
             (self.pid, ['resume', '--config=model_reasoning_effort="low"', '-cmodel_reasoning_effort=xhigh',
                         '--config', 'plan_mode_reasoning_effort=max'],
              ['-c', r'developer_instructions="Project\n\nRules"', '--add-dir', '/project',
-              'resume', '--config=model_reasoning_effort="low"', '-cmodel_reasoning_effort="high"',
-              '--config', 'plan_mode_reasoning_effort="high"']),
+              'resume', '--config=model_reasoning_effort="low"', '-cmodel_reasoning_effort=xhigh',
+              '--config', 'plan_mode_reasoning_effort=max']),
             (self.pid, ['-c', 'developer_instructions=3'],
-             ['-c', 'model_reasoning_effort="high"', '-c', 'plan_mode_reasoning_effort="high"',
+             ['-c', 'model_reasoning_effort="medium"', '-c', 'plan_mode_reasoning_effort="medium"',
               '--add-dir', '/project', '-c', 'developer_instructions=3']),
         ]
         for pid, args, tail in cases:
@@ -348,12 +357,13 @@ class LauncherTests(unittest.TestCase):
                                  ['-c', 'model_auto_compact_token_limit=200000', *tail])
         self.instruction.return_value = None
         self.assertEqual(launcher.codex_args(None, ['fork', '--last']),
-                         ['-c', 'model_auto_compact_token_limit=200000', '-c', 'model_reasoning_effort="high"',
-                          '-c', 'plan_mode_reasoning_effort="high"', 'fork', '--last'])
+                         ['-c', 'model_auto_compact_token_limit=200000', '-c', 'model_reasoning_effort="medium"',
+                          '-c', 'plan_mode_reasoning_effort="medium"', 'fork', '--last'])
         self.assertEqual(launcher.codex_args(None, ['exec', 'prompt']), ['exec', 'prompt'])
         rows = metrics.recent_launches(datetime.now(timezone.utc))
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0]['applied'], ['codex-trim', 'codex-plan-effort-cap'])
+        self.assertEqual(rows[1]['applied'], ['codex-trim'])
         self.assertEqual(rows[-1]['applied'], ['codex-trim', 'codex-effort-cap', 'codex-plan-effort-cap'])
 
     def test_first_compile_records_created_so_defaults_have_a_baseline(self):
@@ -369,14 +379,20 @@ class LauncherTests(unittest.TestCase):
         home = paths.codex_mcp_path().parent
         self.instruction.return_value = None
         opts.compile_launch()
-        # Review B1184 round 1, probe a: a medium profile under an xhigh config stays medium.
+        # Review B1184 round 1, probe a: a low profile under an xhigh config stays low.
         self.config('model_reasoning_effort = "xhigh"\n')
-        (home / 'foundry.config.toml').write_text('model_reasoning_effort = "medium"\n')
-        self.assertNotIn('model_reasoning_effort="high"', ' '.join(launcher.codex_args(None, ['-p', 'foundry'])))
-        # Probe b: an xhigh profile under a high config is capped.
-        self.config('model_reasoning_effort = "high"\n')
+        (home / 'foundry.config.toml').write_text('model_reasoning_effort = "low"\n')
+        self.assertNotIn('model_reasoning_effort=', ' '.join(launcher.codex_args(None, ['-p', 'foundry'])))
+        # Probe b: an xhigh profile under a medium config starts at the default.
+        self.config('model_reasoning_effort = "medium"\n')
         (home / 'foundry.config.toml').write_text('model_reasoning_effort = "xhigh"\n')
-        self.assertIn('model_reasoning_effort="high"', launcher.codex_args(None, ['-p', 'foundry']))
+        self.assertIn('model_reasoning_effort="medium"', launcher.codex_args(None, ['-p', 'foundry']))
+        # B1268: a high config.toml (Mak's) starts at medium; a start that names xhigh keeps it.
+        self.config('model_reasoning_effort = "high"\n')
+        self.assertIn('model_reasoning_effort="medium"', launcher.codex_args(None, []))
+        explicit = launcher.codex_args(None, ['-c', 'model_reasoning_effort=xhigh'])
+        self.assertIn('model_reasoning_effort=xhigh', explicit)
+        self.assertNotIn('model_reasoning_effort="medium"', explicit)
 
     def test_codex_connector_off_only_for_a_server_the_launch_defines(self):
         # Review B1184 round 1: Codex 0.172.0 stops at start on mcp_servers.NAME.enabled=false for an unknown NAME.
@@ -396,13 +412,13 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('mcp_servers.profiled.enabled=false', ' '.join(launcher.codex_args(None, ['-p', 'p'])))
         self.assertNotIn('mcp_servers', ' '.join(launcher.codex_args(None, ['--ignore-user-config'])))
 
-    def test_unreadable_codex_config_leaves_cli_cap_and_trim_in_place(self):
+    def test_unreadable_codex_config_leaves_cli_effort_and_trim_in_place(self):
         self.config('not valid TOML')
         opts.compile_launch()
         self.instruction.return_value = None
         self.assertEqual(launcher.codex_args(None, ['--config', 'plan_mode_reasoning_effort=ultra']),
                          ['-c', 'model_auto_compact_token_limit=200000', '--config',
-                          'plan_mode_reasoning_effort="high"'])
+                          'plan_mode_reasoning_effort=ultra'])
 
     def test_optimization_failure_does_not_discard_existing_launch_context(self):
         for broken in (None, {'version': 7}, {'version': 1, 'claude': {'settings': ['bad']}, 'codex': {}}):

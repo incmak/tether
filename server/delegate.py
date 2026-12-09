@@ -26,6 +26,8 @@ CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('h
                  ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
                  ('claude-haiku-5-5', 'Haiku 5.5')]
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+# A reviewer tab with no effort of its own starts at high (Mak, 2026-12-09: high for bug fixes and all reviews).
+REVIEW_EFFORT = 'high'
 
 
 def task_models(home=None, codex_signin=None):
@@ -388,8 +390,11 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     prompt = (reviewer_prompt(entry, body['message'], recent_text) if review == 'new' else
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
     path = write_prompt(prompt)
+    effort = body.get('effort')
+    if effort is None and review == 'new' and agent in ('claude', 'codex'):
+        effort = REVIEW_EFFORT
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=body.get('effort'), credential=credential,
+                             effort=effort, credential=credential,
                              agent_started=owner is not None or review == 'new')
     try:
         # The pty buffers input even while the new shell starts.

@@ -792,6 +792,21 @@ class LaunchTests(unittest.TestCase):
                     self.assertEqual(launch.call_args.kwargs['model'], 'selected')
                     self.assertEqual(launch.call_args.kwargs['effort'], 'high')
 
+    def test_reviewer_without_effort_starts_at_high_and_any_named_effort_passes(self):
+        # B1268 (Mak, 2026-12-09): high for all reviews; xhigh or max when a review requires it; others keep the default.
+        cases = [('claude', 'new', None, 'high'), ('codex', 'new', None, 'high'), ('claude', 'new', 'max', 'max'),
+                 ('codex', 'new', 'xhigh', 'xhigh'), ('claude', False, None, None), ('codex', 'source', None, None),
+                 ('claude', False, 'xhigh', 'xhigh')]
+        for agent, review, effort, expected in cases:
+            fields = dict(agent=agent, review=review, **({'effort': effort} if effort else {}))
+            with self.subTest(**fields), \
+                    patch.object(delegate, 'new_window_after', return_value='%13'), \
+                    patch.object(delegate.codex_provider, 'launch_profile', return_value=None), \
+                    patch.object(delegate.review_links, 'add'), \
+                    patch.object(delegate, 'launch_command', return_value='launch') as launch:
+                delegate.start(entry(), body(**fields), '/project', run=Mock())
+                self.assertEqual(launch.call_args.kwargs['effort'], expected)
+
     def test_prompt_files_are_private_unique_and_old_files_are_pruned(self):
         directory = self.root / 'delegate'
         directory.mkdir(mode=0o755)

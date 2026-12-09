@@ -550,10 +550,10 @@
    "optimizations": [
     {
      "id": "effort-ceiling",
-     "name": "Effort Ceiling",
+     "name": "Effort by Job",
      "kind": "launch",
-     "summary": "Cap reasoning effort at high. Extra high and max stay off.",
-     "description": "Extra high and max effort think much longer for each answer. The cost rules say agents never use them. Effort Ceiling enforces that at launch, including when a reviewer or helper asks for more.",
+     "summary": "New tabs start at medium effort. Reviewers start at high. A start that asks for more gets it.",
+     "description": "Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all reviews, xhigh or max when a review or task requires it (say why). Extra high and max think much longer for each answer. Effort by Job sets only the level a tab starts at. It never blocks a higher level.",
      "source": null,
      "switch": true,
      "effective": true,
@@ -562,16 +562,16 @@
      "since": "2026-12-08T09:12:00Z",
      "settings_group": null,
      "not_covered": [
-      "Codex: Tether sets high at launch. If you pick a higher effort inside a Codex tab, Codex uses it.",
-      "Claude Code: the cap holds for the whole tab, also for /effort and subagents."
+      "A start with its own effort keeps it: --effort for Claude Code, model_reasoning_effort for Codex. Reviewer tabs start at high.",
+      "Inside a tab, /effort in Claude Code and the model picker in Codex change the level."
      ],
      "note": null,
      "items": [
       {
        "id": "claude-effort-cap",
-       "name": "Claude Code effort cap: high",
+       "name": "Claude Code starts at medium",
        "agent": "claude",
-       "mechanism": "--settings {\"maxEffortLevel\": \"high\"}",
+       "mechanism": "--settings {\"effortLevel\": \"medium\"}",
        "switch": true,
        "default_on": true,
        "effective": true,
@@ -580,9 +580,9 @@
       },
       {
        "id": "codex-effort-cap",
-       "name": "Codex effort: high when set higher",
+       "name": "Codex starts at medium when its config sets more",
        "agent": "codex",
-       "mechanism": "-c model_reasoning_effort=\"high\"",
+       "mechanism": "-c model_reasoning_effort=\"medium\"",
        "switch": true,
        "default_on": true,
        "effective": true,
@@ -591,9 +591,9 @@
       },
       {
        "id": "codex-plan-effort-cap",
-       "name": "Codex Plan mode effort: high when set higher",
+       "name": "Codex Plan mode starts at medium when its config sets more",
        "agent": "codex",
-       "mechanism": "-c plan_mode_reasoning_effort=\"high\"",
+       "mechanism": "-c plan_mode_reasoning_effort=\"medium\"",
        "switch": false,
        "default_on": true,
        "effective": false,

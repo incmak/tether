@@ -24,12 +24,12 @@ const ROLES: Record<Role, { title: string; purpose: string; agents: Agent[] }> =
 }
 const AUTO: Record<Tier, string> = {
   critical: 'The other agent, its strongest model, high effort.',
-  normal: 'The other agent, its default model, medium effort.',
+  normal: 'The other agent, its default model, high effort.',
   light: 'No reviewer tab. The agent checks its own change.',
 }
 const AUTO_SUMMARY: Record<Tier, string> = {
   critical: 'Auto: the other agent, strongest model, high effort',
-  normal: 'Auto: the other agent, default model, medium effort',
+  normal: 'Auto: the other agent, default model, high effort',
   light: 'Auto: no reviewer. The agent checks its own change',
 }
 const AGENT_NAME: Record<Agent, string> = { auto: 'Auto', claude: 'Claude', codex: 'Codex', none: 'Off' }
@@ -137,7 +137,7 @@ function HelperSheet({ role, data, value, busy, onChange, onClose }: { role: Rol
     const merged = { ...value, ...next } as Reviewer
     if (merged.agent !== value.agent) {
       merged.model = merged.agent === 'auto' || merged.agent === 'none' ? (reviewer ? 'auto' : 'latest') : 'latest'
-      merged.effort = merged.agent === 'none' || merged.agent === 'auto' ? 'auto' : value.agent === 'none' || value.agent === 'auto' ? (role === 'normal' ? 'medium' : 'high') : value.effort
+      merged.effort = merged.agent === 'none' || merged.agent === 'auto' ? 'auto' : value.agent === 'none' || value.agent === 'auto' ? 'high' : value.effort
     }
     if (merged.effort !== 'auto' && !efforts(data, merged.agent, merged.model).includes(merged.effort)) merged.effort = 'auto'
     onChange(merged)
@@ -167,7 +167,7 @@ function HelperSheet({ role, data, value, busy, onChange, onClose }: { role: Rol
     </fieldset>}
     {provider && options.length > 0 && <fieldset className="choice helper-field" disabled={busy}><legend>Effort</legend>
       <div className="segmented effort-levels">{['auto', ...options].map(effort => <label key={effort}><input type="radio" name={`${id}-effort`} value={effort} checked={value.effort === effort} onChange={() => pick({ effort })} /><span>{effortLabel(effort)}</span></label>)}</div>
-      <p className="setting-note">Higher effort answers better and takes longer. Auto uses the model default. While Effort Ceiling is on (Settings › Optimizations), new tabs run at High at most.</p>
+      <p className="setting-note">Higher effort answers better and takes longer. Auto: new tabs start at Medium and reviewers at High (Effort by Job in Settings › Optimizations).</p>
     </fieldset>}
     <p className="visually-hidden" role="status">{busy ? 'Saving' : 'Saved'}</p>
     <button type="button" className="primary create-button" onClick={onClose}>Done</button>

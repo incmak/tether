@@ -23,9 +23,11 @@ Mak approved these rules to cut agent usage. They stay after the test pause ends
 1. Review rounds: one round for a normal fix. A risky fix gets at most 3 rounds: it presses keys in terminals, or it
    touches login, security or deploy. Put findings after the last round in the backlog; they do not block.
    After the last round, end the review with `agent_tab_cli.py stop`.
-2. Models: Opus is the worker and the Claude reviewer, at high effort. Never use xhigh or max effort. Use Fable only
-   when Mak asks for it or for a critical review. Use Sonnet only for small side jobs: lookups, test probes, small UI
-   nits.
+2. Models: Opus is the worker and the Claude reviewer. Effort: medium for feature work with a clear scope and for
+   side jobs, high for bug fixes and all reviews, xhigh or max when a review or task requires it (say why). Tether
+   starts a tab with no effort at medium and a reviewer tab at high, and does not block a higher effort (B1268).
+   Use Fable only when Mak asks for it or for a critical review. Use Sonnet only for small side jobs: lookups, test
+   probes, small UI nits.
 3. One backlog item per tab. Close the tab when its item is done. Start the next item in a new tab.
 4. Backlog picking: run `agent_backlog_cli.py next`. Its first word says what to do:
    - `priority`: take one of the listed items first. Mak marked them.
