@@ -1399,11 +1399,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const [planSheet, setPlanSheet] = useState(false)
   // The model popover: open (true) or anchored at the pill (Anchor). A phone gets the bottom sheet.
   const [modelSheet, setModelSheet] = useState<boolean | Anchor>(false)
-  // What this tab waits on (B1248): a composer pill; its list opens for this pane only and closes when the pane changes.
+  // What this tab waits on (B1248): a composer pill and the list it opens, anchored at the pill or true for the phone sheet.
+  // Chat remounts for each pane (App.tsx key), so the list never carries to another tab. When nothing is left to wait on,
+  // the list closes for good: a later started tab or watch brings the pill back, not the list (B1264).
   const waitingFor = waitingOn(activePane, allPanes)
-  const [waitList, setWaitList] = useState<{ pane: string; at: Anchor | true } | null>(null)
-  const waitOpen = waitList?.pane === activePane.id && waitingFor ? waitList.at : false
-  const waitPill = waitingFor && <WaitingPill waiting={waitingFor} open={!!waitOpen} onToggle={at => setWaitList(at ? { pane: activePane.id, at } : null)} />
+  const [waitList, setWaitList] = useState<Anchor | true | null>(null)
+  if (waitList && !waitingFor) setWaitList(null)
+  const waitPill = waitingFor && <WaitingPill waiting={waitingFor} open={!!waitList} onToggle={at => setWaitList(at || null)} />
   const [continueSheet, setContinueSheet] = useState(false)
   const [modeMenu, setModeMenu] = useState(false)
   const modeButton = useRef<HTMLButtonElement>(null)
@@ -1908,7 +1910,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
       onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
-    {waitingFor && waitOpen && <WaitingList waiting={waitingFor} at={waitOpen === true ? undefined : waitOpen} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
+    {waitingFor && waitList && <WaitingList waiting={waitingFor} at={waitList === true ? undefined : waitList} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Vertex AI · Friday Google Cloud project' && <p className="agy-billing">Vertex AI test tab · billed to the Friday Google Cloud project</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}

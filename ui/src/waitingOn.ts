@@ -65,7 +65,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 /** The composer badge (B1248): the count, the mark that must show without opening it, and its accessible name.
  * A tab that needs you wins the mark; else a stopped tab or a watch that stopped after crashes.
- * "Waiting on 3: 1 tab, 2 watches. 1 needs you" */
+ * The name starts with the text the pill shows (WCAG 2.5.3): "3 waiting: 1 tab, 2 watches. 1 needs you" */
 export function waitingBadge(waiting: WaitingOn) {
   const needs = waiting.tabs.filter(tab => tab.state === 'needs').length
   const stopped = waiting.tabs.filter(tab => tab.state === 'stopped').length + waiting.watches.filter(watch => watch.state === 'failed').length
@@ -73,5 +73,5 @@ export function waitingBadge(waiting: WaitingOn) {
   const parts = [waiting.tabs.length ? plural(waiting.tabs.length, 'tab', 'tabs') : '', waiting.watches.length ? plural(waiting.watches.length, 'watch', 'watches') : ''].filter(Boolean)
   const alerts = [needs ? `${needs} ${needs === 1 ? 'needs' : 'need'} you` : '', stopped ? `${stopped} stopped` : ''].filter(Boolean)
   const mark: WaitState | null = needs ? 'needs' : stopped ? 'stopped' : null
-  return { total, mark, label: `Waiting on ${total}: ${parts.join(', ')}${alerts.length ? `. ${alerts.join(', ')}` : ''}` }
+  return { total, mark, label: `${total} waiting: ${parts.join(', ')}${alerts.length ? `. ${alerts.join(', ')}` : ''}` }
 }
