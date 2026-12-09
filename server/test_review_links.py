@@ -8991,6 +8991,24 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(len(self.requests()), 2)
                 self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[1])
 
+    def test_review_it_link_asks_only_for_a_commit_newer_than_its_start(self):
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                link, = self.links()
+                self.file.write_text(json.dumps([dict(link, done_base=self.HASH)]))  # as delegate.start saves it
+                self.finished_turn('I read the code. No change was needed.\n\nNeeds you: no', self.HASH)
+                self.send.assert_not_called()
+                self.finished_turn('Committed the fix.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 1)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[0])
+        review_links.add(worker='%91', reviewer='%92', reviewer_thread=None, name='New tab', agent='claude',
+                         source=True, done_base=self.HASH)
+        self.assertEqual(next(row for row in self.links() if row['worker'] == '%91')['done_base'], self.HASH)
+
     def test_findings_fix_and_commit_send_one_request_per_reported_commit(self):
         rows = self.file.read_bytes()
         for agent in ('claude', 'codex'):

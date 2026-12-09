@@ -18,6 +18,7 @@ import injected_prompts
 import model_catalog
 import paths
 import review_links
+import review_scope
 import sleep_state
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
@@ -400,8 +401,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                              name=source_title(entry), agent=entry['agent'], seen_working=True,
                              worker_thread=helper_tabs._thread(entry))
         elif review == 'source':
+            # B1267: the new tab's first done turn asks only for a commit newer than the one it starts from.
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
-                             name=name, agent=agent, source=True)
+                             name=name, agent=agent, source=True, done_base=review_scope.head(folder))
     except Exception as exc:
         if review:
             try:

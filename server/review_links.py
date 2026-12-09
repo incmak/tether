@@ -830,12 +830,15 @@ def _adopt_orphaned_counts(cap, links):
 
 
 def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False,
-        source=False):
-    """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it)."""
+        source=False, done_base=None):
+    """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it).
+    done_base: the commit the worker starts from (B1267). Its first done turn asks only for a newer commit."""
     link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread,
                 name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
     if source:
         link['source'] = True
+    if isinstance(done_base, str):
+        link['done_base'] = done_base
     key = _cap_key(link)
     with _lock:
         rows = _read()

@@ -580,13 +580,28 @@ class LaunchTests(unittest.TestCase):
                     delegate.start(entry(), body(review=review), '/project', run=run)
                 self.assertEqual(links.FILE.read_bytes(), before)
 
+    def test_source_reviewer_link_starts_at_the_new_tab_commit(self):
+        """B1267: the new tab's first done turn asks only for a commit newer than its start."""
+        repo = self.root / 'repo'
+        repo.mkdir()
+        for argv in (['init', '-q'], ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid',
+                                     'commit', '-q', '--allow-empty', '-m', 'Start']):
+            subprocess.run(['git', '-C', str(repo), *argv], check=True, capture_output=True)
+        head = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        for cwd, expected in ((str(repo), head), (str(self.root), None)):
+            with self.subTest(cwd=cwd), patch.object(delegate, 'new_window_after', return_value='%13'), \
+                    patch.object(delegate.review_links, 'add') as add:
+                delegate.start(entry(), body(review='source'), '/project', run=Mock(), cwd=cwd)
+            self.assertEqual(add.call_args.kwargs['done_base'], expected)
+
     def test_source_reviewer_with_pending_thread_stays_unpinned(self):
         for thread in (None, 'pending-123-1'):
             with patch.object(delegate, 'new_window_after', return_value='%13'), \
                     patch.object(delegate.review_links, 'add') as add:
                 delegate.start(entry(thread=thread), body(review='source'), '/project', run=Mock())
             add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=None,
-                                        name='Fix the bug', agent='claude', source=True)
+                                        name='Fix the bug', agent='claude', source=True, done_base=None)
 
     def test_name_and_cwd_overrides_and_reviewer_default_names(self):
         for request, source, expected in (
@@ -830,7 +845,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(calls[5][1:], ['send-keys', '-t', '%13', 'Enter'])
         self.assertEqual(len(calls), 6)
         add.assert_called_once_with(worker='%13', reviewer='%12', reviewer_thread=THREAD, name=name, agent='claude',
-                                    source=True)
+                                    source=True, done_base=None)
 
     def test_user_placement_is_marked_before_launch(self):
         source_group = 'g0123abcd'
