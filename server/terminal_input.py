@@ -1066,8 +1066,10 @@ def claude_input_box_bottom(lines, row, *, draft_layout=False):
 # "!" as typed ("! echo hi" shows "!\xa0 echo hi"). The hint "! for shell mode" replaces the mode row under the box.
 CLAUDE_SHELL_ROW = re.compile(r'!(?:\xa0|$)')
 CLAUDE_SHELL_HINT = '! for shell mode'
-CLAUDE_SHELL_COLOUR = 211  # 38;5;211: both box rules and the hint, in every state (a normal box has 244 rules)
+CLAUDE_SHELL_COLOUR = 211  # 38;5;211: the hint, in every state and version seen
 CLAUDE_MARKER_COLOURS = (211, 246)  # the "!" marker: 211 idle, 246 while Claude or a "!" command runs
+# Both box rules, one colour: 211 in 2.1.340; 2.1.337 keeps the normal box's grey 244 (fixture rules_244_2.1.337).
+CLAUDE_SHELL_RULE_COLOURS = (211, 244)
 
 
 def _sgr_foreground(sequence, foreground):
@@ -1104,12 +1106,11 @@ def _row_foreground(styled, row):
 
 def claude_shell_row(lines, row, styled=None):
     """True only for Claude's shell-mode input row, in one layout: the "!" row right under the top rule, continuation
-    rows indented two spaces, the closing rule, then only status rows (no other rule) and the shell-mode hint as the
-    last row. With the styled capture, both rules and the hint must also be in the shell colour, and the "!" in a
-    marker colour. A "! cmd" row in the
-    chat has no rules around it; anything else is refused."""
-    if row is None or not 0 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]):
-        return False
+    rows indented two spaces, the closing rule, then only status rows indented two spaces (no rule) and the shell-mode
+    hint as the last row. With the styled capture, the hint must also be in the shell colour, both rules in one
+    rule colour, and the "!" in a marker colour. A "! cmd" row in the chat has no rules around it; anything else is refused."""
+    if row is None or not 1 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]) or not lines[row - 1].strip():
+        return False  # the top rule sits right above the "!" row; claude_input_box_bottom checks that it is a rule
     bottom = claude_input_box_bottom(lines, row, draft_layout=True)
     if bottom is None:
         return False
@@ -1118,12 +1119,15 @@ def claude_shell_row(lines, row, styled=None):
         below.pop()
     if not below or below[-1].rstrip() != '  ' + CLAUDE_SHELL_HINT:
         return False
-    if any(line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')) for line in below[:-1]):
-        return False
+    if any(line.strip() and (not line.startswith('  ') or line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')))
+           for line in below[:-1]):
+        return False  # Claude indents every footer row two spaces; another row or rule is a different screen
     if styled is not None:
-        top = max(i for i in range(row) if lines[i].strip())
+        top = row - 1
+        rule = _row_foreground(styled, top)
         return (_row_foreground(styled, row) in CLAUDE_MARKER_COLOURS
-                and all(_row_foreground(styled, at) == CLAUDE_SHELL_COLOUR for at in (top, bottom, bottom + len(below))))
+                and _row_foreground(styled, bottom + len(below)) == CLAUDE_SHELL_COLOUR
+                and rule in CLAUDE_SHELL_RULE_COLOURS and _row_foreground(styled, bottom) == rule)
     return True
 
 
@@ -2915,12 +2919,17 @@ def _claude_composer_bounds(lines, anchor):
     return (anchor - 1, bottom) if bottom is not None else None
 
 
-def claude_screen_working(plain_screen):
-    """Read Claude's status area. Return None when the input box is hidden."""
+def claude_screen_working(plain_screen, styled=None):
+    """Read Claude's status area. Return None when the input box is hidden.
+    styled: the same frame with colours; a shell-mode box must then also match its colours (claude_shell_row)."""
     import footer  # footer imports this module
 
     lines = plain_screen.splitlines()
-    bounds = _claude_composer_bounds(lines, footer.input_anchor(lines))
+    anchor = footer.input_anchor(lines)
+    if (styled is not None and anchor is not None and CLAUDE_SHELL_ROW.match(lines[anchor])
+            and not claude_shell_row(lines, anchor, styled)):
+        return None
+    bounds = _claude_composer_bounds(lines, anchor)
     if bounds is None:
         return None
     # The status poll uses the spinner. The stricter Sleep screen check also examines the footer.
@@ -4274,7 +4283,7 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
             frame = capture(entry, run, styled=True)
             # A ✦ card can stay on screen while Claude works; Escape still interrupts the turn there.
             kind, _ = screen_key_prompt(entry, frame, run)
-            if kind or claude_screen_working(prompt_actions.plain(frame)) is not True:
+            if kind or claude_screen_working(prompt_actions.plain(frame), frame) is not True:
                 raise ScreenPromptChanged(entry)
         if duplicate:
             return {'restored': ''}
@@ -5185,7 +5194,7 @@ def _transcript_prompt(agent, record):
                 return text_content(payload.get('message')) or None
         parts = list(codex_parts(record))
         return '\n'.join(parts) if parts else None
-    if not person_prompt(record) or record.get('isAutoCompactSummary') or record.get('scheduledTaskId'):
+    if not person_prompt(record) or not _claude_person_source(record):
         return None
     if record['type'] == 'attachment':
         text = record['attachment']['prompt']
@@ -5198,14 +5207,22 @@ def _transcript_prompt(agent, record):
     return text
 
 
+def _claude_person_source(record):
+    """False for a Claude record that the person did not send, whatever its text: an automatic compact summary,
+    a scheduled task, a system or hook injection. agents.person_prompt checks the other flags and the text."""
+    from notification_priority import claude_background
+    return not (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
+                or record.get('isAutoCompactSummary') or record.get('scheduledTaskId')
+                or record.get('turnOrigin') == 'scheduled' or claude_background(record, ''))
+
+
 def _claude_shell_input(record):
-    """The typed "!" command of a Claude 2.1.340 shell-mode record: "!" plus the text inside <bash-input>."""
-    if (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
-            or record.get('turnOrigin') == 'scheduled'):
-        return None  # the same sources agents.person_prompt refuses
+    """The typed "!" command of a Claude 2.1.340 shell-mode record: "!" plus the text inside <bash-input>.
+    The record must pass the same source checks as a typed prompt."""
     message = record.get('message') if record.get('type') == 'user' else None
     content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
-    if isinstance(content, str) and content.startswith('<bash-input>') and content.endswith('</bash-input>'):
+    if (isinstance(content, str) and content.startswith('<bash-input>') and content.endswith('</bash-input>')
+            and _claude_person_source(record)):
         return '!' + content[len('<bash-input>'):-len('</bash-input>')]
     return None
 

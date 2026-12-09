@@ -2,10 +2,11 @@
 import unittest_isolated  # noqa: F401
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import agents
 import bang_run
@@ -49,6 +50,22 @@ class ClaudeShellDraftTests(unittest.TestCase):
         self.assertEqual([row for row in draft if row], ['!echo during'])
         self.assertTrue(draft.complete)
         self.assertTrue(terminal._pending_draft(draft, '!echo during'))
+
+    def test_claude_2_1_337_shell_box_has_grey_rules(self):
+        # Live 2.1.337 (most running tabs on 2026-12-10): the rules keep the normal box's grey 244; the "!" and the
+        # hint are 211 as in 2.1.340. Requiring 211 rules refused a real send there.
+        text = (FIXTURES.parent / 'claude_2.1.337_shell_mode' / 'shell_draft_120col.ansi').read_text()
+        with patch.object(terminal, 'capture', return_value=text):
+            draft = terminal.prompt_draft(self.entry)
+        self.assertEqual([row for row in draft if row], ['!echo hi'])
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, '!echo hi'))
+        # The two rules must still share one colour.
+        rows = text.split('\n')
+        mixed = '\n'.join(rows[:3] + [rows[3].replace('38;5;244', '38;5;211')] + rows[4:])
+        self.assertNotEqual(mixed, text)
+        lines = terminal.ANSI_SGR.sub('', mixed).split('\n')
+        self.assertFalse(terminal.claude_shell_row(lines, 2, mixed))
 
     def test_wrapped_shell_draft_matches_only_the_typed_message(self):
         draft = self.draft('shell_long_120col')
@@ -115,14 +132,17 @@ class ClaudeShellDraftTests(unittest.TestCase):
         cases = {
             'extra rule above the hint': styled[:hint] + [styled[row + 1]] + styled[hint:],
             'a row after the hint': styled[:hint + 1] + ['  more text'] + styled[hint + 1:],
-            'rules and hint not in the shell colour': [line.replace('38;5;211', '38;5;244') for line in styled],
+            'hint and marker not in the shell colour': [line.replace('38;5;211', '38;5;244') for line in styled],
             'marker in another colour': styled[:row] + ['\x1b[38;5;196m' + styled[row]] + styled[row + 1:],
+            'blank row between the top rule and the marker': styled[:row] + [''] + styled[row:],
+            'unindented panel row before the hint': styled[:hint] + ['Unrelated panel'] + styled[hint:],
         }
         for name, broken in cases.items():
             with self.subTest(name):
                 text = '\n'.join(broken)
                 broken_lines = terminal.ANSI_SGR.sub('', text).split('\n')
-                self.assertFalse(terminal.claude_shell_row(broken_lines, row, text))
+                at = max(i for i, line in enumerate(broken_lines) if terminal.CLAUDE_SHELL_ROW.match(line))
+                self.assertFalse(terminal.claude_shell_row(broken_lines, at, text))
                 with patch.object(terminal, 'capture', return_value=text):
                     draft = terminal.prompt_draft(self.entry)
                 self.assertFalse(draft.complete)
@@ -151,7 +171,20 @@ class ClaudeShellScreenTests(unittest.TestCase):
 
     def test_stop_sees_a_working_turn_behind_the_shell_box(self):
         # Live 2.1.340: Stop needs the spinner above the box; a shell draft must not hide it.
-        self.assertTrue(terminal.claude_screen_working(plain('shell_streaming_120col')))
+        self.assertTrue(terminal.claude_screen_working(plain('shell_streaming_120col'), screen('shell_streaming_120col')))
+
+    def test_stop_presses_no_key_when_the_shell_box_colours_differ(self):
+        # The plain frame has the spinner and the layout; the styled frame is not the shell box (rules in 244).
+        frame = screen('shell_streaming_120col').replace('38;5;211', '38;5;244')
+        self.assertIsNone(terminal.claude_screen_working(terminal.ANSI_SGR.sub('', frame), frame))
+        run = Mock()
+        with patch.object(terminal, 'capture', return_value=frame), patch.object(terminal, 'verify'), \
+                patch.object(terminal.ask_bridge, 'screen_reply', return_value=nullcontext()), \
+                patch.object(terminal, 'drop_double_escape', return_value=False), \
+                patch.object(terminal, 'escape_sent'), \
+                self.assertRaises(terminal.ScreenPromptChanged):
+            terminal.stop_turn({'id': '%0', 'agent': 'claude'}, run=run, require_working=True)
+        self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
 
     def test_tall_shell_draft_needs_no_attention(self):
         lines = plain('shell_long_120col').split('\n')
@@ -251,8 +284,11 @@ class ClaudeShellTranscriptTests(unittest.TestCase):
             with self.assertRaises(terminal.DeliveryUncertain):
                 terminal._confirm_transcript(entry, '! echo bye', anchor)
             # Records Claude writes itself, or from another source, are not the person's command.
+            # The same flags refuse a typed prompt (_transcript_prompt): one gate for both.
             for flag in ({'isMeta': True}, {'isSidechain': True}, {'isCompactSummary': True},
-                         {'turnOrigin': 'scheduled'}):
+                         {'turnOrigin': 'scheduled'}, {'isAutoCompactSummary': True}, {'scheduledTaskId': 'j1'},
+                         {'isSystemInjected': True}, {'source': 'hook'}, {'source': 'cron'},
+                         {'origin': {'kind': 'task-notification'}}):
                 with self.subTest(flag=flag):
                     path.write_text('')
                     anchor = injected_prompts.anchor(entry)
