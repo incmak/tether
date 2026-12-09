@@ -416,6 +416,7 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
 }
 
 export { Settings } from './Settings'
+export type { SettingsStart } from './Settings'
 
 // Everything the agent in this pane can use: tap a command or skill to put it in the message box.
 export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; onPick: (text: string) => void; onClose: () => void }) {

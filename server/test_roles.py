@@ -1,5 +1,6 @@
 """Role store (B1203 2b): the old stores stay the source; roles.json adds sign-ins, paid switches and limits."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -236,6 +237,82 @@ class PostTests(Base):
 
     def test_spend_raise_is_a_passkey_action(self):
         self.assertIn('spend-raise', approval.ACTIONS)
+
+
+class TodayOnlyTests(PostTests):
+    """B1250: a raise for today only. It needs the passkey, it ends at midnight (Tether time), and it never becomes
+    an every-day limit without the passkey."""
+    VERTEX = 'antigravity:vertex'
+
+    def setUp(self):
+        super().setUp()
+        import tether_zone
+        self.enterContext(patch.object(tether_zone, 'name', return_value='Asia/Kolkata'))
+
+    def body(self, usd, scope='today', limit=True):
+        return {'route': self.VERTEX, 'limit': limit, 'usd': usd, 'scope': scope}
+
+    def approved(self, body):
+        with patch.object(approval, 'require') as asked:
+            self.assertEqual(self.post(dict(body, approval={'challenge_id': 'x'})).status, 200)
+        asked.assert_called_once()
+        return asked
+
+    def refused(self, body):
+        with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)) as asked:
+            self.assertEqual(self.post(body).status, 403)
+        return asked
+
+    def free(self, body):
+        with patch.object(approval, 'require', side_effect=AssertionError('asked')):
+            handler = self.post(body)
+        self.assertEqual(handler.status, 200, handler.body)
+        return handler
+
+    def test_a_today_only_raise_needs_the_passkey_and_signs_its_scope(self):
+        asked = self.refused(self.body(35))
+        self.assertEqual(asked.call_args.args[1:3], ('spend-raise', self.body(35)))
+        self.assertEqual(roles.read()['routes'][self.VERTEX], {'limit': True, 'usd': 10.0})
+        self.refused(self.body(10, limit=False))
+        asked = self.approved(self.body(35))
+        self.assertEqual(asked.call_args.args[2]['scope'], 'today')
+        self.assertEqual(roles.read()['routes'][self.VERTEX],
+                         {'limit': True, 'usd': 35.0, 'every_day': {'limit': True, 'usd': 10.0}})
+
+    def test_a_today_only_limit_ends_at_local_midnight(self):
+        evening = datetime(2026, 12, 9, 18, tzinfo=timezone.utc).timestamp()  # 23:30 in Kolkata
+        roles.set_route(self.VERTEX, True, 35, 'today', evening)
+        self.assertEqual(roles.read(evening)['routes'][self.VERTEX]['usd'], 35.0)
+        self.assertEqual(roles.read(evening + 1799)['routes'][self.VERTEX]['usd'], 35.0)
+        self.assertEqual(roles.read(evening + 1800)['routes'][self.VERTEX], {'limit': True, 'usd': 10.0})
+        # The old row stays on disk until the next write of the route; a read never rewrites it.
+        self.assertIn('today', json.loads(roles.path().read_text())['routes'][self.VERTEX])
+
+    def test_an_every_day_write_needs_the_passkey_above_the_every_day_limit(self):
+        self.approved(self.body(35))
+        # $30 every day is less than today's $35, but more than the $10 that comes back at midnight.
+        self.refused(self.body(30, 'every-day'))
+        self.refused({'route': self.VERTEX, 'limit': True, 'usd': 30})
+        self.assertEqual(roles.read()['routes'][self.VERTEX]['usd'], 35.0)
+        # Back to the every-day limit now: a lower limit, no passkey. The today-only raise ends.
+        self.free(self.body(10, 'every-day'))
+        self.assertEqual(roles.read()['routes'][self.VERTEX], {'limit': True, 'usd': 10.0})
+        self.assertNotIn('today', json.loads(roles.path().read_text())['routes'][self.VERTEX])
+
+    def test_lowering_for_today_is_free_and_going_back_up_needs_the_passkey(self):
+        self.free(self.body(5))
+        self.assertEqual(roles.read()['routes'][self.VERTEX],
+                         {'limit': True, 'usd': 5.0, 'every_day': {'limit': True, 'usd': 10.0}})
+        self.refused(self.body(10, 'every-day'))
+        self.refused(self.body(8))
+        self.free(self.body(4))
+        self.free(self.body(4, limit=True))
+
+    def test_a_scope_the_server_does_not_know_is_refused(self):
+        for scope in ('tomorrow', None, 1):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.post(self.body(5, scope)).status, 400)
+        self.assertEqual(self.post(dict(self.body(5), until=0)).status, 400)
 
 
 if __name__ == '__main__':

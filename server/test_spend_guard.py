@@ -214,6 +214,40 @@ class GuardTests(Folder):
         with self.assertRaisesRegex(spend_guard.Paused, 'could not read the Vertex AI spend files'):
             spend_guard.check(spend_guard.VERTEX, self.now)
 
+    def test_a_today_only_raise_ends_at_midnight_for_new_launches_only(self):
+        self.counter.return_value = dict(spend_guard._blank(spend_guard.VERTEX_PRICES), usd=12.0)
+        roles.set_route(spend_guard.VERTEX, True, 35, 'today', self.now)
+        spend_guard.check(spend_guard.VERTEX, self.now)
+        row = spend_guard.status(spend_guard.VERTEX, self.now)
+        self.assertEqual((row['paused'], row['limit_usd'], row['every_day']), (False, 35.0, {'limit': True, 'usd': 10.0}))
+        # Midnight: the every-day $10 is back. The counter starts a new day too, but this run spent $12 already.
+        tomorrow = self.now + 86400
+        with self.assertRaisesRegex(spend_guard.Paused, r'\$12.00 of \$10 today. New paid launches'):
+            spend_guard.check(spend_guard.VERTEX, tomorrow)
+        row = spend_guard.status(spend_guard.VERTEX, tomorrow)
+        self.assertEqual((row['paused'], row['limit_usd'], row['every_day']), (True, 10.0, None))
+
+    def test_after_a_raise_the_new_limit_tells_mak_again(self):
+        roles.set_route(spend_guard.VERTEX, True, 4)
+        with self.assertRaises(spend_guard.Paused):
+            spend_guard.check(spend_guard.VERTEX, self.now)
+        roles.set_route(spend_guard.VERTEX, True, 5, 'today', self.now)
+        spend_guard.check(spend_guard.VERTEX, self.now)
+        self.counter.return_value = dict(spend_guard._blank(spend_guard.VERTEX_PRICES), usd=5.0)
+        for _ in range(2):
+            with self.assertRaises(spend_guard.Paused):
+                spend_guard.check(spend_guard.VERTEX, self.now)
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertEqual(self.notify.call_args.kwargs, {'go': 'spend-limits'})
+
+    def test_the_row_says_when_the_spend_is_not_whole_also_with_the_limit_off(self):
+        roles.set_route(spend_guard.VERTEX, False, 4)
+        self.counter.return_value = dict(spend_guard._blank(spend_guard.VERTEX_PRICES), unpriced=['gemini-9-new'])
+        row = spend_guard.status(spend_guard.VERTEX, self.now)
+        self.assertFalse(row['paused'])
+        self.assertIn('gemini-9-new, which Tether has no price for', row['unknown'])
+        self.assertEqual(row['name'], 'Vertex AI')
+
     def test_a_failed_push_still_refuses(self):
         roles.set_route(spend_guard.VERTEX, True, 1)
         self.notify.side_effect = OSError('push failed')

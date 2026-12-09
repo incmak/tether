@@ -38,6 +38,7 @@ import { TimeZoneSetting } from './TimeZoneSetting'
 import { UrgentCalls } from './UrgentCalls'
 import { Watches } from './Watches'
 import { OptimizationSettings } from './Optimizations'
+import { SpendLimits } from './SpendLimits'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
 
@@ -94,10 +95,12 @@ function TaskAutoClose({ api }: { api: Api }) {
   </>
 }
 
-export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; start?: 'layout-maker' | 'notifications' }) {
+/** A deep link into Settings: the layout maker, the push switch, or the spend limits (a paused paid route's push). */
+export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits'
+export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; start?: SettingsStart }) {
   const modal = useModal(true, onClose, undefined, { view: 'settings' })
   const wide = useWide()
-  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : null)
+  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : start === 'spend-limits' ? 'spend' : null)
   // The group to give focus back to when the phone returns to the index.
   const returnTo = useRef<SettingsGroup | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -148,6 +151,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('claude-advisor', 'helpers', 'Claude Code advisor', 'advisor tool advisormodel opus fable consult stronger model second opinion credits', <Field scope="This server"><GlobalClaudeAdvisor api={api} /></Field>),
     item('codex', 'helpers', 'Codex helper', 'claude delegation level model effort fast runs limits', <Field scope="This server"><GlobalCodexLevel api={api} /></Field>),
     item('optimizations', 'optimize', 'Agent optimizations', 'optimization optimizations performance cost tokens save saving context compact compaction trim effort cap ceiling xhigh max connectors mcp tools unplug reuse test tabs reviewers warm quiet wake pings watches verification gates proof rules lean right-size toolbelt recycling', <OptimizationSettings api={api} onOpenGroup={group => choose(group)} />),
+    item('spend-limits', 'spend', 'Spend limits', 'spend cost money dollars usd budget daily limit cap paid sign-in route vertex gemini api key azure foundry pause paused raise passkey today', <Field scope="This server"><SpendLimits api={api} /></Field>),
     item('commit-gate', 'gates', 'Commit gate', 'commit gate verified trailer stamp verification observe enforce block false block rate git', <Field scope="This server"><GlobalCommitGate api={api} /></Field>),
     item('auto-merge', 'gates', 'Auto-merge', 'auto merge automerge branch main worker review approved trust ladder observe enforce revert risk', <Field scope="This server"><AutoMergeSettings api={api} /></Field>),
     item('learning', 'upkeep', 'Learning from feedback', 'learn learning lessons feedback self-learning reward punishment correct mistake memory remember improve', <Field scope="This server"><LearningSettings api={api} /></Field>),
