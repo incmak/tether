@@ -806,7 +806,7 @@ def _render(pid, settings, home, group=None, backlog_project=None):
                  'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
                  f'Start tabs, sessions and reviewers with `{tab_cli} start ...` instead of tmux. '
-                 '`--review-it`: review each new tab turn. `--reviews-me`: let the new tab review you. '
+                 '`--review-it`: review each done commit. `--reviews-me`: let the new tab review you. '
                  '`--agent claude|codex`, `--name NAME`, `--cwd DIR`, `--worktree BRANCH` (new branch and folder), `--context`, '
                  '`--owner self|%N` (default: this tab; self: separate task), '
                  '`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner\'s stack; `--stack Unstacked` = none). '

@@ -124,7 +124,7 @@ class ProjectTests(unittest.TestCase):
             self.assertIn(option, text)
         self.assertIn(
             'instead of tmux. '
-            '`--review-it`: review each new tab turn. '
+            '`--review-it`: review each done commit. '
             '`--reviews-me`: let the new tab review you. ', text)
         self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
         self.assertIn(

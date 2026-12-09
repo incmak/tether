@@ -170,7 +170,9 @@ class ReviewLinksTests(unittest.TestCase):
         self.input_empty = None
         self.turn_source = None
         self.wake_open = None
-        self.turn_reply = None
+        # B1267: the worker reports the work done, so a turn with a new commit asks for a review.
+        self.final_reply = 'I fixed it.\n\nNeeds you: no'
+        self.turn_reply = lambda entry: self.final_reply
         self.request_send = None
         self.scope = None
         self.commit = None
@@ -2039,7 +2041,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.states['%21'] = 'Idle'
         for state in ('Working', 'Idle'):
             self.states['%13'] = state
-            review_links.observe([self.worker, self.reviewer, reviewer], self.status, self.send, self.reply)
+            review_links.observe([self.worker, self.reviewer, reviewer], self.status, self.send, self.reply,
+                                 turn_reply=self.turn_reply)
         self.assertEqual([call.args[0]['id'] for call in self.send.call_args_list], ['%12', '%21'])
 
     def test_store_fields_atomic_replace_and_bound(self):
@@ -2382,6 +2385,15 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe(**{'%13': 'Working'})
         self.observe(**{'%13': 'Idle'})
 
+    def request_through_resume(self):
+        """B1267: a done turn asks only for a new clean commit. Resume still asks for the work since the hold, so it is
+        the way to a request for unchanged or uncommitted work."""
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(review_links.hold('%13'))
+        self.observe(**{'%13': 'Idle'})
+        self.assertTrue(review_links.resume('%13'))
+        self.observe()
+
     def test_hold_latches_two_turns_and_resumes_with_one_request(self):
         self.bind(self.NEXT)
         self.turn_source = Mock(return_value='background')
@@ -2654,6 +2666,7 @@ class ReviewLinksTests(unittest.TestCase):
                 # A round-limit pause shows while the link is held: Mak must still see it.
                 self.assertEqual(review_links.paused(), {'%13': ['%12']} if at_limit else {})
                 self.assertTrue(review_links.resume('%13', '%12'))
+                self.bind(f'{rounds:040x}')  # B1267: the fix turn commits
                 self.request_review()
                 self.assertEqual(self.send.call_count, 1 if at_limit else 2)
         self.assertEqual(review_links.paused(), {'%13': ['%12']})
@@ -3715,7 +3728,7 @@ class ReviewLinksTests(unittest.TestCase):
         with own_time(restarted, time=self.clock, monotonic=self.clock):
             restarted.observe(self.entries, self.status, self.send, self.reply,
                               turn_source=lambda _: ('tether', 1007, finished),
-                              scope=lambda _: {'commit': 'a' * 40, 'dirty': False})
+                              scope=lambda _: {'commit': 'a' * 40, 'dirty': False}, turn_reply=self.turn_reply)
         self.assert_grant_review_requested(self.reviewer)
 
     def test_mak_grants_rounds_six_through_nine_in_two_steps(self):
@@ -5001,10 +5014,10 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_sibling_approval_preserves_an_already_counted_reply_below_the_cap(self):
         for stop_blocker in (False, True):
-            for change in (None, 'commit', 'work_mark'):
+            # B1267: only a new commit asks for a review of updated work. An edit without a commit asks nothing.
+            for change in (None, 'commit'):
                 with self.subTest(stop_blocker=stop_blocker, change=change):
                     self.bind()
-                    self.work_mark = Mock(return_value='original tree')
                     blocker, approver = self.ready_siblings(0)
                     replies = {blocker: FINDINGS}
                     self.review_reply = lambda entry, _: replies.get(entry['id'])
@@ -5013,10 +5026,7 @@ class ReviewLinksTests(unittest.TestCase):
                     if stop_blocker:
                         self.assertTrue(review_links.remove('%13', blocker))
                     if change:
-                        if change == 'commit':
-                            self.head = self.NEXT
-                        else:
-                            self.work_mark.return_value = 'updated tree'
+                        self.head = self.NEXT
                         rows = self.rows()
                         link = next(row for row in rows if row.get('reviewer') == approver)
                         link.update(awaiting=False, seen_working=True)
@@ -5140,6 +5150,7 @@ class ReviewLinksTests(unittest.TestCase):
                 if stalled:
                     self.states[sibling] = 'Working'
                 self.request_review()  # worker's response to approval
+                self.bind(self.NEXT)  # B1267: the next task ends with a new commit
                 self.request_review()  # worker starts its next task
                 link = self.links()[0]
                 self.assertTrue(link['awaiting'])
@@ -7797,7 +7808,9 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe(**{'%13': 'Working'})
             self.assertTrue(self.links()[0]['seen_working'])
             self.send.assert_not_called()
-        reply = dict(message('assistant', 'Wake handled.'),
+        # B1267: the wake turn's reply is the latest state of the work, so its "Needs you:" line decides.
+        self.reply.return_value = 'Wake handled.\n\nNeeds you: no'
+        reply = dict(message('assistant', self.reply.return_value),
                      timestamp=datetime.fromtimestamp(finished + 2, timezone.utc).isoformat())
         write_records(path, [reply], 'a')
         for _ in range(4):
@@ -8924,6 +8937,78 @@ class ReviewLinksTests(unittest.TestCase):
         self.anchored_reply = None
         self.review_reply = lambda entry, request_id: self.anchored_reply
 
+    def finished_turn(self, reply, commit, *, dirty=False):
+        """B1267: the worker ends a turn at `commit` with `reply` as its final reply in the real transcript."""
+        self.turn_reply = server.review_worker_reply
+        self.bind(commit, dirty=dirty)
+        if self.worker['agent'] == 'claude':
+            records = [claude('user', 'Work on it.'), claude_final(reply), CLAUDE_DONE]
+        else:
+            def event(kind):
+                return {'type': 'event_msg', 'payload': {'type': kind}}
+            records = [event('task_started'), codex('user', 'Work on it.'),
+                       codex('assistant', reply, phase='final_answer'), event('task_complete')]
+        write_records(Path(self.worker['transcript']), records, 'a')
+        self.request_review()
+
+    def requests(self):
+        return [call.args[1] for call in self.send.call_args_list if call.args[0] is self.reviewer]
+
+    def test_turn_that_needs_mak_or_reports_no_status_sends_no_request(self):
+        rows = self.file.read_bytes()
+        replies = ('Which option do you want?\n\nNeeds you: yes', 'I fixed it.',
+                   'Needs you: no\n\nOne more note after the status line.')
+        for agent, reply in product(('claude', 'codex'), replies):
+            with self.subTest(agent=agent, reply=reply):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn(reply, self.HASH)
+                self.send.assert_not_called()
+                self.assertFalse(self.links()[0]['seen_working'])
+                # The turn that reports the work done asks once, Markdown or not.
+                self.finished_turn('Committed the fix.\n\n**Needs you:** no', self.HASH)
+                self.assertEqual(len(self.requests()), 1)
+                self.assertIn(f'Commit under review: {self.HASH}', self.requests()[0])
+                self.observe()
+                self.assertEqual(len(self.requests()), 1)
+
+    def test_done_turn_without_a_new_clean_commit_sends_no_request(self):
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+                self.finish_review(FINDINGS)
+                self.assertEqual(len(self.requests()), 1)
+                for commit, dirty in ((self.HASH, False), (self.HASH, True), (self.NEXT, True)):
+                    self.finished_turn('I fixed the findings.\n\nNeeds you: no', commit, dirty=dirty)
+                    self.assertEqual(len(self.requests()), 1, (commit, dirty))
+                    self.assertFalse(self.links()[0]['seen_working'])
+                self.finished_turn('I committed the fix.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 2)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[1])
+
+    def test_findings_fix_and_commit_send_one_request_per_reported_commit(self):
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+                self.finish_review(FINDINGS)
+                self.finished_turn('Still fixing.\n\nNeeds you: yes', self.HASH, dirty=True)
+                self.finished_turn('Committed the fix.\n\nNeeds you: no', self.NEXT)
+                self.finish_review(f'APPROVED {self.NEXT}')
+                self.finished_turn('Nothing left to do.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual([text.split('Commit under review: ')[1][:40] for text in self.requests()],
+                                 [self.HASH, self.NEXT])
+                self.assertEqual(self.links()[0]['approved_commit'], self.NEXT)
+                self.alert.assert_not_called()
+
     def test_commit_deferral_holds_across_turn_sources_and_background_edits(self):
         self.bind()
         self.work_mark = Mock(return_value='initial tree')
@@ -8932,7 +9017,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.turn_source = lambda entry: 'review-feedback'
         self.work_mark.return_value = 'edits from feedback'
         self.bind(mark='edits from feedback')
-        self.request_review()
+        self.request_through_resume()
         self.finish_review('DEFERRED: the work is still in progress.')
         self.send.assert_called_with(self.worker, '[Tether review] The reviewer tab (%12) deferred this review:\n\n'
                                      'DEFERRED: the work is still in progress.\n\nNo review round was counted. '
@@ -8982,7 +9067,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_review()
         if wait == 'change':
             self.finish_review(FINDINGS)
-            self.request_review()
+            self.request_through_resume()
         self.finish_review('DEFERRED: waiting for the work.')
         self.anchored_reply = None
         notice = self.send.call_args.args[1]
@@ -9796,10 +9881,10 @@ class ReviewLinksTests(unittest.TestCase):
                 self.bind(mark=before, dirty=True)
                 self.work_mark = lambda entry: 'same legacy mark'
                 self.turn_source = lambda entry: 'review-feedback'
-                self.request_review()
+                self.request_through_resume()
                 self.finish_review(FINDINGS)
                 self.bind(mark=after, dirty=True)
-                self.request_review()
+                self.request_through_resume()
                 self.assertEqual(EMPTY_REQUEST in self.send.call_args.args[1], unchanged)
                 self.finish_review('DEFERRED')
                 self.assertEqual(self.links()[0]['deferred']['wait'], 'change' if unchanged else 'commit')
@@ -9830,7 +9915,10 @@ class ReviewLinksTests(unittest.TestCase):
         self.request_review()
         self.finish_review(FINDINGS)
         self.turn_source = lambda entry: 'review-feedback'
+        self.send.reset_mock()
         self.request_review()
+        self.send.assert_not_called()  # B1267: a feedback turn with no new commit asks nothing.
+        self.request_through_resume()
         self.assertIn(EMPTY_REQUEST + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
         self.finish_review('DEFERRED\nThe last verdict stands.')
         self.assertIn('No review round was counted. Tether asks the reviewer again when the commit or the files '
@@ -9857,7 +9945,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.turn_source = lambda entry: 'review-feedback'
         self.request_review()
         self.finish_review(FINDINGS)
-        self.request_review()
+        self.request_through_resume()
         self.bind(mark='changed while reviewer was working')
         self.finish_review('DEFERRED')
         self.assertEqual(self.links()[0]['deferred']['mark'], 'before')
@@ -9875,7 +9963,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.turn_source = lambda entry: 'review-feedback'
                 self.request_review()
                 self.finish_review(FINDINGS)
-                self.request_review()
+                self.request_through_resume()
                 self.finish_review('DEFERRED')
                 self.assertEqual(self.links()[0]['deferred']['wait'], 'change')
                 if old_mark is None:
@@ -9898,7 +9986,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.turn_source = lambda entry: 'review-feedback'
                 self.request_review()
                 self.finish_review(FINDINGS)
-                self.request_review()
+                self.request_through_resume()
                 self.finish_review('DEFERRED')
                 self.assertEqual(self.links()[0]['deferred']['wait'], 'change')
                 self.scope = Mock(return_value=unreadable)
@@ -10057,7 +10145,7 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_deferral_state_is_validated_and_survives_close_restore(self):
         self.bind(dirty=True, mark='tree')
-        self.request_review()
+        self.request_through_resume()
         self.finish_review('DEFERRED')
         scope = dict(commit=self.HASH, dirty=True, mark='tree', folder='/work/my tree',
                      git_dir=self.git_dirs['/work/my tree'])
@@ -10250,7 +10338,7 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_request_says_uncommitted_changes_and_omits_rules_the_repository_does_not_have(self):
         self.bind(dirty=True, rules=False)
-        self.request_review()
+        self.request_through_resume()  # B1267: a done turn asks only for a clean commit
         text = self.send.call_args.args[1]
         self.assertIn(f"Commit under review: {self.HASH} in '/work/my tree' plus uncommitted changes. An approval", text)
         self.assertNotIn('REVIEW.md', text)
@@ -10473,7 +10561,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(f'APPROVED {self.HASH}')
         self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
         self.bind(dirty=True)
-        self.request_review()  # an edit after the approval requests another review
+        self.request_through_resume()  # B1267: only resume asks for a review of uncommitted work
         self.finish_review(f'APPROVED {self.HASH}')
         text = self.send.call_args.args[1]
         self.assertIn(f'(%12) for commit {self.HASH} and its uncommitted changes:', text)
@@ -10834,6 +10922,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.turn_source = None
                 self.finish_review('Needs a regression test.')
                 before = self.send.call_count
+                self.head = 'c3' * 20  # B1267: the fix turn commits
                 for state in ('Working', 'Idle', 'Working', 'Idle'):
                     self.observe(**{'%13': state})
                 sent = [call.args[0]['id'] for call in self.send.call_args_list[before:]]
@@ -10966,7 +11055,7 @@ class ReviewLinksTests(unittest.TestCase):
             with self.subTest(short_turn=short_turn):
                 self.add()
                 self.bind(dirty=True)
-                self.request_review()
+                self.request_through_resume()  # B1267: only resume asks for uncommitted work
                 self.finish_review(f'APPROVED {self.HASH}')
                 count = self.send.call_count
                 self.bind(self.NEXT)
@@ -10987,7 +11076,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_status_timeout_does_not_lose_the_confirmation_of_the_commit(self):
         # Review round 6, finding 1: HEAD was readable and the status was not; that counted as dirty.
         self.bind(dirty=True)
-        self.request_review()
+        self.request_through_resume()  # B1267: only resume asks for uncommitted work
         self.finish_review(f'APPROVED {self.HASH}')
         count = self.send.call_count
         self.bind(self.NEXT)
@@ -11124,7 +11213,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_work_approved_while_uncommitted_is_reviewed_again_when_the_tab_commits_it(self):
         # Agents usually commit after the approval. That commit has no approval, so auto-merge finds nothing.
         self.bind(dirty=True)
-        self.request_review()
+        self.request_through_resume()  # B1267: only resume asks for uncommitted work
         self.finish_review(f'APPROVED {self.HASH}')
         self.assertIn('The review is complete. It covered uncommitted changes, so no commit is approved yet: commit '
                       'the work in this turn, and Tether asks the reviewer to confirm that commit. Do the next step',
@@ -11168,7 +11257,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
                 self.assertNotIn('You approved this work as commit', self.send.call_args.args[1])
 
-    def test_edit_during_approval_delivery_is_reviewed(self):
+    def test_edit_during_approval_delivery_is_reviewed_at_its_commit(self):
         self.bind(mark='before delivery')
         live = self.scope(self.worker)
         self.scope = lambda entry: live
@@ -11182,9 +11271,12 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(f'APPROVED {self.HASH}')
         self.assertNotIn('approved_commit', self.links()[0])
         self.request_review()
+        self.assertEqual(self.send.call_count, 2)  # B1267: the edit asks nothing until the worker commits it
+        live.update(commit=self.NEXT, dirty=False, mark='committed')
+        self.request_review()
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
-        self.assertIn('plus uncommitted changes', self.send.call_args.args[1])
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
 
     def test_late_push_only_turn_checks_scope_once_and_clears_follow_up(self):
         self.bind()
@@ -11206,7 +11298,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertNotIn('approved_turn', self.links()[0])
         self.assertEqual(self.links()[0]['follow_up_checked_at'], finish + 2)
-        self.request_review()  # the next turn is reviewed as usual
+        self.bind(self.NEXT)
+        self.request_review()  # the next turn commits and is reviewed as usual
         self.assertEqual(self.send.call_count, 3)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
 
@@ -11240,9 +11333,9 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
 
         # Only the approved folder changed. The request names that folder.
-        self.bind()
+        self.bind('c3' * 20)  # B1267: a request needs a new commit
         self.request_review()
-        self.finish_review(f'APPROVED {self.HASH}')
+        self.finish_review(f'APPROVED {"c3" * 20}')
         bound = dict(bound, commit=self.NEXT)
         other = dict(other, commit=self.HASH)
         self.scope = lambda entry: bound if entry.get('review_folder') == bound['folder'] else other
@@ -11260,7 +11353,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(f'APPROVED {self.HASH}')
         count = self.send.call_count
         self.bind(dirty=True)
-        self.request_review()
+        self.request_through_resume()  # B1267: only resume asks for uncommitted work
         self.assertEqual(self.send.call_count, count + 1)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f"Commit under review: {self.HASH} in '/work/my tree' plus uncommitted changes",
@@ -11273,7 +11366,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(f'APPROVED {self.HASH}')
         count = self.send.call_count
         self.bind(dirty=True, mark='edited tree')
-        self.request_review()
+        self.request_through_resume()  # B1267: only resume asks for uncommitted work
         self.assertEqual(self.send.call_count, count + 1)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f'Commit under review: {self.HASH}', self.send.call_args.args[1])
@@ -11284,14 +11377,15 @@ class ReviewLinksTests(unittest.TestCase):
             with self.subTest(moved=moved):
                 self.add()
                 self.bind(dirty=True)
-                self.request_review()
+                self.request_through_resume()  # B1267: only resume asks for uncommitted work
                 self.finish_review(f'APPROVED {self.HASH}')
                 rows = self.rows()
                 link = next(row for row in rows if 'reviewer' in row)
                 link['approved_state'] = dict(commit=self.HASH, dirty=True, mark='old format digest')
                 self.file.write_text(json.dumps(rows))
 
-                self.bind(self.NEXT if moved else self.HASH, dirty=True, mark='scope digest')
+                # B1267: a done turn asks only for a new clean commit
+                self.bind(self.NEXT if moved else self.HASH, dirty=not moved, mark='scope digest')
                 count = self.send.call_count
                 self.request_review()
                 self.assertEqual(self.send.call_count, count + int(moved))
@@ -11308,7 +11402,8 @@ class ReviewLinksTests(unittest.TestCase):
                 self.finish_review('APPROVED')
                 count = self.send.call_count
                 if changed:
-                    self.scope.return_value = dict(live, mark='edited tree')
+                    # B1267: the worker commits the edit: a done turn asks only for a new clean commit
+                    self.scope.return_value = dict(live, commit=self.NEXT, dirty=False, mark='edited tree')
                 self.request_review()
                 self.assertEqual(self.send.call_count, count + int(changed))
                 if changed:
@@ -11377,12 +11472,12 @@ class ReviewLinksTests(unittest.TestCase):
         self.bind(self.HASH)  # the worker moved again and nobody reviewed it
         self.assertTrue(review_links.unreviewed_work(self.worker, self.reviewer, self.scope))
 
-    def test_dirty_approval_reviews_partial_commit_and_skips_unreadable_or_unchanged_tree(self):
+    def test_dirty_approval_waits_for_a_clean_commit_after_partial_commit_or_unreadable_or_unchanged_tree(self):
         for after in ('partial commit', 'unreadable', 'unchanged'):
             with self.subTest(after=after):
                 self.add()
                 self.bind(dirty=True)
-                self.request_review()
+                self.request_through_resume()  # B1267: only resume asks for uncommitted work
                 self.finish_review(f'APPROVED {self.HASH}')
                 count = self.send.call_count
                 if after == 'unreadable':
@@ -11393,23 +11488,20 @@ class ReviewLinksTests(unittest.TestCase):
                 if after == 'unreadable':
                     for _ in range(review_links.VERIFY_TICKS):  # git stays unreadable: Tether stops asking
                         self.observe()
-                if after == 'partial commit':
-                    self.assertEqual(self.send.call_count, count + 1)
-                    self.assertEqual(self.send.call_args.args[0], self.reviewer)
-                    self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
-                    self.assertNotIn('You approved this work as commit', self.send.call_args.args[1])
-                else:
-                    self.assertEqual(self.send.call_count, count)
+                # B1267: a partial commit leaves changes open, so the turn asks nothing yet
+                self.assertEqual(self.send.call_count, count)
                 self.assertNotIn('approved_dirty', self.links()[0])
                 self.assertNotIn('confirm_ticks', self.links()[0])
-                if after != 'partial commit':
-                    self.bind(dirty=True)
-                    self.request_review()  # the turn after it is reviewed as usual
-                    self.assertEqual(self.send.call_count, count + 1)
+                self.bind('c3' * 20)
+                self.request_review()  # the turn that commits the rest is reviewed as usual
+                self.assertEqual(self.send.call_count, count + 1)
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f'Commit under review: {"c3" * 20}', self.send.call_args.args[1])
+                self.assertNotIn('You approved this work as commit', self.send.call_args.args[1])
 
     def test_commit_in_a_follow_up_turn_shorter_than_a_tick_is_reviewed(self):
         self.bind(dirty=True)
-        self.request_review()
+        self.request_through_resume()  # B1267: only resume asks for uncommitted work
         self.finish_review(f'APPROVED {self.HASH}')
         count = self.send.call_count
         self.bind(self.NEXT)
@@ -11639,7 +11731,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos[self.worker['cwd']] = self.REPO
         git_dir = self.git_dirs[self.worker['cwd']] = dict(path='/work/my tree/.git', dev=1, ino=2)
         self.turn_source = lambda entry: ('background', 100, 101)
-        self.reply.return_value = f'Committed {self.NEXT}.'
+        self.reply.return_value = f'Committed {self.NEXT}.\n\nNeeds you: no'
         self.turn_reply = Mock(side_effect=self.reply)
         self.scope = Mock(return_value=dict(commit=self.NEXT, dirty=False, folder=self.worker['cwd'], git_dir=git_dir))
         self.worktrees = [(self.worker['cwd'], self.NEXT)]
@@ -11664,7 +11756,7 @@ class ReviewLinksTests(unittest.TestCase):
             self.turn_source = lambda entry: ('user', created + 1, created + 2)
             self.worker['cwd'] = '/work/main'
             self.repos[self.worker['cwd']] = self.REPO
-            self.reply.return_value = f'Committed {self.NEXT}.'
+            self.reply.return_value = f'Committed {self.NEXT}.\n\nNeeds you: no'
             self.turn_reply = Mock(side_effect=self.reply)
             self.scope = Mock()
         self.repos[sibling] = self.REPO
@@ -11754,12 +11846,12 @@ class ReviewLinksTests(unittest.TestCase):
     def test_named_request_send_failure_keeps_an_existing_scope_wait(self):
         self.named_sibling()
         _, started_at, finished_at = self.turn_source(self.worker)
-        self.reply.return_value = 'The fix is ready.'
+        self.reply.return_value = 'The fix is ready.\n\nNeeds you: no'
         self.send.return_value = False
         with own_time(review_links, time=Mock(return_value=finished_at + 1)) as clock:
             self.request_review()
             since = self.links()[0]['scope_since']
-            self.reply.return_value = f'Committed {self.NEXT}.'
+            self.reply.return_value = f'Committed {self.NEXT}.\n\nNeeds you: no'
             self.turn_source = lambda entry: ('background', started_at + 2, finished_at + 2)
             clock.return_value = self.links()[0]['scope_retry_at']
 
@@ -11783,7 +11875,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.send.reset_mock()
                 live = self.named_sibling(unreadable=unreadable)
                 if case == 'two hashes':
-                    self.reply.return_value += f" Previous HEAD: {self.HASH}."
+                    self.reply.return_value = f'Committed {self.NEXT}. Previous HEAD: {self.HASH}.\n\nNeeds you: no'
                 elif case == 'two folders':
                     self.worktrees.append(('/work/other', live['commit']))
                 else:
@@ -12108,7 +12200,7 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_user_turn_without_named_head_keeps_scope_wait(self):
         self.named_sibling()
-        self.reply.return_value = 'Committed the fix.'
+        self.reply.return_value = 'Committed the fix.\n\nNeeds you: no'
         self.assert_named_scope_waits_then_pauses()
         self.list_worktrees.assert_not_called()
 
@@ -12173,7 +12265,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.file.write_bytes(rows)
                 self.alert.reset_mock()
                 self.named_sibling()
-                self.reply.return_value = f'Committed {reply}.'
+                self.reply.return_value = f'Committed {reply}.\n\nNeeds you: no'
                 self.assert_named_scope_waits_then_pauses()
                 self.list_worktrees.assert_not_called()
 
@@ -12187,7 +12279,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertTrue(link['unreadable'])
                 self.assertNotIn('scope_retry_seen', link)
                 self.assertNotIn('scope_recovery', link)
-        self.turn_reply.assert_not_called()
+        # B1267 reads the final reply for its done line. The named retry reads nothing: no scope_retry_seen above.
         self.scope.assert_not_called()
         self.send.assert_not_called()
 
@@ -12221,7 +12313,7 @@ class ReviewLinksTests(unittest.TestCase):
         candidate = '/work/sibling'
         self.repos[candidate] = self.REPO
         oid = 'a2f1' * 10
-        self.reply.return_value = f'Clean HEAD: `{oid.upper()}`.'
+        self.reply.return_value = f'Clean HEAD: `{oid.upper()}`.\n\nNeeds you: no'
         git_dir = self.git_dirs[candidate] = dict(path='/work/sibling/.git', dev=1, ino=3)
         live = dict(commit=oid, dirty=False, folder=candidate, git_dir=git_dir)
         self.worktrees.append((candidate, oid))
@@ -12780,7 +12872,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.repos[new['folder']] = self.REPO
         self.scope.side_effect = lambda entry: old if entry.get('review_folder') == old['folder'] else new
         self.turn_source.return_value = new_turn
-        self.reply.return_value = f'Completed work at {self.HASH}.'
+        self.reply.return_value = f'Completed work at {self.HASH}.\n\nNeeds you: no'
 
         self.observe(**{'%12': reviewer_state})
         self.assertNotIn('scope_recovery', self.links()[0])
@@ -12817,7 +12909,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(self.links()[0]['scope_recovery'], recovery)
                 self.scope.assert_not_called()
                 self.send.assert_not_called()
-                self.turn_reply.assert_not_called()
+                self.assertNotIn('scope_retry_seen', self.links()[0])  # no named retry
 
                 self.turn_source.return_value = ('background', 100, 101)
                 self.observe(**{'%12': 'Idle'})
@@ -12966,7 +13058,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.turn_reply.assert_called_once_with(self.worker)
 
         self.turn_source.return_value = ('background', 102, 103)
-        self.reply.return_value = f'Committed {self.NEXT}.'
+        self.reply.return_value = f'Committed {self.NEXT}.\n\nNeeds you: no'
         self.observe()
         self.send.assert_called_once()
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
@@ -13035,7 +13127,7 @@ class ReviewLinksTests(unittest.TestCase):
                 if case == 'short hash':
                     self.reply.return_value = self.NEXT[:12]
                 elif case == 'adjacent word':
-                    self.reply.return_value = f'x{self.NEXT}'
+                    self.reply.return_value = f'x{self.NEXT}\n\nNeeds you: no'
                 elif case == 'wrong hash':
                     self.reply.return_value = self.HASH
                 elif case == 'dirty':
@@ -13193,6 +13285,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['stale_rounds'], 1)
         self.finish_review('The lock is not released.')
         self.assertNotIn('stale_rounds', self.links()[0])
+        self.bind('c3' * 20)  # B1267: the fix turn commits
         self.request_review()
         for _ in range(2):
             self.finish_review(f'APPROVED {self.NEXT}')
@@ -13221,6 +13314,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.turn_source = lambda entry: 'user'
         self.request_review()  # the worker's reply to the stop message
         count = self.send.call_count
+        self.bind('c3' * 20)  # B1267: the restarted turn commits
         self.request_review()  # the user restarts
         self.assertEqual(self.send.call_count, count + 1)
         self.finish_review(f'APPROVED {self.NEXT}')
@@ -13261,8 +13355,7 @@ class ReviewLinksTests(unittest.TestCase):
 
                 self.bind(dirty=True)
                 self.turn_source = lambda _: 'background'
-                self.observe(**{'%13': 'Working'})
-                self.observe(**{'%13': 'Idle'})
+                self.request_through_resume()  # B1267: only resume asks for uncommitted work
                 self.finish_review(f'APPROVED {self.HASH}')
                 self.assertEqual(self.links()[0]['approved_dirty'], self.HASH)
                 self.bind(commit=self.NEXT)
@@ -13278,11 +13371,12 @@ class ReviewLinksTests(unittest.TestCase):
                 self.alert.assert_not_called()
 
     def test_approval_delivered_while_stopping_the_reviewer_clears_the_saved_cap(self):
-        self.bind(dirty=True)
         self.add(worker_thread=WORKER_THREAD)
-        for _ in range(2):
+        for commit in ('c3' * 20, 'c4' * 20):  # B1267: each fix turn commits
+            self.bind(commit)
             self.request_review()
             self.finish_review(FINDINGS)
+        self.bind()
         self.request_review()
         self.send.side_effect = lambda entry, *_: review_links.remove('%13') if entry == self.worker else None
         self.finish_review(f'APPROVED {self.HASH}')
@@ -14382,7 +14476,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         }
         self.send = Mock()
         self.verdict = None
-        self.worker_reply = "Done."
+        self.worker_reply = "Done.\n\nNeeds you: no"  # B1267: the worker reports the work done
         self.latest_reviewer_reply = "Ready."
         self.reviewer_state = "Idle"
         self.turn_reply = None
@@ -14428,6 +14522,15 @@ class ApprovalTurnFixture(unittest.TestCase):
         self.observe("Working")
         self.observe()
 
+    def resume_turn(self):
+        """B1267: a done turn asks only for a new clean commit. Resume asks for the work since the hold, so it reaches a
+        review of uncommitted work."""
+        self.observe("Working")
+        self.assertTrue(review_links.hold(self.worker["id"]))
+        self.observe()
+        self.assertTrue(review_links.resume(self.worker["id"]))
+        self.observe()
+
     def deliver_approval(self, commit):
         sent_before = self.send.call_count
         self.verdict = f"APPROVED {commit}"
@@ -14444,6 +14547,19 @@ class ApprovalTurnFixture(unittest.TestCase):
 
     def reviewer_should_stay_open(self):
         return review_links.unreviewed_work(self.worker, self.reviewer, self.scope)
+
+    def assert_edit_waits_for_commit(self, folder=None):
+        """B1267: an edit after the approval asks nothing, and the reviewer stays linked. The worker's commit of the
+        edit asks once."""
+        self.assertEqual(self.send.call_count, 2)
+        self.assertTrue(self.reviewer_should_stay_open())
+        folder = Path(folder or self.saved_link().get("review_folder") or self.reviewed)
+        self.git("add", "-A", cwd=folder)
+        head = self.commit_in(folder, "Commit the edit")
+        self.worker_turn()
+        text = self.assert_follow_up_requested()
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}. An approval", text)
+        return text
 
 
 class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
@@ -14506,7 +14622,10 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         return self.git("rev-parse", "HEAD", cwd=folder)
 
     def approve_reviewed_worktree(self, *, earlier_gate_points_to_start=False):
-        self.worker_turn()
+        if self.git("status", "--porcelain", "--untracked-files=no", cwd=self.reviewed):
+            self.resume_turn()  # B1267: only resume asks for a review of uncommitted work
+        else:
+            self.worker_turn()
         self.assertEqual(self.send.call_count, 1)
         self.assertIn(f"in {shlex.quote(str(self.reviewed))}", self.send.call_args.args[1])
         if earlier_gate_points_to_start:
@@ -14552,7 +14671,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         review_links._write(rows)
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.next_turn_source = "background"
-        self.turn_reply = lambda _: f"Committed {head}."
+        self.turn_reply = lambda _: f"Committed {head}.\n\nNeeds you: no"
         return head
 
     def store_legacy_named_recovery(self):
@@ -14899,7 +15018,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
             self.verdict = FINDINGS
             self.observe()
             self.next_turn_source = "review-feedback"
-            self.worker_turn()
+            self.resume_turn()  # B1267: a request at an unchanged scope comes only from resume
             self.assertIn(EMPTY_REQUEST, self.send.call_args.args[1])
         self.verdict = "DEFERRED: waiting for the work."
         self.observe()
@@ -15805,14 +15924,14 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.worker_turn()
         self.assertEqual(self.send.call_count, 2)
 
-    def test_tracked_edit_in_approved_worktree_requests_review(self):
+    def test_tracked_edit_in_approved_worktree_waits_for_its_commit(self):
         path = self.make_tracked_file()
         self.git("merge", "--ff-only", "reviewed")
         self.approve_reviewed_worktree(earlier_gate_points_to_start=True)
         self.observe("Working")
         path.write_text("Follow-up edit.\n", encoding="utf-8")
         self.observe()
-        self.assert_follow_up_requested()
+        self.assert_edit_waits_for_commit()
 
     def test_idle_guard_keeps_reviewer_for_new_edit_in_approved_worktree(self):
         path = self.make_tracked_file()
@@ -15821,7 +15940,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         path.write_text("New work for review.\n", encoding="utf-8")
         self.assertTrue(self.reviewer_should_stay_open())
 
-    def test_staged_only_edit_requests_review(self):
+    def test_staged_only_edit_waits_for_its_commit(self):
         path = self.make_tracked_file()
 
         def stage_and_restore_working_copy(text):
@@ -15840,16 +15959,16 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertEqual(self.git("status", "--porcelain", cwd=self.reviewed), status)
         self.assertEqual(self.git("diff", "HEAD", cwd=self.reviewed), working_diff)
         self.observe()
-        self.assert_follow_up_requested()
+        self.assert_edit_waits_for_commit()
 
-    def test_edit_to_existing_untracked_file_requests_review(self):
+    def test_edit_to_existing_untracked_file_waits_for_its_commit(self):
         path = self.reviewed / "untracked.txt"
         path.write_text("Reviewed content.\n", encoding="utf-8")
         self.approve_reviewed_worktree()
         self.observe("Working")
         path.write_text("New untracked content.\n", encoding="utf-8")
         self.observe()
-        self.assert_follow_up_requested()
+        self.assert_edit_waits_for_commit()
 
     def test_idle_guard_keeps_reviewer_after_edit_to_already_dirty_tree(self):
         path = self.make_tracked_file()
@@ -15980,7 +16099,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.alert.assert_called_once()
 
         head = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
-        self.worker_reply = f'Completed commit `{head}`.'
+        self.worker_reply = f'Completed commit `{head}`.\n\nNeeds you: no'
         transcript = self.root / 'worker.jsonl'
         write_records(transcript, [claude('user', 'Report the clean commit'), claude_final(self.worker_reply),
                                    CLAUDE_DONE])
@@ -16051,13 +16170,16 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.send.assert_called_once()
         self.assertFalse(review_links.approved_commits())
 
-    def test_request_names_worktree_with_detected_edit(self):
+    def test_commit_request_names_worktree_with_untracked_edit(self):
         self.git("merge", "--ff-only", "reviewed")
         self.approve_reviewed_worktree(earlier_gate_points_to_start=True)
         self.observe("Working")
         path = self.reviewed / "notes.txt"
         path.write_text("New work in the approved worktree.\n", encoding="utf-8")
         self.observe()
+        self.assertEqual(self.send.call_count, 2)  # B1267: the edit asks nothing
+        self.commit_in(self.reviewed, "Commit other work")
+        self.worker_turn()
         text = self.assert_follow_up_requested()
         expected_folder = shlex.quote(str(self.reviewed))
         self.assertIn(f"in {expected_folder}. An approval counts only for this commit: start it with `APPROVED ", text)
@@ -16097,7 +16219,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         with self.subTest(phase="stalled"):
             self.assertTrue(stalled_keeps_reviewer)
 
-    def test_fingerprint_read_recovers_and_requests_review_of_dirty_edit(self):
+    def test_fingerprint_read_recovers_and_dirty_edit_waits_for_its_commit(self):
         path = self.reviewed / "notes.txt"
         path.write_text("Reviewed draft.\n", encoding="utf-8")
         self.approve_reviewed_worktree()
@@ -16107,7 +16229,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
             self.observe()
         self.observe()
         self.observe()
-        self.assert_follow_up_requested()
+        self.assert_edit_waits_for_commit()
 
     def test_follow_up_commit_is_reviewed_after_one_missing_approval_fingerprint(self):
         self.worker_turn()
@@ -16161,7 +16283,10 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertIn(f"Commit under review: {head}", self.assert_follow_up_requested())
 
     def approve_after_one_failed_read(self, owner, attribute):
-        self.worker_turn()
+        if self.git("status", "--porcelain", "--untracked-files=no", cwd=self.reviewed):
+            self.resume_turn()  # B1267: only resume asks for a review of uncommitted work
+        else:
+            self.worker_turn()
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         read = getattr(owner, attribute)
         first_read = True
@@ -16281,7 +16406,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
             self.assert_stale_named_approval_requests_review(head, self.reviewed)
         self.assertTrue(self.reviewer_should_stay_open())
 
-    def test_named_approval_recovers_identity_and_reviews_tracked_edit(self):
+    def test_named_approval_recovers_identity_and_tracked_edit_waits_for_its_commit(self):
         path = self.make_tracked_file()
         head, identity = self.named_approval_without_bound_request()
         with self.unreadable_git_dir(self.reviewed):
@@ -16306,7 +16431,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         path.write_text("Follow-up edit.\n", encoding="utf-8")
         for _ in range(review_links.VERIFY_TICKS + 1):
             self.observe()
-        self.assertIn("plus uncommitted changes", self.assert_follow_up_requested())
+        self.assert_edit_waits_for_commit()
 
     def test_named_approval_rejects_replacement_at_same_commit_on_first_tick(self):
         head, identity = self.named_approval_without_bound_request()
@@ -16512,9 +16637,8 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=alternate), head)
         self.assertEqual(self.git("status", "--porcelain", cwd=alternate), "")
         self.observe()
-        folder = shlex.quote(str(self.reviewed))
-        text = self.assert_follow_up_requested()
-        self.assertIn(f"Commit under review: {head} in {folder} plus uncommitted changes", text)
+        # B1267: the edit asks nothing. The blocked check in the other worktree does not hide it from the reviewer.
+        self.assert_edit_waits_for_commit(self.reviewed)
 
     def test_idle_close_skips_the_checklist_subprocess(self):
         from test_helper_close import MockPanes
@@ -16574,7 +16698,10 @@ class ApprovalTurnTimingFixture(ApprovalTurnFixture):
         self.work_mark = lambda entry: self.live["mark"]
 
     def approve_current_work(self):
-        self.worker_turn()
+        if self.live.get("dirty"):
+            self.resume_turn()  # B1267: only resume asks for a review of uncommitted work
+        else:
+            self.worker_turn()
         self.deliver_approval(self.HEAD)
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.send.call_args.args[0], self.worker)
@@ -16642,7 +16769,7 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         text = self.assert_follow_up_requested()
         self.assertIn(f"Commit under review: {self.NEXT}", text)
 
-    def test_dirty_edit_requests_review_after_missing_mark_recovers(self):
+    def test_dirty_edit_after_missing_mark_waits_for_its_commit(self):
         self.live["dirty"] = True
         self.approve_current_work()
         self.observe("Working")
@@ -16661,7 +16788,10 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.observe()
         self.observe()
         self.observe()
-        self.assert_follow_up_requested()
+        self.assertEqual(self.send.call_count, 2)  # B1267: the edit asks nothing until the worker commits it
+        self.live.update(commit=self.NEXT, dirty=False, mark="committed")
+        self.worker_turn()
+        self.assertIn(f"Commit under review: {self.NEXT}", self.assert_follow_up_requested())
 
     def test_approval_is_withheld_when_pre_send_scope_sees_new_head(self):
         self.worker_turn()
@@ -16770,12 +16900,15 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.worker_turn()
         self.assertEqual(self.send.call_count, 2)
 
-    def test_known_clean_baseline_detects_dirty_follow_up_without_saved_mark(self):
+    def test_known_clean_baseline_without_saved_mark_reviews_the_follow_up_commit(self):
         self.live["mark"] = None
         self.approve_current_work()
         self.live.update(dirty=True, mark="first readable mark")
         self.worker_turn()
-        self.assertIn("plus uncommitted changes", self.assert_follow_up_requested())
+        self.assertEqual(self.send.call_count, 2)  # B1267: the edit asks nothing until the worker commits it
+        self.live.update(commit=self.NEXT, dirty=False, mark="committed")
+        self.worker_turn()
+        self.assertIn(f"Commit under review: {self.NEXT}", self.assert_follow_up_requested())
 
     def test_change_during_an_unrelated_review_notice_requests_review(self):
         self.approve_current_work()
@@ -16793,9 +16926,9 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.observe("Working")
         self.assertEqual(self.send.call_args.args[0], self.worker)
 
-        self.live.update(commit=self.HEAD, dirty=True, mark="new edit")
+        self.live.update(commit=self.HEAD, dirty=False, mark="new commit")  # B1267: a done turn needs a clean commit
         self.observe()
-        self.assertIn("plus uncommitted changes", self.assert_follow_up_requested())
+        self.assertIn(f"Commit under review: {self.HEAD}", self.assert_follow_up_requested())
 
     def test_earlier_feedback_keeps_approval_until_a_later_user_turn_finishes(self):
         self.approve_current_work()

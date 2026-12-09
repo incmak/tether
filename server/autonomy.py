@@ -450,6 +450,21 @@ def reviewer_rules(reviewers):
 
 # ---- the hook ----
 
+REVIEW_DONE = ('A reviewer tab checks your work. Tether asks it only when your reply ends with "Needs you: no" and your '
+               'work is committed with no uncommitted changes. Commit before you end the turn.')
+
+
+def review_line(pane):
+    """B1267: a worker with a linked reviewer learns when Tether asks that reviewer. A read error leaves it out."""
+    if not re.fullmatch(r'%[0-9]+', pane):
+        return []
+    try:
+        import review_links  # noqa: PLC0415 - autonomy loads before review_links in the server
+        return [REVIEW_DONE] if pane in review_links.reviewed_by() else []
+    except Exception:  # noqa: BLE001 - a hook must never stop a prompt
+        return []
+
+
 def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
     """The hook's stdout for one UserPromptSubmit input, as a JSON string."""
     cwd = data.get('cwd') if isinstance(data, dict) else None
@@ -495,7 +510,7 @@ def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
     head = prompt_context.once(data, 'autonomy', standing)
     # The lessons are chosen for this prompt. A conversation gets each lesson once, like the standing rules.
     matched = lesson_lines(data, pid, prompt, names, helper, full=head == standing)
-    text = '\n'.join([head, *extra, *matched])
+    text = '\n'.join([head, *extra, *review_line(pane), *matched])
     return json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': text}})
 
 

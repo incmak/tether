@@ -20,6 +20,7 @@ import decisions
 import lessons
 import paths
 import projects
+import review_links
 import model_catalog
 import server
 from test_approval import HAS_CRYPTO, Handler as PasskeyHandler, PasskeyCase
@@ -53,6 +54,7 @@ class Base(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.enterContext(mock.patch.object(model_catalog.shutil, 'which', return_value=None))
+        self.enterContext(mock.patch.object(review_links, 'FILE', self.root / 'cache' / 'review-links.json'))
         models = mock.patch.object(codex_level, 'models', return_value=[])
         models.start()
         self.addCleanup(models.stop)
@@ -400,6 +402,24 @@ class Hook(Base):
             text = autonomy.rules({'level': level, 'source': 'global'}, agent='codex')
             for word in ('AskUserQuestion', 'Claude Code', 'hooks'):
                 self.assertNotIn(word, text)
+
+    def test_worker_with_a_linked_reviewer_learns_when_tether_asks_it(self):
+        tmux = mock.Mock(side_effect=lambda *args: SimpleNamespace(returncode=0, stdout=''))
+        env = {'TMUX': '/fixture', 'TMUX_PANE': '%7'}
+        for agent in ('claude', 'codex'):
+            for linked, broken in ((None, False), ({'%7': ['%12']}, False), ({'%8': ['%12']}, False), (None, True)):
+                with self.subTest(agent=agent, linked=linked, broken=broken):
+                    found = mock.Mock(side_effect=OSError('store')) if broken else mock.Mock(return_value=linked or {})
+                    with mock.patch.object(review_links, 'reviewed_by', found):
+                        out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux, agent=agent))
+                    text = out['hookSpecificOutput']['additionalContext']
+                    self.assertEqual(autonomy.REVIEW_DONE in text, linked == {'%7': ['%12']})
+        # The real store: a saved link to this pane gives the line.
+        review_links.FILE.parent.mkdir(parents=True, exist_ok=True)
+        review_links.FILE.write_text(json.dumps([{'worker': '%7', 'reviewer': '%12', 'name': 'Fix'}]))
+        out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux))
+        self.assertIn('Tether asks it only when your reply ends with "Needs you: no"',
+                      out['hookSpecificOutput']['additionalContext'])
 
     def test_tmux_failure_uses_global(self):
         for error in (OSError('missing tmux'), subprocess.TimeoutExpired('tmux', 2)):

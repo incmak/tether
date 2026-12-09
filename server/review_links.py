@@ -3,6 +3,10 @@
 B205: a review is bound to a commit. The request names HEAD of the worker's folder (link 'review_commit'); an APPROVED
 reply is forwarded as approval only when it names that commit, the worker is idle and the folder is still at that
 commit. A clean approved commit stays on the link as 'approved_commit' (see approved_commits).
+
+B1267: a work turn asks the reviewer only when the worker reports the work done: its final reply ends with
+"Needs you: no" and the folder holds a commit that no request named yet ('done_base'), with no uncommitted changes.
+Resends, scope recovery, deferral probes and resume keep their own triggers.
 """
 from copy import deepcopy
 import hashlib
@@ -27,6 +31,7 @@ import commit_gate
 import continuations
 import helper_tabs
 import injected_prompts
+import notification_priority
 import watches
 import paths
 import review_progress
@@ -196,7 +201,8 @@ def _sanitize(row):
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
           'source'),
          lambda value: type(value) is bool),
-        (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error'),
+        (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
+          'done_base'),
          lambda value: isinstance(value, str)),
         (('scope_retry_seen', 'working_since'), _is_time),
     ):
@@ -3573,6 +3579,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link['seen_working'] = True
         turn_trigger = resumed_work or not probe_only and (link['seen_working']
                                                            or not stall_turn and link.get('approved_turn'))
+        # B1267: a work turn asks for a review only when the worker reports the work done. Resume asks for the work
+        # since the hold, as before. An approval that did not match the commit ('stale_commit') asks again for the
+        # current commit: the reviewer, not the worker, must act. A resend, a scope recovery or a deferral probe still
+        # runs below. A turn that is not done keeps the approval follow-up for the turn that is.
+        done_turn = turn_trigger and not resumed_work and 'stale_commit' not in link
+        done = done_turn and _done_report(worker, turn_reply, last_reply)
+        if done_turn and not done:
+            done_turn = turn_trigger = False
+            if done is False or _is_time(finished_at):
+                link['seen_working'] = False  # A finished turn without a final reply reports nothing either.
         recovery = cap.get('scope_recovery')
         if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
             recovery = None
@@ -3707,6 +3723,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     link.pop(key, None)
                 if not turn_unavailable:
                     link['seen_working'] = False
+                return link
+            if done_turn and recovery is None and not resend and not deferred and not _done_scope(link, target):
+                # B1267: no new commit, or uncommitted changes. The next done turn with a new commit asks. A released
+                # deferral asks as the probe path does: any change that Git shows ends its wait.
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
+                link['seen_working'] = False
                 return link
             replaces_resend = recovery is not None or (turn_trigger and source != 'background')
             if (resend and not replaces_resend and target is not None
@@ -3888,6 +3911,28 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     return link
 
 
+def _done_report(worker, turn_reply, last_reply):
+    """B1267: True when the turn's final reply ends with "Needs you: no", False when it ends otherwise, None when the
+    turn has no readable final reply yet. Tether links only Claude and Codex tabs, and only their final reply can be
+    placed in the turn. For another agent only the commit decides."""
+    if worker.get('agent') not in ('claude', 'codex'):
+        return True
+    # turn_reply gives only this turn's final reply. The latest prose can belong to an earlier turn. A wake turn passes
+    # no turn_reply: its reply is the latest state of the work.
+    reply = _call(turn_reply if turn_reply is not None else last_reply, worker)
+    if not isinstance(reply, str):
+        return None
+    return notification_priority.status_line(reply)[0] == 'no'
+
+
+def _done_scope(link, target):
+    """B1267: a done turn needs a commit that no request named yet and no uncommitted changes. A folder without a
+    readable commit (target None) or an unreadable status (dirty None) cannot be checked: the request says so."""
+    if target is None:
+        return True
+    return target.get('dirty') is not True and target.get('commit') != link.get('done_base')
+
+
 def _record_request(link, request):
     _clear_stall(link)
     _clear_resend(link)
@@ -3900,6 +3945,10 @@ def _record_request(link, request):
                   *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
+    if request.get('review_commit') and request.get('review_clean'):
+        # B1267: the next done turn needs a newer commit. A review of uncommitted changes did not review this commit
+        # alone, so a turn that leaves it clean asks.
+        link['done_base'] = request['review_commit']
     if ('review_commit' in request and isinstance(correction := link.get('stale_correction'), dict)
             and correction.get('now') in (None, request['review_commit'])):
         link['stale_correction'] = {**correction, 'requested': True}
