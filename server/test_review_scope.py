@@ -3135,7 +3135,8 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         def observe(worker_state='Idle'):
             review_links.observe([self.entry, reviewer],
                                  lambda entry: {'state': worker_state if entry is self.entry else 'Idle'},
-                                 send, lambda entry: 'I fixed it.', review_reply=lambda entry, request: answer,
+                                 send, lambda entry: 'I fixed it.\n\nNeeds you: no',  # B1267: a done turn
+                                 review_reply=lambda entry, request: answer,
                                  work_mark=server.review_work_mark, **server.REVIEW_GIT_CALLBACKS)
 
         with own_time(review_links, monotonic=Mock(side_effect=range(0, 1200, 10))):
@@ -3204,11 +3205,16 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         def observe(worker_state='Idle'):
             review_links.observe([self.entry, reviewer],
                                  lambda entry: {'state': worker_state if entry is self.entry else 'Idle'},
-                                 send, lambda entry: 'I fixed it.', review_reply=lambda entry, request: answer,
+                                 send, lambda entry: 'I fixed it.\n\nNeeds you: no',
+                                 review_reply=lambda entry, request: answer,
                                  work_mark=server.review_work_mark, **server.REVIEW_GIT_CALLBACKS)
 
         with own_time(review_links, time=lambda: 101.5, monotonic=Mock(side_effect=range(0, 1200, 10))):
+            # B1267: a done turn asks only for a clean commit. Resume asks for the uncommitted work since the hold.
             observe('Working')
+            self.assertTrue(review_links.hold(self.entry['id']))
+            observe()
+            self.assertTrue(review_links.resume(self.entry['id']))
             observe()
             self.assertIn(f"Commit under review: {work_head} in '{self.work}' plus uncommitted changes",
                           send.call_args.args[1])

@@ -19,6 +19,8 @@ def report(opened, fixed='none', needs_mak='no'):
             f'Fixed finding IDs: {fixed}\nNeeds Mak: {needs_mak}  \n\nNeeds you: no')
 
 
+DONE = 'The patch is ready.\n\nNeeds you: no'
+
 class AutoGrantTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -40,7 +42,7 @@ class AutoGrantTests(unittest.TestCase):
         self.entries = [self.worker, self.reviewer]
         self.send, self.alert = Mock(), Mock()
         self.level = 5
-        self.finished = 'The patch is ready.\n\nNeeds you: no'
+        self.finished = DONE
         self.verdicts = {}
         self.user_started = None
         self.add(self.reviewer)
@@ -97,13 +99,26 @@ class AutoGrantTests(unittest.TestCase):
 
     def request(self, index, *, new_task=False, repeat_user=False):
         self.revise(index)
+        # B1267: only a turn that reports its work done asks for a review. The grant reads the worker's reply when the
+        # verdict comes, which can be a later reply, such as one that asks Mak for more rounds.
+        later, self.finished = self.finished, DONE
         self.observe(state='Working')
         if new_task:
             self.user_started = self.now + 1
         self.observe(source='user' if new_task or repeat_user else 'review-feedback')
+        self.finished = later
 
-    def block(self, index, verdict=None, *, source_head=None):
-        self.request(source_head or index, new_task=index == 1)
+    def resume_request(self):
+        later, self.finished = self.finished, DONE
+        self.observe(state='Working')
+        self.assertTrue(review_links.hold('%13'))
+        self.observe()
+        self.assertTrue(review_links.resume('%13'))
+        self.observe()
+        self.finished = later
+
+    def block(self, index, verdict=None):
+        self.request(index, new_task=index == 1)
         self.observe({'%12': verdict or report(f'id-{index}', 'none' if index == 1 else f'id-{index - 1}')})
 
     def start_task(self):
@@ -123,7 +138,11 @@ class AutoGrantTests(unittest.TestCase):
         self.assertEqual(grant['detail']['limit'], 5)
         self.block(4)
         self.level, self.finished = level, reply
-        self.block(5, verdict, source_head=4 if same_head else None)
+        if same_head:
+            self.resume_request()  # B1267: a done turn at an unchanged commit asks nothing; resume still asks
+            self.observe({'%12': verdict or report('id-5', 'id-4')})
+        else:
+            self.block(5, verdict)
         self.assertEqual(self.grants(), [grant])
         self.assertEqual(self.paused()['rounds'], 5)
         self.assertTrue(self.alert.called)
@@ -277,6 +296,7 @@ class AutoGrantTests(unittest.TestCase):
     def test_a_user_answer_without_an_end_time_still_restarts_manually(self):
         self.assert_automatic_then_waits('Ready.', report('id-4'))
         self.revise(6)
+        self.finished = DONE  # B1267: the answered turn reports its work done
         self.observe(state='Working')
         self.user_started = self.now + 1
         self.observe(source='user', timed=False)
