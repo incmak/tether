@@ -1704,6 +1704,11 @@ DEFERRAL_RULE = ('If there is nothing for you to review, start your reply with D
                  'line: nothing changed since your last review and your verdict stands, or the tab says that the work '
                  'is not ready (for example it waits for a commit). Tether then counts no round and asks you again '
                  'after the next change or commit. Put no new findings in a DEFERRED reply. ')
+# B1267: a request that carries the worker's answer to open findings at the same commit. The usual deferral rule would
+# let the reviewer defer a dispute, and the commit would never get a verdict.
+ANSWER_RULE = ('The tab answered your findings without a code change. Judge its reasons: approve this commit if they '
+               'hold, or list the findings that still stand and why. Reply DEFERRED only when the reply says the fix '
+               'is not ready yet. ')
 
 
 REQUEST_POINTER = '[Tether review request]'
@@ -3847,11 +3852,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                          and type(target.get('dirty')) is bool
                          and _same_scope(link.get('request_scope'), target))
             unchanged_note = 'No file and no commit changed since your last review request. ' if unchanged else ''
+            answer = unchanged and link.get('findings_open') is True
             if worker_reply is not None and _call(level, worker) == 5:
                 prior = cap.get('auto_findings', {}).get(link.get('reviewer_thread'))
                 binding += review_progress.terms(prior.get('open', ()) if isinstance(prior, dict) else ())
             notes = (f'Tether resends this request: it could not read your reply to review id {resend}. '
-                     'Review the work again and reply in full. ' if resend else unchanged_note + DEFERRAL_RULE)
+                     'Review the work again and reply in full. ' if resend
+                     else unchanged_note + (ANSWER_RULE if answer else DEFERRAL_RULE))
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
                     f'{INTRO} Review id: {request_id}. {binding}{notes}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")

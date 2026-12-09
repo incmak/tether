@@ -9061,6 +9061,10 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(len(self.requests()), 2)
                 self.assertIn(f'Commit under review: {self.HASH}', self.requests()[1])
                 self.assertIn(dispute, self.requests()[1])
+                # The reviewer judges the dispute; the usual rule would let it defer, and no verdict would come.
+                self.assertIn(review_links.ANSWER_RULE, self.requests()[1])
+                self.assertNotIn(review_links.DEFERRAL_RULE, self.requests()[1])
+                self.assertNotIn(review_links.ANSWER_RULE, self.requests()[0])
                 self.assertNotIn('findings_open', self.links()[0])
                 self.finished_turn(f'{dispute}\n\nNeeds you: no', self.HASH)  # one answer, one request
                 self.assertEqual(len(self.requests()), 2)
@@ -9995,8 +9999,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.turn_source = lambda entry: 'review-feedback'
         self.send.reset_mock()
         self.request_review()  # B1267: a done turn that answers open findings asks, even with no new commit
-        self.assertIn(EMPTY_REQUEST + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
-        self.finish_review('DEFERRED\nThe last verdict stands.')
+        self.assertIn(EMPTY_REQUEST + review_links.ANSWER_RULE + 'Its last reply:', self.send.call_args.args[1])
+        self.finish_review('DEFERRED\nThe last verdict stands.')  # The rule still lets a reviewer defer.
         self.assertIn('No review round was counted. Tether asks the reviewer again when the commit or the files '
                       f'change. {DEFERRAL_END}', self.send.call_args.args[1])
         link, = self.links()
