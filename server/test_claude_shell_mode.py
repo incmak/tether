@@ -186,6 +186,25 @@ class ClaudeShellScreenTests(unittest.TestCase):
             terminal.stop_turn({'id': '%0', 'agent': 'claude'}, run=run, require_working=True)
         self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
 
+    def test_stop_at_59_columns_presses_one_escape_on_the_tab(self):
+        # Live 2.1.337 and 2.1.340 at 59 columns, a foreground tool running and a shell draft in the box:
+        # Stop sent one Escape to the tab, the turn stopped and the draft stayed (2026-12-10).
+        entry = {'id': '%1800', 'agent': 'claude'}
+        for version, draft in (('2.1.337', '!echo stopdraft59'), ('2.1.340', '!echo stopdraft340')):
+            with self.subTest(version=version):
+                frame = (FIXTURES.parent / f'claude_{version}_shell_mode' / 'working_shell_draft_59col.ansi').read_text()
+                self.assertTrue(terminal.claude_screen_working(terminal.ANSI_SGR.sub('', frame), frame))
+                run = Mock()
+                with patch.object(terminal, 'capture', return_value=frame), patch.object(terminal, 'verify'), \
+                        patch.object(terminal.ask_bridge, 'screen_reply', return_value=nullcontext()), \
+                        patch.object(terminal, 'drop_double_escape', return_value=False), \
+                        patch.object(terminal, '_claude_transcript_mark', return_value=None), \
+                        patch.object(terminal, 'escape_sent'):
+                    self.assertEqual(terminal.prompt_draft(entry), [draft])
+                    self.assertEqual(terminal.stop_turn(entry, run=run, require_working=True), {'restored': ''})
+                keys = [call.args[0] for call in run.call_args_list if 'send-keys' in call.args[0]]
+                self.assertEqual(keys, [[terminal.paths.TMUX, 'send-keys', '-t', '%1800', 'Escape']])
+
     def test_tall_shell_draft_needs_no_attention(self):
         lines = plain('shell_long_120col').split('\n')
         row = max(i for i, line in enumerate(lines) if line.startswith('!'))

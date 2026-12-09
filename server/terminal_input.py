@@ -1068,7 +1068,7 @@ CLAUDE_SHELL_ROW = re.compile(r'!(?:\xa0|$)')
 CLAUDE_SHELL_HINT = '! for shell mode'
 CLAUDE_SHELL_COLOUR = 211  # 38;5;211: the hint, in every state and version seen
 CLAUDE_MARKER_COLOURS = (211, 246)  # the "!" marker: 211 idle, 246 while Claude or a "!" command runs
-# Both box rules, one colour: 211 in 2.1.340; 2.1.337 keeps the normal box's grey 244 (fixture rules_244_2.1.337).
+# Both box rules, one colour: 211 in 2.1.340; 2.1.337 keeps the normal box's grey 244 (fixtures claude_2.1.337_shell_mode).
 CLAUDE_SHELL_RULE_COLOURS = (211, 244)
 
 
