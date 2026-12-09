@@ -1,7 +1,8 @@
 import { TaskChips } from './TaskChips'
 import { onShowTerminal, terminalPanes } from './terminalView'
 import { TaskNeeds } from './TaskNeeds'
-import { WaitingLine } from './WaitingLine'
+import { WaitingList, WaitingPill } from './WaitingPill'
+import { waitingOn } from './waitingOn'
 import { InputDraftCard } from './InputDraftCard'
 import { taskChildren, taskOf } from './taskTree'
 import { RetryButton } from './Retry'
@@ -157,9 +158,11 @@ function dockHtml(page: HTMLElement | null, composerOnly = false) {
   const thread = page?.querySelector(':scope > .thread')
   let html = ''
   for (let node = thread?.nextElementSibling; node; node = node.nextElementSibling) {
-    if (node.tagName === 'DIALOG' || (composerOnly && !node.classList.contains('composer-area'))) continue
+    // Leave out open overlays: a copied popover keeps its fixed place and would float over the next chat (B1248).
+    if (node.matches('dialog, [popover]') || (composerOnly && !node.classList.contains('composer-area'))) continue
     const copy = node.cloneNode(true) as HTMLElement
-    copy.querySelectorAll('dialog, [role="menu"]').forEach(item => item.remove())
+    copy.querySelectorAll('dialog, [role="menu"], [popover]').forEach(item => item.remove())
+    copy.querySelectorAll('[aria-expanded="true"]').forEach(item => item.setAttribute('aria-expanded', 'false'))
     copy.querySelectorAll('[id]').forEach(item => item.removeAttribute('id'))
     const boxes = node.querySelectorAll('textarea'), copies = copy.querySelectorAll('textarea')
     boxes.forEach((box, at) => { if (copies[at]) copies[at].textContent = box.value })
@@ -1396,6 +1399,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const [planSheet, setPlanSheet] = useState(false)
   // The model popover: open (true) or anchored at the pill (Anchor). A phone gets the bottom sheet.
   const [modelSheet, setModelSheet] = useState<boolean | Anchor>(false)
+  // What this tab waits on (B1248): a composer pill; its list opens for this pane only and closes when the pane changes.
+  const waitingFor = waitingOn(activePane, allPanes)
+  const [waitList, setWaitList] = useState<{ pane: string; at: Anchor | true } | null>(null)
+  const waitOpen = waitList?.pane === activePane.id && waitingFor ? waitList.at : false
+  const waitPill = waitingFor && <WaitingPill waiting={waitingFor} open={!!waitOpen} onToggle={at => setWaitList(at ? { pane: activePane.id, at } : null)} />
   const [continueSheet, setContinueSheet] = useState(false)
   const [modeMenu, setModeMenu] = useState(false)
   const modeButton = useRef<HTMLButtonElement>(null)
@@ -1851,7 +1859,6 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     ]} />
     {/* A helper's question sits above the notice tray: the tray tucks under the composer's top edge. */}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
-    <WaitingLine pane={activePane} panes={allPanes} onOpen={onOpenPane} />
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
       // A sleeping tab: the agent ended to free memory. A send or Wake starts it again (sleep.ts).
@@ -1901,10 +1908,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
       onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
+    {waitingFor && waitOpen && <WaitingList waiting={waitingFor} at={waitOpen === true ? undefined : waitOpen} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Vertex AI · Friday Google Cloud project' && <p className="agy-billing">Vertex AI test tab · billed to the Friday Google Cloud project</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
-      onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
+      onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? waitPill && <span className="composer-pills">{waitPill}</span> : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>
@@ -1913,6 +1921,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <ChevronDown size={13} />
       </button>
       <AgentPill list={subAgents.data} onOpen={() => setAgentMapThread(agentThread)} />
+      {waitPill}
       {activePane.agent === 'codex' && (footer.context || !!footer.windows?.length || creditsLabel(footer.credits)) && <button type="button" className="pill" aria-label="Usage and credits" aria-haspopup="dialog" onClick={() => setUsageSheet(true)}><Gauge size={13} />Usage</button>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}

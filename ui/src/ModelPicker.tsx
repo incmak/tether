@@ -16,7 +16,8 @@ const title = (level: string) => level[0].toUpperCase() + level.slice(1)
 const costly = new Set(['max', 'ultra'])
 
 type Busy = { kind: 'model' | 'effort'; value: string }
-type Frame = { className: string; label: string; busy?: boolean; onClose: () => void; onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
+/** A popover or sheet that a composer pill opens. `titleId` names the sheet's heading (default: the model picker's). */
+export type Frame = { className: string; label: string; titleId?: string; busy?: boolean; onClose: () => void; onKeyDown?: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
 
 /**
  * Model and effort for one tab. A popover above the composer pill on a wide screen, a bottom sheet on a phone.
@@ -172,9 +173,9 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
 }
 
 /** Phone: the app's modal bottom sheet. */
-function SheetFrame({ className, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+export function SheetFrame({ className, titleId = 'model-pop-title', busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
   const modal = useModal(true, () => onClose())
-  return <dialog {...modal} className={`sheet ${className}`} aria-labelledby="model-pop-title" aria-busy={busy || undefined} onKeyDown={onKeyDown}>{children}</dialog>
+  return <dialog {...modal} className={`sheet ${className}`} aria-labelledby={titleId} aria-busy={busy || undefined} onKeyDown={onKeyDown}>{children}</dialog>
 }
 
 /**
@@ -182,7 +183,7 @@ function SheetFrame({ className, busy, onClose, onKeyDown, children }: Frame & {
  * chat overlay draws over it. It sits above the message box and scrolls when the space above is short.
  * Escape, a click outside, or a window resize closes it; focus goes back to the control that opened it.
  */
-function PopoverFrame({ at, className, label, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+export function PopoverFrame({ at, className, label, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
   const ref = useRef<HTMLDivElement>(null)
   const close = useRef(onClose)
   useLayoutEffect(() => { close.current = onClose })

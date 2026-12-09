@@ -575,7 +575,7 @@ a { -webkit-touch-callout: default; }
 .composer { container-type: inline-size; }
 /* Phone width: the model name keeps the room. Effort shows in the model sheet, the task count drops its word, the mode its icon. */
 @container (max-width: 400px) {
-  .composer-pills .pill-effort, .composer-pills .pill-tier-word, .composer-pills .agent-pill-word, .composer-pills .mode-container .pill > svg { display: none; }
+  .composer-pills .pill-effort, .composer-pills .pill-tier-word, .composer-pills .agent-pill-word, .composer-pills .wait-pill-word, .composer-pills .mode-container .pill > svg { display: none; }
 }
 /* The smallest phones (320 px): tighter gaps, so the model and mode names stay readable. */
 @container (max-width: 300px) {
@@ -594,6 +594,9 @@ a { -webkit-touch-callout: default; }
   .composer.compact :is(.composer-controls, .composer-controls > div:first-child) { display: contents; }
   .composer.compact .attach-container { order: 1; }
   .composer.compact .composer-controls > div:first-child > :not(.attach-container) { display: none; }
+  /* The Waiting pill stays in the one row (B1248): it says what this tab waits on, and marks a tab that needs you. */
+  .composer.compact .composer-controls > div:first-child > .composer-pills:has(> .wait-pill) { display: inline-flex; flex: none; order: 3; }
+  .composer.compact .composer-pills > :not(.wait-pill) { display: none; }
   .composer.compact .composer-controls > div:last-child { order: 3; }
   .composer.compact .send-button:disabled { display: none; }
   .composer :is(.attach, .mic:not(.active)) { border-radius: 50%; background: var(--hover); }

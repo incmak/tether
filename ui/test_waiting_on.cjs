@@ -13,7 +13,7 @@ function load(name, dependencies = {}) {
   runInNewContext(code, { exports, require: name => { assert.ok(name in dependencies, name); return dependencies[name] } })
   return exports
 }
-const { waitingOn, waitingIndex, waitingSummary, watchStateLabel } = load('waitingOn', { './helperTabs': load('helperTabs') })
+const { waitingBadge, waitingOn, waitingIndex, waitingSummary, watchStateLabel } = load('waitingOn', { './helperTabs': load('helperTabs') })
 const tab = (id, more = {}) => ({ id, tmux_session: '$1', dir: '/w', thread: `t${id}`, state: 'Idle', agent: 'claude', ...more })
 const ids = found => found ? Array.from(found.tabs, item => `${item.pane.id}:${item.state}`) : null
 
@@ -54,4 +54,13 @@ const index = waitingIndex(panes)
 assert.deepEqual([...index.keys()].sort(), ['%1', '%2'])
 assert.deepEqual(ids(index.get('%1')), ['%2:working'])
 assert.deepEqual(ids(index.get('%2')), ['%3:idle'])
+// The composer badge (B1248): one count, a mark that shows without opening it, and a full accessible name.
+const plain = waitingBadge({ tabs: [{ state: 'working' }], watches: [watch, watch] })
+assert.deepEqual([plain.total, plain.mark, plain.label], [3, null, 'Waiting on 3: 1 tab, 2 watches'])
+const needy = waitingBadge({ tabs: [{ state: 'needs' }, { state: 'stopped' }, { state: 'needs' }], watches: [] })
+assert.deepEqual([needy.total, needy.mark, needy.label], [3, 'needs', 'Waiting on 3: 3 tabs. 2 need you, 1 stopped'])
+const crashed = waitingBadge({ tabs: [], watches: [{ ...watch, state: 'failed' }] })
+assert.deepEqual([crashed.total, crashed.mark, crashed.label], [1, 'stopped', 'Waiting on 1: 1 watch. 1 stopped'])
+assert.equal(waitingBadge({ tabs: [{ state: 'needs' }], watches: [] }).label, 'Waiting on 1: 1 tab. 1 needs you')
+assert.equal(waitingBadge({ tabs: [{ state: 'idle' }, { state: 'asleep' }], watches: [{ ...watch, state: 'backoff' }] }).mark, null)
 console.log('waiting on: ok')
