@@ -1,7 +1,8 @@
 # Review rules
 
 These rules are for a reviewer tab. Tether sends you a review request each time the worker tab reports its work
-done: a new commit, no uncommitted changes, and a last reply that ends with `Needs you: no`.
+done: a new commit, or an answer to your findings, with no uncommitted changes and a last reply that does not end
+with `Needs you: yes`.
 Read this file from `origin/main`, not from the worker's branch: a branch must not change the rules of its own review.
 
 ```bash

@@ -4,9 +4,10 @@ B205: a review is bound to a commit. The request names HEAD of the worker's fold
 reply is forwarded as approval only when it names that commit, the worker is idle and the folder is still at that
 commit. A clean approved commit stays on the link as 'approved_commit' (see approved_commits).
 
-B1267: a work turn asks the reviewer only when the worker reports the work done: its final reply ends with
-"Needs you: no" and the folder holds a commit that no request named yet ('done_base'), with no uncommitted changes.
-Resends, scope recovery, deferral probes and resume keep their own triggers.
+B1267: a work turn asks the reviewer only when the worker reports the work done: its final reply does not end with
+"Needs you: yes", and the folder holds a commit that no request named yet ('done_base') or the reply answers open
+findings ('findings_open'), with no uncommitted changes. Resends, scope recovery, deferral probes and resume keep their
+own triggers.
 """
 from copy import deepcopy
 import hashlib
@@ -199,7 +200,7 @@ def _sanitize(row):
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
-          'source'),
+          'source', 'findings_open'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
           'done_base'),
@@ -3525,6 +3526,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                             peer_links=peer_links if automatic else None):
                             return link
                         forwarded = True
+                        if not stop or automatic:
+                            # B1267: the worker may answer the findings without a new commit, for example to dispute
+                            # one. Its next done turn asks the reviewer even at the same commit.
+                            link['findings_open'] = True
                         for key in APPROVAL_FIELDS:
                             link.pop(key, None)
                         link.pop('stale_correction', None)
@@ -3588,10 +3593,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         # runs below. A turn that is not done keeps the approval follow-up for the turn that is.
         done_turn = turn_trigger and not resumed_work and 'stale_commit' not in link
         done = done_turn and _done_report(worker, turn_reply, last_reply)
+        if done is None and _is_time(finished_at):
+            done = True  # The turn ended but its final reply cannot be read (a race, an ambiguous entry): the commit decides.
         if done_turn and not done:
             done_turn = turn_trigger = False
-            if done is False or _is_time(finished_at):
-                link['seen_working'] = False  # A finished turn without a final reply reports nothing either.
+            if done is False:
+                link['seen_working'] = False
         recovery = cap.get('scope_recovery')
         if recovery is not None and link.get('scope_recovery_sent') == recovery['token']:
             recovery = None
@@ -3915,9 +3922,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
 
 
 def _done_report(worker, turn_reply, last_reply):
-    """B1267: True when the turn's final reply ends with "Needs you: no", False when it ends otherwise, None when the
-    turn has no readable final reply yet. Tether links only Claude and Codex tabs, and only their final reply can be
-    placed in the turn. For another agent only the commit decides."""
+    """B1267: False when the turn's final reply ends with "Needs you: yes" (the worker waits for Mak), True when it
+    ends otherwise, None when the turn has no readable final reply yet. Tether's own rules teach only the "yes" line, so
+    a reply without a status line reports done and the commit decides. Tether links only Claude and Codex tabs, and only
+    their final reply can be placed in the turn. For another agent only the commit decides."""
     if worker.get('agent') not in ('claude', 'codex'):
         return True
     # turn_reply gives only this turn's final reply. The latest prose can belong to an earlier turn. A wake turn passes
@@ -3925,15 +3933,17 @@ def _done_report(worker, turn_reply, last_reply):
     reply = _call(turn_reply if turn_reply is not None else last_reply, worker)
     if not isinstance(reply, str):
         return None
-    return notification_priority.status_line(reply)[0] == 'no'
+    return notification_priority.status_line(reply)[0] != 'yes'
 
 
 def _done_scope(link, target):
-    """B1267: a done turn needs a commit that no request named yet and no uncommitted changes. A folder without a
-    readable commit (target None) or an unreadable status (dirty None) cannot be checked: the request says so."""
+    """B1267: a done turn needs no uncommitted changes and a commit that no request named yet, or an answer to open
+    findings ('findings_open'), such as a dispute without a code change. A folder without a readable commit (target
+    None) or an unreadable status (dirty None) cannot be checked: the request says so."""
     if target is None:
         return True
-    return target.get('dirty') is not True and target.get('commit') != link.get('done_base')
+    return target.get('dirty') is not True and (link.get('findings_open') is True
+                                                or target.get('commit') != link.get('done_base'))
 
 
 def _record_request(link, request):
@@ -3948,6 +3958,7 @@ def _record_request(link, request):
                   *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
+    link.pop('findings_open', None)  # B1267: this request carries the worker's answer to the findings
     if request.get('review_commit') and request.get('review_clean'):
         # B1267: the next done turn needs a newer commit. A review of uncommitted changes did not review this commit
         # alone, so a turn that leaves it clean asks.

@@ -8949,16 +8949,16 @@ class ReviewLinksTests(unittest.TestCase):
             records = [event('task_started'), codex('user', 'Work on it.'),
                        codex('assistant', reply, phase='final_answer'), event('task_complete')]
         write_records(Path(self.worker['transcript']), records, 'a')
+        self.reply.return_value = reply  # the latest reply that a request quotes
         self.request_review()
 
     def requests(self):
         return [call.args[1] for call in self.send.call_args_list if call.args[0] is self.reviewer]
 
-    def test_turn_that_needs_mak_or_reports_no_status_sends_no_request(self):
+    def test_turn_that_needs_mak_sends_no_request(self):
         rows = self.file.read_bytes()
-        replies = ('Which option do you want?\n\nNeeds you: yes', 'I fixed it.',
-                   'Needs you: no\n\nOne more note after the status line.')
-        for agent, reply in product(('claude', 'codex'), replies):
+        for agent, reply in product(('claude', 'codex'), ('Which option do you want?\n\nNeeds you: yes',
+                                                          'Which option?\n\n**Needs you:** yes')):
             with self.subTest(agent=agent, reply=reply):
                 self.file.write_bytes(rows)
                 self.send.reset_mock()
@@ -8973,6 +8973,38 @@ class ReviewLinksTests(unittest.TestCase):
                 self.observe()
                 self.assertEqual(len(self.requests()), 1)
 
+    def test_reply_without_a_status_line_lets_the_commit_decide(self):
+        """Tether's own rules teach only "Needs you: yes": a worker without them (no autonomy hook) still gets reviews."""
+        rows = self.file.read_bytes()
+        for agent, reply in product(('claude', 'codex'), ('I fixed it.', 'Needs you: no\n\nOne more note.')):
+            with self.subTest(agent=agent, reply=reply):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn(reply, self.HASH)
+                self.assertEqual(len(self.requests()), 1)
+                self.finished_turn(reply, self.HASH)  # no new commit
+                self.assertEqual(len(self.requests()), 1)
+
+    def test_finished_turn_with_an_unreadable_reply_lets_the_commit_decide(self):
+        rows, source = self.file.read_bytes(), self.turn_source
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.turn_source = source
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('Committed.\n\nNeeds you: yes', self.HASH)
+                self.send.assert_not_called()
+                with patch.object(server, 'review_worker_reply', return_value=None):  # an ambiguous transcript
+                    self.finished_turn('Committed.\n\nNeeds you: yes', self.NEXT)  # no end time: it waits
+                    self.send.assert_not_called()
+                    self.assertTrue(self.links()[0]['seen_working'])
+                    self.turn_source = lambda entry: ('user', 100.0, 101.0)  # the turn ended
+                    self.observe()
+                self.assertEqual(len(self.requests()), 1)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[0])
+
     def test_done_turn_without_a_new_clean_commit_sends_no_request(self):
         rows = self.file.read_bytes()
         for agent in ('claude', 'codex'):
@@ -8981,9 +9013,10 @@ class ReviewLinksTests(unittest.TestCase):
                 self.send.reset_mock()
                 self.worker['agent'] = agent
                 self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
-                self.finish_review(FINDINGS)
+                self.finished_turn('I checked the docs.\n\nNeeds you: no', self.HASH)  # no new commit
                 self.assertEqual(len(self.requests()), 1)
-                for commit, dirty in ((self.HASH, False), (self.HASH, True), (self.NEXT, True)):
+                self.finish_review(FINDINGS)
+                for commit, dirty in ((self.HASH, True), (self.NEXT, True)):
                     self.finished_turn('I fixed the findings.\n\nNeeds you: no', commit, dirty=dirty)
                     self.assertEqual(len(self.requests()), 1, (commit, dirty))
                     self.assertFalse(self.links()[0]['seen_working'])
@@ -9008,6 +9041,33 @@ class ReviewLinksTests(unittest.TestCase):
         review_links.add(worker='%91', reviewer='%92', reviewer_thread=None, name='New tab', agent='claude',
                          source=True, done_base=self.HASH)
         self.assertEqual(next(row for row in self.links() if row['worker'] == '%91')['done_base'], self.HASH)
+
+    def test_reply_to_open_findings_reaches_the_reviewer_without_a_new_commit(self):
+        """A worker that disputes a finding and changes no code still reports done: the reviewer must see the reply,
+        or the commit never gets an approval."""
+        rows = self.file.read_bytes()
+        dispute = 'Finding 1 is wrong: the lock is released in the finally block.'
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+                self.finish_review(FINDINGS)
+                self.finished_turn('Should I rewrite the lock?\n\nNeeds you: yes', self.HASH)  # not done: nothing
+                self.finished_turn(f'{dispute}\n\nNeeds you: no', self.HASH, dirty=True)  # not clean: nothing
+                self.assertEqual(len(self.requests()), 1)
+                self.finished_turn(f'{dispute}\n\nNeeds you: no', self.HASH)
+                self.assertEqual(len(self.requests()), 2)
+                self.assertIn(f'Commit under review: {self.HASH}', self.requests()[1])
+                self.assertIn(dispute, self.requests()[1])
+                self.assertNotIn('findings_open', self.links()[0])
+                self.finished_turn(f'{dispute}\n\nNeeds you: no', self.HASH)  # one answer, one request
+                self.assertEqual(len(self.requests()), 2)
+                self.finish_review(f'APPROVED {self.HASH}')
+                self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
+                self.finished_turn('Approved. Nothing left.\n\nNeeds you: no', self.HASH)
+                self.assertEqual(len(self.requests()), 2)
 
     def test_findings_fix_and_commit_send_one_request_per_reported_commit(self):
         rows = self.file.read_bytes()
@@ -9934,9 +9994,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review(FINDINGS)
         self.turn_source = lambda entry: 'review-feedback'
         self.send.reset_mock()
-        self.request_review()
-        self.send.assert_not_called()  # B1267: a feedback turn with no new commit asks nothing.
-        self.request_through_resume()
+        self.request_review()  # B1267: a done turn that answers open findings asks, even with no new commit
         self.assertIn(EMPTY_REQUEST + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
         self.finish_review('DEFERRED\nThe last verdict stands.')
         self.assertIn('No review round was counted. Tether asks the reviewer again when the commit or the files '

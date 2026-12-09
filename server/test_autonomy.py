@@ -434,7 +434,7 @@ class Hook(Base):
         review_links.FILE.parent.mkdir(parents=True, exist_ok=True)
         review_links.FILE.write_text(json.dumps([{'worker': '%7', 'reviewer': '%12', 'name': 'Fix'}]))
         out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux))
-        self.assertIn('Tether asks it only when your reply ends with "Needs you: no"',
+        self.assertIn('unless your reply ends with "Needs you: yes"',
                       out['hookSpecificOutput']['additionalContext'])
 
     def test_tmux_failure_uses_global(self):

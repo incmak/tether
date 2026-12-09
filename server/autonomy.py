@@ -453,8 +453,10 @@ def reviewer_rules(reviewers):
 
 # ---- the hook ----
 
-REVIEW_DONE = ('A reviewer tab checks your work. Tether asks it only when your reply ends with "Needs you: no" and your '
-               'work is committed with no uncommitted changes. Commit before you end the turn.')
+REVIEW_DONE = ('A reviewer tab checks your work. Tether asks it when your turn ends with a new commit and no '
+               'uncommitted changes, unless your reply ends with "Needs you: yes". Commit before you end the turn. '
+               'To answer review findings without a code change, reply with your reasons: Tether sends that reply to '
+               'the reviewer.')
 
 
 def review_line(pane):
