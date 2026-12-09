@@ -103,13 +103,13 @@ class Resolve(Base):
 
 class Rules(Base):
     def test_codex_standing_rules_fit_for_each_level(self):
-        safety = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, '
-                  'make a public release, or send a message to another person.')
+        safety = autonomy.SAFETY
         for level, (name, _) in enumerate(autonomy.LEVELS):
             for codex, (codex_name, _) in enumerate(codex_level.LEVELS):
                 with self.subTest(autonomy=level, codex=codex):
                     text = autonomy.codex_standing_rules({'level': level}, {'level': codex})
-                    self.assertLessEqual(len(text), 1200)
+                    # B1269: the named message cases add about 200 characters; still a short block.
+                    self.assertLessEqual(len(text), 1400)
                     self.assertIn(f'Autonomy level {level} ({name})', text)
                     self.assertIn(f'Codex level {codex} ({codex_name})', text)
                     self.assertEqual('Proceed on a known reversible choice.' in text, level == 5)
@@ -121,9 +121,23 @@ class Rules(Base):
                     self.assertEqual(text.splitlines()[-1],
                                      'Tether may send newer rules in this chat; the newest rules win.')
 
+    def test_safety_names_the_messages_that_need_an_ask(self):
+        # B1269 (Mak 2026-12-09): an email, chat or post as the user needs an ask; tabs and backlog notes do not.
+        claude = autonomy.rules({'level': 4, 'source': 'global'}).splitlines()
+        codex = autonomy.codex_standing_rules({'level': 4}, {'level': 1}).splitlines()
+        for where, lines in (('claude', claude), ('codex', codex)):
+            with self.subTest(where=where):
+                line = next(line for line in lines if line.startswith('At every level, ask before'))
+                self.assertEqual(line, autonomy.SAFETY)
+                for case in ('delete data', 'force-push', 'spend money', 'public release',
+                             'send a message as the user to a person', 'an email', 'a chat message (Teams, Slack)',
+                             'a post or comment (Jira, GitHub, Confluence)',
+                             'Messages to Tether tabs or agent sessions, and backlog notes, do not count.'):
+                    self.assertIn(case, line)
+                self.assertNotIn('send a message to another person', line)
+
     def test_each_level_has_its_rules_and_safety_and_last_line(self):
-        safety = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, '
-                  'make a public release, or send a message to another person.')
+        safety = autonomy.SAFETY
         for level, (name, _) in enumerate(autonomy.LEVELS):
             with self.subTest(level=level):
                 text = autonomy.rules({'level': level, 'source': 'global'})
@@ -385,7 +399,9 @@ class Hook(Base):
         normalized = text.replace(str(paths.TETHER), '/srv/user/.tether')
         normalized = normalized.replace(checkout, '/srv/user/apps/tether')
         normalized = normalized.replace(sys.executable, '/usr/bin/python3')
-        self.assertLess(len(normalized), 9000)
+        # B1269: the named message cases took the worst case from about 8980 to 9170. Keep it under the 10,000
+        # characters of a hook's output (projects.BUDGET_MAX).
+        self.assertLess(len(normalized), 9400)
         self.assertIn('Autonomy level 5', text)
         self.assertIn('second advisor (Codex, GPT New (latest), high effort)', text)
         self.assertIn('The user saved answers', text)

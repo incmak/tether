@@ -92,8 +92,11 @@ PRODUCT = ('Own the product decisions in this task. Decide what the product and 
            'from 320 px wide, tests for changed behavior, loading, empty and error states, and the project '
            'conventions. Do not leave shortcuts, placeholders or TODOs in place of the work. Put larger follow-up '
            'work in the backlog.')
+# B1269 (Mak 2026-12-09): name the messages that need an ask; a vague rule made models hold back on routine work.
 SAFETY = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, make a '
-          'public release, or send a message to another person.')
+          'public release, or send a message as the user to a person: an email, a chat message (Teams, Slack), or a '
+          'post or comment (Jira, GitHub, Confluence). Messages to Tether tabs or agent sessions, and backlog notes, '
+          'do not count.')
 VERIFIED = ('End each commit message you write with a "Verified:" line that says how you checked the work, for example '
             '"Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)". When you did not check '
             'it, write "Verified: none (reason)". Each deploy record you write (such as a DEPLOYED.md line) ends with '
