@@ -27,6 +27,8 @@ CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('h
                  ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
                  ('claude-haiku-5-5', 'Haiku 5.5')]
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+# A reviewer tab with no effort of its own starts at high (Mak, 2026-12-09: high for bug fixes and all reviews).
+REVIEW_EFFORT = 'high'
 
 
 def task_models(home=None, codex_signin=None):
@@ -253,6 +255,68 @@ def brief(messages):
     return '\n\n'.join(reversed(picked))
 
 
+def _git_marker(path):
+    """A .git folder with HEAD, or a .git file that points to a folder (a linked worktree or a submodule). Git skips
+    other .git entries, such as an empty folder, when it looks for the repository."""
+    if os.path.isdir(path):
+        return os.path.isfile(os.path.join(path, 'HEAD'))
+    try:
+        with open(path, encoding='utf-8') as stream:
+            line = stream.readline(4096).strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    target = line.removeprefix('gitdir:').strip() if line.startswith('gitdir:') else ''
+    return bool(target) and os.path.isdir(os.path.join(os.path.dirname(path), target))
+
+
+CLAUDE_MD = ('CLAUDE.md', os.path.join('.claude', 'CLAUDE.md'), 'CLAUDE.local.md')
+# Claude Code reads "@path" as an import, except in code blocks and code spans.
+CODE = re.compile(r'^(```|~~~).*?^\1[^\n]*$|`[^`\n]*`', re.M | re.S)
+IMPORT = re.compile(r'(?:^|\s)@[~./\w-]')
+
+
+def _imports(folder):
+    for name in CLAUDE_MD:
+        try:
+            with open(os.path.join(folder, name), encoding='utf-8', errors='replace') as stream:
+                text = stream.read(256 * 1024)
+        except OSError:
+            continue
+        if IMPORT.search(CODE.sub('', text)):
+            return True
+    return False
+
+
+def claude_start_folder(folder):
+    """Return (start folder, work folder or None) for a new Claude tab (B1272).
+
+    Claude Code loads the CLAUDE.md of each folder above its folder. When one imports a file outside the start folder
+    (such as "@AGENTS.md" in a project folder above it), Claude Code asks "allow external imports" once per new
+    folder, and a tab that automation starts waits on that dialog. So the tab starts at the highest folder whose
+    CLAUDE.md imports, where the import is inside, and its prompt names the work folder. The search stays below the
+    home folder and stops at the first git top, so a tab never leaves its own repository or worktree and keeps that
+    repository's .claude settings. A repository below an importing folder still asks once (not fixed here)."""
+    start = os.path.abspath(folder)
+    if not os.path.isdir(start):
+        return folder, None
+    stops = {os.path.abspath(str(paths.HOME)), os.path.abspath(os.path.expanduser('~'))}
+    found, path = None, start
+    while path not in stops and os.path.dirname(path) != path:
+        if _imports(path):
+            found = path
+        if _git_marker(os.path.join(path, '.git')):
+            break
+        path = os.path.dirname(path)
+    if found is None or found == start:
+        return folder, None
+    return found, start
+
+
+def work_folder_text(work):
+    return (f'\n\nWork folder: {work}. This tab starts in the project folder above it, so Claude Code loads the '
+            'project CLAUDE.md without an import question. Relative paths in this task start from the work folder.')
+
+
 def prompt_text(entry, message, agent, *, context=False, review=False, recent=''):
     text = message.strip()
     if context:
@@ -353,6 +417,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError('Choose an absolute path to an existing directory.')
         folder = cwd
+    work = None
+    if agent == 'claude' and worktree is None:
+        folder, work = claude_start_folder(folder)
     profile = _launch_profile(agent, body)
     _check_profile(profile)
     credential = _launch_credential(agent, entry, body)
@@ -388,9 +455,14 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     recent_text = brief(recent()) if context else ''
     prompt = (reviewer_prompt(entry, body['message'], recent_text) if review == 'new' else
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
+    if work is not None:
+        prompt += work_folder_text(work)
     path = write_prompt(prompt)
+    effort = body.get('effort')
+    if effort is None and review == 'new' and agent in ('claude', 'codex'):
+        effort = REVIEW_EFFORT
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=body.get('effort'), credential=credential,
+                             effort=effort, credential=credential,
                              agent_started=owner is not None or review == 'new')
     try:
         # The pty buffers input even while the new shell starts.

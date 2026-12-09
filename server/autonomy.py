@@ -400,11 +400,12 @@ REVIEWER_CHOICES = (
     'change of more than about 300 lines. Start a reviewer tab from the other agent (Claude reviews Codex work, '
     'Codex reviews Claude work) with the strongest model and high effort.',
     'Normal: features and bug fixes. Start a reviewer tab from the other agent with its default model and '
-    'medium effort.',
+    'high effort.',
     'Light: docs, copy, styles and small fixes. Do not start a reviewer tab. Review the change yourself.',
 )
 REVIEWER_LIMITS = (
-    'Claude reviewers use high effort, never xhigh or max. Fable only when the user asks or for a critical '
+    'Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all reviews, xhigh '
+    'or max when a review or task requires it (say why). Fable only when the user asks or for a critical '
     'review; Sonnet only for side jobs. Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, '
     'security, deploy); later findings to the backlog.'
 )

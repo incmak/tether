@@ -12,6 +12,12 @@ PATH = '/mobile/api/optimizations'
 VERSION = 1
 AGENTS = ('claude', 'codex')
 ABOVE_HIGH = ('xhigh', 'max', 'ultra')
+# The effort a new tab starts at when its start gives none (Mak, 2026-12-09: medium for feature work with a clear scope
+# and side jobs; delegate.REVIEW_EFFORT for reviewers). One line to change. A start with its own effort keeps it.
+DEFAULT_EFFORT = 'medium'
+EFFORT_ORDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+EFFORT_RULE = ('Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all '
+               'reviews, xhigh or max when a review or task requires it (say why).')
 SWITCHABLE = ('launch', 'server')
 _LOCK = threading.Lock()
 
@@ -67,19 +73,20 @@ CATALOG = (
                         _metric('claude-over-200k', 'Claude turns above 200K', 'percent')))),
     _group('effort', 'Right-size', 'Models and effort: no more thinking than the job needs.',
            _optimization(
-               'effort-ceiling', 'Effort Ceiling', 'launch',
-               'Cap reasoning effort at high. Extra high and max stay off.',
-               'Extra high and max effort think much longer for each answer. The cost rules say agents never use '
-               'them. Effort Ceiling enforces that at launch, including when a reviewer or helper asks for more.',
-               not_covered=('Codex: Tether sets high at launch. If you pick a higher effort inside a Codex tab, '
-                            'Codex uses it.',
-                            'Claude Code: the cap holds for the whole tab, also for /effort and subagents.'),
-               items=(_item('claude-effort-cap', 'claude', 'Claude Code effort cap: high',
-                            '--settings {"maxEffortLevel": "high"}', 'maxEffortLevel', 'high'),
-                      _item('codex-effort-cap', 'codex', 'Codex effort: high when set higher',
-                            '-c model_reasoning_effort="high"', 'effort_cap', 'high'),
-                      _item('codex-plan-effort-cap', 'codex', 'Codex Plan mode effort: high when set higher',
-                            '-c plan_mode_reasoning_effort="high"', 'plan_effort_cap', 'high')),
+               'effort-ceiling', 'Effort by Job', 'launch',
+               f'New tabs start at {DEFAULT_EFFORT} effort. Reviewers start at high. A start that asks for more gets it.',
+               EFFORT_RULE + ' Extra high and max think much longer for each answer. Effort by Job sets only the '
+               'level a tab starts at. It never blocks a higher level.',
+               not_covered=('A start with its own effort keeps it: --effort for Claude Code, model_reasoning_effort '
+                            'for Codex. Reviewer tabs start at high.',
+                            'Inside a tab, /effort in Claude Code and the model picker in Codex change the level.'),
+               items=(_item('claude-effort-cap', 'claude', f'Claude Code starts at {DEFAULT_EFFORT}',
+                            f'--settings {{"effortLevel": "{DEFAULT_EFFORT}"}}', 'effortLevel', DEFAULT_EFFORT),
+                      _item('codex-effort-cap', 'codex', f'Codex starts at {DEFAULT_EFFORT} when its config sets more',
+                            f'-c model_reasoning_effort="{DEFAULT_EFFORT}"', 'effort_cap', DEFAULT_EFFORT),
+                      _item('codex-plan-effort-cap', 'codex',
+                            f'Codex Plan mode starts at {DEFAULT_EFFORT} when its config sets more',
+                            f'-c plan_mode_reasoning_effort="{DEFAULT_EFFORT}"', 'plan_effort_cap', DEFAULT_EFFORT)),
                metrics=(_metric('claude-above-high', 'Claude turns above high effort', 'percent'),
                         _metric('codex-above-high', 'Codex turns above high effort', 'percent'))),
            _optimization(
@@ -338,7 +345,7 @@ def _codex_layers(options):
 
 
 def _codex_args(compiled, args):
-    from project_launch import _option_locations, _override
+    from project_launch import _option_locations
 
     options = args[:args.index('--')] if '--' in args else args
     locations = {}
@@ -368,31 +375,25 @@ def _codex_args(compiled, args):
         overrides.extend(('-c', f'{key}={json.dumps(value)}'))
         if item_id in compiled['applied']:
             applied.append(item_id)
-    result = list(args)
     caps = (('model_reasoning_effort', 'effort_cap', 'codex-effort-cap'),
             ('plan_mode_reasoning_effort', 'plan_effort_cap', 'codex-plan-effort-cap'))
     for key, cap, item_id in caps:
         limit = compiled[cap]
         if not limit:
             continue
-        location = locations.get(key)
-        if location:
-            value = _override(location[2])
-        elif not readable:
-            continue  # Unreadable config: add nothing for this item.
-        else:
-            # Codex layers: the CLI, then the profile file, then config.toml.
-            value = profile[key] if key in profile else user.get(key)
-        if value not in ABOVE_HIGH:
+        if key in locations or not readable:
+            continue  # An effort on the command line is the start's own choice (B1268). Unreadable config: add nothing.
+        # Codex layers: the profile file, then config.toml.
+        value = profile[key] if key in profile else user.get(key)
+        if not _above(value, limit):
             continue
-        assignment = f'{key}={json.dumps(limit)}'
-        if location:
-            i, prefix, _ = location
-            result[i] = prefix + assignment
-        else:
-            overrides.extend(('-c', assignment))
+        overrides.extend(('-c', f'{key}={json.dumps(limit)}'))
         applied.append(item_id)
-    return [*overrides, *result], applied
+    return [*overrides, *args], applied
+
+
+def _above(value, limit):
+    return value in EFFORT_ORDER and EFFORT_ORDER.index(value) > EFFORT_ORDER.index(limit)
 
 
 def optimization_args(agent, args):
@@ -412,15 +413,17 @@ def optimization_args(agent, args):
         settings = entry['settings']
         applied = list(entry['applied'])
         options = args[:args.index('--')] if '--' in args else args
-        if any(arg.partition('=')[0] == '--autocompact' for arg in options):
-            settings.pop('autoCompactWindow', None)
-            if 'claude-trim' in applied:
-                applied.remove('claude-trim')
+        for flag, key, item_id in (('--autocompact', 'autoCompactWindow', 'claude-trim'),
+                                   ('--effort', 'effortLevel', 'claude-effort-cap')):
+            if any(arg.partition('=')[0] == flag for arg in options):
+                settings.pop(key, None)
+                if item_id in applied:
+                    applied.remove(item_id)
         return settings, applied
     pairs = entry.get('config')
     if (not isinstance(pairs, list) or any(not isinstance(pair, list) or len(pair) != 2
             or not isinstance(pair[0], str) or type(pair[1]) not in (int, bool) for pair in pairs)
-            or any(cap not in entry or entry[cap] not in ('high', None) for cap in ('effort_cap', 'plan_effort_cap'))):
+            or any(cap not in entry or entry[cap] not in (*EFFORT_ORDER, None) for cap in ('effort_cap', 'plan_effort_cap'))):
         return None
     return _codex_args(entry, args)
 

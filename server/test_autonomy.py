@@ -304,9 +304,10 @@ class Reviewers(Base):
         default = autonomy.reviewer_rules(reviewers())
         self.assertTrue(default.startswith('Choose a reviewer by the risk of the task:\n- Critical:'))
         self.assertIn('with the strongest model and high effort.', default)
-        self.assertIn('with its default model and medium effort.', default)
+        self.assertIn('with its default model and high effort.', default)
         self.assertIn('Do not start a reviewer tab. Review the change yourself.', default)
-        self.assertIn('\nClaude reviewers use high effort, never xhigh or max.', default)
+        self.assertIn('\nEffort: medium for feature work with a clear scope and for side jobs, high for bug fixes and '
+                      'all reviews, xhigh or max when a review or task requires it (say why).', default)
         self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for side jobs.', default)
         self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
                       'deploy); later findings to the backlog.', default)
