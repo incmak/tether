@@ -32,6 +32,7 @@ import type { Session } from './Sidebar'
 import { hasTabRows, quietTabVisibility } from './sidebarModel'
 import { withColor, withGroup } from './Organize'
 import { PaneActions, ResumeChat, SessionActions, Settings } from './Sheets'
+import type { SettingsStart } from './Sheets'
 import { NO_SELECTION, choose, keepLive, stamp } from './tabSelection'
 import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
@@ -266,7 +267,7 @@ function App() {
   const [tabTask, setTabTask] = useState<{ pane: Pane; at: Anchor } | null>(null)
   const [resume, setResume] = useState<PastChat | null>(null)
   const [notice, setNotice] = useState('')
-  const [settings, setSettings] = useState<boolean | 'layout-maker' | 'notifications'>(false)
+  const [settings, setSettings] = useState<boolean | SettingsStart>(false)
   // The backlog: a sheet, or a full page with views and projects. `query` opens it on a search (the command menu does this).
   const [backlog, setBacklog] = useState<null | { mode: 'sheet' | 'page'; query?: string }>(null)
   const [remindersOpen, setRemindersOpen] = useState(false)
@@ -929,6 +930,8 @@ function App() {
     else if (go === 'reminders') { setDrawer(false); if (reminder) focusReminder(reminder); setRemindersOpen(true) }
     // A framed Tether's notification hint opens this server's own window here (SettingsControls.tsx).
     else if (go === 'notifications') { setDrawer(false); setSettings('notifications') }
+    // A paid route paused at its daily limit (spend_guard.py): its push opens the limits, where Mak can raise one.
+    else if (go === 'spend-limits') { setDrawer(false); setSettings('spend-limits') }
     // Like ⌥Space: inside another dialog (Settings), search does not open over it.
     else if (go === 'search') setMenu(current => document.querySelector('dialog[open]') ? current : 'commands')
     else if (go === 'agents') {
@@ -1622,7 +1625,7 @@ function App() {
       }}
       onOpenNew={(id, note) => { setNotice(note); void openNewPane(id).catch(error => setNotice(errorText(error))) }} />}
     {backlogAdd && <BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} />}
-    {settings && <Settings api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} />}
+    {settings && <Settings key={String(settings)} api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} />}
     {!settings && <TrialBar onRevert={revertLook} />}
     {tabTask && <NewTask api={api} pane={tabTask.pane} at={tabTask.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} onClose={() => setTabTask(null)}
       onEmpty={() => { const target = tabTask.pane; setTabTask(null); void split('right', target) }}

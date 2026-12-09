@@ -9,7 +9,7 @@ and the UI keep working unchanged; CONFIG/roles.json holds only what is new:
   advisor, second                    advisor.json main and second
   critical, normal, light            reviewers.json tiers
   every role                         the sign-in and the paid switch, in roles.json
-  routes                             the daily limit of each paid sign-in, in roles.json
+  routes                             the daily limit of each paid sign-in, every day and for today only (B1250)
 
 roles.json keeps the agent beside each sign-in. When the old store names another agent, the sign-in reads as auto:
 a sign-in never applies to an agent it does not belong to. A read never calls an agent and never drops or rewrites a
@@ -112,11 +112,36 @@ def _usd(value):
             and 1 <= value <= MAX_USD)
 
 
-def _route(stored):
+def _base(stored):
+    """The every-day limit of one stored route row."""
     if not isinstance(stored, dict):
         return {'limit': True, 'usd': LIMIT_USD}
     limit, usd = stored.get('limit'), stored.get('usd')
     return {'limit': limit if isinstance(limit, bool) else True, 'usd': float(usd) if _usd(usd) else LIMIT_USD}
+
+
+def _day(now=None):
+    """The Tether day that the spend counter uses: a today-only limit ends when that count starts again."""
+    import spend_guard
+    return spend_guard.today(now)[1]
+
+
+def _today(stored, day):
+    """The today-only limit of one stored route row, or None when it is for another day or cannot be read.
+    A read never rewrites the file: an old row stays until the next write of that route drops it."""
+    today = stored.get('today') if isinstance(stored, dict) else None
+    if not (isinstance(today, dict) and today.get('day') == day and isinstance(today.get('limit'), bool)
+            and _usd(today.get('usd'))):
+        return None
+    return {'limit': today['limit'], 'usd': float(today['usd'])}
+
+
+def _route(stored, now=None):
+    """The limit in force now: today's limit while one is set for this Tether day, else the every-day limit.
+    With a today-only limit the row also carries `every_day`, the limit that comes back at midnight."""
+    base = _base(stored)
+    today = _today(stored, _day(now))
+    return base if today is None else dict(today, every_day=base)
 
 
 def _signin(extra, agent):
@@ -143,8 +168,8 @@ def _background():
     return value if value in AGENTS['background'] else 'auto'
 
 
-def read():
-    """Every role's choice and every paid route's limit. Reads files only; never runs an agent."""
+def read(now=None):
+    """Every role's choice and every paid route's limit in force now. Reads files only; never runs an agent."""
     stored = _stored()
     extras = {role: value if isinstance(value, dict) else {} for role, value in stored['roles'].items()}
     settings = advisor.read()
@@ -167,7 +192,7 @@ def read():
         choice['signin'] = _signin(extra, choice['agent'])
         choice['paid'] = extra.get('paid') is True
         roles[role] = choice
-    routes = {route: _route(stored['routes'].get(route)) for route in ROUTES}
+    routes = {route: _route(stored['routes'].get(route), now) for route in ROUTES}
     return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': True,
             'carried_over': [dict(row) for row in CARRIED_OVER]}
 
@@ -452,11 +477,23 @@ def raises_spend(role, choice, *, current=None):
     return not (old['paid'] is True and old['agent'] == choice.get('agent') and old['signin'] == choice.get('signin'))
 
 
-def route_raises_spend(route, limit, usd, *, current=None):
-    """True when the write turns a limit off or raises its amount, also while the limit is off: a later switch on
-    must not bring back an amount Mak did not approve."""
-    old = (current or read())['routes'][route]
-    return (old['limit'] and not limit) or usd > old['usd']
+SCOPES = ('every-day', 'today')
+
+
+def _higher(old, new):
+    """True when new turns a limit off or raises its amount, also while the limit is off: a later switch on must
+    not bring back an amount Mak did not approve."""
+    return (old['limit'] and not new['limit']) or new['usd'] > old['usd']
+
+
+def route_raises_spend(route, limit, usd, scope='every-day', now=None):
+    """True when the write lets the route spend more than it may now, or more on a later day. A today-only write
+    compares with the limit in force now. An every-day write compares with both: the limit in force now, and the
+    every-day limit, so a today-only raise never carries over into an every-day limit without the passkey."""
+    stored = _stored()['routes'].get(route)
+    new = {'limit': limit, 'usd': float(usd)}
+    old_base = _base(stored)
+    return _higher(_route(stored, now), new) or (scope == 'every-day' and _higher(old_base, new))
 
 
 def _write(data):
@@ -517,21 +554,39 @@ def set_role(role, choice):
     return after
 
 
-def set_route(route, limit, usd):
+def _check_route(route, limit, usd, scope):
     if route not in ROUTES:
         raise RoleError(404, 'There is no such paid sign-in.')
     if not isinstance(limit, bool) or not _usd(usd):
         raise RoleError(400, f'Set the limit on or off and an amount from $1 to ${MAX_USD:.0f}.')
+    if scope not in SCOPES:
+        raise RoleError(400, 'Choose Today only or Every day.')
+
+
+def _limit_text(row):
+    text = f'{"on" if row["limit"] else "off"} · ${row["usd"]:g}'
+    return text + f' today, then {_limit_text(row["every_day"])} every day' if 'every_day' in row else text
+
+
+def set_route(route, limit, usd, scope='every-day', now=None):
+    """Save a route's daily limit. 'every-day' sets the every-day limit and ends a today-only limit. 'today' sets the
+    limit for this Tether day only; the every-day limit comes back at midnight (Tether time)."""
+    _check_route(route, limit, usd, scope)
     with _LOCK:
-        before = read()['routes'][route]
+        before = read(now)['routes'][route]
         stored = _stored()
-        stored['routes'][route] = {'limit': limit, 'usd': float(usd)}
+        old = stored['routes'].get(route)
+        new = {'limit': limit, 'usd': float(usd)}
+        base = new if scope == 'every-day' else _base(old)
+        row = dict(base)
+        if scope == 'today' and new != base:
+            row['today'] = dict(new, day=_day(now))
+        stored['routes'][route] = row
         _write(stored)
-        after = read()['routes'][route]
+        after = read(now)['routes'][route]
     if before != after:
-        audit.record('setting.roles', f'Daily limit for {route} changed',
-                     old=f'{"on" if before["limit"] else "off"} · ${before["usd"]:g}',
-                     new=f'{"on" if after["limit"] else "off"} · ${after["usd"]:g}')
+        audit.record('setting.roles', f'Daily limit for {route} changed' + (' for today' if scope == 'today' else ''),
+                     old=_limit_text(before), new=_limit_text(after))
     return after
 
 
@@ -552,8 +607,9 @@ def get(handler):
 
 
 def post(handler):
-    """{role, choice} saves a role. {route, limit, usd} saves a daily limit. Turning paid on, turning a limit off or
-    raising it needs a passkey approval: an agent cannot raise what Tether spends."""
+    """{role, choice} saves a role. {route, limit, usd, scope?} saves a daily limit, every day (the default) or for
+    today only. Turning paid on, turning a limit off or raising it needs a passkey approval: an agent cannot raise what
+    Tether spends."""
     import approval
     try:
         size = int(handler.headers.get('Content-Length', '0') or 0)
@@ -573,16 +629,17 @@ def post(handler):
                 if raises_spend(role, choice):
                     approval.require(handler, 'spend-raise', payload, body.get('approval'))
                 set_role(role, choice)
-        elif set(payload) == {'route', 'limit', 'usd'}:
+        elif set(payload) in ({'route', 'limit', 'usd'}, {'route', 'limit', 'usd', 'scope'}):
+            # The scope is part of the payload that the passkey signs: a today-only approval cannot save every day.
+            # The server sets the end (this Tether day); a request cannot name its own.
             route, limit, usd = payload['route'], payload['limit'], payload['usd']
-            if route not in ROUTES:
-                raise RoleError(404, 'There is no such paid sign-in.')
-            if not isinstance(limit, bool) or not _usd(usd):
-                raise RoleError(400, f'Set the limit on or off and an amount from $1 to ${MAX_USD:.0f}.')
+            scope = payload.get('scope', 'every-day')
+            _check_route(route, limit, usd, scope)
             with _LOCK:
-                if route_raises_spend(route, limit, usd):
+                now = time.time()
+                if route_raises_spend(route, limit, usd, scope, now):
                     approval.require(handler, 'spend-raise', payload, body.get('approval'))
-                set_route(route, limit, usd)
+                set_route(route, limit, usd, scope, now)
         else:
             raise RoleError(400, 'Send a role and its choice, or a paid sign-in and its limit.')
         handler.respond(200, dict(read(), spend=spend_rows()))

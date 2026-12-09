@@ -296,8 +296,13 @@ def review_alert(title, body, session, review=None):
     notify(payload, True)
 
 
-def roles_alert(title, body):
-    """A role fell back to Auto because its agent is used up (B1203 decision 4A). Sent once per used-up period."""
+def roles_alert(title, body, go=None):
+    """A role fell back to Auto because its agent is used up (B1203 decision 4A), sent once per used-up period; or,
+    with go, a paid route paused at its daily limit: the push opens that Settings page (B1250)."""
+    if go:
+        notify({'title': title, 'body': body, 'tag': 'spend-' + re.sub(r'\W+', '-', title.lower()),
+                'priority': 'important', 'silent': False, 'go': go, 'url': f'/chat/?go={go}'}, False)
+        return
     notify({'title': title, 'body': body, 'tag': 'roles-auto', 'priority': 'important', 'silent': False,
             'url': '/chat/'}, False)
 

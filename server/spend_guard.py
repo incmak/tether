@@ -101,6 +101,10 @@ def _model_families():
 MODEL_FAMILIES = _model_families()
 
 
+# The push at the limit opens Settings › Spend limits (`/chat/?go=spend-limits`, ui/public/sw.js, App.tsx).
+GO = 'spend-limits'
+
+
 class Paused(RuntimeError):
     """A paid route is paused for today. The message says why and what Mak can do."""
 
@@ -390,6 +394,17 @@ def spend(route, now=None):
     return state
 
 
+def unknown(route, state):
+    """Why today's spend is not the whole spend, or None. `usd` counts priced rows only, so it is then a lower bound."""
+    name = NAMES[route]
+    if state['unpriced']:
+        return (f'{name} spend today includes {", ".join(state["unpriced"])}, which Tether has no price for '
+                f'(prices read {state.get("prices", {}).get("read") or "never"}).')
+    if state['uncounted']:
+        return state.get('error') or f'{state["uncounted"]} {name} response(s) today had no token usage that Tether can read.'
+    return None
+
+
 def reason(route, state, limit):
     """Why the route is paused, or None. limit: {'limit': bool, 'usd': float} from roles."""
     if not limit['limit']:
@@ -398,40 +413,47 @@ def reason(route, state, limit):
     if state['usd'] >= limit['usd']:
         return (f'{name} reached its daily limit: ${state["usd"]:.2f} of ${limit["usd"]:g} today. New paid launches '
                 f'on {name} pause until midnight (Tether time), or until Mak raises the limit with the passkey.')
-    if state['unpriced']:
-        return (f'{name} spend today includes {", ".join(state["unpriced"])}, which Tether has no price for '
-                f'(prices read {state.get("prices", {}).get("read") or "never"}). While the daily limit is on, new paid '
-                f'launches on {name} pause until a price is added or Mak turns the limit off.')
-    if state['uncounted']:
-        return (state.get('error') or f'{state["uncounted"]} {name} response(s) today had no token usage that Tether can read.') + (
-            f' While the daily limit is on, new paid launches on {name} pause, because Tether cannot count the spend.')
+    why = unknown(route, state)
+    if why and state['unpriced']:
+        return why + (f' While the daily limit is on, new paid launches on {name} pause until a price is added or Mak '
+                      'turns the limit off.')
+    if why:
+        return why + (f' While the daily limit is on, new paid launches on {name} pause, because Tether cannot count '
+                      'the spend.')
     return None
 
 
-def _limit(route):
+def _limit(route, now=None):
+    """The limit in force at `now`: a today-only limit ends when the spend count starts the next Tether day."""
     import roles
-    return roles._route(roles._stored()['routes'].get(route))
+    return roles._route(roles._stored()['routes'].get(route), now)
 
 
 def status(route, now=None):
-    """The route row: today's spend, the limit and whether new launches are paused. Counts also with the limit off."""
-    limit = _limit(route)
+    """The route row: today's spend, the limit and whether new launches are paused. Counts also with the limit off.
+    `every_day` is the limit that comes back at midnight while a today-only limit is in force, else None."""
+    now = time.time() if now is None else now
+    limit = _limit(route, now)
     state = spend(route, now)
     why = reason(route, state, limit)
-    return {**state, 'limit': limit['limit'], 'limit_usd': limit['usd'], 'paused': why is not None, 'reason': why,
+    return {**state, 'name': NAMES[route], 'limit': limit['limit'], 'limit_usd': limit['usd'],
+            'every_day': limit.get('every_day'), 'paused': why is not None, 'reason': why,
+            'unknown': unknown(route, state),
             'cap': f'${limit["usd"]:g} a day' if limit['limit'] else 'No cap: the daily limit is off.'}
 
 
 def check(route, now=None):
-    """Refuse a new paid launch on a paused route (raise Paused). With the limit off, nothing is counted."""
-    limit = _limit(route)
+    """Refuse a new paid launch on a paused route (raise Paused). With the limit off, nothing is counted.
+    Only launches call this: a tab that already runs goes on when a limit is lowered or a today-only raise ends."""
+    now = time.time() if now is None else now
+    limit = _limit(route, now)
     if not limit['limit']:
         return
     state = spend(route, now)
     why = reason(route, state, limit)
     if why is None:
         return
-    _tell_once(route, state['day'], why)
+    _tell_once(route, f'{state["day"]} ${limit["usd"]:g}', why)
     raise Paused(why)
 
 
@@ -459,8 +481,9 @@ def entry_route(entry):
     return None
 
 
-def _tell_once(route, day, text):
-    """Tell Mak once per route per Tether day. The marker is a file: a restart does not repeat the notice."""
+def _tell_once(route, marker, text):
+    """Tell Mak once per route per Tether day and limit: after a raise, the route that reaches the new limit tells
+    Mak again. The marker is a file: a restart does not repeat the notice."""
     import autonomy
     import roles
     with _lock:
@@ -469,17 +492,17 @@ def _tell_once(route, day, text):
             seen = seen if isinstance(seen, dict) else {}
         except (OSError, ValueError):
             seen = {}
-        if seen.get(route) == day:
+        if seen.get(route) == marker:
             return
         seen = {key: value for key, value in seen.items() if key in COUNTERS}
-        seen[route] = day
+        seen[route] = marker
         _notices().parent.mkdir(parents=True, exist_ok=True)
         autonomy._write(_notices(), json.dumps(seen, sort_keys=True) + '\n')
     import audit
     audit.record('spend.paused', f'{NAMES[route]} paused for today', new=text[:200])
     if roles._NOTIFY is not None:
         try:
-            roles._NOTIFY(f'{NAMES[route]} paused', text)
+            roles._NOTIFY(f'{NAMES[route]} paused', text, go=GO)
         except Exception:  # A failed push must not turn the refusal into a launch.
             pass
 
