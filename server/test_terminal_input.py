@@ -362,7 +362,9 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
     def test_menu_footer_may_show_the_status_column(self):
         screen = terminal.ANSI_SGR.sub('', self.help_draft.read_text())
         for status in ('Gemini 4 Hydrogen · high', 'accept-edits · Gemini 4 Hydrogen · high',
-                       'Gemini 4 Hydrogen · high · 1 task(s) · /tasks'):
+                       'Gemini 4 Hydrogen · high · 1 task(s) · /tasks',
+                       'auto · Gemini 4 Neon · high', 'plan · Gemini 4 Neon · high',
+                       'auto · Gemini 4 Neon · high · 1 task(s) · /tasks'):
             with self.subTest(status=status):
                 self.submit('/help', self.empty, screen.replace('esc to cancel', f'esc to cancel{" " * 40}{status}'),
                             self.help_panel)
@@ -384,8 +386,11 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                         # Review 3: arbitrary text ending in an effort label, and a model agy 1.5.25 did not show.
                         screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm · high'),
                         screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high'),
-                        # A model the 1.5.25 model list names, but no footer capture shows: the list stays closed.
-                        screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Neon · medium')):
+                        # A model the 1.5.28 model list names, but no footer capture shows: the list stays closed.
+                        screen.replace('esc to cancel', 'esc to cancel  Orchestrator · medium'),
+                        # An unknown mode prefix or effort must also refuse with the version hint.
+                        screen.replace('esc to cancel', 'esc to cancel  yolo · Gemini 4 Neon · high'),
+                        screen.replace('esc to cancel', 'esc to cancel  Gemini 4 Neon · ultra')):
             with self.subTest(changed=changed.splitlines()[-6:]):
                 with self.assertRaises(terminal.DraftError) as error:
                     self.submit('/help', self.empty, changed)
@@ -594,8 +599,8 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
             screen = terminal.ANSI_SGR.sub('', base.read_text())
             head, tail = screen.rsplit(status, 1)
             # ('Press Enter to confirm · high' already hides the box: INPUT_HINT in antigravity_input_box.)
-            for footer in ('Confirm with Return', 'Workspace selection is active', 'Gemini 4 Neon · medium',
-                           status + ' · enter to run'):
+            for footer in ('Confirm with Return', 'Workspace selection is active', 'Orchestrator · medium',
+                           'yolo · Gemini 4 Neon · high', 'Gemini 4 Neon · ultra', status + ' · enter to run'):
                 with self.subTest(base=base.parent.name, footer=footer):
                     with self.assertRaises(terminal.DraftError) as error:
                         self.submit('/rename b878 probe name', self.empty, head + footer + tail)
@@ -608,14 +613,144 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                                 ' ' * 10 + status + tail)
 
     def test_plain_composer_accepts_the_known_status_forms(self):
-        # Neighbor: the accept-edits mode and a task count are known 1.5.25 footer forms.
+        # Neighbor: the accept-edits, auto and plan modes and a task count are known footer forms.
         screen = terminal.ANSI_SGR.sub('', (self.slash / 'args_settled_w50.ansi').read_text())
-        for status in ('accept-edits · Gemini 4 Hydrogen · high', 'Gemini 4 Hydrogen · high · 2 task(s) · /tasks'):
+        for status in ('accept-edits · Gemini 4 Hydrogen · high', 'Gemini 4 Hydrogen · high · 2 task(s) · /tasks',
+                       'auto · Gemini 4 Neon · high', 'plan · Gemini 4 Neon · high',
+                       'auto · Gemini 4 Neon · high · 2 task(s) · /tasks'):
             with self.subTest(status=status):
                 head, tail = screen.rsplit('Gemini 4 Hydrogen · high', 1)
                 self.submit('/rename b878 probe name', self.empty, head + status + tail, self.help_panel)
                 self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                                      call.sleep(.3), self.capture)
+
+    menus128 = FIXTURES / 'antigravity_1.5.28_menus'
+
+    def test_agy_1_5_28_captured_idle_footers_pass_status_and_stop(self):
+        # B1304: every captured 1.5.28 mode (auto, plan, accept-edits, default) x model (Neon low/medium/high/xhigh,
+        # Carbon medium, Hydrogen high) at 120 and 50 columns verifies as idle and passes the closed status list.
+        idle_files = sorted(self.menus128.glob('*_idle_w*.ansi'))
+        self.assertEqual(len(idle_files), 48)
+        seen_statuses = set()
+        for path in idle_files:
+            with self.subTest(fixture=path.name):
+                plain = terminal.ANSI_SGR.sub('', path.read_text())
+                lines = plain.splitlines()
+                rows = [line.rstrip() for line in lines]
+                self.assertIsNotNone(terminal.antigravity_input_box(lines))
+                self.assertIs(terminal.antigravity_stop_state(plain), False)
+                comp = terminal._antigravity_composer(rows)
+                self.assertIsNotNone(comp)
+                footer = comp[2]
+                self.assertTrue(footer.startswith('? for shortcuts'), footer)
+                status = footer.removeprefix('? for shortcuts').strip()
+                if '_accept_edits_idle_w50' in path.name:
+                    # At 50 columns, accept-edits does not fit with a 2-space gap after "? for shortcuts".
+                    self.assertEqual(status, '')
+                else:
+                    self.assertTrue(status, path.name)
+                    self.assertTrue(terminal._antigravity_known_status(status), status)
+                    self.assertTrue(terminal._antigravity_menu_footer(f'esc to cancel  {status}'), status)
+                    self.assertTrue(terminal._antigravity_draft_footer(f'  {status}'), status)
+                    seen_statuses.add(status)
+        expected = {
+            f'{mode}{model} · {effort}'
+            for mode in ('', 'accept-edits · ', 'auto · ', 'plan · ')
+            for model, effort in (
+                ('Gemini 4 Neon', 'low'), ('Gemini 4 Neon', 'medium'),
+                ('Gemini 4 Neon', 'high'), ('Gemini 4 Neon', 'xhigh'),
+                ('Gemini 4 Carbon', 'medium'), ('Gemini 4 Hydrogen', 'high'),
+            )
+        }
+        self.assertEqual(seen_statuses, expected)
+
+    def test_agy_1_5_28_slash_and_draft_commands_get_one_enter(self):
+        # B1304: live 1.5.28 captures of /help, /model and plain /rename drafts on Neon across modes and widths.
+        cases = (
+            ('neon_high_auto_help_menu_w120', '/help'),
+            ('neon_high_auto_help_menu_w50', '/help'),
+            ('neon_high_plan_help_menu_w120', '/help'),
+            ('neon_high_plan_help_menu_w50', '/help'),
+            ('neon_high_accept_edits_help_menu_w120', '/help'),
+            ('neon_high_accept_edits_help_menu_w50', '/help'),
+            ('neon_medium_accept_edits_help_menu_w50', '/help'),
+            ('neon_high_auto_model_menu_w120', '/model'),
+            ('neon_high_auto_draft_w120', '/rename b1304 probe'),
+            ('neon_high_auto_draft_w50', '/rename b1304 probe'),
+            ('neon_high_plan_draft_w120', '/rename b1304 probe'),
+            ('neon_high_plan_draft_w50', '/rename b1304 probe'),
+            ('neon_high_default_draft_w120', '/rename b1304 probe'),
+            ('neon_high_default_draft_w50', '/rename b1304 probe'),
+            ('neon_high_accept_edits_draft_w120', '/rename b1304 probe'),
+            ('neon_high_accept_edits_draft_w50', '/rename b1304 probe'),
+        )
+        for name, message in cases:
+            with self.subTest(name=name, message=message):
+                self.submit(message, self.empty, self.menus128 / f'{name}.ansi', self.help_panel)
+                self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
+                                     call.sleep(.3), self.capture)
+        # Bare `/` slash menu open in auto mode on Neon: menu footer and highlighted row verify cleanly.
+        for width in (120, 50):
+            with self.subTest(slash_width=width):
+                plain = terminal.ANSI_SGR.sub('', (self.menus128 / f'neon_high_auto_slash_w{width}.ansi').read_text())
+                lines = plain.splitlines()
+                rows = [line.rstrip() for line in lines]
+                box = terminal.antigravity_input_box(lines)
+                self.assertIsNotNone(box)
+                self.assertEqual(terminal._antigravity_slash_menu(rows, box[1]), ['/add-dir'])
+
+    def test_agy_1_5_28_unknown_model_mode_or_effort_refuses_with_version_hint(self):
+        menu = terminal.ANSI_SGR.sub('', (self.menus128 / 'neon_high_auto_help_menu_w120.ansi').read_text())
+        draft = terminal.ANSI_SGR.sub('', (self.menus128 / 'neon_high_auto_draft_w120.ansi').read_text())
+        target = 'auto · Gemini 4 Neon · high'
+        bad_statuses = (
+            'auto · Gemini 5 Neon · high',
+            'auto · Orchestrator · high',
+            'auto · Claude Opus 5.5 · high',
+            'yolo · Gemini 4 Neon · high',
+            'default · Gemini 4 Neon · high',
+            'bypass · Gemini 4 Neon · high',
+            'auto · Gemini 4 Neon · ultra',
+            'auto · Gemini 4 Neon · max',
+            'auto · Gemini 4 Neon · high · enter to run',
+        )
+        for bad in bad_statuses:
+            with self.subTest(kind='menu', status=bad):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/help', self.empty, menu.replace(target, bad))
+                self.assert_refused(error, 'Tether cannot verify the Antigravity command menu')
+                self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+            with self.subTest(kind='draft', status=bad):
+                with self.assertRaises(terminal.DraftError) as error:
+                    self.submit('/rename b1304 probe', self.empty, draft.replace(target, bad))
+                self.assert_refused(error, 'Tether cannot verify the Antigravity screen under the input box')
+                self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+
+    def test_agy_1_5_28_model_picker_and_help_panel_fixtures(self):
+        import model_picker
+
+        for name, expected_effort in (
+            ('neon_high_auto_model_picker_w120', 'high'),
+            ('neon_high_auto_model_picker_w50', 'high'),
+            ('neon_medium_accept_edits_model_picker_w50', 'medium'),
+        ):
+            with self.subTest(picker=name):
+                plain = terminal.ANSI_SGR.sub('', (self.menus128 / f'{name}.ansi').read_text())
+                self.assertTrue(model_picker.antigravity_open(plain))
+                parsed = model_picker.parse_antigravity(plain)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed['effort'], expected_effort)
+                self.assertEqual(parsed['rows'][0], {'id': 'Gemini 4 Neon', 'label': 'Gemini 4 Neon',
+                                                     'current': True, 'selected': True})
+                self.assertEqual([row['id'] for row in parsed['rows']],
+                                 ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen',
+                                  'Orchestrator', 'Claude Opus 5.5', 'Claude Sonnet 5.5'])
+        for width in (120, 50):
+            with self.subTest(help_panel=width):
+                plain = terminal.ANSI_SGR.sub('', (self.menus128 / f'neon_high_auto_help_panel_w{width}.ansi').read_text())
+                rows = [line.rstrip() for line in plain.splitlines()]
+                self.assertEqual(terminal.antigravity_panel(rows),
+                                 {'name': 'help', 'keys': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape')})
 
     def test_retries_if_the_fresh_read_still_shows_the_same_command(self):
         self.submit('/help', self.empty, *[self.help_draft] * 3, self.help_panel)

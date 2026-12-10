@@ -1,0 +1,40 @@
+
+      [38;5;179m▄[38;5;208m[48;5;208m▀[38;5;203m[48;5;209m▀[49m▄[39m        [1m[94mAntigravity CLI 1.5.28[0m
+     [38;5;149m[48;5;113m▀[38;5;143m[48;5;107m▀[38;5;173m[48;5;173m▀[38;5;209m[48;5;209m▀[38;5;203m[48;5;167m▀▀[39m[49m       [90muser@example.com (Google AI Ultra)     [39m
+    [38;5;107m[48;5;113m▀[38;5;71m[48;5;72m▀[38;5;72m[48;5;68m▀[38;5;67m[49m▀[38;5;103m▀[38;5;98m[48;5;68m▀[38;5;97m[48;5;62m▀[38;5;132m[48;5;97m▀[39m[49m      [90mGemini 4 Neon (High)[39m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[39m[49m    [38;5;68m[48;5;69m▀▀[49m▄[39m     [90m~/workspace/project                     [39m
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;69mAntigravity CLI[39m   [1;4m[94mgeneral[0m    [90mcommands[39m    [90mshortcuts[39m [90m  (←/→ or tab to cycle)[39m
+[90mAntigravity CLI understands your codebase, makes edits with your permission,[39m
+[90mand executes commands — right from your terminal.[39m
+
+[90mVersion 1.5.28[39m
+[90muser@example.com (Google AI Ultra)     [39m
+[90mWorkspace:      ~/workspace/project                     [39m
+[90mProject Config: ~/.gemini/config/projects/default-cli-project.json[39m
+[90mLog File:       ~/.gemini/antigravity-cli/log/cli-20260101_000000.log[39m
+
+[1m[37mQuick Reference[0m
+  [94m/[39m  [90mType / to see available commands[39m
+
+[1mKeyboard: [0m[94m↑/↓[39m [90mNavigate[39m  [94m←/→[39m [90mSwitch View[39m  [94mesc[39m [90mClose[39m
+
+                                                                                             [33mauto[2m[39m · Gemini 4 Neon · high
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -95,7 +95,9 @@ def fingerprints():
                                                    # B1203's Vertex `agy models` list, not a pane: test_agent_catalog checks it.
                                                    'antigravity_1.5.26_models',
                                                    # B1273's agy 1.5.28 SGR-90 hint captures: test_session_controls checks them.
-                                                   'antigravity_1.5.28_hint'))
+                                                   'antigravity_1.5.28_hint',
+                                                   # B1304's agy 1.5.28 menu/picker/status captures: test_terminal_input checks them.
+                                                   'antigravity_1.5.28_menus'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
