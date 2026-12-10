@@ -532,6 +532,7 @@ class AgentTabsTests(unittest.TestCase):
         self.mock_placement()
         made = {'path': str(self.root), 'branch': 'feature/tab'}
         with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
+                patch.object(delegate.antigravity_provider, 'status', return_value={'agy_installed': True}), \
                 patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch, \
                 patch.object(agent_tabs.worktrees, 'from_body', return_value=made) as make, \
                 patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:

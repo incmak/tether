@@ -1352,6 +1352,7 @@ class EndpointTests(unittest.TestCase):
     def test_missing_antigravity_key_prevents_worktree_stack_and_session_creation(self):
         provider = delegate.antigravity_provider
         with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
+                patch.object(provider, 'status', return_value={'agy_installed': True}), \
                 patch.object(provider, 'launch', side_effect=RuntimeError(provider.MISSING_KEY)), \
                 patch.object(server, 'sessions', return_value=[entry()]), \
                 patch.object(server.prefs_sync, 'session_folder', return_value='/project'), \
