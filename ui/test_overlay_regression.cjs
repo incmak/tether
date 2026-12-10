@@ -39,6 +39,7 @@ function fixtures(state) {
     'projects/marks': {},
     'projects/backlog': { text: '' },
     'work/board': { revision: 1, projects: [], items: [], stages: [] },  // Home and the sidebar read the work board
+    'saved-layouts': { layouts: [] },
     'side-shells': { shells: [] },
     update: { current: '0.0.0', latest: '0.0.0', available: false },
     host: { name: 'Test server', office: false },

@@ -48,6 +48,7 @@ const fixture = {
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
   'work/board': { revision: 1, projects: [], items: [], stages: [] }, subagents: { main: null, agents: [], tasks: [] },
+  'saved-layouts': { layouts: [] },
   reminders: { reminders: [], deleted: [], now }, feedback: { ratings: {} },
   'projects/project': project, 'push/config': { enabled: false },
   'claude-advisor': { models: [{ model: 'off', name: 'Off', summary: 'Tether adds no advisor.' }], global: 'off', model: 'off', source: 'global', project: { override: false, model: 'off' }, user_setting: null, problems: {} },

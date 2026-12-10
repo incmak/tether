@@ -217,6 +217,7 @@ const prefsSettled = (page, expected = {}) => page.evaluate(async expected => {
 const emptyApiFixtures = {
   'autonomy/review': { due: false, reason: null, total: 0, new: 0, disputed: 0, last_review: 0, snoozed_until: 0, groups: [], skipped: [], check: { state: 'idle' } },
   reminders: { reminders: [], deleted: [], now: 0, now_local: { zone: 'UTC', offset: 0 } },
+  'saved-layouts': { layouts: [] },
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
