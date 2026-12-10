@@ -2748,8 +2748,7 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
         status = record.get('status')
         source = record.get('source')
         valid_user = kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT'
-        user_boundary = (valid_user or source == 'USER_EXPLICIT'
-                         or (kind == 'USER_INPUT' and (not isinstance(source, str) or not source.strip())))
+        user_boundary = kind == 'USER_INPUT' or source == 'USER_EXPLICIT'
         if user_boundary:
             message = antigravity_message(record, index, clean) if valid_user else None
             if not message:

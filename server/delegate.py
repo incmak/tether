@@ -130,8 +130,7 @@ def _launch_credential(agent, entry, request=None):
                     return None
                 raise ValueError(
                     'Antigravity is set to Gemini API key in Plan usage, paid is off for reviewers, '
-                    'and Google sign-in is not ready. Sign in with Google in Plan usage or turn on paid '
-                    'for reviewers in Settings.')
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage to run an Antigravity reviewer.')
         try:
             credential = antigravity_provider.launch(entry)
         except RuntimeError as exc:
@@ -143,8 +142,7 @@ def _launch_credential(agent, entry, request=None):
                     return None
                 raise ValueError(
                     'Antigravity resolved to a paid sign-in, paid is off for reviewers, '
-                    'and Google sign-in is not ready. Sign in with Google in Plan usage or turn on paid '
-                    'for reviewers in Settings.')
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage to run an Antigravity reviewer.')
         return credential
     return None
 

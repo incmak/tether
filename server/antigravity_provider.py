@@ -203,8 +203,48 @@ def _apparmor_profile_loaded(names, candidates):
     return any(_label_matches(line.strip(), names) for line in loaded.splitlines())
 
 
+def _strip_apparmor_comment(raw):
+    """Strip an AppArmor `# ...` comment outside double quotes."""
+    in_quote = False
+    escaped = False
+    for index, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote and ch == '\\':
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if ch == '#' and not in_quote:
+            return raw[:index]
+    return raw
+
+
+def _find_unquoted(text, start, chars):
+    """Return the first index >= start where text[index] is in chars outside double quotes, or -1."""
+    in_quote = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if escaped:
+            escaped = False
+            continue
+        if in_quote and ch == '\\':
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if not in_quote and ch in chars:
+            return index
+    return -1
+
+
 def _apparmor_profile_rules(text, candidates):
-    """Return (matched_names, depth1_statements) for top-level profiles matching any path in `candidates`."""
+    """Return (matched_names, depth1_statements) for top-level profiles matching any path in `candidates`.
+    Only complete comma-terminated rules at depth 1 are returned, with delimiters recognized only outside quotes."""
     matched_names = set()
     statements = []
     outer_depth = 0
@@ -212,53 +252,66 @@ def _apparmor_profile_rules(text, candidates):
     match_depth = 0
     buf = []
     for raw in text.splitlines():
-        line = raw.split('#', 1)[0].strip()
+        line = _strip_apparmor_comment(raw).strip()
         if not line:
             continue
         if in_match and match_depth == 1 and re.match(r'^include\b', line):
-            stmt = ''.join(buf).strip()
-            if stmt:
-                statements.append(stmt)
             buf.clear()
             continue
         pos = 0
+        in_quote = False
+        escaped = False
         while pos < len(line):
             if not in_match:
-                brace = line.find('{', pos)
-                close = line.find('}', pos)
-                if outer_depth == 0 and brace != -1 and (close == -1 or brace < close):
-                    header = line[pos:brace]
+                idx = _find_unquoted(line, pos, '{}')
+                if idx == -1:
+                    break
+                ch = line[idx]
+                if outer_depth == 0 and ch == '{':
+                    header = line[pos:idx]
                     name, attachments = _profile_header(header)
                     if any(path in candidates for path in attachments):
                         in_match = True
                         match_depth = 1
                         if name:
                             matched_names.add(name)
-                        pos = brace + 1
+                        pos = idx + 1
                         continue
                     outer_depth = 1
-                    pos = brace + 1
+                    pos = idx + 1
                     continue
-                if close != -1 and (brace == -1 or close < brace):
-                    outer_depth = max(0, outer_depth - 1)
-                    pos = close + 1
-                    continue
-                if brace != -1:
-                    outer_depth += 1
-                    pos = brace + 1
-                    continue
-                break
+                outer_depth = max(0, outer_depth - 1) if ch == '}' else outer_depth + 1
+                pos = idx + 1
+                continue
             ch = line[pos]
             pos += 1
-            if ch == '{':
+            if escaped:
+                escaped = False
+                if match_depth == 1:
+                    buf.append(ch)
+                continue
+            if in_quote:
+                if ch == '\\':
+                    escaped = True
+                elif ch == '"':
+                    in_quote = False
+                if match_depth == 1:
+                    buf.append(ch)
+                continue
+            if ch == '"':
+                in_quote = True
+                if match_depth == 1:
+                    buf.append(ch)
+            elif ch == '{':
                 if match_depth == 1:
                     buf.clear()
                 match_depth += 1
             elif ch == '}':
                 if match_depth == 1:
-                    stmt = ''.join(buf).strip()
-                    if stmt:
-                        statements.append(stmt)
+                    # Do not grant on an unterminated (non-comma) fragment; still preserve deny checks.
+                    tail = ''.join(buf).strip()
+                    if tail and re.search(r'\bdeny\s+(?:audit\s+)?userns\b', tail):
+                        statements.append(tail)
                     buf.clear()
                     in_match = False
                     match_depth = 0

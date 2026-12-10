@@ -383,6 +383,17 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             f'}}\n'
         )
         self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Quoted filenames containing commas or braces must NOT falsely match a `userns,` rule.
+        self._write_profile(
+            f'profile agy {self.agy_bin} flags=(unconfined) {{\n'
+            f'  "/tmp/a,userns,b" r,\n'
+            f'  "/tmp/a{{b}}#userns," r,\n'
+            f'}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Unterminated `userns` without a trailing comma is not a valid top-level AppArmor rule.
+        self._write_profile(f'profile agy {self.agy_bin} flags=(unconfined) {{ userns }}\n')
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
         # Top-level (depth 1) userns after an include directive, glob rule, and child profile IS accepted.
         self._write_profile(
             f'profile agy {self.agy_bin} flags=(unconfined) {{\n'
@@ -778,6 +789,8 @@ class AntigravityReviewLoopTests(unittest.TestCase):
              'content': '<USER_REQUEST>\nNull source\n</USER_REQUEST>'},
             {'step_index': 4, 'source': '', 'type': 'USER_INPUT', 'status': 'DONE',
              'content': '<USER_REQUEST>\nBlank source\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': 'USER_IMPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nUnrecognized source\n</USER_REQUEST>'},
         ):
             with self.subTest(bad_user=bad_user):
                 write_jsonl(path, [
