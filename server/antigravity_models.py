@@ -219,5 +219,17 @@ def loading():
     return state()[1]
 
 
+def label_for(model_id):
+    """Return the cached display label for a model ID across known sign-ins, or None."""
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    cache = _read()
+    for record in sorted(cache.values(), key=lambda item: item['at'], reverse=True):
+        for row in record['models']:
+            if row['id'] == model_id and row['label']:
+                return row['label']
+    return None
+
+
 def warm():
     models()

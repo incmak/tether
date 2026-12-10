@@ -10,7 +10,7 @@ import './AntigravityProvider.css'
 const CHANGED = 'tether:antigravity-provider'
 const PROVIDERS = { google: 'Google sign-in', gemini: 'Gemini API key' } as const
 
-function useAntigravityProvider(api: Api) {
+function useAntigravityProvider(api: Api, refresh = 0) {
   const [data, setData] = useState<AntigravityProvider | null>(null)
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -27,7 +27,7 @@ function useAntigravityProvider(api: Api) {
       failure => { if (!controller.signal.aborted) setLoadError(errorText(failure)) },
     )
     return () => { controller.abort(); window.removeEventListener(CHANGED, changed) }
-  }, [api, attempt])
+  }, [api, attempt, refresh])
   return { data, loadError, retry: () => { setLoadError(''); setAttempt(value => value + 1) } }
 }
 
@@ -50,9 +50,9 @@ export function ShellStartOptions({ api, ready, disabled, onStart }: {
 type Change = { provider: AntigravityProvider['provider'] } | { key: string } | { clear: true }
 
 // The switch in Plan usage, beside the Claude and Codex accounts.
-export function AntigravityProviderSwitch({ api }: { api: Api }) {
+export function AntigravityProviderSwitch({ api, refresh = 0 }: { api: Api; refresh?: number }) {
   const host = useHost()
-  const { data, loadError, retry } = useAntigravityProvider(api)
+  const { data, loadError, retry } = useAntigravityProvider(api, refresh)
   const [key, setKey] = useState('')
   const [editing, setEditing] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -106,6 +106,7 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
 
   return <div className="antigravity-provider">
     {data ? <>
+      {data.account_warning && <p className="provider-warning" role="alert">{data.account_warning}</p>}
       <fieldset className="choice" aria-busy={pending}>
         <legend>Sign-in for new Antigravity tabs</legend>
         <div className="segmented">{(['google', 'gemini'] as const).map(provider =>

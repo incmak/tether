@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 
+import antigravity_accounts
 import antigravity_provider
 import audit
 import auth
@@ -549,10 +550,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=made['path'], worktree=made['branch'],
                                             owner=owner, group=group,
-                                            name=title)
+                                            name=title, **({'entries': fresh} if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
         undo.record_tab_start(pane, run)
-        handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
+        warning = (antigravity_accounts.mismatch_warning(fresh, run=run)
+                   if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
+        handler.respond(201, {'pane': pane, 'name': name, 'worktree': made,
+                              **({'warning': warning} if warning else {})})
         return
     if body.get('action') in ('working', 'name'):
         # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.
@@ -589,10 +593,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             directory if directory and os.path.isdir(directory) else str(paths.HOME),
                                             run=run, recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=body.get('cwd'), owner=owner,
-                                            group=group, name=title)
+                                            group=group, name=title,
+                                            **({'entries': entries} if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
             undo.record_tab_start(pane, run)
-            result = 201, {'pane': pane, 'name': name}
+            warning = (antigravity_accounts.mismatch_warning(entries, run=run)
+                       if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
+            result = 201, {'pane': pane, 'name': name, **({'warning': warning} if warning else {})}
             if body.get('test') is True:
                 result[1]['test'] = True
                 if stale_tests:

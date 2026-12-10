@@ -1175,9 +1175,10 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
   useTetherZone()
   const modal = useModal(true, onClose)
   const [loading, setLoading] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
   // Refresh asks the server for a live check of both agents (at most 30 s old), then redraws the meters from it.
   // Claude's check sends /usage to Claude Code in SDK mode (no prompt, no cost, about 10 s); Codex's reads its app-server.
-  const reload = () => { setLoading(true); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
+  const reload = () => { setLoading(true); setRefreshTick(n => n + 1); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
   const now = Date.now() / 1000
   const section = (name: string, report: UsageReport | null, missing: string, agent: 'claude' | 'codex', noSession: string) => {
     const age = report ? reportAge(report, now) : null
@@ -1210,7 +1211,7 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
     {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
     <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
-    <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} /></section>
+    <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} refresh={refreshTick} /></section>
     <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>
 }

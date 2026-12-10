@@ -535,6 +535,7 @@ export interface ReviewStall { reviewer: string; id: string; preview: string }
 export interface AntigravityProvider {
   provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null
   launch_mode?: 'auto' | 'default'; sandbox_available?: boolean; sandbox_reason?: string | null
+  account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }

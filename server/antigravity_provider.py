@@ -605,7 +605,7 @@ def pane_mode(pid):
     return cli_mode or settings_mode
 
 
-def post(handler, body):
+def post(handler, body, *, account_warning=None):
     import approval
     try:
         if not isinstance(body, dict):
@@ -630,6 +630,9 @@ def post(handler, body):
     except OSError:
         handler.respond(503, {'error': 'Could not update Antigravity sign-in on this server.'})
     else:
+        warning = account_warning() if callable(account_warning) else account_warning
+        if warning:
+            result = dict(result, account_warning=warning)
         handler.respond(200, result)
         import antigravity_models
         antigravity_models.warm()

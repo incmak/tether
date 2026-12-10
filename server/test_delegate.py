@@ -97,8 +97,8 @@ class ValidationTests(unittest.TestCase):
     def test_antigravity_validation_rejects_unlisted_models_and_unsupported_effort_and_allows_review(self):
         source = entry()
         with patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch:
-            for extra, error in (({'model': 'gemini-test'}, 'Choose a model from the list.'),
-                                 ({'model': 'opus'}, 'Choose a model from the list.'),
+            for extra, error in (({'model': 'gemini-test'}, "gemini-test is not in this account's list (no models listed yet)."),
+                                 ({'model': 'opus'}, "opus is not in this account's list (no models listed yet)."),
                                  ({'effort': 'ultra'}, 'Choose an effort from the list.')):
                 with self.subTest(extra=extra), self.assertRaises(ValueError) as raised:
                     delegate.validate(body(agent='antigravity', **extra), [source], models={'antigravity': []})
@@ -152,7 +152,7 @@ class ValidationTests(unittest.TestCase):
               patch.object(antigravity_models, 'models', return_value=[{'id': 'vertex-model'}]) as models):
             self.assertIs(delegate.validate(request, [source]), source)
             delegate._check_launch_model('antigravity', request['model'], antigravity_provider.VERTEX)
-            with self.assertRaisesRegex(ValueError, 'Choose a model from the list'):
+            with self.assertRaisesRegex(ValueError, r'consumer-model is not in the Vertex AI list \(vertex-model\)\.'):
                 delegate.validate(dict(request, model='consumer-model'), [source])
             self.assertEqual([call.args for call in models.call_args_list], [('vertex',)] * 3)
             ready.return_value = False
@@ -285,7 +285,7 @@ class FirstTaskTests(unittest.TestCase):
         with patch.object(provider, 'launch', return_value=None) as launch:
             with self.assertRaisesRegex(ValueError, '^Antigravity is not installed on this server\\.$'):
                 delegate.first_task(task, self.MODELS)
-            with self.assertRaisesRegex(ValueError, '^Choose a model from the list\\.$'):
+            with self.assertRaisesRegex(ValueError, r"^opus is not in this account's list \(no models listed yet\)\.$"):
                 delegate.first_task(dict(task, model='opus'), models)
             launch.assert_not_called()
             self.assertEqual(delegate.first_task(task, models), task)
@@ -391,7 +391,7 @@ class TaskModelsTests(unittest.TestCase):
             self.assertNotIn('antigravity_loading', listing)
             self.assertIs(delegate.validate(request, [source]), source)
             delegate.start(source, request, str(self.root), run=run)
-            with self.assertRaisesRegex(ValueError, 'Choose a model from the list'):
+            with self.assertRaisesRegex(ValueError, r"gemini-4-bogus is not in this account's list \(Gemini 4 Hydrogen \(Low\)\)\."):
                 delegate.validate(dict(request, model='gemini-4-bogus'), [source])
             refresh.assert_not_called()
         self.assertEqual(run.call_args_list[-2].args[0][1:],

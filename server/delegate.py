@@ -9,6 +9,7 @@ import time
 import unicodedata
 from uuid import uuid4
 
+import antigravity_accounts
 import antigravity_models
 import antigravity_provider
 import codex_provider
@@ -54,7 +55,7 @@ def task_models(home=None, codex_signin=None):
     return models
 
 
-def _check_model(agent, model, models, *, credential=None, explicit_credential=False):
+def _check_model(agent, model, models, *, credential=None, explicit_credential=False, entries=None):
     if agent == 'antigravity':
         scoped = explicit_credential or credential == antigravity_provider.VERTEX
         installed = antigravity_provider.status()['agy_installed'] if models is None or scoped else agent in models
@@ -65,22 +66,29 @@ def _check_model(agent, model, models, *, credential=None, explicit_credential=F
         rows = (antigravity_models.models(credential) if scoped else
                 antigravity_models.models() if models is None else models[agent])
         allowed = [row['id'] for row in rows]
-    else:
-        if model is None:
-            return
-        models = task_models() if models is None else models
-        allowed = [row['id'] for row in models.get(agent, [])]
-        if agent == 'claude':
-            allowed += [slug for slug, _ in CLAUDE_MODELS]
+        if not isinstance(model, str) or model not in allowed:
+            effective = (credential if scoped else
+                         antigravity_provider.GEMINI_KEY if antigravity_provider._choice()[0] == 'gemini' else None)
+            raise ValueError(antigravity_accounts.model_refusal(model, rows, credential=effective, entries=entries))
+        return
+    if model is None:
+        return
+    models = task_models() if models is None else models
+    allowed = [row['id'] for row in models.get(agent, [])]
+    if agent == 'claude':
+        allowed += [slug for slug, _ in CLAUDE_MODELS]
     if not isinstance(model, str) or model not in allowed:
         raise ValueError('Choose a model from the list.')
 
 
-def _check_launch_model(agent, model, credential):
+def _check_launch_model(agent, model, credential, *, entries=None, run=subprocess.run):
     """Check the model again against the list of the credential this launch uses: the sign-in can change after
     validate, and agy -i starts its default model without a word for a model it does not offer."""
-    if agent == 'antigravity' and model is not None and model not in [row['id'] for row in antigravity_models.models(credential)]:
-        raise ValueError('The Antigravity sign-in changed and does not offer this model. Choose a model again.')
+    if agent == 'antigravity' and model is not None:
+        rows = antigravity_models.models(credential)
+        if model not in [row['id'] for row in rows]:
+            raise ValueError(antigravity_accounts.model_refusal(model, rows, credential=credential,
+                                                                entries=entries, run=run, changed=True))
 
 
 def _check_effort(agent, model, effort):
@@ -217,7 +225,8 @@ def validate(body, entries, models=None):
     credential = _launch_credential(agent, entry, body) if explicit_credential else None
     if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
         models = task_models(codex_signin=body['signin'])
-    _check_model(agent, body.get('model'), models, credential=credential, explicit_credential=explicit_credential)
+    _check_model(agent, body.get('model'), models, credential=credential, explicit_credential=explicit_credential,
+                 entries=entries)
     if 'worktree' in body and review == 'new':
         raise ValueError("A reviewer tab stays in this tab's folder, so it can see the work. Turn off the new worktree or the new tab review.")
     message = body.get('message')
@@ -454,7 +463,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False):
+          name=None, by_user=False, entries=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -475,7 +484,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     if review and ((entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX)
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
-    _check_launch_model(agent, body.get('model'), credential)
+    _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else

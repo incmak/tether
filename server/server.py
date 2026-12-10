@@ -39,6 +39,7 @@ import injected_prompts
 import pane_icons
 import parser_store
 import antigravity
+import antigravity_accounts
 import antigravity_models
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
@@ -2264,6 +2265,16 @@ def _claude_account_usage(switched):
     return None
 
 
+def antigravity_account_warning():
+    if not antigravity_accounts.token_email():
+        return None
+    try:
+        entries = current_sessions()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    return antigravity_accounts.mismatch_warning(entries, run=subprocess.run)
+
+
 def usage_summary(now=None, live_age=None, wait=True):
     """Return account allowances. A passive refresh serves the saved replies while the checks run."""
     errors = _check_plan_usage(live_age) if live_age is not None and wait else {}
@@ -4316,7 +4327,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/codex-provider':
                 self.respond(200, codex_provider.status())
             elif path == antigravity_provider.PATH:
-                self.respond(200, antigravity_provider.status())
+                payload = antigravity_provider.status()
+                warning = antigravity_account_warning()
+                if warning:
+                    payload = dict(payload, account_warning=warning)
+                self.respond(200, payload)
             elif path == '/mobile/api/update': self.respond(200, updates.payload())
             elif path == '/mobile/api/dev-preview':
                 # For the preview drawer: the dev servers to pick from, and a hint for a preview that is open.
@@ -5147,7 +5162,7 @@ class Handler(BaseHTTPRequestHandler):
                 codex_provider.post(self, body)
                 return
             if self.path == antigravity_provider.PATH:
-                antigravity_provider.post(self, body)
+                antigravity_provider.post(self, body, account_warning=antigravity_account_warning)
                 return
             if self.path == '/mobile/api/shortcuts':
                 try:
@@ -5493,7 +5508,8 @@ class Handler(BaseHTTPRequestHandler):
                 stack = None
                 with worktrees.keeping(made), pane_write():
                     if made or generation != SESSIONS_GENERATION[0]:
-                        entry = delegate.validate(body, current_sessions())
+                        entries = current_sessions()
+                        entry = delegate.validate(body, entries)
                     if 'stack' in body:
                         stack = groups.create(groups.pane_session(entry['id']), body['stack'], by_user=True)
                     elif 'group' in body:
@@ -5504,7 +5520,8 @@ class Handler(BaseHTTPRequestHandler):
                             place['group'] = stack['id'] if stack else body['group']
                         pane, name = delegate.start(entry, body, folder if folder and os.path.isdir(folder) else str(paths.HOME),
                                                     run=subprocess.run, recent=lambda: marked_snapshot(entry).get('messages') or [],
-                                                    by_user=True, **place)
+                                                    by_user=True, **({'entries': entries} if body.get('agent') == 'antigravity' else {}),
+                                                    **place)
                     except Exception:
                         if stack:
                             try:
@@ -5512,8 +5529,11 @@ class Handler(BaseHTTPRequestHandler):
                             except (groups.GroupError, OSError, subprocess.SubprocessError):
                                 pass
                         raise
+                warning = (antigravity_accounts.mismatch_warning(entries)
+                           if body.get('agent') == 'antigravity' and antigravity_provider._choice()[0] == 'google'
+                           else None)
                 self.respond(201, {'pane': pane, 'name': name, **({'worktree': made} if made else {}),
-                                   **({'group': stack} if stack else {})})
+                                   **({'group': stack} if stack else {}), **({'warning': warning} if warning else {})})
                 return
             if self.path == '/mobile/api/fork':
                 pane = body.get('session')

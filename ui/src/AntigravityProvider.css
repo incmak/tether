@@ -2,6 +2,7 @@
 .antigravity-provider { width: 100%; margin: 4px 0 14px; }
 .antigravity-provider .choice { width: 100%; }
 .antigravity-provider .hint, .antigravity-provider .error { margin: 8px 0 0; }
+.antigravity-provider .provider-warning { margin: 0 0 10px; overflow-wrap: anywhere; }
 .antigravity-provider .segmented input:checked + span { box-shadow: inset 0 0 0 1px var(--muted); }
 .antigravity-provider .segmented input:disabled + span { opacity: .5; }
 .antigravity-provider .segmented input:disabled, .antigravity-provider .segmented input[aria-disabled="true"] { cursor: not-allowed; }
