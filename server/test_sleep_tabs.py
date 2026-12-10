@@ -169,6 +169,10 @@ class SleepTests(unittest.TestCase):
         self.patch(sleep_tabs.live, 'read', return_value={'goal': None, 'tasks': []})
         self.patch(sleep_tabs.live, 'mcp_calls', return_value=[])
         self.audits = self.patch(sleep_tabs.audit, 'record')
+        check_login_shell = sleep_state.check_login_shell
+        # Simulated panes use /bin/zsh as default-shell even on hosts without zsh installed.
+        self.patch(sleep_state, 'check_login_shell',
+                   side_effect=lambda shell: sleep_state.wake_cd(shell) if shell == '/bin/zsh' else check_login_shell(shell))
 
     def write_registry(self, pid, thread=THREAD):
         self.registry.write_text(json.dumps(dict(pid=pid, sessionId=thread, status='idle', kind='interactive',
@@ -1962,8 +1966,8 @@ cwd = "worker"
         self.assertEqual(self.commands('respawn-pane'), [])
 
     def test_final_process_recheck_uses_current_pane_roots(self):
-        self.procs[102] = (101, 'zsh')
-        self.claude_file.write_text('{"mcpServers":{"fixture":{"command":"zsh"}}}')
+        self.procs[102] = (101, 'sh')
+        self.claude_file.write_text('{"mcpServers":{"fixture":{"command":"sh"}}}')
         self.fds[102] = 'pipe:[501]', 'pipe:[502]'
         self.held[101] = self.fds[102]
         self.rss[102] = MIB
