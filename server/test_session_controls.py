@@ -2228,6 +2228,81 @@ class AntigravityPromptTests(unittest.TestCase):
                     terminal.empty_prompt(self.ENTRY, run)
                 self.assertTrue(all(call.args[0][1] == 'capture-pane' for call in run.call_args_list))
 
+    def test_agy_1_5_28_captured_idle_hints_are_empty(self):
+        folder = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.28_hint'
+        expected_hints = {
+            'idle_auto_after_reply_120.ansi': 'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+            'idle_auto_120.ansi': 'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+            'idle_default_120.ansi': '',
+            'idle_accept_edits_120.ansi': 'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+            'idle_plan_120.ansi': 'Plan mode: research & plan only (shift+tab to cycle)',
+            'idle_auto_50.ansi': 'Auto mode: edits & safe commands auto-approv...',
+            'idle_accept_edits_50.ansi': 'Accept-edits mode: file edits auto-approved ...',
+            'idle_plan_50.ansi': 'Plan mode: research & plan only (shift+tab t...',
+            'idle_auto_30.ansi': 'Auto mode: edits & safe ...',
+        }
+        for name, expected in expected_hints.items():
+            styled = (folder / name).read_text(encoding='utf-8')
+            plain = terminal.ANSI_SGR.sub('', styled)
+            run = lambda argv, _s=styled, _p=plain, **kwargs: subprocess.CompletedProcess(
+                argv, 0, stdout=_s if '-e' in argv else _p, stderr=''
+            )
+            with self.subTest(fixture=name):
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), [] if expected else [''])
+                self.assertFalse(any(terminal.prompt_draft(self.ENTRY, run)))
+                terminal.empty_prompt(self.ENTRY, run)
+                terminal.empty_prompt(self.ENTRY, run, read_only=True)
+                self.assertEqual(terminal._captured_draft(self.ENTRY, run, styled, read_only=True, exact=True), [])
+                self.assertIsNone(terminal.input_draft(self.ENTRY, run, strict=True))
+                self.assertEqual(terminal.hint_prompt_text(styled, '>'), expected)
+                self.assertEqual(terminal._antigravity_command_ready(self.ENTRY, run, '/model'), 'empty')
+
+    def test_agy_1_5_28_sgr90_rejects_non_hints_and_typed_text(self):
+        cases = (
+            # Typed text after hint (default colour and SGR 90).
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\x1b[39m extra', [self.HINT + ' extra']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + ' extra\x1b[39m', [self.HINT + ' extra']),
+            ('\x1b[94m>\x1b[39m extra \x1b[90m' + self.HINT + '\x1b[39m', ['extra ' + self.HINT]),
+            # Multi-row box: continuation row (default colour, SGR 90, or blank line).
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\x1b[39m\n  second line', [self.HINT, 'second line']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\n  second line\x1b[39m', [self.HINT, 'second line']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\n  \x1b[39m', [self.HINT, '']),
+            # Arbitrary SGR 90 grey text (not an exact agy 1.5.28 hint), including text matching loose AGY_MODE_HINT.
+            ('\x1b[94m>\x1b[39m \x1b[90mhello there\x1b[39m', ['hello there']),
+            ('\x1b[94m>\x1b[39m \x1b[90mcheck the mode (shift+tab to cycle)\x1b[39m', ['check the mode (shift+tab to cycle)']),
+            ('\x1b[94m>\x1b[39m \x1b[90m...\x1b[39m', ['...']),
+            ('\x1b[94m>\x1b[39m \x1b[90mAuto...\x1b[39m', ['Auto...']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '...\x1b[39m', [self.HINT + '...']),
+            # Hint text in default colour or unknown colours (including 256-colour 90 dark magenta).
+            ('\x1b[94m>\x1b[39m ' + self.HINT, [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[37m' + self.HINT + '\x1b[39m', [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[91m' + self.HINT + '\x1b[39m', [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[38;5;90m' + self.HINT + '\x1b[39m', [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[38;5;244m' + self.HINT + '\x1b[39m', [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[38;2;128;128;128m' + self.HINT + '\x1b[39m', [self.HINT]),
+        )
+        for styled_line, expected_rows in cases:
+            plain_line = terminal.ANSI_SGR.sub('', styled_line)
+            styled = 'summary\n' + self.RULE + '\n' + styled_line + '\n' + self.RULE + '\n? for shortcuts\n'
+            plain = 'summary\n' + self.RULE + '\n' + plain_line + '\n' + self.RULE + '\n? for shortcuts\n'
+            run = lambda argv, _s=styled, _p=plain, **kwargs: subprocess.CompletedProcess(
+                argv, 0, stdout=_s if '-e' in argv else _p, stderr=''
+            )
+            with self.subTest(styled_line=styled_line):
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), expected_rows)
+                with self.assertRaises(terminal.DraftError):
+                    terminal.empty_prompt(self.ENTRY, run)
+                draft = terminal.input_draft(self.ENTRY, run, strict=True)
+                self.assertIsNotNone(draft)
+                self.assertEqual(draft['rows'], expected_rows)
+                if '\n' not in styled_line:
+                    self.assertEqual(terminal.hint_prompt_text(styled, '>'), '')
+
+    def test_colour_109_hint_prompt_text_still_works(self):
+        styled = 'summary\n' + self.RULE + '\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n' + self.RULE + '\n? for shortcuts\n'
+        self.assertEqual(terminal.hint_prompt_text(styled, '>'), 'Auto mo')
+        self.assertEqual(self.draft('> Auto mo', '\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m'), [])
+
 
 class PickerEnterTests(unittest.TestCase):
     """A slash command that opens a picker must get exactly one Enter; a second would choose an item for the user."""

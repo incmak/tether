@@ -3886,11 +3886,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         return rows
 
     if read_only or agent == 'antigravity':
-        rows = _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only, shell=shell)
-        if (known_box and agent == 'antigravity' and len(rows) == 1 and AGY_MODE_HINT.search(rows[0])
-                and placeholder_text(styled, '>', start=start, end=end, colour=90) is not None):
-            return []
-        return rows
+        return _prompt_draft_rows(entry, styled, lines, start, end, read_only=read_only, shell=shell)
     return _visual_draft_rows(styled, lines, start, end, complete=complete, width=width,
                               scrolled=scrolled, exact_codex_wrap=exact_codex_wrap,
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
@@ -3943,9 +3939,11 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
     draft = [first, *(line.strip() for line in lines[start + 1:end])]
     if shell:
         return draft  # A shell-mode box is never empty (see _visual_draft_rows).
-    colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
-    if has_text and placeholder_text(styled, lines[start][0], start=start, end=end, colour=colour) is not None:
+    if has_text and (
+            _antigravity_placeholder_text(styled, lines[start][0], start=start, end=end) is not None
+            if agent == 'antigravity'
+            else placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
         return []
     if read_only and agent != 'claude':
         if not has_text:
@@ -4092,6 +4090,33 @@ def claude_draft_text(entry, rows, *, prompt_after=None, popped_after=None, slee
 
 ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
 AGY_MODE_HINT = detection_rules.pattern('antigravity', 'AGY_MODE_HINT')  # a narrow pane cuts the hint short
+# Exact idle composer hints drawn in SGR 90 by agy 1.5.28 (fixtures/antigravity_1.5.28_hint/).
+# Narrow panes keep the hint on one row and clip it with "...".
+AGY_MODE_HINTS = (
+    'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+    'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+    'Plan mode: research & plan only (shift+tab to cycle)',
+)
+
+
+def _is_antigravity_mode_hint(text):
+    """True only when the whole box text is an agy 1.5.28 mode hint or its single-row narrow clip."""
+    if '\n' in text:
+        return False
+    if text in AGY_MODE_HINTS:
+        return True
+    if text.endswith('...'):
+        prefix = text[:-3]
+        return len(prefix) >= 10 and any(
+            hint.startswith(prefix) and len(prefix) + 3 <= len(hint) for hint in AGY_MODE_HINTS
+        )
+    return False
+
+
+def _normalise_hint_colour(colour):
+    if isinstance(colour, int):
+        return ('sgr', colour) if 90 <= colour <= 97 else ('256', colour)
+    return colour
 
 
 def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
@@ -4101,6 +4126,7 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
     the 2 in 38;2;r;g;b does not mean faint, and a zero colour does not reset it.
     None means at least one character is typed text, or no input marker exists.
     """
+    colour = _normalise_hint_colour(colour)
     rows, dim, foreground = [[]], False, None
     for part in re.split(r'(\x1b\[[0-9;]*m)', styled):
         if ANSI_SGR.fullmatch(part):
@@ -4111,7 +4137,7 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
                 if code in (38, 48, 58) and at + 1 < len(codes):
                     count = 2 if codes[at + 1] == 5 else 4 if codes[at + 1] == 2 else 0
                     if code == 38:
-                        foreground = codes[at + 2] if count == 2 and at + 2 < len(codes) else None
+                        foreground = ('256', codes[at + 2]) if count == 2 and at + 2 < len(codes) else None
                     at += count + 1
                     continue
                 if code == 0:
@@ -4121,7 +4147,7 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
                 elif code == 22:
                     dim = False
                 elif 90 <= code <= 97:
-                    foreground = code
+                    foreground = ('sgr', code)
                 elif code == 39 or 30 <= code <= 37:
                     foreground = None
                 at += 1
@@ -4149,8 +4175,19 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
     return '\n'.join(result)
 
 
+def _antigravity_placeholder_text(styled, marker='>', *, start=None, end=None):
+    """Read an Antigravity hint: dim or 1.5.25 colour-109 text, or an exact 1.5.28 mode hint in SGR 90."""
+    text = placeholder_text(styled, marker, start=start, end=end, colour=('256', 109))
+    if text is not None:
+        return text
+    if marker != '>':
+        return None
+    sgr90 = placeholder_text(styled, marker, start=start, end=end, colour=('sgr', 90))
+    return sgr90 if sgr90 is not None and _is_antigravity_mode_hint(sgr90) else None
+
+
 def hint_prompt_text(styled, marker):
-    return placeholder_text(styled, marker, colour=109) or ''
+    return _antigravity_placeholder_text(styled, marker) or ''
 
 
 def dim_prompt_text(styled):
