@@ -13,6 +13,11 @@ const zone = {}
 runInNewContext(compile(readFileSync('src/zone.ts', 'utf8')), { exports: zone, require })
 const api = {}
 runInNewContext(compile(readFileSync('src/api.ts', 'utf8')), { exports: api, require: name => name === './zone' ? zone : require(name) })
+const taskStop = {}
+runInNewContext(compile(readFileSync('src/taskStop.tsx', 'utf8')), {
+  exports: taskStop,
+  require: name => name === './api' ? api : require(name),
+})
 let state
 const dock = {}
 runInNewContext(compile(readFileSync('src/Dock.tsx', 'utf8')), {
@@ -20,6 +25,7 @@ runInNewContext(compile(readFileSync('src/Dock.tsx', 'utf8')), {
   require(name) {
     if (['react', 'react/jsx-runtime', 'lucide-react'].includes(name)) return require(name)
     if (name === './api') return api
+    if (name === './taskStop') return taskStop
     if (name === './zone') return zone
     if (name === './hooks') return { useModal: () => ({}), usePolling: () => ({ data: state, error: '', refresh() {} }) }
     return {}

@@ -10,6 +10,11 @@ const compile = file => ts.transpileModule(readFileSync(file, 'utf8'), {
 }).outputText
 const zone = {}
 runInNewContext(compile('src/zone.ts'), { exports: zone, require })
+const taskStop = {}
+runInNewContext(compile('src/taskStop.tsx'), {
+  exports: taskStop,
+  require: name => name === './api' ? { errorText: e => String(e) } : require(name),
+})
 
 let state = { goal: null, tasks: [{ id: 'legacy', kind: 'shell', title: 'Old task', command: 'npm test', state: 'running' }] }
 let error = ''
@@ -20,6 +25,7 @@ runInNewContext(compile('src/Dock.tsx'), {
     if (name === 'react' || name === 'react/jsx-runtime' || name === 'lucide-react') return require(name)
     if (name === './hooks') return { useModal: () => ({}), usePolling: () => ({ data: state, error, refresh: async () => {} }) }
     if (name === './Notices') return { Elapsed: ({ since }) => React.createElement('span', { 'data-since': since }, '10s') }
+    if (name === './taskStop') return taskStop
     if (name === './zone') return zone
     return {}
   },
@@ -37,7 +43,8 @@ assert(html.includes('x'.repeat(1000)))
 assert(html.includes('shell · running'))
 assert(html.includes('data-since="100000"'))
 assert(!html.includes('Old task'))
-assert(!html.includes('>Stop</button>'), 'Hook IDs must not use transcript stop controls')
+assert(html.includes('Stop</button>'), 'B1175: running hook shells offer Stop')
+assert(!render([{ id: 'pending:1', type: 'shell', status: 'running', description }]).includes('Stop</button>'), 'Pending hook IDs must not offer Stop')
 state = null; error = 'offline'
 html = render([{ id: 'm1', type: 'monitor', status: 'running' }])
 assert(html.includes('monitor · running'))
