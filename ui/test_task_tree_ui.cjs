@@ -122,6 +122,13 @@ async function main() {
   }
   await loadFixture(page)
   const openOn = async (target, id, width, reducedMotion) => {
+    prefs.post({ changes: { selected: id } })
+    if (target.url().startsWith(origin)) {
+      await target.evaluate(() => {
+        for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
+        return new Promise(resolve => { const r = indexedDB.deleteDatabase('tether-prefs'); r.onsuccess = r.onerror = r.onblocked = () => resolve() })
+      })
+    }
     await target.emulateMedia({ reducedMotion })
     await target.setViewportSize({ width, height: 800 })
     await target.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`)
@@ -129,7 +136,7 @@ async function main() {
   }
   const open = (id = '%1', width = 1280, reducedMotion = 'reduce') => openOn(page, id, width, reducedMotion)
   const panel = page.locator('.chat-panel')
-  const tasks = () => panel.getByRole('tablist', { name: /^Tasks in/ })
+  const tasks = () => page.getByRole('tablist', { name: /^Tasks in/ })
   const chips = () => panel.getByRole('tablist', { name: `Tabs in ${taskName}` })
   const side = () => page.locator('.sidebar')
   const write = (endpoint) => writes.filter(item => item.endpoint === endpoint).at(-1)?.body
@@ -175,10 +182,10 @@ async function main() {
   const waitChoice = (id) => page.locator(`.chat-panel[data-pane="${id}"] .task-chips [data-chip="${id}"][aria-selected=true]`).waitFor()
   const waitWriteOn = (target, endpoint) => target.waitForResponse(response => new URL(response.url()).pathname === '/mobile/api/' + endpoint && response.request().method() === 'POST')
   const runTouchTail = async (page, width) => {
-    const tablet = width >= 1024
+    const tablet = width >= 744
     const open = async (id = '%1', at = width, reducedMotion = 'reduce') => {
       await openOn(page, id, at, reducedMotion)
-      await page.locator(at >= 1024 ? '.app-shell.tablet-shell' : '.app-shell.phone-tabs').waitFor()
+      await page.locator(at >= 744 ? '.app-shell.tablet-shell' : '.app-shell.phone-tabs').waitFor()
       assert(await page.evaluate(() => matchMedia('(hover: none)').matches), 'Touch coverage keeps hover off')
     }
     const panel = page.locator('.chat-panel')
@@ -205,14 +212,19 @@ async function main() {
     // Active only keeps the task and its working or escalated helpers in view.
     listing.sessions[0].state = 'Idle'
     await open()
+    const overlayPanel = tablet && width < 1024
+    const toggleOverlay = () => page.locator('.tablet-rail-panel button').tap()
+    if (overlayPanel) await toggleOverlay()
     await side().getByRole('button', { name: 'Active only' }).tap()
-    const stack = { name: /^Tether bugs, 1 tab/ }
+    if (overlayPanel) await toggleOverlay()
     if (tablet) {
-      await panel.getByRole('button', { name: /^Stack: / }).tap()
-      await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).tap()
+      const bugsPill = page.locator('.stack-pill[data-group-drop="bugs"]')
+      if (await bugsPill.getAttribute('aria-expanded') !== 'true') await bugsPill.tap()
+      await page.getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).tap()
     } else {
-      await panel.getByRole('button', stack).tap()
+      await panel.getByRole('button', { name: /^Tether bugs, 1 tab/ }).tap()
     }
+    if (overlayPanel) await toggleOverlay()
     await side().locator('button[data-select-pane="%88"][aria-current="page"]').waitFor()
     assert.equal(await side().locator('button[data-select-pane="%82"]').isVisible(), true)
     assert.equal(await side().getByRole('button', { name: /B446 server review, Worker's review, needs you/ }).isVisible(), true)
@@ -223,7 +235,9 @@ async function main() {
     const nonUndo = listing.sessions.find(pane => pane.id === '%83')
     nonUndo.agent = 'antigravity'
     await open()
-    await panel.locator('[data-close-for="%1"]').tap()
+    const treePill = page.locator('.stack-pill[data-group-drop="tree"]')
+    if (await treePill.count() && await treePill.getAttribute('aria-expanded') !== 'true') await treePill.tap()
+    await page.locator('[data-close-for="%1"]').tap()
     const irreversible = close.getByRole('group', { name: 'Cannot be undone' })
     const optIn = irreversible.getByRole('checkbox', { name: /B446 advisor/ })
     await optIn.waitFor()
@@ -236,7 +250,7 @@ async function main() {
     assert(write('task-tree/close').close_idle.includes('%84'), 'Other idle tabs with Undo still close')
     await close.waitFor({ state: 'hidden' })
 
-    await panel.locator('[data-close-for="%1"]').tap()
+    await page.locator('[data-close-for="%1"]').tap()
     await optIn.press('Space')
     await Promise.all([waitWrite('task-tree/close'), confirm.tap()])
     assert.deepEqual(write('task-tree/close').close_also, ['%83'], 'An idle tab without Undo closes after opt-in')
@@ -344,13 +358,16 @@ async function main() {
     assert.equal(await tasks().getByRole('tab').count(), 3, 'Only the three roots in this stack')
     const parent = tasks().getByRole('tab', { name: /B446 Task tree, Task, needs you, 5 helpers/ })
     assert.equal(await parent.getAttribute('aria-selected'), 'true')
-    assert.equal(await parent.getAttribute('aria-controls'), await panel.getByRole('tabpanel').getAttribute('id'))
+    const controlsId = await parent.getAttribute('aria-controls')
+    assert.ok(controlsId && await page.locator(`[id="${controlsId}"]`).locator('.chat-panel[data-pane="%1"]').count() === 1)
     assert.equal(await tasks().getByRole('tab', { name: /B447 Settings, from B446 Task tree/ }).count(), 1, 'Legacy helper flag does not hide a separate task')
     // B474: the visible label is the source's backlog id; the full name stays in the tooltip and the accessible name.
-    for (const from of [tasks().getByRole('tab', { name: /B447 Settings/ }).locator('.task-from'), side().locator('.task-row', { hasText: separateName }).locator('.task-from')]) {
-      assert.equal((await from.innerText()).trim(), 'from B446')
-      assert.equal(await from.getAttribute('title'), `Started by ${taskName}`)
-    }
+    const tabItem = tasks().getByRole('tab', { name: /B447 Settings/ })
+    assert.equal((await tabItem.locator('.task-from').innerText()).trim(), 'from B446')
+    assert.match(await tabItem.getAttribute('title'), new RegExp(`from ${taskName}`))
+    const sideFrom = side().locator('.task-row', { hasText: separateName }).locator('.task-from')
+    assert.equal((await sideFrom.innerText()).trim(), 'from B446')
+    assert.equal(await sideFrom.getAttribute('title'), `Started by ${taskName}`)
     assert.equal(await tasks().locator('[tabindex="0"]').count(), 1)
     await parent.focus()
     await parent.press('ArrowRight')
@@ -505,7 +522,7 @@ async function main() {
     await Promise.all([waitWrite('task-tree/done'), dialog.getByRole('button', { name: 'Reopen' }).click()])
     assert.deepEqual(write('task-tree/done'), { pane: '%87', thread: 'thread-%87', done: false })
     await dialog.waitFor({ state: 'hidden' })
-    await panel.locator('[data-close-for="%1"]').click()
+    await page.locator('[data-close-for="%1"]').click()
     const close = page.getByRole('dialog', { name: 'Close B446 Task tree?' })
     await assertCloseLayout(close, 1)
     const closeReview = close.getByRole('checkbox', { name: /B446 review/ })
@@ -533,8 +550,9 @@ async function main() {
     assert.deepEqual(write('prefs'), { changes: { task_auto_close: true } })
 
     await page.getByRole('button', { name: 'Close settings' }).click()
-    await panel.getByRole('button', { name: /^Stack: / }).click()
-    await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).click()
+    const bugsPill = page.locator('.stack-pill[data-group-drop="bugs"]')
+    if (await bugsPill.getAttribute('aria-expanded') !== 'true') await bugsPill.click()
+    await page.getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).click()
     await tasks().getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).waitFor()
     assert.equal(await tasks().getByRole('tab').count(), 1, 'A single-task stack has a task row')
 
