@@ -119,6 +119,7 @@ function taskSetup(env) {
     './keys': { keyLabel: () => 'Alt+V' }, './useDictation': { useDictation: s.useDictation }, './NewTask.css': {},
     './CodexTrust': { CodexTrustCard: () => null }, './codexTrustState': { useCodexTrust: () => ({ status: null, busy: false, error: '', trust() {}, justTrusted: false }) },
     './CreateFields': { FolderField: () => null, NameField: () => null }, './groups': { groupNameError: () => '' }, './zone': zone,
+    './backlogSend': load('backlogSend.ts', {}),
   }, env.globals)
   const props = {
     api: async (path, body) => {
