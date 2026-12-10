@@ -125,6 +125,7 @@ test('approval cards preserve local state by text and submit the latest instance
       './codexTrustState': { useCodexTrust: () => ({}) },
       './watchCycles': load('src/watchCycles.ts', {}),
       './queueMatch': load('src/queueMatch.ts', {}),
+      './waitingOn': load('src/waitingOn.ts', { './helperTabs': load('src/helperTabs.ts', {}) }),
       './ReplyFeedback': { useReplyFeedback: noop },
     }, { navigator: { onLine: true } })
     const render = () => {
