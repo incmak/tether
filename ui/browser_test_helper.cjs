@@ -216,9 +216,14 @@ const prefsSettled = (page, expected = {}) => page.evaluate(async expected => {
 // Empty server responses for tests that load these surfaces or run their background polls.
 const emptyApiFixtures = {
   'autonomy/review': { due: false, reason: null, total: 0, new: 0, disputed: 0, last_review: 0, snoozed_until: 0, groups: [], skipped: [], check: { state: 'idle' } },
+  'friday-notes': { topics: [] },
+  'friday-think': { open: null, chats: [] },
+  optimizations: { master: true, groups: [], measured_connectors: null, launches_7d: { claude: 0, codex: 0 }, scanned_at: null, scan_error: null },
   reminders: { reminders: [], deleted: [], now: 0, now_local: { zone: 'UTC', offset: 0 } },
   'saved-layouts': { layouts: [] },
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
+  'urgent-calls': { available: false, ready: false, settings: { mode: 'off', day_start: '09:00', day_end: '21:00' }, pin: { set: false } },
+  watches: { watches: [] },
 }
 
 module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }

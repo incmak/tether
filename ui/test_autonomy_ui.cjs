@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const { desktopLinux, tabletDesktopSite, assertBrowserIdentity } = require('./android_browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
@@ -57,6 +57,10 @@ const fixture = {
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },  // Home and the sidebar read the work board
   reminders: { reminders: [], deleted: [], now }, feedback: { ratings: {} },
+  optimizations: emptyApiFixtures.optimizations,
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
+  'urgent-calls': emptyApiFixtures['urgent-calls'],
+  watches: emptyApiFixtures.watches,
 }
 
 const setupFresh = () => ({
@@ -268,8 +272,9 @@ async function main() {
       if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
       await page.getByRole('button', { name: 'Settings' }).first().click()
       const search = page.getByPlaceholder(/Search settings/)
+      await search.waitFor()
       // Setup: add a passkey, then each step shows its change and applies it only after a passkey approval.
-      if (await search.count()) await search.fill('setup')
+      await search.fill('setup')
       const review = page.getByRole('button', { name: 'Review change' })
       await review.waitFor()
       check(`${at} hook not applied before approval`, !posts.slice(first).some(post => post.endpoint === 'autonomy/setup'))

@@ -16,7 +16,9 @@ const paneB = { id: '%2', tmux_session: '$1', label: 'project:0.1', pane_name: '
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   reminders: emptyApiFixtures.reminders,
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   undo: emptyApiFixtures.undo,
+  'urgent-calls': emptyApiFixtures['urgent-calls'],
   sessions: { sessions: [paneA, paneB], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
