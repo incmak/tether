@@ -12,7 +12,8 @@ import { Live } from './Live'
 
 const root = createRoot(document.getElementById('root'))
 root.render(
-  <Live api={request} panes={[]} attention={{ asks: [], count: 0, done: [] }}
+  <Live api={request} panes={[]} sessions={[]} visibleSidebarTab={() => true}
+    home={{ needs: [], working: [], done: [] }} attention={{ asks: [], count: 0, done: [] }}
     commands={[]} acts onShowPane={() => null} onShowSession={() => ({})} onClose={() => {}} />
 )
 window.unmountLive = () => root.unmount()

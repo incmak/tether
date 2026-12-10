@@ -13,7 +13,8 @@ import { Live } from './Live'
 
 const root = createRoot(document.getElementById('root'))
 window.updatePanes = panes => flushSync(() => root.render(
-  <Live api={request} panes={panes} selected={panes[0]} attention={{ asks: [], count: 0, done: [] }}
+  <Live api={request} panes={panes} sessions={[]} visibleSidebarTab={() => true}
+    home={{ needs: [], working: [], done: [] }} selected={panes[0]} attention={{ asks: [], count: 0, done: [] }}
     commands={[]} acts onShowPane={() => null} onShowSession={() => ({})} onClose={() => {}} />
 ))
 window.updatePanes(window.initialPanes)

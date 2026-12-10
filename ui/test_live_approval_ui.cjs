@@ -13,7 +13,8 @@ import { Live } from './Live'
 const root = createRoot(document.getElementById('root'))
 window.updatePane = pane => {
   root.render(<><output data-thread={pane.thread} data-approval={pane.approval.id} />
-    <Live api={request} panes={[pane]} selected={pane} attention={{ asks: [], count: 0, done: [] }}
+    <Live api={request} panes={[pane]} sessions={[]} visibleSidebarTab={() => true}
+      home={{ needs: [], working: [], done: [] }} selected={pane} attention={{ asks: [], count: 0, done: [] }}
       commands={[]} acts onShowPane={() => null} onShowSession={() => ({ pane: pane.id })} onClose={() => {}} />
   </>)
 }
