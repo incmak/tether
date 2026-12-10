@@ -95,6 +95,7 @@ class ProjectTests(unittest.TestCase):
         code = str(Path(projects.__file__).resolve().parent.parent)
         real = text.replace(str(paths.TETHER), '/srv/user/.tether')
         real = real.replace(code, '/srv/user/apps/tether')
+        real = real.replace(paths.AGENT_PYTHON, '/usr/bin/python3')
         self.assertLess(len(real), projects.BUDGET_MAX // 2)  # Keep the built-in guidance below half of the prompt cap.
         self.assertIn('tether watch add --name N', text)
         self.assertIn('Monitor: under 30 min', text)
@@ -165,8 +166,8 @@ class ProjectTests(unittest.TestCase):
     def test_tab_commands_hold_the_absolute_cli_path(self):
         # B959: Mak's allow rule matches only the absolute path run as its own command.
         server = Path(projects.__file__).resolve().parent
-        tab_cli = f'/usr/bin/python3 {server}/agent_tab_cli.py'
-        coordinator_cli = f'/usr/bin/python3 {server}/agent_coordinator_cli.py'
+        tab_cli = f'{paths.AGENT_PYTHON} {server}/agent_tab_cli.py'
+        coordinator_cli = f'{paths.AGENT_PYTHON} {server}/agent_coordinator_cli.py'
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):
                 text = projects.render(PID, agent, home=self.home)
@@ -175,8 +176,8 @@ class ProjectTests(unittest.TestCase):
                 handoff = next(line for line in backlog_section.splitlines() if 'goes to a new tab' in line)
                 self.assertIn(f'Run `{tab_cli} start --owner self --name "B12 two to four words" --cwd ITEM_REPO "TASK"` '
                               'as its own command, not after `cd` or `;`.', handoff)
-                # The user's allow rule: `/usr/bin/python3 <server>/agent_tab_cli.py start *`, not python3.12.
-                self.assertRegex(handoff, '`' + re.escape(f'/usr/bin/python3 {server}/agent_tab_cli.py start ') + '[^`]*`')
+                # The user's allow rule: `<AGENT_PYTHON> <server>/agent_tab_cli.py start *`, not python3.12.
+                self.assertRegex(handoff, '`' + re.escape(f'{tab_cli} start ') + '[^`]*`')
                 self.assertIn(f'`{tab_cli} start ...` instead of tmux.', tabs)
                 self.assertIn('`close --pane %N` closes idle, crashed or verified first-run tabs; '
                               '`dismiss --pane %N` picks Back in Codex app sign-in.', tabs)
@@ -199,7 +200,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_tether_tools_guidance_is_separate_from_backlog(self):
         reminder_cli = Path(projects.__file__).resolve().with_name('agent_reminder_cli.py')
-        command = shlex.join(('/usr/bin/python3', str(reminder_cli)))
+        command = shlex.join((paths.AGENT_PYTHON, str(reminder_cli)))
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):
                 text = projects.render(PID, agent, home=self.home)

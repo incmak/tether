@@ -311,7 +311,7 @@ class Reviewers(Base):
         self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for side jobs.', default)
         self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
                       'deploy); later findings to the backlog.', default)
-        self.assertIn(f'`/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '
+        self.assertIn(f'`{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '
                       '--agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
         self.assertNotIn('The user set', default)
         value = reviewers(critical={'agent': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'xhigh'},
@@ -401,6 +401,7 @@ class Hook(Base):
         checkout = str(Path(autonomy.__file__).resolve().parent.parent)
         normalized = text.replace(str(paths.TETHER), '/srv/user/.tether')
         normalized = normalized.replace(checkout, '/srv/user/apps/tether')
+        normalized = normalized.replace(paths.AGENT_PYTHON, '/usr/bin/python3')
         normalized = normalized.replace(sys.executable, '/usr/bin/python3')
         # B1269: the named message cases took the worst case from about 8980 to 9170. Keep it under the 10,000
         # characters of a hook's output (projects.BUDGET_MAX).
@@ -412,7 +413,7 @@ class Hook(Base):
             self.assertIn(f'{tier.title()} reviewer: Codex, model gpt-new, effort ultra', text)
         for word in ('AskUserQuestion', 'Claude Code', 'UserPromptSubmit', 'hooks'):
             self.assertNotIn(word, text)
-        tab_cli = f'/usr/bin/python3 {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"}'
+        tab_cli = f'{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"}'
         self.assertIn(f'start reviewers with `{tab_cli} start`, run as its own command.', text)
         self.assertIn('--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.', text)
         for level in range(6):
