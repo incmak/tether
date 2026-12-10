@@ -643,7 +643,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const count = children.length > 0 && <span className="task-count" aria-hidden="true">{children.length}</span>
       const label = <>
         {slots.map(slot => <span key={slot} className="tab-slot-number" data-focused={slot === workspace?.focus || undefined} aria-hidden="true">{slot + 1}</span>)}
-        {shared ? <WorkspaceTabIcon pane={item} state={state} /> : <TaskDot state={state} label={advising ? 'Advising' : undefined} />}
+        {shared ? <WorkspaceTabIcon pane={item} state={state} label={advising ? 'Advising' : undefined} /> : <TaskDot state={state} label={advising ? 'Advising' : undefined} />}
         {advisor && <Lightbulb size={14} className="tab-advisor" aria-hidden="true" />}
         <span className="pane-tab-name">{title}</span>{tagDot(tag)}{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
         {cells ? (item.from || count) && <span className="stack-tab-chips">

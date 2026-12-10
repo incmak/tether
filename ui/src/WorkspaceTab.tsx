@@ -12,9 +12,9 @@ export function WorkspaceTabContent({ children }: { children: ReactNode }) {
   return <span className="stack-tab-content">{children}</span>
 }
 
-export function WorkspaceTabIcon({ pane, state }: { pane: Pane; state: ReturnType<typeof taskState> }) {
+export function WorkspaceTabIcon({ pane, state, label }: { pane: Pane; state: ReturnType<typeof taskState>; label?: string }) {
   return <span className="workspace-tab-icon" aria-hidden="true">
     <AgentIcon agent={pane.agent} icon={pane.pane_icon} size={16} />
-    <TaskDot state={state} />
+    <TaskDot state={state} label={label} />
   </span>
 }
