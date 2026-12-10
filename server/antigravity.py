@@ -553,7 +553,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
     usage = snapshot_usage(entry, metrics, normalize_usage)
     return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
-            'pending_thread': entry.get('pending_thread'), 'messaging_note': ''}
+            'pending_thread': entry.get('pending_thread'), 'mode': entry.get('agy_mode') or 'default', 'messaging_note': ''}
 
 
 def finite_number(value):

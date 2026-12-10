@@ -20,6 +20,12 @@ PATH = '/mobile/api/antigravity-provider'
 FILE = paths.CACHE / 'antigravity_provider.json'
 KEY_FILE = paths.CONFIG / 'gemini-api-key'
 CHOICES = ('google', 'gemini')
+MODES = ('auto', 'accept-edits', 'plan', 'default')
+USERNS_CLONE = Path('/proc/sys/kernel/unprivileged_userns_clone')
+APPARMOR_USERNS = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
+APPARMOR_PROFILES = Path('/etc/apparmor.d')
+SANDBOX_UNAVAILABLE = 'Terminal sandbox unavailable'
+_LOG_SCAN_BYTES = 65536
 GEMINI_KEY = 'gemini-key'
 BILLING = 'Gemini API key'
 VERTEX = 'vertex'
@@ -95,11 +101,101 @@ def agy_binary():
     return str(local) if local.is_file() and os.access(local, os.X_OK) else None
 
 
+def _read_sysctl(path):
+    try:
+        return Path(path).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return None
+
+
+def _cli_log_path(credential=None):
+    default = paths.HOME / '.gemini/antigravity-cli/cli.log'
+    if credential == VERTEX:
+        vertex = VERTEX_HOME / '.gemini/antigravity-cli/cli.log'
+        if vertex.exists():
+            return vertex
+    return default
+
+
+def _cli_log_sandbox_error(credential=None):
+    """Return the sandbox-unavailable reason from agy's latest cli.log, or None."""
+    log = _cli_log_path(credential)
+    if not log.exists():
+        return None
+    try:
+        # cli.log is a symlink to log/cli-YYYYMMDD_HHMMSS.log, so follow it and verify a regular file.
+        fd = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if info.st_size <= _LOG_SCAN_BYTES * 2:
+                raw = stream.read()
+            else:
+                head = stream.read(_LOG_SCAN_BYTES)
+                stream.seek(max(_LOG_SCAN_BYTES, info.st_size - _LOG_SCAN_BYTES))
+                raw = head + b'\n' + stream.read(_LOG_SCAN_BYTES)
+    except OSError:
+        return None
+    found = None
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        if SANDBOX_UNAVAILABLE in line:
+            _, _, detail = line.partition(SANDBOX_UNAVAILABLE)
+            found = detail.lstrip(': ').strip() or SANDBOX_UNAVAILABLE
+    return found
+
+
+def _apparmor_allows_agy():
+    """True when /etc/apparmor.d/agy is active (not disabled) and grants userns to agy_binary(). Never runs sudo."""
+    binary = agy_binary()
+    if not binary:
+        return False
+    candidates = {binary}
+    try:
+        candidates.add(str(Path(binary).resolve()))
+    except OSError:
+        pass
+    profile = APPARMOR_PROFILES / 'agy'
+    if (APPARMOR_PROFILES / 'disable' / 'agy').exists():
+        return False
+    try:
+        text = profile.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    matched_binary = False
+    grants_userns = False
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('profile ') and any(path in line for path in candidates):
+            matched_binary = True
+        if re.search(r'\buserns\s*,', line):
+            grants_userns = True
+    return matched_binary and grants_userns
+
+
+def sandbox_status(credential=None):
+    """Detect whether agy's terminal sandbox works on this host (B1285). Never runs sudo."""
+    linux = not procinfo.DARWIN and sys.platform.startswith('linux')
+    if linux and _read_sysctl(USERNS_CLONE) == '0':
+        return {'available': False, 'mode': 'default', 'reason': 'kernel.unprivileged_userns_clone = 0'}
+    if reason := _cli_log_sandbox_error(credential):
+        return {'available': False, 'mode': 'default', 'reason': reason}
+    if linux and _read_sysctl(APPARMOR_USERNS) == '1' and not _apparmor_allows_agy():
+        return {'available': False, 'mode': 'default',
+                'reason': 'AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1)'}
+    return {'available': True, 'mode': 'auto', 'reason': None}
+
+
 def _status():
+    sandbox = sandbox_status()
     provider, checked = _choice()
     key_set = _key_set()
     return {'provider': provider, 'key_set': key_set, 'key_checked': key_set and checked,
-            'agy_installed': agy_binary() is not None, 'hint': UNCHECKED if key_set and not checked else None}
+            'agy_installed': agy_binary() is not None, 'hint': UNCHECKED if key_set and not checked else None,
+            'launch_mode': sandbox['mode'], 'sandbox_available': sandbox['available'],
+            'sandbox_reason': sandbox['reason']}
 
 
 def status():
@@ -263,6 +359,32 @@ def pane_credential(pid):
         except (OSError, RuntimeError):
             pass
     return None
+
+
+def pane_mode(pid):
+    """Read --mode from the running agy process argv; default when omitted."""
+    try:
+        args = [arg.decode(errors='replace') for arg in procinfo.argv(pid)][1:]
+    except OSError:
+        return 'default'
+    found = 'default'
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == '--':
+            break
+        if arg == '--mode' and index + 1 < len(args):
+            value = args[index + 1]
+            index += 2
+        elif arg.startswith('--mode='):
+            value = arg.split('=', 1)[1]
+            index += 1
+        else:
+            index += 1
+            continue
+        if value in MODES:
+            found = value
+    return found
 
 
 def post(handler, body):

@@ -54,15 +54,15 @@ def task_models(home=None, codex_signin=None):
     return models
 
 
-def _check_model(agent, model, models, *, credential=None):
+def _check_model(agent, model, models, *, credential=None, explicit_credential=False):
     if agent == 'antigravity':
-        vertex = credential == antigravity_provider.VERTEX
-        installed = antigravity_provider.status()['agy_installed'] if models is None or vertex else agent in models
+        scoped = explicit_credential or credential == antigravity_provider.VERTEX
+        installed = antigravity_provider.status()['agy_installed'] if models is None or scoped else agent in models
         if not installed:
             raise ValueError('Antigravity is not installed on this server.')
         if model is None:
             return
-        rows = (antigravity_models.models(credential) if vertex else
+        rows = (antigravity_models.models(credential) if scoped else
                 antigravity_models.models() if models is None else models[agent])
         allowed = [row['id'] for row in rows]
     else:
@@ -93,6 +93,29 @@ def _check_effort(agent, model, effort):
 
 def _launch_credential(agent, entry, request=None):
     if agent == 'antigravity':
+        if request and 'signin' in request:
+            _check_signin(agent, request['signin'], request.get('launch_role'), normalize_review(request.get('review', False)))
+            signin = request['signin']
+            if signin == 'google':
+                return None
+            if signin == antigravity_provider.VERTEX:
+                if not antigravity_provider.vertex_ready():
+                    raise ValueError(antigravity_provider.VERTEX_MISSING)
+                import spend_guard
+                try:
+                    spend_guard.check(spend_guard.VERTEX)
+                except spend_guard.Paused as exc:
+                    raise ValueError(str(exc)) from None
+                return antigravity_provider.VERTEX
+            if signin == antigravity_provider.GEMINI_KEY:
+                if not antigravity_provider._key_set():
+                    raise ValueError(antigravity_provider.MISSING_KEY)
+                import spend_guard
+                try:
+                    spend_guard.check(spend_guard.GEMINI_KEY)
+                except spend_guard.Paused as exc:
+                    raise ValueError(str(exc)) from None
+                return antigravity_provider.GEMINI_KEY
         if request and request.get('credential') == antigravity_provider.VERTEX:
             if not antigravity_provider.vertex_ready():
                 raise ValueError(antigravity_provider.VERTEX_MISSING)
@@ -113,8 +136,6 @@ def _check_signin(agent, signin, role, review):
     """A per-launch sign-in (B1203 2c). role comes from the server (agent_tabs, work_fix, canary_fix), never from a
     browser body: check_place refuses a sign-in there. A paid sign-in needs roles.paid_allowed()."""
     import roles
-    if agent == 'antigravity':
-        raise ValueError('Agents start Antigravity only as Vertex AI test tabs for now. Leave out --signin.')
     if not isinstance(signin, str) or signin not in roles.SIGNINS[agent]:
         raise ValueError('That sign-in does not belong to this agent.')
     if roles.is_paid(agent, signin):
@@ -167,15 +188,14 @@ def validate(body, entries, models=None):
     if agent not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     _check_effort(agent, body.get('model'), body.get('effort'))
-    credential = _launch_credential(agent, entry, body) if body.get('credential') == antigravity_provider.VERTEX else None
-    if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
-        models = task_models(codex_signin=body['signin'])
-    _check_model(agent, body.get('model'), models, credential=credential)
     review = normalize_review(body.get('review', False))
     if 'signin' in body:
         _check_signin(agent, body['signin'], body.get('launch_role'), review)
-    if agent == 'antigravity' and review:
-        raise ValueError('Review links work with Claude and Codex tabs only. Turn off Review for an Antigravity task.')
+    explicit_credential = agent == 'antigravity' and ('signin' in body or body.get('credential') == antigravity_provider.VERTEX)
+    credential = _launch_credential(agent, entry, body) if explicit_credential else None
+    if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
+        models = task_models(codex_signin=body['signin'])
+    _check_model(agent, body.get('model'), models, credential=credential, explicit_credential=explicit_credential)
     if 'worktree' in body and review == 'new':
         raise ValueError("A reviewer tab stays in this tab's folder, so it can see the work. Turn off the new worktree or the new tab review.")
     message = body.get('message')
@@ -194,20 +214,20 @@ def validate(body, entries, models=None):
         if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 60
                 or any(unicodedata.category(char) == 'Cc' for char in name)):
             raise ValueError('Enter a tab name with 1 to 60 characters and no control characters.')
-    supported = entry.get('agent') in ('claude', 'codex')
+    supported = entry.get('agent') in ('claude', 'codex', 'antigravity')
     thread = entry.get('thread')
     if review == 'new' and (not supported or not entry.get('writable')
                             or not isinstance(thread, str) or not UUID.fullmatch(thread)
                             or entry.get('pending_conversation') or not entry.get('transcript')):
-        raise ValueError('A reviewer tab needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
+        raise ValueError('A reviewer tab needs a Claude, Codex or Antigravity chat with a saved conversation. Send a first message, then try again.')
     if review == 'new':
         review_links.check_cap(pane, thread)
     if body.get('context') and (not supported or not isinstance(thread, str)
                                 or not UUID.fullmatch(thread) or entry.get('pending_conversation')):
-        raise ValueError('Context needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
+        raise ValueError('Context needs a Claude, Codex or Antigravity chat with a saved conversation. Send a first message, then try again.')
     if review == 'source' and (not supported or not entry.get('writable')):
-        raise ValueError('Review needs a writable Claude or Codex chat.')
-    if credential is None:
+        raise ValueError('Review needs a writable Claude, Codex or Antigravity chat.')
+    if not explicit_credential:
         _launch_credential(agent, entry, body)
     return entry
 
@@ -317,10 +337,13 @@ def work_folder_text(work):
             'project CLAUDE.md without an import question. Relative paths in this task start from the work folder.')
 
 
+_AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}
+
+
 def prompt_text(entry, message, agent, *, context=False, review=False, recent=''):
     text = message.strip()
     if context:
-        source = 'Claude' if entry['agent'] == 'claude' else 'Codex'
+        source = _AGENT_NAMES.get(entry['agent'], 'Codex')
         head = f'Context: this task comes from another {source} chat in this project.'
         if recent:
             head += f' Its recent turns, cut short:\n\n{recent}\n\n'
@@ -338,7 +361,7 @@ def source_title(entry, fallback='that tab'):
 
 
 def reviewer_prompt(entry, message, recent):
-    agent = 'Claude' if entry['agent'] == 'claude' else 'Codex'
+    agent = _AGENT_NAMES.get(entry['agent'], 'Codex')
     text = (f'You are the reviewer of the {agent} tab “{source_title(entry)}” ({entry["id"]}) in this project.'
             f'\n\nWhat to check:\n{message.strip() or "Check the work in that tab."}')
     if recent:
@@ -459,7 +482,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         prompt += work_folder_text(work)
     path = write_prompt(prompt)
     effort = body.get('effort')
-    if effort is None and review == 'new' and agent in ('claude', 'codex'):
+    if effort is None and review == 'new' and (agent in ('claude', 'codex')
+                                               or agent == 'antigravity' and body.get('model') is None):
         effort = REVIEW_EFFORT
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                              effort=effort, credential=credential,

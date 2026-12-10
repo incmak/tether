@@ -7203,7 +7203,7 @@ class ReviewLinksTests(unittest.TestCase):
                 elif failure == 'new thread':
                     parent['thread'] = THREAD
                 elif failure == 'unsupported agent':
-                    parent['agent'] = 'antigravity'
+                    parent['agent'] = 'unknown'
                 elif failure == 'level error':
                     self.level.side_effect = OSError('Could not read level')
                 else:
@@ -13818,7 +13818,9 @@ class ServerWatcherTests(unittest.TestCase):
                 self.assertEqual(server.review_parent(worker, [worker, pending]), ('%11', thread))
                 self.assertEqual(server.review_parent(worker, [worker, dict(id='%11', agent='shell')]),
                                  ('%11', thread))
-            self.assertIsNone(server.review_parent(worker, [worker, dict(parent, agent='antigravity')]))
+            self.assertEqual(server.review_parent(worker, [worker, dict(parent, agent='antigravity')]),
+                             ('%11', PARENT_THREAD))
+            self.assertIsNone(server.review_parent(worker, [worker, dict(parent, agent='unknown')]))
             load.return_value = True, None
             self.assertIsNone(server.review_parent(worker, [worker, parent]))
             load.side_effect = OSError('Could not read helper')

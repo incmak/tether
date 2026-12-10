@@ -95,6 +95,7 @@ export interface Pane {
   pane_icon?: string  // tmux option @chat_icon: a lucide icon name, or svg-<name> for an icon Claude drew (Sidebar.tsx AgentIcon)
   agent_name?: string  // the Claude or Codex session name (/rename); shown when the pane has no Tether name
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
+  agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity launch mode from argv (B1285)
   since?: number | null
   finished?: number | null
   context_percent?: number | null
@@ -316,6 +317,7 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
+  mode?: 'auto' | 'accept-edits' | 'plan' | 'default'
   usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project' }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
@@ -529,7 +531,10 @@ export interface FoundrySpend {
 export interface CodexProvider { provider: 'plan' | 'foundry'; profile: string; model: string | null; ready: boolean; hint: string | null; everywhere?: boolean }
 /** A stalled review (server/review_links.py stalled()): the reviewer pane, the review id and its latest reply's preview. */
 export interface ReviewStall { reviewer: string; id: string; preview: string }
-export interface AntigravityProvider { provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null }
+export interface AntigravityProvider {
+  provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null
+  launch_mode?: 'auto' | 'default'; sandbox_available?: boolean; sandbox_reason?: string | null
+}
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }

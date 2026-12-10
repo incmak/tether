@@ -855,6 +855,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
             elif agent in ('agy', 'exe'):
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
+                entry['agy_mode'] = antigravity_provider.pane_mode(owner)
                 agy_root = antigravity_provider.pane_root(owner)
                 entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.

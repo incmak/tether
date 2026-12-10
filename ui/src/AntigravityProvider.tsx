@@ -119,6 +119,9 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
         <p className="hint">{data.provider === 'gemini'
           ? `New Antigravity tabs on ${host} use the Gemini API key. Google bills the key's project. Running tabs keep their sign-in.`
           : 'New Antigravity tabs use your Google sign-in. Running tabs keep their credential.'}</p>
+        {data.launch_mode && <p className="hint agy-launch-mode">{data.launch_mode === 'auto'
+          ? 'New Antigravity tabs start in Auto mode.'
+          : 'New Antigravity tabs start in Default mode (terminal sandbox unavailable).'}</p>}
       </fieldset>
       {data.key_set && <div className="agy-key-saved">
         <p className="hint" role="status">A key is saved on this server.</p>

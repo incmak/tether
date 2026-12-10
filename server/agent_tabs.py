@@ -138,8 +138,8 @@ def link_pair(body, entries, last_reply, *, reset=False):
     if worker == reviewer:
         raise ValueError('Choose different worker and reviewer tabs.')
     source, target = by_pane[worker], by_pane[reviewer]
-    if any(entry.get('agent') not in ('claude', 'codex') for entry in (source, target)):
-        raise ValueError('Review needs Claude or Codex tabs.')
+    if any(entry.get('agent') not in ('claude', 'codex', 'antigravity') for entry in (source, target)):
+        raise ValueError('Review needs Claude, Codex or Antigravity tabs.')
     links = review_links.reviewed_by()
     if reviewer in links.get(worker, []):
         if reviewer in review_links.held().get(worker, []):
@@ -193,7 +193,7 @@ def _start_home(body, caller, entries):
         return caller
     home = next((entry for entry in entries if entry['id'] == value), None)
     session = caller.get('tmux_session')
-    if (home is None or home.get('agent') not in ('claude', 'codex')
+    if (home is None or home.get('agent') not in ('claude', 'codex', 'antigravity')
             or not session or home.get('tmux_session') != session):
         raise ValueError('Choose an owner tab in this tmux session.')
     return home
@@ -322,7 +322,7 @@ def _start_request(body, caller):
     test = body.get('test') is True
     role = body.get('role')
     request['launch_role'] = 'test' if test else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs'
-    caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude'
+    caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex', 'antigravity') else 'claude'
     if 'agent' not in body:
         if body.get('review') == 'new' and body.get('model') is None:
             # Auto reviewer (3A): another agent than the worker, neither used up nor paid. A named model belongs to
@@ -349,19 +349,21 @@ def _start_request(body, caller):
         # The advisor command sends its stored model; a Foundry launch runs the model its profile names
         # (roles.launch_model), so the start drops it instead of failing (B1224 item 1).
         request.pop('model', None)
-    if request['agent'] == 'antigravity' and 'agent' not in body:
-        # The Test role names Antigravity: its only agent route is Vertex, a paid one, so the role's paid switch rules.
+    if test and request['agent'] == 'antigravity' and 'agent' not in body:
+        # The Test role names Antigravity: agent test tabs run on Vertex, a paid route, so the role's paid switch rules.
         if 'signin' not in body:
             request.pop('signin', None)
         if not roles.paid_allowed('test', 'antigravity', antigravity_provider.VERTEX):
             raise ValueError('The Test role names Antigravity, which runs on Vertex AI, and paid is off for it. '
                              'Mak turns it on in Settings, or name an agent with --agent.')
     if request['agent'] == 'antigravity':
-        if body.get('test') is not True:
-            raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
-        request['credential'] = antigravity_provider.VERTEX
+        if test:
+            if 'signin' in body and body['signin'] != antigravity_provider.VERTEX:
+                raise ValueError('Antigravity test tabs run on Vertex AI. Leave out --signin.')
+            if 'signin' not in body:
+                request['credential'] = antigravity_provider.VERTEX
     elif request['agent'] not in ('claude', 'codex'):
-        raise ValueError('Choose Claude or Codex for the new task.')
+        raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     return request
 
 

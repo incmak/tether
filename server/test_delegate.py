@@ -94,22 +94,21 @@ class ValidationTests(unittest.TestCase):
                 delegate.validate(request, [source])
             load.assert_not_called()
 
-    def test_antigravity_validation_rejects_unlisted_models_unsupported_effort_and_review(self):
+    def test_antigravity_validation_rejects_unlisted_models_and_unsupported_effort_and_allows_review(self):
         source = entry()
-        review_error = ('Review links work with Claude and Codex tabs only. '
-                        'Turn off Review for an Antigravity task.')
         with patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch:
             for extra, error in (({'model': 'gemini-test'}, 'Choose a model from the list.'),
                                  ({'model': 'opus'}, 'Choose a model from the list.'),
-                                 ({'effort': 'ultra'}, 'Choose an effort from the list.'),
-                                 ({'review': 'source'}, review_error), ({'review': 'new'}, review_error),
-                                 ({'review': True}, review_error)):
+                                 ({'effort': 'ultra'}, 'Choose an effort from the list.')):
                 with self.subTest(extra=extra), self.assertRaises(ValueError) as raised:
                     delegate.validate(body(agent='antigravity', **extra), [source], models={'antigravity': []})
                 self.assertEqual(str(raised.exception), error)
             launch.assert_not_called()
             models = {'antigravity': [{'id': 'gemini-test'}]}
             self.assertIs(delegate.validate(body(agent='antigravity', model='gemini-test'), [source], models), source)
+            for review in ('source', 'new', True):
+                with self.subTest(review=review):
+                    self.assertIs(delegate.validate(body(agent='antigravity', review=review), [source], models), source)
 
     def test_antigravity_model_and_effort_are_mutually_exclusive(self):
         source = entry()
@@ -124,18 +123,22 @@ class ValidationTests(unittest.TestCase):
                         delegate.first_task(request)
             listing.assert_not_called()
 
-    def test_agent_tab_entry_points_allow_antigravity_only_for_vertex_tests(self):
-        with self.assertRaisesRegex(ValueError, 'only as test tabs'):
-            agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-test', 'Task'])
+    def test_agent_tab_entry_points_keep_vertex_for_tests_and_plan_signin_for_normal_starts(self):
+        parsed = agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-test', 'Task'])
+        self.assertEqual((parsed['agent'], parsed['model']), ('antigravity', 'gemini-test'))
+        self.assertNotIn('test', parsed)
         for test in (False, 'true', 1, None):
-            with self.subTest(test=test), self.assertRaisesRegex(ValueError, 'only as test tabs'):
-                agent_tabs._start_request(body(agent='antigravity', test=test), entry())
+            with self.subTest(test=test):
+                request = agent_tabs._start_request(body(agent='antigravity', test=test, credential='vertex'), entry())
+                self.assertEqual(request['agent'], 'antigravity')
+                self.assertNotIn('credential', request)
         request = agent_tabs._start_request(body(agent='antigravity', test=True, credential='gemini-key'), entry())
         self.assertEqual(request['credential'], antigravity_provider.VERTEX)
         request = agent_tabs._start_request(body(agent='codex', credential='vertex'), entry())
         self.assertNotIn('credential', request)
         request = agent_tabs._start_request({'message': 'Task', 'effort': 'high'}, entry(agent='antigravity'))
-        self.assertEqual((request['agent'], request['effort']), ('claude', 'high'))
+        self.assertEqual((request['agent'], request['effort']), ('antigravity', 'high'))
+        self.assertNotIn('credential', request)
 
     def test_vertex_model_validation_uses_the_vertex_catalog_and_checks_ready(self):
         source = entry()
@@ -179,15 +182,15 @@ class ValidationTests(unittest.TestCase):
                 delegate.normalize_review(value)
 
     def test_new_reviewer_requires_a_saved_writable_source_and_allows_empty_task(self):
-        error = ('A reviewer tab needs a Claude or Codex chat with a saved conversation. '
+        error = ('A reviewer tab needs a Claude, Codex or Antigravity chat with a saved conversation. '
                  'Send a first message, then try again.')
         for source in (entry(thread=None), entry(thread='pending-123-1'), entry(pending_conversation=True),
                        entry(transcript=None), entry(transcript=''), entry(writable=False),
-                       entry(agent='shell'), entry(agent='antigravity')):
+                       entry(agent='shell')):
             with self.subTest(source=source), self.assertRaises(ValueError) as raised:
                 delegate.validate(body(thread=source['thread'], review='new', context=True), [source])
             self.assertEqual(str(raised.exception), error)
-        for agent in ('claude', 'codex'):
+        for agent in ('claude', 'codex', 'antigravity'):
             delegate.validate(body(review='new', message=' \n\t '), [entry(agent=agent)])
         for message in (None, 'x' * 20001, '\r'):
             with self.subTest(message=message), self.assertRaises(ValueError):
@@ -226,17 +229,18 @@ class ValidationTests(unittest.TestCase):
 
     def test_context_requires_a_saved_supported_conversation(self):
         for source in (entry(thread=None), entry(thread='unsafe;command'), entry(pending_conversation=True),
-                       entry(agent='antigravity'), entry(agent='shell')):
+                       entry(agent='shell')):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'Context needs'):
                 delegate.validate(body(thread=source['thread'], context=True), [source])
-        for agent in ('claude', 'codex'):
+        for agent in ('claude', 'codex', 'antigravity'):
             delegate.validate(body(context=True), [entry(agent=agent)])
 
     def test_review_requires_writable_supported_source(self):
-        for source in (entry(writable=False), entry(agent='shell'), entry(agent='antigravity')):
+        for source in (entry(writable=False), entry(agent='shell')):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'Review needs'):
                 delegate.validate(body(review=True), [source])
-        delegate.validate(body(thread=None, review=True), [entry(thread=None)])
+        for agent in ('claude', 'codex', 'antigravity'):
+            delegate.validate(body(thread=None, review=True), [entry(agent=agent, thread=None)])
 
 
 class CheckPlaceTests(unittest.TestCase):
@@ -300,18 +304,20 @@ class FirstTaskTests(unittest.TestCase):
         message = '-Fix the bug\nCheck the result'
         with patch.object(provider, 'launch', side_effect=[None, provider.GEMINI_KEY]) as launch, \
                 patch.object(provider, 'KEY_FILE', key), \
+                patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
                 patch.object(delegate, 'write_prompt', return_value=prompt) as write:
             task = delegate.first_task({'agent': 'antigravity', 'message': message}, {'antigravity': []})
             self.assertEqual(delegate.launch_in('%40', task, run=run), '-Fix the bug')
         self.assertEqual([call.args for call in launch.call_args_list], [(None,), (None,)])
         write.assert_called_once_with(message)
-        command = f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} -i "$(cat {shlex.quote(str(prompt))})"'
+        command = f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto -i "$(cat {shlex.quote(str(prompt))})"'
         self.assertEqual(run.call_args_list[1].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
 
     def test_antigravity_first_task_passes_effort_alone(self):
         request = {'agent': 'antigravity', 'message': 'Task', 'effort': 'medium'}
         run = Mock()
         with patch.object(antigravity_provider, 'launch', return_value=None), \
+                patch.object(antigravity_provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
                 patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
             task = delegate.first_task(request, {'antigravity': []})
             self.assertEqual(task, request)
@@ -824,13 +830,20 @@ class LaunchTests(unittest.TestCase):
         suffix = " -i \"$(cat '/prompt folder/task.md')\""
         model, effort = 'gemini model', 'max; $(ignored)'
         options = f' --model {shlex.quote(model)} --effort {shlex.quote(effort)}'
-        self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy' + suffix)
-        self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
-                         'agy' + options + suffix)
-        with patch.object(provider, 'KEY_FILE', key):
-            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
-                                                     effort=effort, credential=provider.GEMINI_KEY),
-                             f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
+        with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy --mode auto' + suffix)
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
+                             'agy --mode auto' + options + suffix)
+            with patch.object(provider, 'KEY_FILE', key):
+                self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
+                                                         effort=effort, credential=provider.GEMINI_KEY),
+                                 f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto' + options + suffix)
+        with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy' + suffix)
+            with patch.object(provider, 'KEY_FILE', key):
+                self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
+                                                         effort=effort, credential=provider.GEMINI_KEY),
+                                 f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
 
     def test_launch_command_rejects_unknown_agents_and_unsupported_credentials(self):
         provider = delegate.antigravity_provider
@@ -850,20 +863,22 @@ class LaunchTests(unittest.TestCase):
         key = Path('/key folder/key')
         for credential, base in ((None, 'agy'),
                                  (provider.GEMINI_KEY, f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
-            with self.subTest(credential=credential), \
-                    patch.object(provider, 'launch', return_value=credential) as launch, \
-                    patch.object(provider, 'KEY_FILE', key), \
-                    patch.object(delegate, 'write_prompt', return_value=path) as write, \
-                    patch.object(delegate.codex_provider, 'launch_profile') as profile:
-                run = self.placement_run('')
-                self.assertEqual(delegate.start(source, body(agent='antigravity', message=message, effort='max'),
-                                                '/project', run=run), ('%13', '-Fix the bug'))
-                launch.assert_called_once_with(source)
-                profile.assert_not_called()
-                write.assert_called_once_with(message)
-                command = f'{base} --effort max -i "$(cat {shlex.quote(str(path))})"'
-                self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%13', '-l', command])
-                self.assertEqual(run.call_args_list[-1].args[0][1:], ['send-keys', '-t', '%13', 'Enter'])
+            for available, mode_flag in ((True, ' --mode auto'), (False, '')):
+                with self.subTest(credential=credential, available=available), \
+                        patch.object(provider, 'launch', return_value=credential) as launch, \
+                        patch.object(provider, 'sandbox_status', return_value={'available': available, 'mode': 'auto' if available else 'default', 'reason': None}), \
+                        patch.object(provider, 'KEY_FILE', key), \
+                        patch.object(delegate, 'write_prompt', return_value=path) as write, \
+                        patch.object(delegate.codex_provider, 'launch_profile') as profile:
+                    run = self.placement_run('')
+                    self.assertEqual(delegate.start(source, body(agent='antigravity', message=message, effort='max'),
+                                                    '/project', run=run), ('%13', '-Fix the bug'))
+                    launch.assert_called_once_with(source)
+                    profile.assert_not_called()
+                    write.assert_called_once_with(message)
+                    command = f'{base}{mode_flag} --effort max -i "$(cat {shlex.quote(str(path))})"'
+                    self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%13', '-l', command])
+                    self.assertEqual(run.call_args_list[-1].args[0][1:], ['send-keys', '-t', '%13', 'Enter'])
 
     def test_start_refuses_missing_antigravity_key_before_any_tmux_call(self):
         run = Mock()

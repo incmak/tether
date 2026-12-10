@@ -137,13 +137,20 @@ class AgentTabsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Choose different worker and reviewer tabs.'):
             agent_tabs.link_pair({'worker': '%12', 'reviewer': '%12'}, self.entries, self.reply)
         for index in (0, 1):
-            for agent in ('shell', 'antigravity', None):
+            for agent in ('shell', None):
                 with self.subTest(index=index, agent=agent):
                     entries = [dict(entry) for entry in self.entries]
                     entries[index]['agent'] = agent
-                    with self.assertRaisesRegex(ValueError, 'Review needs Claude or Codex tabs.'):
+                    with self.assertRaisesRegex(ValueError, 'Review needs Claude, Codex or Antigravity tabs.'):
                         agent_tabs.link_pair({'worker': '%12', 'reviewer': '%13'}, entries, self.reply)
         self.assertEqual(review_links.reviewed_by(), {})
+        for index in (0, 1):
+            with self.subTest(antigravity_index=index):
+                entries = [dict(entry) for entry in self.entries]
+                entries[index]['agent'] = 'antigravity'
+                self.assertEqual(agent_tabs.link_pair({'worker': '%12', 'reviewer': '%13'}, entries, self.reply),
+                                 {'linked': True})
+                review_links.remove('%12', '%13')
 
     def test_link_pair_rejects_existing_and_reverse_links_without_replacing_them(self):
         for worker, reviewer, message in (('%12', '%13', 'That review link already exists.'),
@@ -507,18 +514,26 @@ class AgentTabsTests(unittest.TestCase):
         self.test_start.assert_not_called()
         self.test_send.assert_not_called()
 
-    def test_agent_tab_start_refuses_antigravity_with_or_without_worktree(self):
+    def test_agent_tab_start_allows_antigravity_without_test_on_google_signin(self):
+        self.mock_placement()
+        made = {'path': str(self.root), 'branch': 'feature/tab'}
         with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
-                patch.object(delegate.antigravity_provider, 'launch', return_value=None), \
-                patch.object(agent_tabs.worktrees, 'from_body') as make, patch.object(delegate, 'start') as start:
+                patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch, \
+                patch.object(agent_tabs.worktrees, 'from_body', return_value=made) as make, \
+                patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:
             for placement in ({}, {'worktree': 'feature/tab'}):
                 with self.subTest(placement=placement):
                     request = dict(action='start', agent='antigravity', message='Task', **placement)
-                    self.assertEqual(self.request(request), (400, {'error': agy_provider.VERTEX_TEST_ONLY}))
-            make.assert_not_called()
-            start.assert_not_called()
-        self.assertEqual(self.stack_calls, [])
-        self.run.assert_not_called()
+                    status, result = self.request(request)
+                    self.assertEqual(status, 201)
+                    self.assertEqual(result['pane'], '%15')
+                    started_req = start.call_args.args[1]
+                    self.assertEqual(started_req['agent'], 'antigravity')
+                    self.assertNotIn('credential', started_req)
+                    self.assertEqual(started_req['launch_role'], 'new-tabs')
+            self.assertEqual(make.call_count, 1)
+            self.assertEqual(start.call_count, 2)
+            self.assertGreaterEqual(launch.call_count, 2)
 
     def mock_placement(self):
         for entry in self.entries:
@@ -1387,10 +1402,11 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
-    def test_antigravity_start_requires_test_and_never_sends_a_credential(self):
-        with self.assertRaises(ValueError) as raised:
-            cli.arguments(['start', '--agent', 'antigravity', 'Task'])
-        self.assertEqual(str(raised.exception), agy_provider.VERTEX_TEST_ONLY)
+    def test_antigravity_start_works_with_and_without_test_and_never_sends_a_credential(self):
+        non_test = cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-4-neon-high', 'Task'])
+        self.assertEqual(non_test, {'action': 'start', 'agent': 'antigravity', 'model': 'gemini-4-neon-high',
+                                    'message': 'Task', 'context': False, 'review': False})
+        self.assertNotIn('credential', non_test)
         self.assertEqual(cli.arguments(['start', '--test', '--agent', 'antigravity', '--model', 'vertex-model', 'Task']),
                          {'action': 'start', 'test': True, 'agent': 'antigravity', 'model': 'vertex-model',
                           'message': 'Task', 'context': False, 'review': False})

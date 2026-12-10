@@ -49,7 +49,7 @@ def arguments(argv):
     start.add_argument('--worktree', metavar='BRANCH')
     start.add_argument('--owner', metavar='self|%N',
                        help='The placement owner defaults to this tab. Use self for a separate task in Unstacked. '
-                            'Use %%N for a Claude or Codex tab in this tmux session.')
+                            'Use %%N for a Claude, Codex or Antigravity tab in this tmux session.')
     start.add_argument('--stack', '--group', dest='group', metavar='NAME',
                        help='1 to 3 words that name the new tab. A helper opens in its owner’s stack. '
                             'Use Unstacked or Main for no stack. --group is the old name.')
@@ -87,8 +87,6 @@ def arguments(argv):
     args = parser.parse_args(argv)
     body = {'action': args.action}
     if args.action == 'start':
-        if args.agent == 'antigravity' and not args.test:
-            parser.error('Agents start Antigravity only as test tabs: add --test. They run on Vertex AI (Friday project).')
         if args.test:
             for flag, used in (('reviews-me', args.reviews_me), ('review-it', args.review_it),
                                ('role', args.role is not None), ('worktree', args.worktree is not None),

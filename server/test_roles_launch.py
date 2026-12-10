@@ -62,7 +62,9 @@ class PaidGateTests(LaunchBase):
 
     def test_check_signin(self):
         for agent, signin, role, review, message in (
-                ('antigravity', 'google', 'test', None, 'Vertex AI test tabs'),
+                ('antigravity', 'foundry', 'new-tabs', None, 'does not belong'),
+                ('antigravity', 'vertex', 'new-tabs', None, 'paid is off for the new-tabs role'),
+                ('antigravity', 'gemini-key', 'new-tabs', None, 'paid is off for the new-tabs role'),
                 ('claude', 'foundry', 'new-tabs', None, 'does not belong'),
                 ('codex', ['plan'], 'new-tabs', None, 'does not belong'),
                 ('codex', 'foundry', 'new-tabs', None, 'paid is off for the new-tabs role'),
@@ -70,10 +72,15 @@ class PaidGateTests(LaunchBase):
             with self.subTest(agent=agent, signin=signin), self.assertRaisesRegex(ValueError, message):
                 delegate._check_signin(agent, signin, role, review)
         delegate._check_signin('codex', 'plan', None, 'new')
+        delegate._check_signin('antigravity', 'google', 'new-tabs', 'new')
         self.foundry_on()
         delegate._check_signin('codex', 'foundry', 'new-tabs', None)
         with self.assertRaisesRegex(ValueError, 'reviewer tab uses a free sign-in'):
             delegate._check_signin('codex', 'foundry', 'new-tabs', 'new')
+        roles.set_role('new-tabs', choice('antigravity', antigravity_provider.VERTEX, paid=True))
+        delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', None)
+        with self.assertRaisesRegex(ValueError, 'reviewer tab uses a free sign-in'):
+            delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', 'new')
 
     def test_validate_runs_the_gate(self):
         entry = {'id': '%1', 'thread': THREAD, 'agent': 'codex'}
@@ -283,8 +290,12 @@ class StartRequestTests(LaunchBase):
             self.assertEqual((request['credential'], request['launch_role']), (antigravity_provider.VERTEX, 'test'))
             self.assertEqual(agent_tabs._test_mark(request, {'model': None}),
                              {'agent': 'antigravity', 'model': None, 'effort': None, 'cwd': None})
-        with self.assertRaisesRegex(ValueError, 'test'):
-            agent_tabs._start_request({'agent': 'antigravity', 'message': 'x'}, self.caller)
+        # Non-test Antigravity starts use the Google / Plan-usage sign-in, not Vertex.
+        request = agent_tabs._start_request({'agent': 'antigravity', 'message': 'x'}, self.caller)
+        self.assertEqual((request['agent'], request['launch_role']), ('antigravity', 'new-tabs'))
+        self.assertNotIn('credential', request)
+        with self.assertRaisesRegex(ValueError, 'Vertex AI'):
+            agent_tabs._start_request({'agent': 'antigravity', 'test': True, 'signin': 'google', 'message': 'x'}, self.caller)
 
     def test_the_server_sets_the_role(self):
         for body, role in (({'launch_role': 'advisor'}, 'new-tabs'), ({'test': True}, 'test'),

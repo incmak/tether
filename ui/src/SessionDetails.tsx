@@ -187,7 +187,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
             {footer.tier && <span className="sd-muted"> · {footer.tier}</span>}
           </Row>}
           {!model && footer.effort && <Row label="Effort">{footer.effort}</Row>}
-          {pane.agent === 'claude' && (footer.mode || footer.observed) && <Row label="Mode">{mode}</Row>}
+          {(pane.agent === 'claude' && (footer.mode || footer.observed) || pane.agent === 'antigravity' && !!mode) && <Row label="Mode">{mode}</Row>}
           {context && <Row label="Context used"><span className={Number(context) >= 80 ? 'sd-warn' : ''}>{context}%</span></Row>}
           {onUsage && <Row label={usageLabel} icon={<Gauge size={16} />} onClick={onUsage}>See limits and resets</Row>}
           {pane.agent === 'claude' && statusParts.length > 1 && <Row label="Status line">{statusParts.join(' · ')}</Row>}

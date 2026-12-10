@@ -117,9 +117,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
   const [reviewPick, setReview] = useState<Review>('off')
-  // Review links work between Claude and Codex tabs only (server/delegate.py validate).
-  const reviewOk = worker !== 'antigravity'
-  const review: Review = reviewOk ? reviewPick : 'off'
+  const review: Review = reviewPick
   // '' = the agent's own default. A remembered model that left the list falls back to the default.
   const [picked, setPicked] = useState<Record<Worker, string>>(() => ({ claude: lastModel('claude'), codex: lastModel('codex'), antigravity: lastModel('antigravity') }))
   // /start takes no model: a session without a task starts the agent's default model, so the list shows with a task only.
@@ -171,7 +169,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   useEffect(() => { const made = urls.current; return () => made.forEach(url => URL.revokeObjectURL(url)) }, [])
   // A phone keyboard would cover the popover: focus a field only with a mouse or trackpad. A stack starts at its name.
   useEffect(() => { if (kind !== 'stack' && finePointer()) field.current?.focus() }, [kind])
-  const agentPane = !!pane && (pane.agent === 'claude' || pane.agent === 'codex')
+  const agentPane = !!pane && (pane.agent === 'claude' || pane.agent === 'codex' || pane.agent === 'antigravity')
   const startFolder = kind === 'session' ? savedFolder || '~' : pane?.dir || '~'
   const trust = useCodexTrust(api, agent === 'codex' ? kind === 'session' || folder !== null
     ? { mode: 'new', ...(folder !== null ? { cwd: folder } : {}), worktree: branch !== null }
@@ -359,9 +357,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         <div className="task-review">
           <strong id="task-review-label">Review</strong>
           <div className="task-agents" role="radiogroup" aria-labelledby="task-review-label">
-            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || reviewOk && (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : reviewOk ? 'Send a first message here first.' : 'Review works with Claude and Codex tabs.'} onClick={() => setReview(choice)}>{label}</button> })}
+            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : 'Send a first message here first.'} onClick={() => setReview(choice)}>{label}</button> })}
           </div>
-          {!reviewOk && <small>Review works with Claude and Codex tabs.</small>}
           {review === 'source' && <small>This tab checks each finished turn of the new tab.</small>}
           {review === 'new' && <small>The new tab checks each finished turn here and sends feedback back.</small>}
         </div>

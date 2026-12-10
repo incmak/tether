@@ -57,6 +57,8 @@ class AntigravityProviderTest(unittest.TestCase):
         self.enterContext(patch.multiple(provider, KEY_FILE=self.key, FILE=self.choice))
         self.enterContext(patch.object(provider.paths, 'HOME', self.folder))
         self.which = self.enterContext(patch.object(provider.shutil, 'which', return_value=None))
+        self.sandbox = self.enterContext(patch.object(provider, 'sandbox_status',
+                                                      return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}))
         self.http = self.enterContext(patch.object(provider, 'open_models'))
         self.http.return_value.__enter__.return_value.status = 200
 
@@ -78,7 +80,8 @@ class AntigravityProviderTest(unittest.TestCase):
 
     def test_default_and_installation_paths(self):
         self.assertEqual(provider.status(), {'provider': 'google', 'key_set': False, 'key_checked': False,
-                                             'agy_installed': False, 'hint': None})
+                                             'agy_installed': False, 'hint': None,
+                                             'launch_mode': 'default', 'sandbox_available': False, 'sandbox_reason': 'blocked'})
         self.assertIsNone(provider.launch({}))
         self.assertEqual(provider.choose('google')['provider'], 'google')
         with self.assertRaisesRegex(ValueError, 'API key is missing'):
@@ -106,7 +109,8 @@ class AntigravityProviderTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.key.parent.stat().st_mode), 0o700)
         self.assertEqual(json.loads(self.choice.read_text()), {'provider': 'google', 'checked': True})
         self.assertEqual(saved, {'provider': 'google', 'key_set': True, 'key_checked': True,
-                                 'agy_installed': False, 'hint': None})
+                                 'agy_installed': False, 'hint': None,
+                                 'launch_mode': 'default', 'sandbox_available': False, 'sandbox_reason': 'blocked'})
 
     def test_invalid_keys_never_reach_google(self):
         for key in (None, '', ' ' * 20, 'f' * 19, 'f' * 257, FAKE_KEY + ' x', FAKE_KEY + '\nx', FAKE_KEY + 'é'):
@@ -179,7 +183,8 @@ class AntigravityProviderTest(unittest.TestCase):
         status, saved = self.request('POST', {'key': FAKE_KEY})
         self.assertEqual(status, 200)
         self.assertEqual(self.request('GET'), (200, saved))
-        self.assertEqual(set(saved), {'provider', 'key_set', 'key_checked', 'agy_installed', 'hint'})
+        self.assertEqual(set(saved), {'provider', 'key_set', 'key_checked', 'agy_installed', 'hint',
+                                      'launch_mode', 'sandbox_available', 'sandbox_reason'})
         self.assertNotIn(FAKE_KEY, json.dumps(saved))
 
     def test_gemini_choice_needs_the_spend_passkey(self):

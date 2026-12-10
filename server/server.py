@@ -935,7 +935,7 @@ def review_parent(entry, entries):
             owner = next((item for item in entries if item['id'] == pane), None)
             if owner is None or owner.get('agent') == 'shell':
                 return pane, thread
-            if owner.get('agent') in ('claude', 'codex'):
+            if owner.get('agent') in ('claude', 'codex', 'antigravity'):
                 live_thread = helper_tabs._thread(owner)
                 if live_thread is None or thread in (None, live_thread):
                     return pane, live_thread or thread
@@ -1674,7 +1674,7 @@ def session_row(entry):
         status, codex_fresh = cached_status(entry)
         context = None if codex_fresh else session_context_percent(entry)
     thread = sleep_state.identity(entry)[1]
-    return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
+    return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'agy_mode', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
                 **({'sleeping': sleep_state.public(entry)} if asleep else {}),
                 **({'keep_awake': True} if entry.get('keep_awake') else {}),
@@ -2521,6 +2521,7 @@ def snapshot(config=None):
             metrics['billing'] = billing
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
+                **({'mode': config.get('agy_mode') or 'default'} if config.get('agent') == 'antigravity' else {}),
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
@@ -2699,6 +2700,83 @@ REVIEW_PARSER_VERSION = 4  # Bump when the review parser state or transcript int
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
+def _read_antigravity_rows(path):
+    """Read a stable, complete Antigravity transcript export; None when incomplete, too large, or changing."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > REVIEW_SOURCE_TAIL_BYTES:
+            return None
+        rows = []
+        consumed = 0
+        for offset, record, complete, length in history.records(stream, 0, before.st_size):
+            if not complete:
+                return None
+            rows.append(record)
+            consumed = offset + length
+        if before.st_size and consumed != before.st_size:
+            return None
+    after = os.stat(path)
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        return None
+    return rows
+
+
+def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
+    """Parse Antigravity transcript rows into review replies and interrupted turns.
+    Exports rewrite earlier step_index records out of order, so keep each step's newest version first."""
+    steps = {}
+    for index, record in enumerate(rows):
+        if not isinstance(record, dict):
+            continue
+        step = record.get('step_index')
+        numbered = type(step) is int
+        position = step if numbered else index
+        steps[(position, not numbered)] = (index, record)
+    state = {'replies': {}, 'interrupted': []}
+    current = None
+    for _, (index, record) in sorted(steps.items()):
+        kind = record.get('type')
+        status = record.get('status')
+        if kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT':
+            message = antigravity_message(record, index, clean)
+            if not message:
+                continue
+            text = message['text']
+            if request_key is None:
+                match = review_links.REQUEST_PATTERN.search(text)
+                request = match[1] if match else None
+            else:
+                request = request_key(text)
+            if current is not None and state['replies'].get(current) is review_links.REPLY_PENDING:
+                state['replies'][current] = ''
+            current = None
+            if request is not None:
+                current = request
+                replies = state['replies']
+                replies.pop(current, None)
+                replies[current] = review_links.REPLY_PENDING
+                if len(replies) > review_links.MAX_LINKS:
+                    replies.pop(next(iter(replies)))
+                state['interrupted'] = [key for key in state['interrupted'] if key != current and key in replies]
+        elif current is not None:
+            if status in ('CANCELED', 'CANCELLED'):
+                if state['replies'].get(current) is review_links.REPLY_PENDING:
+                    state['replies'][current] = ''
+                    if current not in state['interrupted']:
+                        state['interrupted'].append(current)
+                current = None
+            elif kind == 'AGENT_RESPONSE' or (kind == 'PLANNER_RESPONSE' and not record.get('tool_calls')):
+                message = antigravity_message(record, index, clean)
+                if status in (None, 'DONE') and message and message['text'].strip():
+                    state['replies'][current] = message['text']
+                else:
+                    state['replies'][current] = review_links.REPLY_PENDING
+            elif (kind == 'PLANNER_RESPONSE' and record.get('tool_calls')) or kind in ('GENERIC', 'ERROR_MESSAGE'):
+                state['replies'][current] = review_links.REPLY_PENDING
+    return state
+
+
 def review_reply(entry, request_id):
     """Return the request's verdict or distinguish pending and interrupted turns."""
     try:
@@ -2713,6 +2791,16 @@ def review_reply(entry, request_id):
                 if request_id in state.get('interrupted', ()):
                     return review_links.REPLY_INTERRUPTED
                 return state['replies'].get(request_id)
+        if agent == 'antigravity' and not entry.get('ambiguous') and entry.get('transcript'):
+            path = str(entry['transcript'])
+            with history._lock_for(path):
+                rows = _read_antigravity_rows(path)
+            if rows is None:
+                return None
+            state = _antigravity_review_state(rows)
+            if request_id in state['interrupted']:
+                return review_links.REPLY_INTERRUPTED
+            return state['replies'].get(request_id)
     except Exception:
         pass
     return None
@@ -2725,10 +2813,16 @@ def auto_grant_worker_reply(entry):
 def review_worker_reply(entry):
     """Read the latest finished turn's final reply, or None when it has no final reply."""
     agent = entry.get('agent')
-    if agent not in ('claude', 'codex') or entry.get('ambiguous'):
+    if agent not in ('claude', 'codex', 'antigravity') or entry.get('ambiguous'):
         return None
     try:
         path = entry['transcript']
+        if agent == 'antigravity':
+            rows = _read_antigravity_rows(path)
+            if rows is None:
+                return None
+            reply = _antigravity_review_state(rows, request_key=lambda _: 'worker')['replies'].get('worker')
+            return reply if isinstance(reply, str) and reply else None
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode):
@@ -4250,6 +4344,8 @@ class Handler(BaseHTTPRequestHandler):
                 stamp = screen_stamp(config) if pane is not None else None
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
+                if config['agent'] == 'antigravity':
+                    result = {'mode': config.get('agy_mode') or 'default'}
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),

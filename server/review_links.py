@@ -2788,7 +2788,7 @@ def _relay_source(text):
 
 def _parent_entry(stage, entries):
     entry = entries.get(stage['pane'])
-    if entry is not None and entry.get('agent') in ('claude', 'codex'):
+    if entry is not None and entry.get('agent') in ('claude', 'codex', 'antigravity'):
         thread = helper_tabs._thread(entry)
         if thread is not None and stage['thread'] in (None, thread):
             return entry
@@ -2808,7 +2808,7 @@ def _parent_stage(worker, entries, reply, parent):
     entry = entries.get(pane)
     if entry is not None and entry.get('agent') != 'shell':
         live_thread = helper_tabs._thread(entry)
-        if entry.get('agent') not in ('claude', 'codex') or (
+        if entry.get('agent') not in ('claude', 'codex', 'antigravity') or (
                 live_thread is not None and thread not in (None, live_thread)):
             return None
         thread = live_thread or thread
@@ -3931,9 +3931,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
 def _done_report(worker, turn_reply, last_reply):
     """B1267: False when the turn's final reply ends with "Needs you: yes" (the worker waits for Mak), True when it
     ends otherwise, None when the turn has no readable final reply yet. Tether's own rules teach only the "yes" line, so
-    a reply without a status line reports done and the commit decides. Tether links only Claude and Codex tabs, and only
-    their final reply can be placed in the turn. For another agent only the commit decides."""
-    if worker.get('agent') not in ('claude', 'codex'):
+    a reply without a status line reports done and the commit decides. For Claude, Codex and Antigravity, the final
+    reply can be placed in the turn; for another agent only the commit decides."""
+    if worker.get('agent') not in ('claude', 'codex', 'antigravity'):
         return True
     # turn_reply gives only this turn's final reply. The latest prose can belong to an earlier turn. A wake turn passes
     # no turn_reply: its reply is the latest state of the work.

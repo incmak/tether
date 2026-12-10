@@ -5631,18 +5631,24 @@ def idle_shell_prompt(entry, run=subprocess.run):
     return prompt if re.search(r'[$#>%❯➜]$', prompt) else None
 
 
-def antigravity_command(credential):
+def antigravity_command(credential, *, mode=None):
     if credential is None:
-        return LAUNCHERS['antigravity']
-    if credential == antigravity_provider.VERTEX:
-        return f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
-    if credential != antigravity_provider.GEMINI_KEY:
+        command = LAUNCHERS['antigravity']
+    elif credential == antigravity_provider.VERTEX:
+        command = f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
+    elif credential == antigravity_provider.GEMINI_KEY:
+        script = Path(__file__).with_name('agy_gemini.sh')
+        import spend_guard
+        # The proxy writes the spend ledger that the cost guard counts (B1203 phase 3a).
+        command = (f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
+                   f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
+    else:
         raise ValueError('Choose a supported Antigravity credential.')
-    script = Path(__file__).with_name('agy_gemini.sh')
-    import spend_guard
-    # The proxy writes the spend ledger that the cost guard counts (B1203 phase 3a).
-    return (f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
-            f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
+    if mode is None:
+        mode = antigravity_provider.sandbox_status(credential)['mode']
+    if mode not in ('auto', 'default'):
+        raise ValueError('Choose a supported Antigravity mode.')
+    return f'{command} --mode auto' if mode == 'auto' else command
 
 
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
@@ -5654,10 +5660,11 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         if agent != 'codex' or not PROFILE_NAME.fullmatch(profile):
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
-    if credential is not None:
-        if agent != 'antigravity':
-            raise ValueError('Choose a supported Antigravity credential.')
-        command = antigravity_command(credential)
+    if agent == 'antigravity':
+        has_mode = any(arg == '--mode' or arg.startswith('--mode=') for arg in arguments)
+        command = antigravity_command(credential, mode='default' if has_mode else None)
+    elif credential is not None:
+        raise ValueError('Choose a supported Antigravity credential.')
     if arguments:
         command += ' ' + shlex.join(arguments)
     if any(ord(char) < 32 or ord(char) == 127 for char in command):

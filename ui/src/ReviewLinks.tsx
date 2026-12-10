@@ -144,7 +144,7 @@ export function ReviewLinkPicker({ pane, panes, pending, onPick, onBack }: { pan
   // A link in either direction hides the tab: the server refuses a repeat and refuses two tabs that review each other.
   // This session's tabs come first, then the others; in each, the newest tab first (tmux numbers new panes upwards).
   const number = (item: Pane) => Number(item.id.slice(1)) || 0
-  const open = panes.filter(item => item.id !== pane.id && (item.agent === 'claude' || item.agent === 'codex')
+  const open = panes.filter(item => item.id !== pane.id && (item.agent === 'claude' || item.agent === 'codex' || item.agent === 'antigravity')
     && !item.reviewers?.includes(pane.id) && !pane.reviewers?.includes(item.id))
     .sort((a, b) => Number(b.tmux_session === pane.tmux_session) - Number(a.tmux_session === pane.tmux_session) || number(b) - number(a))
   const search = useListSearch(open, item => [paneTitle(item), item.label, item.tmux_session, item.dir, agentNames[item.agent]])
