@@ -12,6 +12,16 @@ const BACKLOG_API = '/mobile/api/projects/backlog'
 const SAVE_KEY = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const backlogWrite = request => request.method() === 'POST' && new URL(request.url()).pathname === BACKLOG_API
 
+// Under page.clock.pauseAt(), React's Suspense throttle (300ms setTimeout after a
+// lazy chunk's fallback paints) stalls until the fake clock advances.
+async function waitLazyBacklog(page, dialog) {
+  for (let i = 0; i < 40; i++) {
+    if (await dialog.isVisible()) return
+    await page.clock.runFor(50)
+  }
+  await dialog.waitFor({ timeout: 2500 })
+}
+
 function assertDraftWrites(writes, expected) {
   assert.deepEqual(writes.map(({ text, version }) => ({ text, version })), expected)
   for (const { save } of writes) assert.match(save, SAVE_KEY)
@@ -99,6 +109,7 @@ async function checkDraftSaves(page, origin, check) {
         if (!await backlogButton.isVisible()) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
         await backlogButton.click()
       }
+      await waitLazyBacklog(page, dialog)
       await button('Edit as text').click()
       assert.equal(await editor.inputValue(), original)
       await run({ finish, writes, commitBeforeReply })
@@ -306,6 +317,7 @@ async function checkCloseSaves(page, origin, check) {
         const backlogButton = page.getByRole('button', { name: /^Backlog\b/ }).first()
         if (width === 320) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
         await backlogButton.click()
+        await waitLazyBacklog(page, dialog)
         if (fullPage) {
           await button('Open full page').click()
           await visible(page.locator('dialog.backlog-page'))
