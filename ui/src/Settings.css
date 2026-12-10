@@ -16,13 +16,13 @@
 .preferences-search .icon-button { width: 36px; height: 36px; flex: none; }
 .preferences-search kbd { flex: none; margin-right: 6px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 10px; line-height: 1.2; font-family: inherit; white-space: nowrap; }
 .preferences-layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); flex: 1; min-height: 0; border-top: 1px solid var(--line); }
-.preferences-layout > aside { padding: 8px 10px 16px; overflow-y: auto; border-right: 1px solid var(--line); background: var(--sidebar); }
-/* Desktop nav: one 36 px row per page, names only, under a small section label. The page shows the description. */
+.preferences-layout > aside { padding: 8px 10px 12px; overflow-y: auto; border-right: 1px solid var(--line); background: var(--sidebar); }
+/* Desktop nav: one 32 px row per page, names only, under a small section label. The page shows the description. */
 .preferences-nav { display: grid; gap: 2px; }
 .preferences-nav > div { display: grid; gap: 2px; }
-.preferences-section { margin: 14px 10px 4px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; line-height: 1.4; text-transform: uppercase; }
-.preferences-nav > div:first-child .preferences-section { margin-top: 6px; }
-.preferences-nav button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); text-align: left; }
+.preferences-section { margin: 10px 10px 3px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; line-height: 1.4; text-transform: uppercase; }
+.preferences-nav > div:first-child .preferences-section { margin-top: 4px; }
+.preferences-nav button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); text-align: left; }
 .preferences-nav button > svg { flex: none; }
 .preferences-nav button > span { min-width: 0; }
 .preferences-nav strong { display: block; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.4; }
