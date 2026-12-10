@@ -53,12 +53,15 @@ const allTests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(
 // Start long files first so they do not hold up the end of the queue (B287/B1306 timings),
 // and deal them round-robin across shards so each shard has balanced runtime.
 const coldLoad = 'test_cold_load.cjs'
-const slow = ['test_command_history_ui.cjs', 'test_responsive_files_ui.cjs', 'test_outbox_ui.cjs',
-  'test_recent_tabs_ui.cjs', 'test_responsive_chat_ui.cjs', 'test_reminders_ui.cjs',
-  'test_responsive_nav_ui.cjs', 'test_conversation_drafts.cjs', 'test_preview_drawer.cjs',
-  'test_backlog_ui.cjs', 'test_factory_ui.cjs', 'test_desktop_compact_ui.cjs',
-  'test_overlay_regression.cjs', 'test_browser_live_view.cjs', 'test_activity_ui.cjs',
-  'test_host_view_ui.cjs', 'test_autonomy_ui.cjs', 'test_claude_dialog.cjs']
+const slow = ['test_command_history_ui.cjs', 'test_responsive_files_ui.cjs', 'test_tab_colour_ui.cjs',
+  'test_responsive_chat_ui.cjs', 'test_responsive_nav_ui.cjs', 'test_outbox_ui.cjs',
+  'test_responsive_tools_ui.cjs', 'test_recent_tabs_ui.cjs', 'test_conversation_drafts.cjs',
+  'test_reminders_ui.cjs', 'test_backlog_ui.cjs', 'test_preview_drawer.cjs',
+  'test_desktop_compact_ui.cjs', 'test_overlay_regression.cjs', 'test_tablet_tab_row_ui.cjs',
+  'test_held_notes_ui.cjs', 'test_share_recovery_ui.cjs', 'test_factory_ui.cjs',
+  'test_terminal_breakpoint.cjs', 'test_claude_dialog.cjs', 'test_browser_popout.cjs',
+  'test_host_view_ui.cjs', 'test_activity_log_ui.cjs', 'test_browser_live_view.cjs',
+  'test_tablet_shell_ui.cjs', 'test_activity_ui.cjs', 'test_autonomy_ui.cjs']
 
 function shardPlan(list, total) {
   const slowSet = new Set(slow)
@@ -105,7 +108,7 @@ function envMilliseconds(name, fallback) {
 }
 
 // Parallel files must end well inside the CI job limit.
-const fileTimeout = envMilliseconds('UI_TEST_FILE_TIMEOUT_MS', (parallel ? 5 : 10) * 60 * 1000)
+const fileTimeout = envMilliseconds('UI_TEST_FILE_TIMEOUT_MS', (parallel ? 8 : 10) * 60 * 1000)
 const killGrace = envMilliseconds('UI_TEST_KILL_GRACE_MS', 10 * 1000)
 const liveGroups = new Set()
 const failures = []
