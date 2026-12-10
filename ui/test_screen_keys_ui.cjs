@@ -111,7 +111,7 @@ async function main() {
         assert.equal(writes.length, 2, 'a tab switch sends one checked request')
         await openMenu()
         assert(await menu.getByRole('button', { name: /^Enter/ }).isDisabled())
-        await postKey(menu.getByRole('button', { name: /^Esc/ }), { ...scope, key: 'Escape', screenPrompt })
+        await postKey(menu.getByRole('button', { name: /^Esc/ }), { ...scope, key: 'Escape', screenPrompt, escape: 'key' })
 
         await page.locator('.side-pin-bubble, .pins-status-chip').click()
         const pinDock = page.locator('.side-pin-quick .perm-panel')

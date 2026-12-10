@@ -154,7 +154,7 @@ async function main() {
       await escape.waitFor()
       assert.equal(await toolbar.getByRole('button', { name: 'Down', exact: true }).isDisabled(), true)
       assert.deepEqual(await post('key', () => escape.click()), {
-        ...target, key: 'Escape', screenPrompt: current.attention.screenPrompt })
+        ...target, key: 'Escape', screenPrompt: current.attention.screenPrompt, escape: 'key' })
       assert.equal(await toolbar.evaluate(node => node.scrollWidth <= innerWidth), true)
       await page.locator('#close-model').click()
     }
