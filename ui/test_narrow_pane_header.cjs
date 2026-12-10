@@ -266,7 +266,7 @@ async function main() {
 
     await page.setViewportSize({ width: 1280, height: 500 })
     await open(4, { cols: { 4: [0.25] }, row: 0.15 })
-    const lastMenuButton = menu.getByRole('button').last()
+    const lastMenuButton = menu.getByRole('button', { disabled: false }).last()
     await tabToMenuItem(lastMenuButton)
     const beforeShrink = await menu.evaluate(element => ({ scrollTop: element.scrollTop, maxHeight: element.style.maxHeight }))
     assert.ok(beforeShrink.scrollTop > 0, 'Tab to the last … menu button must scroll the short menu')
@@ -385,7 +385,8 @@ async function main() {
     assert.equal(await selectedSlot.getAttribute('data-slot'), '0', 'Slot 1 starts selected')
     await clickSecondChat()
     await page.locator(`${secondSlot}.focused`).waitFor()
-    assert.ok(await page.evaluate(() => document.activeElement === document.body), 'Clicking the empty chat in slot 2 must leave focus on the body')
+    // B1207: clicking the empty chat area in an unfocused desktop slot puts focus in that slot's composer.
+    assert.ok(await focused(page.locator(`${secondSlot} .composer textarea`)), 'Clicking the empty chat in slot 2 must focus its composer')
 
     const resizeSlot = async (axis, size) => {
       await panel.evaluate((element, axis) => {
@@ -429,7 +430,8 @@ async function main() {
       await tabToMenuItem(menuItem(item))
       await clickSecondChat()
       await menu.waitFor({ state: 'detached' })
-      const bodyAfterClick = await page.evaluate(() => document.activeElement === document.body)
+      // B1207: clicking the empty chat area in an unfocused desktop slot puts focus in that slot's composer.
+      const composerAfterClick = await focused(page.locator(`${secondSlot} .composer textarea`))
       const selectedAfterClick = await selectedSlot.getAttribute('data-slot')
       if (viewport) {
         await resizeSlot('width', { width: viewport, height: 800 })
@@ -438,14 +440,14 @@ async function main() {
       }
       outsidePressResults.push({
         name,
-        bodyAfterClick,
+        composerAfterClick,
         selectedAfterClick,
         triggerFocused: await focused(keys),
         selectedSlot: await selectedSlot.getAttribute('data-slot'),
       })
     }
     assert.deepEqual(outsidePressResults, outsidePressCases.map(({ name }) => ({
-      name, bodyAfterClick: true, selectedAfterClick: '1', triggerFocused: false, selectedSlot: '1',
+      name, composerAfterClick: true, selectedAfterClick: '1', triggerFocused: false, selectedSlot: '1',
     })), 'An outside click and any following resize must leave slot 2 selected and focus away from slot 1’s … button')
     console.log('ok clicking outside the menu keeps slot 2 selected and focus away from the … button through dismissal and both fold breakpoints')
 
