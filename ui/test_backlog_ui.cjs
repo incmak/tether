@@ -15,9 +15,10 @@ const backlogWrite = request => request.method() === 'POST' && new URL(request.u
 // Under page.clock.pauseAt(), React's Suspense throttle (300ms setTimeout after a
 // lazy chunk's fallback paints) stalls until the fake clock advances.
 async function waitLazyBacklog(page, dialog) {
-  for (let i = 0; i < 40; i++) {
-    if (await dialog.isVisible()) return
-    await page.clock.runFor(50)
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (await dialog.waitFor({ timeout: 50 }).then(() => true, () => false)) return
+    await page.clock.runFor(100)
   }
   await dialog.waitFor({ timeout: 2500 })
 }
@@ -581,6 +582,7 @@ async function checkSaveReplays(page, origin, check) {
       try {
         await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
         await page.goto(`${origin}/chat/?go=backlog`, { waitUntil: 'load' })
+        await waitLazyBacklog(page, dialog)
         await button('Keep this item').waitFor()
         await write()
         await error.filter({ hasText: 'Not saved.' }).waitFor({ timeout: 3000 })
