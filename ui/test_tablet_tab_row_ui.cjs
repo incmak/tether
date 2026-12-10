@@ -564,17 +564,42 @@ test('touch opens each menu at 500 ms and the next tap acts once', async t => {
   await page.clock.install({ time })
   await page.clock.pauseAt(new Date(time.getTime() + 1000))
   const touch = touchInput(page)
+  // Track pointer events on window after useWorkspaceHold's capture listeners: Input.dispatchTouchEvent can ACK
+  // passive touch events (especially touchCancel) before main-thread dispatch, racing page.clock.runFor().
+  await page.evaluate(() => {
+    const waiters = new Map()
+    window.__pe = { pointerdown: 0, pointercancel: 0, pointerup: 0 }
+    for (const name of Object.keys(window.__pe)) {
+      window.addEventListener(name, () => {
+        window.__pe[name]++
+        const list = waiters.get(name)
+        if (list) { waiters.delete(name); for (const resolve of list) resolve() }
+      }, true)
+    }
+    window.__waitPe = (name, after) => window.__pe[name] > after ? Promise.resolve()
+      : new Promise(resolve => { const list = waiters.get(name) ?? []; list.push(resolve); waiters.set(name, list) })
+  })
+  const waitPointer = (name, after) => page.evaluate(([n, min]) => window.__waitPe(n, min), [name, after])
+  const count = name => page.evaluate(n => window.__pe[n], name)
+  const downs = await count('pointerdown')
+  const cancels = await count('pointercancel')
   await touch.down(await center(next))
+  await waitPointer('pointerdown', downs)
   await touch.cancel()
+  await waitPointer('pointercancel', cancels)
   await page.clock.runFor(500)
   assert.equal(await tabMenu.isVisible(), false)
   const hold = async (point, menu) => {
+    const beforeDown = await count('pointerdown')
     await touch.down(point)
+    await waitPointer('pointerdown', beforeDown)
     await page.clock.runFor(499)
     assert.equal(await menu.isVisible(), false)
     await page.clock.runFor(1)
     await show(menu)
+    const beforeUp = await count('pointerup')
     await touch.up()
+    await waitPointer('pointerup', beforeUp)
     await show(menu)
     await dismiss(menu)
   }
