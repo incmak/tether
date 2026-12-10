@@ -155,7 +155,7 @@ async function main() {
             while (container && /^(inline|contents)$/.test(getComputedStyle(container).display)) container = container.parentElement
             while (parent && el.contains(parent)) {
               const style = getComputedStyle(parent)
-              if ((parent === container && /^(block|inline-block|list-item|flow-root|table-cell)$/.test(style.display) && style.textOverflow === 'ellipsis' && style.overflowX === 'hidden' && style.whiteSpace === 'nowrap') || Number(style.webkitLineClamp) > 0) shortened = true
+              if ((parent === container && /^(block|inline-block|list-item|flow-root|table-cell)$/.test(style.display) && style.textOverflow === 'ellipsis' && style.overflowX === 'hidden' && style.whiteSpace === 'nowrap') || Number(style.webkitLineClamp) > 0 || style.clipPath === 'inset(50%)') shortened = true
               if (parent === el) break
               parent = parent.parentElement
             }
