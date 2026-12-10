@@ -327,7 +327,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
           {tabMoves?.left && <button disabled={pending} onClick={() => { tabMoves.left?.(); onClose() }}><ArrowLeft size={18} />Move {words.pane} left</button>}
           {tabMoves?.right && <button disabled={pending} onClick={() => { tabMoves.right?.(); onClose() }}><ArrowRight size={18} />Move {words.pane} right</button>}
-          {(pane.agent === 'claude' || pane.agent === 'codex' || pane.agent === 'antigravity') && !asleep && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
+          {(pane.agent === 'claude' || pane.agent === 'codex' || (pane.agent === 'antigravity' && pane.agy_credential !== 'vertex')) && !asleep && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
           {canCoordinate(pane) && !asleep && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
           <hr />
           <PlaceItems place={place} pending={pending} onClose={onClose} />

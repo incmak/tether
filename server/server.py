@@ -1676,6 +1676,7 @@ def session_row(entry):
     thread = sleep_state.identity(entry)[1]
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'agy_mode': antigravity.active_mode(entry)} if entry.get('agent') == 'antigravity' and antigravity.active_mode(entry) else {}),
+                **({'agy_credential': entry['agy_credential']} if entry.get('agent') == 'antigravity' and entry.get('agy_credential') else {}),
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
                 **({'sleeping': sleep_state.public(entry)} if asleep else {}),
                 **({'keep_awake': True} if entry.get('keep_awake') else {}),
@@ -2746,8 +2747,14 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
         kind = record.get('type')
         status = record.get('status')
         if kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT':
+            if current is not None and state['replies'].get(current) is review_links.REPLY_PENDING:
+                state['replies'][current] = ''
+            current = None
             message = antigravity_message(record, index, clean)
             if not message:
+                if request_key is None:
+                    return None
+                state['replies'].pop('worker', None)
                 continue
             text = message['text']
             if request_key is None:
@@ -2755,9 +2762,6 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
                 request = match[1] if match else None
             else:
                 request = request_key(text)
-            if current is not None and state['replies'].get(current) is review_links.REPLY_PENDING:
-                state['replies'][current] = ''
-            current = None
             if request is not None:
                 current = request
                 replies = state['replies']
@@ -2805,6 +2809,8 @@ def review_reply(entry, request_id):
             if rows is None:
                 return None
             state = _antigravity_review_state(rows)
+            if state is None:
+                return None
             if request_id in state['interrupted']:
                 return review_links.REPLY_INTERRUPTED
             return state['replies'].get(request_id)
@@ -2828,7 +2834,8 @@ def review_worker_reply(entry):
             rows = _read_antigravity_rows(path)
             if rows is None:
                 return None
-            reply = _antigravity_review_state(rows, request_key=lambda _: 'worker')['replies'].get('worker')
+            state = _antigravity_review_state(rows, request_key=lambda _: 'worker')
+            reply = state['replies'].get('worker') if state is not None else None
             return reply if isinstance(reply, str) and reply else None
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
             before = os.fstat(stream.fileno())

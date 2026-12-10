@@ -170,12 +170,13 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   // A phone keyboard would cover the popover: focus a field only with a mouse or trackpad. A stack starts at its name.
   useEffect(() => { if (kind !== 'stack' && finePointer()) field.current?.focus() }, [kind])
   const agentPane = !!pane && (pane.agent === 'claude' || pane.agent === 'codex' || pane.agent === 'antigravity')
+  const vertexPane = pane?.agent === 'antigravity' && pane?.agy_credential === 'vertex'
   const startFolder = kind === 'session' ? savedFolder || '~' : pane?.dir || '~'
   const trust = useCodexTrust(api, agent === 'codex' ? kind === 'session' || folder !== null
     ? { mode: 'new', ...(folder !== null ? { cwd: folder } : {}), worktree: branch !== null }
     : { mode: 'new', session: pane?.id, worktree: branch !== null } : null)
   const canContext = kind !== 'session' && agentPane && !!pane?.thread && UUID.test(pane.thread)
-  const canReview = kind !== 'session' && agentPane && !!pane?.writable
+  const canReview = kind !== 'session' && agentPane && !!pane?.writable && !vertexPane
   const canReviewNew = canReview && canContext
   const canAttach = kind !== 'session' && !!pane
   const problem = kind === 'stack' ? groupNameError(name, session?.groups) : kind === 'session' && !SESSION_NAME.test(name.trim()) ? SESSION_NAME_HELP : ''
@@ -357,7 +358,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         <div className="task-review">
           <strong id="task-review-label">Review</strong>
           <div className="task-agents" role="radiogroup" aria-labelledby="task-review-label">
-            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : 'Send a first message here first.'} onClick={() => setReview(choice)}>{label}</button> })}
+            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : vertexPane ? 'Vertex AI test tabs cannot join review links.' : 'Send a first message here first.'} onClick={() => setReview(choice)}>{label}</button> })}
           </div>
           {review === 'source' && <small>This tab checks each finished turn of the new tab.</small>}
           {review === 'new' && <small>The new tab checks each finished turn here and sends feedback back.</small>}

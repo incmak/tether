@@ -216,6 +216,8 @@ def validate(body, entries, models=None):
             raise ValueError('Enter a tab name with 1 to 60 characters and no control characters.')
     supported = entry.get('agent') in ('claude', 'codex', 'antigravity')
     thread = entry.get('thread')
+    if review and entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX:
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     if review == 'new' and (not supported or not entry.get('writable')
                             or not isinstance(thread, str) or not UUID.fullmatch(thread)
                             or entry.get('pending_conversation') or not entry.get('transcript')):
@@ -228,7 +230,9 @@ def validate(body, entries, models=None):
     if review == 'source' and (not supported or not entry.get('writable')):
         raise ValueError('Review needs a writable Claude, Codex or Antigravity chat.')
     if not explicit_credential:
-        _launch_credential(agent, entry, body)
+        credential = _launch_credential(agent, entry, body)
+    if review and agent == 'antigravity' and credential == antigravity_provider.VERTEX:
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     return entry
 
 
@@ -446,6 +450,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     profile = _launch_profile(agent, body)
     _check_profile(profile)
     credential = _launch_credential(agent, entry, body)
+    if review and ((entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX)
+                   or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else

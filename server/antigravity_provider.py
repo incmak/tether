@@ -24,6 +24,7 @@ MODES = ('auto', 'accept-edits', 'plan', 'default')
 USERNS_CLONE = Path('/proc/sys/kernel/unprivileged_userns_clone')
 APPARMOR_USERNS = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
 APPARMOR_PROFILES = Path('/etc/apparmor.d')
+APPARMOR_LOADED = Path('/sys/kernel/security/apparmor/profiles')
 SANDBOX_UNAVAILABLE = 'Terminal sandbox unavailable'
 _LOG_SCAN_BYTES = 65536
 GEMINI_KEY = 'gemini-key'
@@ -145,25 +146,33 @@ def _cli_log_sandbox_error(credential=None):
     return found
 
 
-def _profile_attachments(header):
-    """Extract executable attachment paths from an AppArmor profile header line."""
+def _profile_header(header):
+    """Extract (profile_name, attachment_paths) from an AppArmor profile header line."""
     # Example: `profile agy /usr/local/bin/agy flags=(unconfined) {` or `/path/to/agy {`
     body = header.split('{', 1)[0].strip()
     if body.startswith('profile '):
         body = body[len('profile '):].strip()
     body = re.sub(r'\bflags\s*=\s*\([^)]*\)', '', body).strip()
-    tokens = []
-    for match in re.finditer(r'"([^"]+)"|(\S+)', body):
-        token = match[1] or match[2]
-        if token.startswith('/'):
-            tokens.append(token)
-    return tokens
+    tokens = [match[1] or match[2] for match in re.finditer(r'"([^"]+)"|(\S+)', body)]
+    name = tokens[0] if tokens else None
+    attachments = [token for token in tokens if token.startswith('/')]
+    return name, attachments
 
 
-def _live_agy_unconfined(candidates):
-    """True when a running agy process owned by this user is unconfined (proving the profile is not loaded)."""
+def _label_matches(label, names):
+    """True when an AppArmor label names a loaded profile from `names` (not `unconfined`)."""
+    return bool(label) and label != 'unconfined' and any(
+        label == name or label.startswith(name + ' (') for name in names
+    )
+
+
+def _apparmor_profile_loaded(names, candidates):
+    """Require positive evidence that the kernel loaded one of `names` for `candidates`.
+    Checks live running agy processes first, then /sys/kernel/security/apparmor/profiles if readable.
+    Returns False when loading cannot be confirmed so Tether falls back safely to Default mode."""
     proc = Path(procinfo.ROOT)
     uid = os.getuid()
+    confirmed = False
     for pid in procinfo.pids(proc):
         try:
             if procinfo.uid(pid, proc) != uid:
@@ -179,16 +188,24 @@ def _live_agy_unconfined(candidates):
                 except OSError:
                     continue
                 if label == 'unconfined':
-                    return True
+                    return False
+                if _label_matches(label, names):
+                    confirmed = True
                 break
         except OSError:
             continue
-    return False
+    if confirmed:
+        return True
+    try:
+        loaded = APPARMOR_LOADED.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    return any(_label_matches(line.strip(), names) for line in loaded.splitlines())
 
 
 def _apparmor_allows_agy():
     """True when /etc/apparmor.d/agy is active (not disabled), matches agy_binary() exactly, positively grants userns
-    without denying it, and no running agy process is unconfined. Never runs sudo."""
+    without denying it, and the kernel has confirmed the profile is loaded. Never runs sudo."""
     binary = agy_binary()
     if not binary:
         return False
@@ -206,26 +223,29 @@ def _apparmor_allows_agy():
         return False
     in_match = False
     depth = 0
-    matched_block = False
+    matched_names = set()
     granted = False
     for raw in text.splitlines():
         line = raw.split('#', 1)[0].strip()
         if not line:
             continue
         if not in_match:
-            if '{' in line and any(path in candidates for path in _profile_attachments(line)):
-                in_match = True
-                matched_block = True
-                depth = line.count('{') - line.count('}')
-                after = line.split('{', 1)[1]
-                for stmt in after.split(','):
-                    clean = stmt.strip().rstrip('}').strip()
-                    if re.fullmatch(r'(?:audit\s+)?deny\s+userns\b.*', clean):
-                        return False
-                    if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns', clean):
-                        granted = True
-                if depth <= 0:
-                    in_match = False
+            if '{' in line:
+                name, attachments = _profile_header(line)
+                if any(path in candidates for path in attachments):
+                    in_match = True
+                    if name:
+                        matched_names.add(name)
+                    depth = line.count('{') - line.count('}')
+                    after = line.split('{', 1)[1]
+                    for stmt in after.split(','):
+                        clean = stmt.strip().rstrip('}').strip()
+                        if re.fullmatch(r'(?:audit\s+)?deny\s+userns\b.*', clean):
+                            return False
+                        if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns', clean):
+                            granted = True
+                    if depth <= 0:
+                        in_match = False
             continue
         depth += line.count('{') - line.count('}')
         if depth <= 0:
@@ -236,9 +256,9 @@ def _apparmor_allows_agy():
             granted = True
         if depth <= 0:
             in_match = False
-    if not (matched_block and granted):
+    if not (matched_names and granted):
         return False
-    return not _live_agy_unconfined(candidates)
+    return _apparmor_profile_loaded(matched_names, candidates)
 
 
 def sandbox_status(credential=None):

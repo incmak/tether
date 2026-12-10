@@ -151,11 +151,13 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
         self.agy_bin.parent.mkdir(parents=True)
         self.agy_bin.write_text('#!/bin/sh\n')
         self.agy_bin.chmod(0o755)
+        self.apparmor_loaded = self.folder / 'apparmor-loaded'
         self.enterContext(patch.multiple(provider, USERNS_CLONE=self.userns, APPARMOR_USERNS=self.apparmor,
-                                         APPARMOR_PROFILES=self.profiles, VERTEX_HOME=self.vertex_home))
+                                         APPARMOR_PROFILES=self.profiles, APPARMOR_LOADED=self.apparmor_loaded,
+                                         VERTEX_HOME=self.vertex_home))
         self.enterContext(patch.object(provider, 'agy_binary', return_value=str(self.agy_bin)))
-        self.real_live_agy_unconfined = provider._live_agy_unconfined
-        self.enterContext(patch.object(provider, '_live_agy_unconfined', return_value=False))
+        self.real_apparmor_profile_loaded = provider._apparmor_profile_loaded
+        self.enterContext(patch.object(provider, '_apparmor_profile_loaded', return_value=True))
         self.enterContext(patch.object(provider.procinfo, 'DARWIN', False))
         self.enterContext(patch.object(provider.sys, 'platform', 'linux'))
 
@@ -247,14 +249,24 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             f'profile agy {self.agy_bin} {{\n  # no userns here\n}}\n'
         )
         self.assertEqual(provider.sandbox_status()['mode'], 'default')
-        # Valid profile is still refused if a live running agy process is unconfined (profile not loaded).
+        # Valid profile on disk is STILL refused when no running agy process or readable kernel list confirms loading.
         self._write_profile()
         fake_proc = self.folder / 'proc'
+        fake_proc.mkdir()
+        with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
+              patch.object(provider.procinfo, 'ROOT', fake_proc),
+              patch.object(provider.procinfo, 'pids', return_value=[])):
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            # Confirming via readable /sys/kernel/security/apparmor/profiles enables Auto.
+            self.apparmor_loaded.write_text('agy (unconfined)\n')
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+            self.apparmor_loaded.unlink()
+        # Running agy process with `unconfined` refuses Auto; `agy (unconfined)` confirms loaded profile and enables Auto.
         pid_dir = fake_proc / '4242'
         (pid_dir / 'attr/apparmor').mkdir(parents=True)
         (pid_dir / 'exe').symlink_to(self.agy_bin)
         (pid_dir / 'attr/apparmor/current').write_text('unconfined\n')
-        with (patch.object(provider, '_live_agy_unconfined', side_effect=self.real_live_agy_unconfined),
+        with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
               patch.object(provider.procinfo, 'ROOT', fake_proc),
               patch.object(provider.procinfo, 'pids', return_value=[4242]),
               patch.object(provider.procinfo, 'uid', return_value=os.getuid())):
@@ -621,6 +633,69 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             encoding='utf-8',
         )
         self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
+        # Valid JSON USER_INPUT with missing content or empty <USER_REQUEST> wrapper must clear current and withhold verdict.
+        for bad_user in (
+            {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE'},
+            {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\n\n</USER_REQUEST>'},
+        ):
+            with self.subTest(bad_user=bad_user):
+                write_jsonl(path, [
+                    {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                     'content': f'<USER_REQUEST>\n{req1}\n</USER_REQUEST>'},
+                    bad_user,
+                    {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                     'content': f'APPROVED {commit}'},
+                ])
+                self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
+        # Normal non-review user turn clears the active request so a later APPROVED does not attach to aaaa1111.
+        write_jsonl(path, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': f'<USER_REQUEST>\n{req1}\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nUnrelated follow-up\n</USER_REQUEST>'},
+            {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'content': f'APPROVED {commit}'},
+        ])
+        self.assertEqual(server.review_reply(reviewer, 'aaaa1111'), '')
+
+    def test_delegate_refuses_vertex_participants_for_review_starts_and_session_row_exposes_credential(self):
+        vertex_caller = agy_entry(id='%15', thread=THREAD, agy_credential=provider.VERTEX)
+        google_caller = agy_entry(id='%16', thread=THREAD)
+        # Vertex caller cannot start either --review-it ('source') or --reviews-me ('new').
+        for review_mode in ('source', 'new'):
+            req = {'session': vertex_caller['id'], 'thread': THREAD, 'agent': 'claude',
+                   'review': review_mode, 'message': 'Check'}
+            with self.subTest(caller='vertex', review=review_mode):
+                with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                    delegate.validate(req, [vertex_caller])
+                with patch.object(delegate, 'new_window_after') as win:
+                    with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                        delegate.start(vertex_caller, req, str(self.folder))
+                    win.assert_not_called()
+        # Non-vertex caller cannot start a Vertex new tab for a review either.
+        for review_mode in ('source', 'new'):
+            req = {'session': google_caller['id'], 'thread': THREAD, 'agent': 'antigravity',
+                   'review': review_mode, 'credential': provider.VERTEX, 'message': 'Check'}
+            with (self.subTest(new='vertex', review=review_mode),
+                  patch.object(provider, 'status', return_value={'agy_installed': True}),
+                  patch.object(provider, 'vertex_ready', return_value=True),
+                  patch.object(spend_guard, 'check')):
+                with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                    delegate.validate(req, [google_caller])
+                with patch.object(delegate, 'new_window_after') as win:
+                    with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                        delegate.start(google_caller, req, str(self.folder))
+                    win.assert_not_called()
+        # session_row exposes agy_credential so UI hides Vertex test tabs from review linking.
+        with (patch.object(server, 'cached_status', return_value=({'state': 'Idle', 'approval': None}, False)),
+              patch.object(server, 'session_context_percent', return_value=None),
+              patch.object(server, 'tab_folder', return_value='/workspace'),
+              patch.object(server, 'timeline', return_value={'since': None, 'finished': None}),
+              patch.object(server.attention.STORE, 'ask', return_value=None),
+              patch.object(server.tab_brief.STORE, 'get', return_value=None)):
+            self.assertEqual(server.session_row(vertex_caller).get('agy_credential'), provider.VERTEX)
+            self.assertNotIn('agy_credential', server.session_row(google_caller))
 
     def test_review_it_records_done_base_before_send_keys_and_catches_fast_first_turn(self):
         events = []

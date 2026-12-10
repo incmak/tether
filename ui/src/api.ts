@@ -95,7 +95,8 @@ export interface Pane {
   pane_icon?: string  // tmux option @chat_icon: a lucide icon name, or svg-<name> for an icon Claude drew (Sidebar.tsx AgentIcon)
   agent_name?: string  // the Claude or Codex session name (/rename); shown when the pane has no Tether name
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
-  agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity launch mode from argv (B1285)
+  agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
+  agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
   since?: number | null
   finished?: number | null
   context_percent?: number | null
