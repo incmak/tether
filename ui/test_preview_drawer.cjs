@@ -199,6 +199,35 @@ async function main() {
       await page.addInitScript(() => {
         if (window !== window.top) return // The sandboxed preview frame has no storage or service workers.
         if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
+        // Wrap MessageChannel so the stop-focus regression probe defers React's scheduler turn past one paint frame
+        // even when a concurrent poll already queued the scheduler loop and skipped a fresh postMessage.
+        const NativeChannel = window.MessageChannel
+        const onmessageDesc = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage')
+        if (NativeChannel && onmessageDesc?.set) {
+          window.MessageChannel = function (...args) {
+            const channel = new NativeChannel(...args)
+            let handler = null
+            Object.defineProperty(channel.port1, 'onmessage', {
+              configurable: true,
+              get: () => handler,
+              set(fn) {
+                handler = fn
+                onmessageDesc.set.call(channel.port1, fn ? function (event) {
+                  if (window.__holdStopCommit && event.data === null) {
+                    window.__holdStopCommit = false
+                    requestAnimationFrame(() => {
+                      document.documentElement.dataset.stopFocusBeforeCommit = document.activeElement?.getAttribute('aria-label') ?? ''
+                      fn.call(this, event)
+                    })
+                    return
+                  }
+                  return fn.call(this, event)
+                } : fn)
+              },
+            })
+            return channel
+          }
+        }
         localStorage.clear()
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, voiceSound: false, sidePins: [], look: { layout: 'classic', surface: 'flat', backdrop: 'ember' } }))
@@ -549,14 +578,7 @@ async function main() {
                 const data = await json.call(this)
                 if (!this.url.endsWith('/mobile/api/dev-preview/stop')) return data
                 Response.prototype.json = json
-                const post = MessagePort.prototype.postMessage
-                MessagePort.prototype.postMessage = function (...args) {
-                  MessagePort.prototype.postMessage = post
-                  requestAnimationFrame(() => {
-                    document.documentElement.dataset.stopFocusBeforeCommit = document.activeElement?.getAttribute('aria-label') ?? ''
-                    post.apply(this, args)
-                  })
-                }
+                window.__holdStopCommit = true
                 return data
               }
             })
