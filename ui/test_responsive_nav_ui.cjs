@@ -334,7 +334,8 @@ async function main() {
         await page.locator('.phone-tab-more').click()
       }
       if(await page.locator('.group-add:visible').count()) await page.locator('.group-add:visible').first().click()
-      else { await page.locator('.group-switch:visible').first().click(); await page.getByRole('button',{name:'New stack',exact:true}).click() }
+      else if(await page.locator('.group-switch:visible').count()) { await page.locator('.group-switch:visible').first().click(); await page.getByRole('button',{name:'New stack',exact:true}).click() }
+      else { await page.locator('.workspace-tabs .tab-add:visible').first().click({button:'right'}); await page.getByRole('menuitem',{name:'New stack',exact:true}).click() }
       await page.getByRole('textbox',{name:'Stack name',exact:true}).fill(LONG.slice(0,40))
       await inspect(`new-stack-${w}`,'dialog.task-pop')
       await close()
