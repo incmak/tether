@@ -49,7 +49,29 @@ try {
   assert.equal(unit.status, 0, unit.stdout + unit.stderr)
   assert.deepEqual([...unit.stdout.matchAll(/^=== (.+) ===$/gm)].map(match => match[1]), ['test_unit.cjs'])
   assert.ok(unit.stdout.includes('unit file ran'))
-  console.log('UI runner preserves selection, isolation, grouped output and failure status')
+
+  // Sharding runs every browser file in exact-once union across shards and rejects invalid specs.
+  const checkShards = spawnSync(process.execPath, [runner, '--browser', '--check-shards', '3'], { cwd: dir, encoding: 'utf8', timeout: 10_000 })
+  assert.ifError(checkShards.error)
+  assert.equal(checkShards.status, 0, checkShards.stdout + checkShards.stderr)
+  assert.ok(checkShards.stdout.includes(`(total ${browserFiles.length})`), checkShards.stdout)
+  const seen = []
+  for (let i = 1; i <= 3; i++) {
+    const sharded = spawnSync(process.execPath, [runner, '--browser', '--parallel', '--shard', `${i}/3`], {
+      cwd: dir, env: { ...process.env, SHOTS: path.join(dir, `shard-${i}`), TETHER_CDP_URL: 'unused' }, encoding: 'utf8', timeout: 10_000,
+    })
+    assert.ifError(sharded.error)
+    const ran = [...sharded.stdout.matchAll(/^=== (.+) ===$/gm)].map(match => match[1])
+    assert.equal(sharded.status, ran.includes('test_responsive_files_ui.cjs') ? 1 : 0, sharded.stdout + sharded.stderr)
+    seen.push(...ran)
+  }
+  assert.deepEqual(seen.slice().sort(), browserFiles.slice().sort())
+  assert.equal(new Set(seen).size, browserFiles.length)
+  for (const bad of [['--shard', '0/3'], ['--shard', '4/3'], ['--shard', 'bad'], ['--check-shards', '0']]) {
+    const invalid = spawnSync(process.execPath, [runner, '--browser', ...bad], { cwd: dir, encoding: 'utf8', timeout: 10_000 })
+    assert.equal(invalid.status, 1, `expected failure for ${bad.join(' ')}`)
+  }
+  console.log('UI runner preserves selection, isolation, grouped output, sharding and failure status')
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })
 }

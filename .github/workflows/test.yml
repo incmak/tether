@@ -55,8 +55,12 @@ jobs:
   browser:
     # Match the OS supported by the pinned Playwright browser/dependency bundle.
     runs-on: ubuntu-24.04
-    # Setup about 3 min, tests about 6 min; each browser file is killed after 5 min (run_ui_tests.cjs).
-    timeout-minutes: 16
+    # 3 shards keep each shard under 10 min (about 2-3 min setup + 4-5 min tests); each file is killed after 5 min.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v7
@@ -115,18 +119,19 @@ jobs:
             --path "$RUNNER_TEMP/tether-test-chrome" --format '{{path}}')
           test -x "$chrome"
           echo "TETHER_EXTENSION_CHROME=$chrome" >> "$GITHUB_ENV"
-      - name: Browser UI tests
+      - name: Browser UI tests (shard ${{ matrix.shard }}/3)
         env:
           SHOTS: ../.release-work/ci-browser
         run: |
           nproc
           cd ui
-          node run_ui_tests.cjs --browser --parallel
+          node run_ui_tests.cjs --browser --check-shards 3
+          node run_ui_tests.cjs --browser --parallel --shard ${{ matrix.shard }}/3
       - name: Upload browser test screenshots and Chrome stderr
         if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ui-browser-screenshots-${{ github.run_attempt }}
+          name: ui-browser-screenshots-shard-${{ matrix.shard }}-${{ github.run_attempt }}
           path: .release-work/
           if-no-files-found: ignore
           retention-days: 7

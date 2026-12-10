@@ -4,14 +4,44 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 
-const [mode, option, ...extra] = process.argv.slice(2)
-const parallel = mode === '--browser' && option === '--parallel'
-if (![undefined, '--unit', '--browser'].includes(mode) || (option && !parallel) || extra.length) {
-  console.error('Usage: node run_ui_tests.cjs [--unit|--browser [--parallel]]')
+const args = process.argv.slice(2)
+let mode, parallel = false, shardSpec, checkShards
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i]
+  if (arg === '--unit' || arg === '--browser') {
+    if (mode) { mode = 'invalid'; break }
+    mode = arg
+  } else if (arg === '--parallel') {
+    parallel = true
+  } else if (arg === '--shard') {
+    shardSpec = args[++i] ?? ''
+  } else if (arg.startsWith('--shard=')) {
+    shardSpec = arg.slice('--shard='.length)
+  } else if (arg === '--check-shards') {
+    checkShards = args[++i] ?? ''
+  } else if (arg.startsWith('--check-shards=')) {
+    checkShards = arg.slice('--check-shards='.length)
+  } else {
+    mode = 'invalid'; break
+  }
+}
+function parseShard(spec) {
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(spec)
+  if (!match) return null
+  const index = Number(match[1]), total = Number(match[2])
+  return index >= 1 && index <= total ? { index, total } : null
+}
+const shard = shardSpec !== undefined ? parseShard(shardSpec) : null
+const checkTotal = checkShards !== undefined ? (/^[1-9]\d*$/.test(checkShards) ? Number(checkShards) : null) : undefined
+if (mode === 'invalid' || (parallel && mode !== '--browser')
+    || (shardSpec !== undefined && !shard)
+    || (checkShards !== undefined && !checkTotal)
+    || (shard && checkTotal)) {
+  console.error('Usage: node run_ui_tests.cjs [--unit|--browser [--parallel]] [--shard i/n | --check-shards n]')
   process.exit(1)
 }
 
-const tests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(name)).sort().filter(name => {
+const allTests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(name)).sort().filter(name => {
   if (!mode) return true
   const source = fs.readFileSync(path.join(__dirname, name), 'utf8')
   // Use the marker when an entry point launches a browser without importing the helper.
@@ -19,6 +49,54 @@ const tests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(nam
     || /const\s*\{\s*getBrowser\b[^}]*\}\s*=\s*require\(['"]\.\/browser_test_helper\.cjs['"]\)/.test(source)
   return mode === '--browser' ? browser : !browser
 })
+
+// Start long files first so they do not hold up the end of the queue (B287/B1306 timings),
+// and deal them round-robin across shards so each shard has balanced runtime.
+const coldLoad = 'test_cold_load.cjs'
+const slow = ['test_command_history_ui.cjs', 'test_responsive_files_ui.cjs', 'test_outbox_ui.cjs',
+  'test_recent_tabs_ui.cjs', 'test_responsive_chat_ui.cjs', 'test_reminders_ui.cjs',
+  'test_responsive_nav_ui.cjs', 'test_conversation_drafts.cjs', 'test_preview_drawer.cjs',
+  'test_backlog_ui.cjs', 'test_factory_ui.cjs', 'test_desktop_compact_ui.cjs',
+  'test_overlay_regression.cjs', 'test_browser_live_view.cjs', 'test_activity_ui.cjs',
+  'test_host_view_ui.cjs', 'test_autonomy_ui.cjs', 'test_claude_dialog.cjs']
+
+function shardPlan(list, total) {
+  const slowSet = new Set(slow)
+  const ordered = [
+    ...(list.includes(coldLoad) ? [coldLoad] : []),
+    ...slow.filter(name => name !== coldLoad && list.includes(name)),
+    ...list.filter(name => name !== coldLoad && !slowSet.has(name)),
+  ]
+  const buckets = Array.from({ length: total }, () => [])
+  for (let i = 0; i < ordered.length; i++) buckets[i % total].push(ordered[i])
+  return buckets
+}
+
+function verifyShards(list, total) {
+  const buckets = shardPlan(list, total)
+  const counts = new Map(list.map(name => [name, 0]))
+  const extra = []
+  for (const bucket of buckets) {
+    for (const name of bucket) {
+      if (!counts.has(name)) extra.push(name)
+      else counts.set(name, counts.get(name) + 1)
+    }
+  }
+  const missing = [...counts.entries()].filter(([, n]) => n === 0).map(([name]) => name)
+  const duplicate = [...counts.entries()].filter(([, n]) => n > 1).map(([name]) => name)
+  if (missing.length || duplicate.length || extra.length) {
+    throw new Error(`Shard partition mismatch: missing=${JSON.stringify(missing)} duplicate=${JSON.stringify(duplicate)} extra=${JSON.stringify(extra)}`)
+  }
+  return buckets
+}
+
+if (checkTotal) {
+  const buckets = verifyShards(allTests, checkTotal)
+  console.log(`Shards OK (${checkTotal}): ${buckets.map((b, i) => `${i + 1}/${checkTotal}=${b.length}`).join(', ')} (total ${allTests.length})`)
+  process.exit(0)
+}
+
+const tests = shard ? verifyShards(allTests, shard.total)[shard.index - 1] : allTests
 
 function envMilliseconds(name, fallback) {
   const value = Number(process.env[name])
@@ -109,13 +187,8 @@ async function main() {
     console.log(`Browser UI tests: ${workers} workers. Logs and screenshots: ${artifacts}`)
 
     // Cold load measures elapsed time against a budget. Give it the same idle runner as before.
-    const coldLoad = 'test_cold_load.cjs'
     if (tests.includes(coldLoad)) await runBuffered(coldLoad, artifacts)
 
-    // Start long files first so they do not hold up the end of the queue (B287 timings).
-    const slow = ['test_responsive_files_ui.cjs', 'test_responsive_chat_ui.cjs', 'test_responsive_nav_ui.cjs',
-      'test_preview_drawer.cjs', 'test_activity_ui.cjs', 'test_host_view_ui.cjs',
-      'test_overlay_regression.cjs', 'test_autonomy_ui.cjs', 'test_factory_ui.cjs', 'test_claude_dialog.cjs']
     const queue = [...slow.filter(test => tests.includes(test)), ...tests.filter(test => test !== coldLoad && !slow.includes(test))]
     const runWorker = async () => {
       while (queue.length) await runBuffered(queue.shift(), artifacts)
