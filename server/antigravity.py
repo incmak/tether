@@ -39,6 +39,25 @@ def current_report(entry, *, metrics=None):
         return {}
 
 
+def _normalize_mode(value):
+    if not isinstance(value, str):
+        return None
+    mode = value.strip().lower().replace('_', '-')
+    if mode in ('', 'default'):
+        return 'default'
+    return mode if mode in ('auto', 'accept-edits', 'plan') else None
+
+
+def active_mode(entry, *, metrics=None):
+    """The live execution mode reported by Antigravity (cycle_mode), falling back to the explicit launch mode."""
+    report = current_report(entry, metrics=metrics)
+    if 'cycle_mode' in report:
+        reported = _normalize_mode(report.get('cycle_mode'))
+        if reported is not None:
+            return reported
+    return entry.get('agy_mode')
+
+
 def saved_notices(thread):
     try:
         return json.loads((CACHE / 'notices' / (thread + '.json')).read_text())
@@ -551,9 +570,10 @@ def snapshot(entry, clean, read_records, normalize_usage):
     metrics = object_value(metrics)
     busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
     usage = snapshot_usage(entry, metrics, normalize_usage)
+    mode = active_mode(entry, metrics=metrics)
     return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
-            'pending_thread': entry.get('pending_thread'), 'mode': entry.get('agy_mode') or 'default', 'messaging_note': ''}
+            'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}), 'messaging_note': ''}
 
 
 def finite_number(value):

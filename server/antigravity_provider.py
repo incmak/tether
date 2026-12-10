@@ -145,8 +145,50 @@ def _cli_log_sandbox_error(credential=None):
     return found
 
 
+def _profile_attachments(header):
+    """Extract executable attachment paths from an AppArmor profile header line."""
+    # Example: `profile agy /usr/local/bin/agy flags=(unconfined) {` or `/path/to/agy {`
+    body = header.split('{', 1)[0].strip()
+    if body.startswith('profile '):
+        body = body[len('profile '):].strip()
+    body = re.sub(r'\bflags\s*=\s*\([^)]*\)', '', body).strip()
+    tokens = []
+    for match in re.finditer(r'"([^"]+)"|(\S+)', body):
+        token = match[1] or match[2]
+        if token.startswith('/'):
+            tokens.append(token)
+    return tokens
+
+
+def _live_agy_unconfined(candidates):
+    """True when a running agy process owned by this user is unconfined (proving the profile is not loaded)."""
+    proc = Path(procinfo.ROOT)
+    uid = os.getuid()
+    for pid in procinfo.pids(proc):
+        try:
+            if procinfo.uid(pid, proc) != uid:
+                continue
+            exe = os.readlink(proc / str(pid) / 'exe')
+            if exe.endswith(' (deleted)'):
+                exe = exe[:-len(' (deleted)')]
+            if exe not in candidates:
+                continue
+            for rel in ('attr/apparmor/current', 'attr/current'):
+                try:
+                    label = (proc / str(pid) / rel).read_text(encoding='utf-8', errors='replace').strip()
+                except OSError:
+                    continue
+                if label == 'unconfined':
+                    return True
+                break
+        except OSError:
+            continue
+    return False
+
+
 def _apparmor_allows_agy():
-    """True when /etc/apparmor.d/agy is active (not disabled) and grants userns to agy_binary(). Never runs sudo."""
+    """True when /etc/apparmor.d/agy is active (not disabled), matches agy_binary() exactly, positively grants userns
+    without denying it, and no running agy process is unconfined. Never runs sudo."""
     binary = agy_binary()
     if not binary:
         return False
@@ -162,17 +204,41 @@ def _apparmor_allows_agy():
         text = profile.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return False
-    matched_binary = False
-    grants_userns = False
+    in_match = False
+    depth = 0
+    matched_block = False
+    granted = False
     for raw in text.splitlines():
         line = raw.split('#', 1)[0].strip()
         if not line:
             continue
-        if line.startswith('profile ') and any(path in line for path in candidates):
-            matched_binary = True
-        if re.search(r'\buserns\s*,', line):
-            grants_userns = True
-    return matched_binary and grants_userns
+        if not in_match:
+            if '{' in line and any(path in candidates for path in _profile_attachments(line)):
+                in_match = True
+                matched_block = True
+                depth = line.count('{') - line.count('}')
+                after = line.split('{', 1)[1]
+                for stmt in after.split(','):
+                    clean = stmt.strip().rstrip('}').strip()
+                    if re.fullmatch(r'(?:audit\s+)?deny\s+userns\b.*', clean):
+                        return False
+                    if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns', clean):
+                        granted = True
+                if depth <= 0:
+                    in_match = False
+            continue
+        depth += line.count('{') - line.count('}')
+        if depth <= 0:
+            line = line.rsplit('}', 1)[0]
+        if re.search(r'\bdeny\s+(?:audit\s+)?userns\b', line):
+            return False
+        if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns\s*,', line.strip()):
+            granted = True
+        if depth <= 0:
+            in_match = False
+    if not (matched_block and granted):
+        return False
+    return not _live_agy_unconfined(candidates)
 
 
 def sandbox_status(credential=None):
@@ -362,12 +428,13 @@ def pane_credential(pid):
 
 
 def pane_mode(pid):
-    """Read --mode from the running agy process argv; default when omitted."""
+    """Read the explicit startup mode from --mode or --settings agentMode in the running agy argv, or None."""
     try:
         args = [arg.decode(errors='replace') for arg in procinfo.argv(pid)][1:]
     except OSError:
-        return 'default'
-    found = 'default'
+        return None
+    cli_mode = None
+    settings_mode = None
     index = 0
     while index < len(args):
         arg = args[index]
@@ -376,15 +443,36 @@ def pane_mode(pid):
         if arg == '--mode' and index + 1 < len(args):
             value = args[index + 1]
             index += 2
+            if value in ('auto', 'accept-edits', 'plan'):
+                cli_mode = value
         elif arg.startswith('--mode='):
             value = arg.split('=', 1)[1]
             index += 1
+            if value in ('auto', 'accept-edits', 'plan'):
+                cli_mode = value
+        elif arg == '--settings' and index + 1 < len(args):
+            raw = args[index + 1]
+            index += 2
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict) and 'agentMode' in data:
+                val = data['agentMode']
+                settings_mode = 'default' if val == '' else val if val in ('auto', 'accept-edits', 'plan') else None
+        elif arg.startswith('--settings='):
+            raw = arg.split('=', 1)[1]
+            index += 1
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict) and 'agentMode' in data:
+                val = data['agentMode']
+                settings_mode = 'default' if val == '' else val if val in ('auto', 'accept-edits', 'plan') else None
         else:
             index += 1
-            continue
-        if value in MODES:
-            found = value
-    return found
+    return cli_mode or settings_mode
 
 
 def post(handler, body):

@@ -5632,6 +5632,10 @@ def idle_shell_prompt(entry, run=subprocess.run):
 
 
 def antigravity_command(credential, *, mode=None):
+    if mode is None:
+        mode = antigravity_provider.sandbox_status(credential)['mode']
+    if mode not in ('auto', 'default', 'preserve'):
+        raise ValueError('Choose a supported Antigravity mode.')
     if credential is None:
         command = LAUNCHERS['antigravity']
     elif credential == antigravity_provider.VERTEX:
@@ -5640,15 +5644,17 @@ def antigravity_command(credential, *, mode=None):
         script = Path(__file__).with_name('agy_gemini.sh')
         import spend_guard
         # The proxy writes the spend ledger that the cost guard counts (B1203 phase 3a).
-        command = (f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
+        prefix = 'TETHER_AGY_DEFAULT_MODE=1 ' if mode == 'default' else ''
+        command = (f'{prefix}{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
                    f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
+        return f'{command} --mode auto' if mode == 'auto' else command
     else:
         raise ValueError('Choose a supported Antigravity credential.')
-    if mode is None:
-        mode = antigravity_provider.sandbox_status(credential)['mode']
-    if mode not in ('auto', 'default'):
-        raise ValueError('Choose a supported Antigravity mode.')
-    return f'{command} --mode auto' if mode == 'auto' else command
+    if mode == 'auto':
+        return f'{command} --mode auto'
+    if mode == 'default':
+        return f'{command} --settings {shlex.quote(json.dumps({"agentMode": ""}, separators=(",", ":")))}'
+    return command
 
 
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
@@ -5661,8 +5667,9 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
     if agent == 'antigravity':
-        has_mode = any(arg == '--mode' or arg.startswith('--mode=') for arg in arguments)
-        command = antigravity_command(credential, mode='default' if has_mode else None)
+        has_mode = any(arg in ('--mode', '--settings') or arg.startswith(('--mode=', '--settings='))
+                       for arg in arguments)
+        command = antigravity_command(credential, mode='preserve' if has_mode else None)
     elif credential is not None:
         raise ValueError('Choose a supported Antigravity credential.')
     if arguments:

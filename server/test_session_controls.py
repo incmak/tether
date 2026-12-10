@@ -514,7 +514,8 @@ class SessionControlTests(unittest.TestCase):
         self.assertEqual(terminal.LAUNCHERS, {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy'})
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            for agent, cmd in (('codex', 'codex'), ('claude', 'claude'), ('antigravity', 'agy')):
+            for agent, cmd in (('codex', 'codex'), ('claude', 'claude'),
+                               ('antigravity', 'agy --settings \'{"agentMode":""}\'')):
                 calls = []
                 def run(argv, **kwargs):
                     if 'load-buffer' in argv:
@@ -538,7 +539,8 @@ class SessionControlTests(unittest.TestCase):
         # Delayed echo: initial, pre-paste check, poll 1 (not arrived yet), poll 2 (arrived with extra spacing)
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
-             patch.object(terminal, 'shell_prompt', side_effect=['user@host:~$', 'user@host:~$', 'user@host:~$', 'user@host:~$  agy  ']), \
+             patch.object(terminal, 'shell_prompt', side_effect=['user@host:~$', 'user@host:~$', 'user@host:~$',
+                                                                 'user@host:~$  agy --settings \'{"agentMode":""}\'  ']), \
              own_time(terminal, sleep=Mock()):
             terminal.start_agent(entry, 'antigravity', run=run)
 
@@ -673,10 +675,13 @@ class ShellPromptTests(unittest.TestCase):
         prompt = 'user@host:~/apps/project % '
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            for agent, command in terminal.LAUNCHERS.items():
+            commands = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy --settings \'{"agentMode":""}\''}
+            for agent, command in commands.items():
                 with self.subTest(agent=agent):
                     # The first command character fills the prompt row; the rest wraps below it.
-                    run, calls = self.pane(28, prompt, 0, 27, (prompt + command[0] + '\n' + command[1:], 1, len(command) - 1))
+                    full = prompt + command
+                    rows = [full[i:i + 28] for i in range(0, len(full), 28)]
+                    run, calls = self.pane(28, prompt, 0, 27, ('\n'.join(rows), len(rows) - 1, len(rows[-1])))
                     with own_time(terminal, monotonic=Mock(side_effect=[0, 0, 10])):
                         terminal.start_agent(self.entry, agent, run=run)
                     self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])

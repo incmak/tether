@@ -15,11 +15,15 @@ import agents
 import antigravity
 import antigravity_models
 import antigravity_provider as provider
+import antigravity_status
 import delegate
+import os
 import paths
 import review_links
 import roles
+import select
 import server
+import shutil
 import spend_guard
 import terminal_input
 from test_roles import Base as RolesBase, choice
@@ -150,6 +154,8 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
         self.enterContext(patch.multiple(provider, USERNS_CLONE=self.userns, APPARMOR_USERNS=self.apparmor,
                                          APPARMOR_PROFILES=self.profiles, VERTEX_HOME=self.vertex_home))
         self.enterContext(patch.object(provider, 'agy_binary', return_value=str(self.agy_bin)))
+        self.real_live_agy_unconfined = provider._live_agy_unconfined
+        self.enterContext(patch.object(provider, '_live_agy_unconfined', return_value=False))
         self.enterContext(patch.object(provider.procinfo, 'DARWIN', False))
         self.enterContext(patch.object(provider.sys, 'platform', 'linux'))
 
@@ -224,20 +230,57 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             self._write_cli_log('W1210 store.go:34] Terminal sandbox unavailable: seatbelt disabled\n')
             self.assertEqual(provider.sandbox_status()['mode'], 'default')
 
+    def test_apparmor_profile_parser_refuses_substring_deny_other_profile_and_unconfined_process(self):
+        self.userns.write_text('1\n')
+        self.apparmor.write_text('1\n')
+        # Substring executable path does not match agy_binary().
+        self._write_profile(f'profile other {self.agy_bin}-other {{\n  userns,\n}}\n')
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Explicit deny userns inside matching profile is refused.
+        self._write_profile(f'profile agy {self.agy_bin} {{\n  deny userns,\n}}\n')
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        self._write_profile(f'profile agy {self.agy_bin} {{\n  audit deny userns,\n  userns,\n}}\n')
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # userns inside another profile block does not grant it to agy.
+        self._write_profile(
+            f'profile other /usr/bin/other {{\n  userns,\n}}\n'
+            f'profile agy {self.agy_bin} {{\n  # no userns here\n}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Valid profile is still refused if a live running agy process is unconfined (profile not loaded).
+        self._write_profile()
+        fake_proc = self.folder / 'proc'
+        pid_dir = fake_proc / '4242'
+        (pid_dir / 'attr/apparmor').mkdir(parents=True)
+        (pid_dir / 'exe').symlink_to(self.agy_bin)
+        (pid_dir / 'attr/apparmor/current').write_text('unconfined\n')
+        with (patch.object(provider, '_live_agy_unconfined', side_effect=self.real_live_agy_unconfined),
+              patch.object(provider.procinfo, 'ROOT', fake_proc),
+              patch.object(provider.procinfo, 'pids', return_value=[4242]),
+              patch.object(provider.procinfo, 'uid', return_value=os.getuid())):
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            # A loaded profile with flags=(unconfined) reports `agy (unconfined)`, NOT `unconfined`.
+            (pid_dir / 'attr/apparmor/current').write_text('agy (unconfined)\n')
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+
     def test_pane_mode_parses_argv_and_stops_at_double_dash(self):
         cases = (
-            ([b'agy'], 'default'),
+            ([b'agy'], None),
             ([b'agy', b'--mode', b'auto'], 'auto'),
             ([b'agy', b'--mode=accept-edits'], 'accept-edits'),
             ([b'agy', b'--mode', b'plan', b'--', b'--mode', b'auto'], 'plan'),
-            ([b'agy', b'--mode', b'unknown'], 'default'),
+            ([b'agy', b'--mode', b'unknown'], None),
+            ([b'agy', b'--settings', b'{"agentMode":""}'], 'default'),
+            ([b'agy', b'--settings={"modelProvider":"gemini","agentMode":""}'], 'default'),
+            ([b'agy', b'--settings', b'{"modelProvider":"gemini"}', b'--mode', b'auto'], 'auto'),
+            ([b'agy', b'--settings', b'{"agentMode":""}', b'--mode', b'auto'], 'auto'),
         )
         with patch.object(provider.procinfo, 'argv') as argv:
             for args, expected in cases:
                 argv.return_value = args
                 self.assertEqual(provider.pane_mode(42), expected)
             argv.side_effect = ProcessLookupError
-            self.assertEqual(provider.pane_mode(42), 'default')
+            self.assertIsNone(provider.pane_mode(42))
 
     def test_antigravity_command_and_start_agent_respect_sandbox_and_existing_mode(self):
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
@@ -254,29 +297,79 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
                 terminal_input.start_agent(entry, 'antigravity', run=run, arguments=('--mode', 'plan'))
             self.assertEqual(run.call_args_list[0].kwargs['input'], b'agy --mode plan')
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'no'}):
-            self.assertEqual(terminal_input.antigravity_command(None), 'agy')
+            self.assertEqual(terminal_input.antigravity_command(None), 'agy --settings \'{"agentMode":""}\'')
+            self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(
+                ' --settings \'{"agentMode":""}\''))
+            self.assertTrue(terminal_input.antigravity_command(provider.GEMINI_KEY).startswith(
+                'TETHER_AGY_DEFAULT_MODE=1 '))
 
-    def test_snapshot_footer_and_session_row_report_antigravity_mode(self):
+    def test_agy_gemini_sh_merges_default_mode_into_single_settings_flag(self):
+        key_file = self.folder / 'gemini-api-key'
+        key_file.write_text(FAKE_KEY)
+        key_file.chmod(0o600)
+        fake_agy = self.folder / 'agy'
+        fake_agy.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'print(json.dumps({"argv": sys.argv[1:], "env": os.environ.get("TETHER_AGY_DEFAULT_MODE")}), flush=True)\n'
+        )
+        fake_agy.chmod(0o700)
+        source = Path(terminal_input.__file__).parent
+        launch_dir = self.folder / 'launch'
+        launch_dir.mkdir()
+        script = shutil.copy(source / 'agy_gemini.sh', launch_dir)
+        (launch_dir / 'gemini_proxy.py').symlink_to(source / 'gemini_proxy.py')
+        env = dict(os.environ, PATH=f'{self.folder}:/usr/bin:/bin', TETHER_AGY_DEFAULT_MODE='1')
+        with subprocess.Popen(['sh', str(script), str(key_file), '--effort', 'high'],
+                              env=env, cwd=self.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'Fake agy did not start.')
+                stdout, stderr = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        result = json.loads(stdout.strip())
+        self.assertEqual(result['argv'], ['--settings', '{"modelProvider":"gemini","agentMode":""}', '--effort', 'high'])
+        self.assertIsNone(result['env'])
+
+    def test_snapshot_footer_and_session_row_report_live_cycle_mode_over_launch_argv(self):
         transcript = self.folder / 'transcript.jsonl'
         write_jsonl(transcript, [
             {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
              'content': '<USER_REQUEST>\nhi\n</USER_REQUEST>'},
             {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'content': 'hello'},
         ])
-        entry = agy_entry(transcript=str(transcript), agy_mode='auto')
-        with patch.object(antigravity, 'CACHE', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
-            snap = server.snapshot(entry)
-        self.assertEqual(snap['mode'], 'auto')
+        entry = agy_entry(transcript=str(transcript), agy_mode='auto', process_start='10')
+        with (patch.object(antigravity, 'CACHE', self.folder),
+              patch.object(paths, 'CACHE', self.folder),
+              patch.object(antigravity.procinfo, 'start_ms', return_value=0),
+              patch.object(server.terminal_replies, 'capture_banner')):
+            # Before any status report, explicit launch mode is reported.
+            self.assertEqual(server.snapshot(entry)['mode'], 'auto')
+            # Bare agy with no launch mode and no report omits mode instead of guessing default.
+            bare = agy_entry(transcript=str(transcript), agy_mode=None, process_start='10')
+            self.assertNotIn('mode', server.snapshot(bare))
+            # Live statusline report with degraded accept-edits overrides launch argv.
+            antigravity_status.capture({'conversation_id': THREAD, 'cycle_mode': 'accept-edits'})
+            report_file = self.folder / 'antigravity' / f'{THREAD}.json'
+            self.assertTrue(report_file.exists())
+            with patch.object(antigravity, 'CACHE', self.folder / 'antigravity'):
+                self.assertEqual(server.snapshot(entry)['mode'], 'accept-edits')
+                # Statusline report omitting cycle_mode (Go omitempty in Default mode) overrides auto -> default.
+                antigravity_status.capture({'conversation_id': THREAD, 'agent_state': 'idle'})
+                self.assertEqual(server.snapshot(entry)['mode'], 'default')
+                with (patch.object(server, 'cached_status', return_value=({'state': 'Idle', 'approval': None}, False)),
+                      patch.object(server, 'session_context_percent', return_value=None),
+                      patch.object(server, 'tab_folder', return_value='/workspace'),
+                      patch.object(server, 'timeline', return_value={'since': None, 'finished': None}),
+                      patch.object(server.attention.STORE, 'ask', return_value=None),
+                      patch.object(server.tab_brief.STORE, 'get', return_value=None)):
+                    row = server.session_row(entry)
+                self.assertEqual(row['agy_mode'], 'default')
         no_transcript = agy_entry(transcript=None, agy_mode='default')
         self.assertEqual(server.snapshot(no_transcript)['mode'], 'default')
-        with (patch.object(server, 'cached_status', return_value=({'state': 'Idle', 'approval': None}, False)),
-              patch.object(server, 'session_context_percent', return_value=None),
-              patch.object(server, 'tab_folder', return_value='/workspace'),
-              patch.object(server, 'timeline', return_value={'since': None, 'finished': None}),
-              patch.object(server.attention.STORE, 'ask', return_value=None),
-              patch.object(server.tab_brief.STORE, 'get', return_value=None)):
-            row = server.session_row(entry)
-        self.assertEqual(row['agy_mode'], 'auto')
 
     def test_approval_card_parser_still_works_in_auto_mode(self):
         for fixture in (APPROVAL_120, APPROVAL_50):
@@ -487,6 +580,121 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             self.assertEqual(sent[3][0], '%12')
             self.assertIn(f'APPROVED {commit2}', sent[3][1])
             self.assertEqual(review_links.approved_commits()['%12']['%13']['commit'], commit2)
+
+    def test_vertex_tabs_cannot_join_review_links_and_review_send_checks_spend_guard(self):
+        google = agy_entry(id='%12', thread=THREAD)
+        vertex = agy_entry(id='%13', thread=REVIEWER_THREAD, agy_credential=provider.VERTEX)
+        for pair in ({'worker': '%12', 'reviewer': '%13'}, {'worker': '%13', 'reviewer': '%12'}):
+            with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                agent_tabs.link_pair(pair, [google, vertex], lambda _: '')
+        # review_send enforces spend_guard.check_entry on paid tabs (Vertex / Gemini key) before any send.
+        for cred in (provider.VERTEX, provider.GEMINI_KEY):
+            paid = agy_entry(id='%14', thread=REVIEWER_THREAD, agy_credential=cred)
+            with (patch.object(spend_guard, 'check', side_effect=spend_guard.Paused('route paused')) as guard,
+                  self.assertRaisesRegex(spend_guard.Paused, 'route paused')):
+                server.review_send(paid, 'Please review')
+            guard.assert_called_once_with(f'antigravity:{cred}')
+
+    def test_corrupt_intervening_transcript_row_withholds_antigravity_review_verdict(self):
+        path = self.folder / 'corrupt-reviewer.jsonl'
+        reviewer = agy_entry(id='%20', thread=REVIEWER_THREAD, transcript=str(path))
+        req1 = f'{review_links.REQUEST_POINTER} Review id: aaaa1111. Read the full text in /tmp/req1.txt'
+        commit = 'b' * 40
+        # Round 1 request, then an unreadable/corrupt round 2 request line, then round 2 APPROVED.
+        # Must return None instead of skipping the corrupt line and attaching round 2's APPROVED to aaaa1111!
+        path.write_text(
+            json.dumps({'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                        'content': f'<USER_REQUEST>\n{req1}\n</USER_REQUEST>'}) + '\n'
+            '{corrupt json line for round 2\n'
+            + json.dumps({'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                          'content': f'APPROVED {commit}'}) + '\n',
+            encoding='utf-8',
+        )
+        self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
+        # Non-dict JSON row is also refused.
+        path.write_text(
+            json.dumps({'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                        'content': f'<USER_REQUEST>\n{req1}\n</USER_REQUEST>'}) + '\n'
+            '[1, 2, 3]\n'
+            + json.dumps({'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                          'content': f'APPROVED {commit}'}) + '\n',
+            encoding='utf-8',
+        )
+        self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
+
+    def test_review_it_records_done_base_before_send_keys_and_catches_fast_first_turn(self):
+        events = []
+        reviewer = agy_entry(id='%10', thread=REVIEWER_THREAD, pane_name='Reviewer')
+        head_before = 'a' * 40
+        head_after = 'b' * 40
+
+        def fake_head(folder):
+            events.append('head')
+            return head_before if 'send' not in events else head_after
+
+        def fake_run(argv, **kwargs):
+            if 'send-keys' in argv:
+                events.append('send')
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with (patch.object(provider, 'launch', return_value=None),
+              patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}),
+              patch.object(delegate, 'new_window_after', return_value='%31'),
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/work.md')),
+              patch.object(delegate.review_scope, 'head', side_effect=fake_head)):
+            pane, _ = delegate.start(reviewer, {'agent': 'antigravity', 'review': 'source', 'message': 'Quick fix'},
+                                     str(self.folder), run=fake_run)
+        self.assertEqual(pane, '%31')
+        self.assertEqual(events[0], 'head')
+        link = json.loads(self.links_file.read_text())[0]
+        self.assertEqual(link['done_base'], head_before)
+        self.assertTrue(link.get('initial_turn'))
+        self.assertFalse(link.get('seen_working'))
+
+        # Simulate worker finishing its first turn between polls (never observed Working).
+        worker_log = self.folder / 'fast-worker.jsonl'
+        worker = agy_entry(id='%31', thread=THREAD, transcript=str(worker_log), pane_name='Quick fix')
+        sent = []
+
+        def fake_send(entry, text, state, **kwargs):
+            sent.append((entry['id'], text))
+            return 'submitted'
+
+        def step(commit_hash):
+            review_links.observe(
+                [worker, reviewer],
+                lambda e: {'state': 'Idle'},
+                fake_send,
+                lambda e: server.review_worker_reply(e) or '',
+                review_reply=server.review_reply,
+                turn_source=lambda e: ('user', time.time(), time.time()),
+                turn_reply=server.review_worker_reply,
+                folder=lambda e: (str(self.folder), {'path': str(self.folder / '.git'), 'dev': 1, 'ino': 1}),
+                commit=lambda e: commit_hash,
+                scope=lambda e: {'folder': str(self.folder), 'git_dir': {'path': str(self.folder / '.git'), 'dev': 1, 'ino': 1},
+                                 'commit': commit_hash, 'dirty': False, 'branch': 'b1273', 'files': []},
+            )
+
+        with patch.object(review_links.commit_gate, 'live_git_dir_key',
+                          return_value=(str(self.folder / '.git'), 1, 1)):
+            # Before any final reply exists, must NOT trigger review.
+            write_jsonl(worker_log, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'content': '<USER_REQUEST>\nQuick fix\n</USER_REQUEST>'},
+            ])
+            step(head_before)
+            self.assertEqual(sent, [])
+            # Once the first turn completes with a final reply and new commit while Idle, review is requested!
+            write_jsonl(worker_log, [
+                {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                 'content': '<USER_REQUEST>\nQuick fix\n</USER_REQUEST>'},
+                {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'content': 'Done and committed.'},
+            ])
+            step(head_after)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], '%10')
+            self.assertIsNotNone(review_links.REQUEST_PATTERN.search(sent[0][1]))
 
 
 if __name__ == '__main__':

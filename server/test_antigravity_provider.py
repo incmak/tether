@@ -385,7 +385,7 @@ class AntigravityProviderTest(unittest.TestCase):
         launcher = self.folder / "script folder/it's agy.py"
         with patch.object(provider, 'VERTEX_LAUNCHER', launcher):
             command = terminal_input.antigravity_command(provider.VERTEX)
-        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher)])
+        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher), '--settings', '{"agentMode":""}'])
 
     def test_vertex_snapshot_has_billing_without_consumer_quota_or_banner(self):
         entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'thread-1', 'process_start': '42',
@@ -418,7 +418,8 @@ class AntigravityProviderTest(unittest.TestCase):
         script = self.folder / 'script with a space' / 'agy_gemini.sh'
         import spend_guard
         # The proxy gets the cost guard's ledger folder in the environment (B1203 phase 3a).
-        words = [f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}', 'sh', str(script), str(self.key)]
+        words = ['TETHER_AGY_DEFAULT_MODE=1', f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}',
+                 'sh', str(script), str(self.key)]
         command = shlex.join(words)
         with patch.object(terminal_input, '__file__', str(script.with_name('terminal_input.py'))), \
                 patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + command]):

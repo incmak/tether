@@ -140,6 +140,9 @@ def link_pair(body, entries, last_reply, *, reset=False):
     source, target = by_pane[worker], by_pane[reviewer]
     if any(entry.get('agent') not in ('claude', 'codex', 'antigravity') for entry in (source, target)):
         raise ValueError('Review needs Claude, Codex or Antigravity tabs.')
+    if any(entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX
+           for entry in (source, target)):
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     links = review_links.reviewed_by()
     if reviewer in links.get(worker, []):
         if reviewer in review_links.held().get(worker, []):

@@ -200,7 +200,7 @@ def _sanitize(row):
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
-          'source', 'findings_open'),
+          'source', 'initial_turn', 'findings_open'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
           'done_base'),
@@ -838,6 +838,8 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
                 name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
     if source:
         link['source'] = True
+        if not seen_working:
+            link['initial_turn'] = True
     if isinstance(done_base, str):
         link['done_base'] = done_base
     key = _cap_key(link)
@@ -3072,6 +3074,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
     read_turn = state == 'Idle' and (
         pending_recovery or queued_resend or between_ticks or 'restart' in cap or link['seen_working']
+        or link.get('initial_turn')
         or resumed_work and cap.get('unreadable')
         or link.get('approved_turn') or cap.get('review_prompts') or cap.get('feedback_turn') or turn in sources)
     if read_turn and key not in turn_reads:
@@ -3575,9 +3578,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         link['seen_working'] = False
         probe_only = True
     if work_running:
+        link.pop('initial_turn', None)
         if link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True
     elif state == 'Idle':
+        if link.get('initial_turn') and not probe_only and helper_tabs._thread(worker) is not None:
+            initial = _call(turn_reply, worker) if turn_reply is not None else _call(last_reply, worker)
+            if isinstance(initial, str) and initial.strip():
+                link['seen_working'] = True
+                link.pop('initial_turn', None)
         if not probe_only and source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls, including while held.
         if on_hold:

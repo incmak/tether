@@ -488,6 +488,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                              effort=effort, credential=credential,
                              agent_started=owner is not None or review == 'new')
+    start_head = review_scope.head(folder) if review == 'source' else None
     try:
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
@@ -499,7 +500,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         elif review == 'source':
             # B1267: the new tab's first done turn asks only for a commit newer than the one it starts from.
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
-                             name=name, agent=agent, source=True, done_base=review_scope.head(folder))
+                             name=name, agent=agent, source=True, done_base=start_head)
     except Exception as exc:
         if review:
             try:

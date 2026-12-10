@@ -43,6 +43,11 @@ case "$token" in
 esac
 [ "${#token}" -eq 43 ] || bad_handoff
 
+settings='{"modelProvider":"gemini"}'
+if [ "${TETHER_AGY_DEFAULT_MODE-}" = "1" ]; then
+    settings='{"modelProvider":"gemini","agentMode":""}'
+fi
+unset TETHER_AGY_DEFAULT_MODE
 GEMINI_API_KEY=$token GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port
 export GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
-exec agy --settings '{"modelProvider":"gemini"}' "$@"
+exec agy --settings "$settings" "$@"

@@ -323,7 +323,8 @@ class FirstTaskTests(unittest.TestCase):
             self.assertEqual(task, request)
             delegate.launch_in('%40', task, run=run)
         self.assertEqual(run.call_args_list[-2].args[0][1:],
-                         ['send-keys', '-t', '%40', '-l', 'agy --effort medium -i "$(cat /prompt.md)"'])
+                         ['send-keys', '-t', '%40', '-l',
+                          'agy --settings \'{"agentMode":""}\' --effort medium -i "$(cat /prompt.md)"'])
 
     def test_launch_in_names_tab_writes_prompt_and_types_command(self):
         temporary = tempfile.TemporaryDirectory()
@@ -391,7 +392,8 @@ class TaskModelsTests(unittest.TestCase):
                 delegate.validate(dict(request, model='gemini-4-bogus'), [source])
             refresh.assert_not_called()
         self.assertEqual(run.call_args_list[-2].args[0][1:],
-                         ['send-keys', '-t', '%13', '-l', f'agy --model {model} -i "$(cat /prompt.md)"'])
+                         ['send-keys', '-t', '%13', '-l',
+                          f'agy --settings \'{{"agentMode":""}}\' --model {model} -i "$(cat /prompt.md)"'])
         # The sign-in changes after validate: the Gemini key has no list, so neither launch path may send the model.
         provider = delegate.antigravity_provider
         provider._write(provider.KEY_FILE, b'fake-gemini-key-aaaaaaaaaaaa')
@@ -839,11 +841,12 @@ class LaunchTests(unittest.TestCase):
                                                          effort=effort, credential=provider.GEMINI_KEY),
                                  f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto' + options + suffix)
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy' + suffix)
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'),
+                             'agy --settings \'{"agentMode":""}\'' + suffix)
             with patch.object(provider, 'KEY_FILE', key):
                 self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                          effort=effort, credential=provider.GEMINI_KEY),
-                                 f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
+                                 f'TETHER_AGY_DEFAULT_MODE=1 {gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
 
     def test_launch_command_rejects_unknown_agents_and_unsupported_credentials(self):
         provider = delegate.antigravity_provider
@@ -861,9 +864,12 @@ class LaunchTests(unittest.TestCase):
         path = Path('/prompt folder/task.md')
         script = Path(delegate.__file__).with_name('agy_gemini.sh')
         key = Path('/key folder/key')
-        for credential, base in ((None, 'agy'),
-                                 (provider.GEMINI_KEY, f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
-            for available, mode_flag in ((True, ' --mode auto'), (False, '')):
+        for credential, auto_base, default_base in (
+                (None, 'agy --mode auto', 'agy --settings \'{"agentMode":""}\''),
+                (provider.GEMINI_KEY,
+                 f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto',
+                 f'TETHER_AGY_DEFAULT_MODE=1 {gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
+            for available, base in ((True, auto_base), (False, default_base)):
                 with self.subTest(credential=credential, available=available), \
                         patch.object(provider, 'launch', return_value=credential) as launch, \
                         patch.object(provider, 'sandbox_status', return_value={'available': available, 'mode': 'auto' if available else 'default', 'reason': None}), \
@@ -876,7 +882,7 @@ class LaunchTests(unittest.TestCase):
                     launch.assert_called_once_with(source)
                     profile.assert_not_called()
                     write.assert_called_once_with(message)
-                    command = f'{base}{mode_flag} --effort max -i "$(cat {shlex.quote(str(path))})"'
+                    command = f'{base} --effort max -i "$(cat {shlex.quote(str(path))})"'
                     self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%13', '-l', command])
                     self.assertEqual(run.call_args_list[-1].args[0][1:], ['send-keys', '-t', '%13', 'Enter'])
 

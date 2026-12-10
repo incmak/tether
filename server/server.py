@@ -1674,7 +1674,8 @@ def session_row(entry):
         status, codex_fresh = cached_status(entry)
         context = None if codex_fresh else session_context_percent(entry)
     thread = sleep_state.identity(entry)[1]
-    return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'agy_mode', 'worktree', 'group', 'role')},
+    return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
+                **({'agy_mode': antigravity.active_mode(entry)} if entry.get('agent') == 'antigravity' and antigravity.active_mode(entry) else {}),
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
                 **({'sleeping': sleep_state.public(entry)} if asleep else {}),
                 **({'keep_awake': True} if entry.get('keep_awake') else {}),
@@ -2519,9 +2520,10 @@ def snapshot(config=None):
         metrics = usage()
         if billing := antigravity_provider.CREDENTIAL_BILLING.get(config.get('agy_credential')):
             metrics['billing'] = billing
+        mode = antigravity.active_mode(config) if config.get('agent') == 'antigravity' else None
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
-                **({'mode': config.get('agy_mode') or 'default'} if config.get('agent') == 'antigravity' else {}),
+                **({'mode': mode} if mode else {}),
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
@@ -2701,20 +2703,25 @@ REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pendi
 
 
 def _read_antigravity_rows(path):
-    """Read a stable, complete Antigravity transcript export; None when incomplete, too large, or changing."""
+    """Read a stable, complete Antigravity transcript export; None when incomplete, corrupt, too large, or changing."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size > REVIEW_SOURCE_TAIL_BYTES:
             return None
-        rows = []
-        consumed = 0
-        for offset, record, complete, length in history.records(stream, 0, before.st_size):
-            if not complete:
-                return None
-            rows.append(record)
-            consumed = offset + length
-        if before.st_size and consumed != before.st_size:
+        raw = stream.read(REVIEW_SOURCE_TAIL_BYTES + 1)
+    if len(raw) > REVIEW_SOURCE_TAIL_BYTES or (raw and not raw.endswith(b'\n')):
+        return None
+    rows = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return None
+        if not isinstance(row, dict):
+            return None
+        rows.append(row)
     after = os.stat(path)
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
@@ -3160,6 +3167,8 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
 def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
+    import spend_guard
+    spend_guard.check_entry(config)
     config = dict(config, _review=True)
     # Reserve the screen across the stash, send, cleanup and restore.
     with ask_bridge.screen_reply(config), (nullcontext() if held else SEND_LOCK):
@@ -4345,7 +4354,8 @@ class Handler(BaseHTTPRequestHandler):
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
                 if config['agent'] == 'antigravity':
-                    result = {'mode': config.get('agy_mode') or 'default'}
+                    mode = antigravity.active_mode(config)
+                    result = {'mode': mode} if mode else {}
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
