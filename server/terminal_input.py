@@ -3940,11 +3940,14 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
     if shell:
         return draft  # A shell-mode box is never empty (see _visual_draft_rows).
     has_text = any(draft)
-    if has_text and (
-            _antigravity_placeholder_text(styled, lines[start][0], start=start, end=end) is not None
-            if agent == 'antigravity'
-            else placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
-        return []
+    if has_text:
+        if agent == 'antigravity':
+            rule = lines[start - 1].rstrip() if start > 0 else ''
+            width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
+            if _antigravity_placeholder_text(styled, lines[start][0], start=start, end=end, width=width) is not None:
+                return []
+        elif placeholder_text(styled, lines[start][0], start=start, end=end) is not None:
+            return []
     if read_only and agent != 'claude':
         if not has_text:
             if agent == 'antigravity' and end + 1 < len(lines) and lines[end + 1].startswith('? for shortcuts'):
@@ -4099,18 +4102,22 @@ AGY_MODE_HINTS = (
 )
 
 
-def _is_antigravity_mode_hint(text):
-    """True only when the whole box text is an agy 1.5.28 mode hint or its single-row narrow clip."""
-    if '\n' in text:
+def _antigravity_mode_hints_for_width(width):
+    """Exact single-row SGR-90 hints agy 1.5.28 draws inside a composer of `width` columns."""
+    content = width - 3  # "> " on the left plus one cell on the right (70 -> 67 fits, 69 -> 66 clips, 15 -> 12).
+    if content < 12:
+        return ()
+    return tuple(
+        hint if len(hint) <= content else hint[:content - 3] + '...'
+        for hint in AGY_MODE_HINTS
+    )
+
+
+def _is_antigravity_mode_hint(text, width):
+    """True only when the whole box text equals an agy 1.5.28 mode hint for `width` columns."""
+    if width is None or '\n' in text:
         return False
-    if text in AGY_MODE_HINTS:
-        return True
-    if text.endswith('...'):
-        prefix = text[:-3]
-        return len(prefix) >= 10 and any(
-            hint.startswith(prefix) and len(prefix) + 3 <= len(hint) for hint in AGY_MODE_HINTS
-        )
-    return False
+    return text in _antigravity_mode_hints_for_width(width)
 
 
 def _normalise_hint_colour(colour):
@@ -4119,8 +4126,8 @@ def _normalise_hint_colour(colour):
     return colour
 
 
-def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
-    """Input text only if every non-space character is faint or in the known hint colour.
+def placeholder_text(styled, marker, *, start=None, end=None, colour=None, allow_dim=True):
+    """Input text only if every non-space character is faint (when allowed) or in the known hint colour.
 
     SGR state crosses rows. Extended colour parameters are data, not attributes:
     the 2 in 38;2;r;g;b does not mean faint, and a zero colour does not reset it.
@@ -4152,7 +4159,7 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
                     foreground = None
                 at += 1
         else:
-            hint = dim or colour is not None and foreground == colour
+            hint = (allow_dim and dim) or (colour is not None and foreground == colour)
             for index, line in enumerate(part.split('\n')):
                 if index:
                     rows.append([])
@@ -4175,19 +4182,30 @@ def placeholder_text(styled, marker, *, start=None, end=None, colour=None):
     return '\n'.join(result)
 
 
-def _antigravity_placeholder_text(styled, marker='>', *, start=None, end=None):
+def _antigravity_placeholder_text(styled, marker='>', *, start=None, end=None, width=None):
     """Read an Antigravity hint: dim or 1.5.25 colour-109 text, or an exact 1.5.28 mode hint in SGR 90."""
     text = placeholder_text(styled, marker, start=start, end=end, colour=('256', 109))
     if text is not None:
         return text
-    if marker != '>':
+    if marker != '>' or width is None:
         return None
-    sgr90 = placeholder_text(styled, marker, start=start, end=end, colour=('sgr', 90))
-    return sgr90 if sgr90 is not None and _is_antigravity_mode_hint(sgr90) else None
+    sgr90 = placeholder_text(styled, marker, start=start, end=end, colour=('sgr', 90), allow_dim=False)
+    return sgr90 if sgr90 is not None and _is_antigravity_mode_hint(sgr90, width) else None
 
 
 def hint_prompt_text(styled, marker):
-    return _antigravity_placeholder_text(styled, marker) or ''
+    if marker != '>':
+        return placeholder_text(styled, marker, colour=('256', 109)) or ''
+    if any(separator in styled for separator in EXTRA_LINE_BREAKS):
+        return ''
+    lines = ANSI_SGR.sub('', styled).splitlines()
+    box = antigravity_input_box(lines, busy_ok=True)
+    if box is None:
+        return ''
+    start, end = box
+    return _antigravity_placeholder_text(
+        styled, marker, start=start, end=end, width=len(lines[start - 1].rstrip())
+    ) or ''
 
 
 def dim_prompt_text(styled):

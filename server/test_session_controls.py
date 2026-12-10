@@ -2257,15 +2257,60 @@ class AntigravityPromptTests(unittest.TestCase):
                 self.assertEqual(terminal.hint_prompt_text(styled, '>'), expected)
                 self.assertEqual(terminal._antigravity_command_ready(self.ENTRY, run, '/model'), 'empty')
 
+    def test_agy_1_5_28_sgr90_width_boundaries(self):
+        # Exact truncation formula verified live on agy 1.5.28: content = width - 3.
+        accepted = (
+            (15, 'Auto mode...'),
+            (69, 'Auto mode: edits & safe commands auto-approved (shift+tab to cy...'),
+            (70, self.HINT),
+            (120, self.HINT),
+        )
+        for width, hint in accepted:
+            rule = '─' * width
+            styled = f'summary\n{rule}\n\x1b[94m>\x1b[39m \x1b[90m{hint}\x1b[39m\n{rule}\n? for shortcuts\n'
+            plain = terminal.ANSI_SGR.sub('', styled)
+            run = lambda argv, _s=styled, _p=plain, **kwargs: subprocess.CompletedProcess(
+                argv, 0, stdout=_s if '-e' in argv else _p, stderr=''
+            )
+            with self.subTest(kind='accept', width=width):
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), [])
+                terminal.empty_prompt(self.ENTRY, run)
+                self.assertIsNone(terminal.input_draft(self.ENTRY, run, strict=True))
+                self.assertEqual(terminal.hint_prompt_text(styled, '>'), hint)
+
+        rejected = (
+            (120, 'Auto mode: edits & safe commands auto-approv...'),  # 50-col clip inside 120-col box
+            (70, 'Auto mode: edits & safe commands auto-approved (shift+tab to cy...'),  # 69-col clip in 70-col box
+            (50, 'Auto mode: edits & safe ...'),  # 30-col clip inside 50-col box
+            (50, self.HINT),  # full 67-char hint cannot fit in 50-col box
+            (14, 'Auto mod...'),  # narrower than minimum verified width (15)
+        )
+        for width, text in rejected:
+            rule = '─' * width
+            styled = f'summary\n{rule}\n\x1b[94m>\x1b[39m \x1b[90m{text}\x1b[39m\n{rule}\n? for shortcuts\n'
+            plain = terminal.ANSI_SGR.sub('', styled)
+            run = lambda argv, _s=styled, _p=plain, **kwargs: subprocess.CompletedProcess(
+                argv, 0, stdout=_s if '-e' in argv else _p, stderr=''
+            )
+            with self.subTest(kind='reject', width=width, text=text):
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), [text])
+                with self.assertRaises(terminal.DraftError):
+                    terminal.empty_prompt(self.ENTRY, run)
+                draft = terminal.input_draft(self.ENTRY, run, strict=True)
+                self.assertIsNotNone(draft)
+                self.assertEqual(draft['rows'], [text])
+                self.assertEqual(terminal.hint_prompt_text(styled, '>'), '')
+
     def test_agy_1_5_28_sgr90_rejects_non_hints_and_typed_text(self):
+        rule = '─' * 120
         cases = (
             # Typed text after hint (default colour and SGR 90).
             ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\x1b[39m extra', [self.HINT + ' extra']),
             ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + ' extra\x1b[39m', [self.HINT + ' extra']),
             ('\x1b[94m>\x1b[39m extra \x1b[90m' + self.HINT + '\x1b[39m', ['extra ' + self.HINT]),
             # Multi-row box: continuation row (default colour, SGR 90, or blank line).
-            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\x1b[39m\n  second line', [self.HINT, 'second line']),
-            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\n  second line\x1b[39m', [self.HINT, 'second line']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\x1b[39m\n  keep this draft', [self.HINT, 'keep this draft']),
+            ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\n  keep this draft\x1b[39m', [self.HINT, 'keep this draft']),
             ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '\n  \x1b[39m', [self.HINT, '']),
             # Arbitrary SGR 90 grey text (not an exact agy 1.5.28 hint), including text matching loose AGY_MODE_HINT.
             ('\x1b[94m>\x1b[39m \x1b[90mhello there\x1b[39m', ['hello there']),
@@ -2273,6 +2318,9 @@ class AntigravityPromptTests(unittest.TestCase):
             ('\x1b[94m>\x1b[39m \x1b[90m...\x1b[39m', ['...']),
             ('\x1b[94m>\x1b[39m \x1b[90mAuto...\x1b[39m', ['Auto...']),
             ('\x1b[94m>\x1b[39m \x1b[90m' + self.HINT + '...\x1b[39m', [self.HINT + '...']),
+            # Mixed SGR 90 + faint in another colour must be refused (only pure SGR 90 counts in 1.5.28).
+            ('\x1b[94m>\x1b[39m \x1b[90mAuto mode: \x1b[2;91medits & safe commands auto-approved (shift+tab to cycle)\x1b[0m', [self.HINT]),
+            ('\x1b[94m>\x1b[39m \x1b[90mAuto mode: \x1b[2;39medits & safe commands auto-approved (shift+tab to cycle)\x1b[0m', [self.HINT]),
             # Hint text in default colour or unknown colours (including 256-colour 90 dark magenta).
             ('\x1b[94m>\x1b[39m ' + self.HINT, [self.HINT]),
             ('\x1b[94m>\x1b[39m \x1b[37m' + self.HINT + '\x1b[39m', [self.HINT]),
@@ -2283,8 +2331,8 @@ class AntigravityPromptTests(unittest.TestCase):
         )
         for styled_line, expected_rows in cases:
             plain_line = terminal.ANSI_SGR.sub('', styled_line)
-            styled = 'summary\n' + self.RULE + '\n' + styled_line + '\n' + self.RULE + '\n? for shortcuts\n'
-            plain = 'summary\n' + self.RULE + '\n' + plain_line + '\n' + self.RULE + '\n? for shortcuts\n'
+            styled = 'summary\n' + rule + '\n' + styled_line + '\n' + rule + '\n? for shortcuts\n'
+            plain = 'summary\n' + rule + '\n' + plain_line + '\n' + rule + '\n? for shortcuts\n'
             run = lambda argv, _s=styled, _p=plain, **kwargs: subprocess.CompletedProcess(
                 argv, 0, stdout=_s if '-e' in argv else _p, stderr=''
             )
@@ -2295,13 +2343,14 @@ class AntigravityPromptTests(unittest.TestCase):
                 draft = terminal.input_draft(self.ENTRY, run, strict=True)
                 self.assertIsNotNone(draft)
                 self.assertEqual(draft['rows'], expected_rows)
-                if '\n' not in styled_line:
-                    self.assertEqual(terminal.hint_prompt_text(styled, '>'), '')
+                self.assertEqual(terminal.hint_prompt_text(styled, '>'), '')
 
     def test_colour_109_hint_prompt_text_still_works(self):
         styled = 'summary\n' + self.RULE + '\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n' + self.RULE + '\n? for shortcuts\n'
         self.assertEqual(terminal.hint_prompt_text(styled, '>'), 'Auto mo')
         self.assertEqual(self.draft('> Auto mo', '\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m'), [])
+        multiline = styled.replace('Auto mo\x1b[39m\n', 'Auto mo\x1b[39m\n  keep this draft\n')
+        self.assertEqual(terminal.hint_prompt_text(multiline, '>'), '')
 
 
 class PickerEnterTests(unittest.TestCase):
