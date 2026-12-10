@@ -299,7 +299,7 @@ class AntigravityAccountsTests(unittest.TestCase):
         error = str(raised.exception)
         self.assertIn('Gemini 4 Neon (High) is not in the Antigravity Starter Quota account\'s list', error)
         self.assertIn('Gemini 4 Hydrogen (High)', error)
-        self.assertIn('The Antigravity tab Ultra work runs on another Google account', error)
+        self.assertIn('The Antigravity tab “Ultra work” runs on another Google account', error)
         self.assertIn(ULTRA_PLAN, error)
         self.assertIn(STARTER_PLAN, error)
         self.assertNotIn(STARTER_EMAIL, error)

@@ -359,9 +359,9 @@ def _format_warning(mismatches, current_plan):
             detail = f' (current sign-in is {current_plan})'
         else:
             detail = ''
-        return (f'The Antigravity tab {item["name"]} runs on another Google account{detail}. '
+        return (f'The Antigravity tab “{item["name"]}” runs on another Google account{detail}. '
                 'Close it, or sign it in to the same account.')
-    labels = [f'{item["name"]} ({item["plan"]})' if item.get('plan') else item['name'] for item in mismatches]
+    labels = [f'“{item["name"]}” ({item["plan"]})' if item.get('plan') else f'“{item["name"]}”' for item in mismatches]
     current_note = f' (current sign-in is {current_plan})' if current_plan else ''
     return (f'The Antigravity tabs {_join_names(labels)} run on another Google account{current_note}. '
             'Close them, or sign them in to the same account.')
