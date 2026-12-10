@@ -34,13 +34,13 @@ const live = 'Friday Live mode: talk hands-free'
 const globalCommands = [
   ['New session', 'Alt N'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''], ['Plan usage', ''],
   ['Backlog', 'Alt B'], ['Backlog page', 'Alt Shift B'], ['Reminders', ''], ['Work board', ''],
-  ['Agents page', ''], ['Factory view', ''], [live, ''],
+  ['Agents page', ''], ['Factory view', ''], [live, ''], ['Friday page', ''],
 ]
 // On the Files page, Home gets its slot hint and New session loses its own.
 const filesCommands = [
   ['Home', 'Alt H'], ['New session', ''], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''], ['Plan usage', ''],
   ['Backlog', 'Alt B'], ['Backlog page', 'Alt Shift B'], ['Reminders', ''], ['Work board', ''],
-  ['Agents page', ''], ['Factory view', ''], [live, ''],
+  ['Agents page', ''], ['Factory view', ''], [live, ''], ['Friday page', ''],
 ]
 // Captured with the selected Claude pane below.
 const workspaceCommands = [
@@ -48,9 +48,10 @@ const workspaceCommands = [
   ['Show the terminal panel', 'Ctrl .'], ['Show the changes panel', ''], ['Show the browser panel', ''], ['Show the files panel', ''],
   ['Side chat: fork this chat beside it', 'Ctrl ;'], ['Show background tasks', ''],
   ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Show recent tabs', ''], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
+  ['Save this layout…', ''], ['Saved layouts', ''],
   ['Make a layout', 'Alt L'], ['Restore the default layout', 'Alt Shift L'], ['Plan usage', ''], ['Backlog', 'Alt B'],
   ['Backlog page', 'Alt Shift B'], ['Reminders', ''], ['Work board', ''], ['Agents page', ''], ['Factory view', ''],
-  ['Message all sessions', ''], [live, ''],
+  ['Message all sessions', ''], [live, ''], ['Friday page', ''],
 ]
 // The phone shows no key hints on any row.
 const phone = rows => rows.map(([name]) => [name, ''])
