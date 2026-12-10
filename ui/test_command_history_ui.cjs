@@ -2339,6 +2339,7 @@ async function main() {
         assert.equal(await more.isVisible(), true, 'The stale answer removed the Load more button for the current list')
         const freshPage2 = holdResponse('command-history', 'GET')
         await more.click()
+        await freshPage2.requested
         assert.deepEqual(reads().at(-1), { before: `${firstPageEntry.time}:${firstPageEntry.id}` })
         await releaseHistoryRead(freshPage2)
         await section.getByText(keptPage2Entry.text, { exact: true }).waitFor()
