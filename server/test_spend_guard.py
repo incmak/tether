@@ -357,10 +357,12 @@ class CallSiteTests(unittest.TestCase):
         check.assert_called_once_with(spend_guard.FOUNDRY)
 
     def test_delegate_vertex_test_tab(self):
-        with patch.object(antigravity_provider, 'vertex_ready', return_value=True), \
+        with patch.object(roles, 'paid_allowed', return_value=True), \
+                patch.object(antigravity_provider, 'vertex_ready', return_value=True), \
                 patch.object(spend_guard, 'check', side_effect=PAUSED) as check:
             with self.assertRaisesRegex(ValueError, 'daily limit'):
-                delegate._launch_credential('antigravity', {}, {'credential': antigravity_provider.VERTEX})
+                delegate._launch_credential('antigravity', {},
+                                            {'signin': antigravity_provider.VERTEX, 'launch_role': 'test'})
         check.assert_called_once_with(spend_guard.VERTEX)
 
     def test_antigravity_gemini_key_launch_and_the_free_model_list(self):

@@ -386,23 +386,35 @@ class AgentTabsTests(unittest.TestCase):
         self.test_read.assert_not_called()
         self.test_send.assert_not_called()
 
-    def test_vertex_test_tab_starts_reuses_sends_waits_and_lists(self):
+    def test_antigravity_test_tabs_default_to_google_and_isolate_explicit_vertex(self):
         self.mock_test_starts()
         helper = self.entries[1]
         helper.update(agent='antigravity', agy_credential=None, label='Antigravity test')
         record = self.mark_test_tab(helper)
-        with (patch.object(agy_provider, 'vertex_ready', return_value=True),
-              patch.object(agy_provider, 'status', return_value={'agy_installed': True})):
-            self.assertEqual(self.start_test_tab(agent='antigravity', credential='google')[0], 201)
-            self.assertEqual(self.test_start.call_args.args[1]['credential'], agy_provider.VERTEX)
-            self.assertEqual(self.test_start.call_args.kwargs['owner']['test'], record['test'])
-            self.test_send.assert_not_called()  # The pane with consumer credentials cannot be reused.
+        with (patch.object(agy_provider, '_choice', return_value=('google', False)),
+              patch.object(agy_provider, 'launch', return_value=None),
+              patch.object(agy_provider, 'vertex_ready', return_value=True),
+              patch.object(agy_provider, 'status', return_value={'agy_installed': True}),
+              patch.object(agent_tabs.roles, 'paid_allowed', return_value=True)):
+            # Default --test --agent antigravity reuses the Google sign-in test tab, never switching to Vertex.
+            self.assertEqual(self.start_test_tab(agent='antigravity', credential='vertex'), (200, {
+                'pane': '%13', 'name': 'Antigravity test', 'reused': True, 'test': True, 'delivery': 'submitted'}))
+            self.test_start.assert_not_called()
+            self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True)
+            # Explicit --test --signin vertex does NOT reuse the Google test tab; it starts a Vertex test tab.
+            self.test_send.reset_mock()
+            self.assertEqual(self.start_test_tab(agent='antigravity', signin='vertex')[0], 201)
+            self.assertEqual(self.test_start.call_args.args[1]['signin'], agy_provider.VERTEX)
+            self.assertEqual(self.test_start.call_args.kwargs['owner']['test'],
+                             dict(record['test'], signin=agy_provider.VERTEX))
+            self.test_send.assert_not_called()
+            # Once the helper runs on Vertex with matching mark, --test --signin vertex reuses it (and default does not).
             self.test_start.reset_mock()
             helper.update(agy_credential=agy_provider.VERTEX)
-            self.assertEqual(self.start_test_tab(agent='antigravity'), (200, {
+            self.mark_test_tab(helper, test=dict(record['test'], signin=agy_provider.VERTEX))
+            self.assertEqual(self.start_test_tab(agent='antigravity', signin='vertex'), (200, {
                 'pane': '%13', 'name': 'Antigravity test', 'reused': True, 'test': True, 'delivery': 'submitted'}))
-        self.test_start.assert_not_called()
-        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True)
+            self.assertEqual(self.start_test_tab(agent='antigravity')[0], 201)
         self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Second task'}),
                          (200, {'sent': True, 'pane': '%13', 'delivery': 'submitted'}))
         self.test_send.assert_called_with(helper, 'Second task', 'Idle', held=True)
@@ -417,7 +429,9 @@ class AgentTabsTests(unittest.TestCase):
         self.mock_test_starts()
         helper = self.entries[1]
         helper.update(agent='antigravity', agy_credential=None)
-        self.mark_test_tab(helper, helper_thread=None)
+        self.mark_test_tab(helper, helper_thread=None,
+                           test={'agent': 'antigravity', 'model': None, 'effort': None, 'cwd': None,
+                                 'signin': agy_provider.VERTEX})
         self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Task'}),
                          (409, {'error': 'That test tab is no longer running on Vertex AI. Start a new test tab.'}))
         self.test_save.assert_not_called()

@@ -123,17 +123,18 @@ class ValidationTests(unittest.TestCase):
                         delegate.first_task(request)
             listing.assert_not_called()
 
-    def test_agent_tab_entry_points_keep_vertex_for_tests_and_plan_signin_for_normal_starts(self):
+    def test_agent_tab_entry_points_default_to_google_and_require_explicit_test_vertex(self):
         parsed = agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--model', 'gemini-test', 'Task'])
         self.assertEqual((parsed['agent'], parsed['model']), ('antigravity', 'gemini-test'))
         self.assertNotIn('test', parsed)
-        for test in (False, 'true', 1, None):
+        for test in (False, 'true', 1, None, True):
             with self.subTest(test=test):
                 request = agent_tabs._start_request(body(agent='antigravity', test=test, credential='vertex'), entry())
                 self.assertEqual(request['agent'], 'antigravity')
                 self.assertNotIn('credential', request)
-        request = agent_tabs._start_request(body(agent='antigravity', test=True, credential='gemini-key'), entry())
-        self.assertEqual(request['credential'], antigravity_provider.VERTEX)
+        request = agent_tabs._start_request(body(agent='antigravity', test=True, signin='vertex'), entry())
+        self.assertEqual((request['signin'], request['launch_role']), (antigravity_provider.VERTEX, 'test'))
+        self.assertNotIn('credential', request)
         request = agent_tabs._start_request(body(agent='codex', credential='vertex'), entry())
         self.assertNotIn('credential', request)
         request = agent_tabs._start_request({'message': 'Task', 'effort': 'high'}, entry(agent='antigravity'))
@@ -142,13 +143,15 @@ class ValidationTests(unittest.TestCase):
 
     def test_vertex_model_validation_uses_the_vertex_catalog_and_checks_ready(self):
         source = entry()
-        request = body(agent='antigravity', test=True, credential=antigravity_provider.VERTEX, model='vertex-model')
-        with (patch.object(antigravity_provider, 'vertex_ready', return_value=True) as ready,
+        request = body(agent='antigravity', test=True, launch_role='test', signin=antigravity_provider.VERTEX,
+                       model='vertex-model')
+        with (patch.object(agent_tabs.roles, 'paid_allowed', return_value=True),
+              patch.object(antigravity_provider, 'vertex_ready', return_value=True) as ready,
               patch.object(antigravity_provider, 'status', return_value={'agy_installed': True}),
               patch.object(antigravity_provider, 'launch') as consumer,
               patch.object(antigravity_models, 'models', return_value=[{'id': 'vertex-model'}]) as models):
             self.assertIs(delegate.validate(request, [source]), source)
-            delegate._check_launch_model('antigravity', request['model'], request['credential'])
+            delegate._check_launch_model('antigravity', request['model'], antigravity_provider.VERTEX)
             with self.assertRaisesRegex(ValueError, 'Choose a model from the list'):
                 delegate.validate(dict(request, model='consumer-model'), [source])
             self.assertEqual([call.args for call in models.call_args_list], [('vertex',)] * 3)

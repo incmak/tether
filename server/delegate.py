@@ -91,10 +91,17 @@ def _check_effort(agent, model, effort):
         raise ValueError('Choose an effort from the list.')
 
 
+def _reviewer_role(request):
+    import roles
+    role = request.get('launch_role') if isinstance(request, dict) else None
+    return role if role in roles.TIERS else 'normal'
+
+
 def _launch_credential(agent, entry, request=None):
     if agent == 'antigravity':
+        review = normalize_review(request.get('review', False)) if request else None
         if request and 'signin' in request:
-            _check_signin(agent, request['signin'], request.get('launch_role'), normalize_review(request.get('review', False)))
+            _check_signin(agent, request['signin'], request.get('launch_role'), review)
             signin = request['signin']
             if signin == 'google':
                 return None
@@ -116,19 +123,29 @@ def _launch_credential(agent, entry, request=None):
                 except spend_guard.Paused as exc:
                     raise ValueError(str(exc)) from None
                 return antigravity_provider.GEMINI_KEY
-        if request and request.get('credential') == antigravity_provider.VERTEX:
-            if not antigravity_provider.vertex_ready():
-                raise ValueError(antigravity_provider.VERTEX_MISSING)
-            import spend_guard
-            try:
-                spend_guard.check(spend_guard.VERTEX)
-            except spend_guard.Paused as exc:
-                raise ValueError(str(exc)) from None
-            return antigravity_provider.VERTEX
+        if review == 'new' and antigravity_provider._choice()[0] == 'gemini':
+            import roles
+            if not roles.paid_allowed(_reviewer_role(request), agent, antigravity_provider.GEMINI_KEY):
+                if antigravity_provider.google_ready():
+                    return None
+                raise ValueError(
+                    'Antigravity is set to Gemini API key in Plan usage, paid is off for reviewers, '
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage or turn on paid '
+                    'for reviewers in Settings.')
         try:
-            return antigravity_provider.launch(entry)
+            credential = antigravity_provider.launch(entry)
         except RuntimeError as exc:
             raise ValueError(str(exc)) from exc
+        if review == 'new' and credential is not None:
+            import roles
+            if not roles.paid_allowed(_reviewer_role(request), agent, credential):
+                if antigravity_provider.google_ready():
+                    return None
+                raise ValueError(
+                    'Antigravity resolved to a paid sign-in, paid is off for reviewers, '
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage or turn on paid '
+                    'for reviewers in Settings.')
+        return credential
     return None
 
 
@@ -138,10 +155,15 @@ def _check_signin(agent, signin, role, review):
     import roles
     if not isinstance(signin, str) or signin not in roles.SIGNINS[agent]:
         raise ValueError('That sign-in does not belong to this agent.')
+    if agent == 'antigravity' and signin == antigravity_provider.VERTEX and role != 'test':
+        raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
     if roles.is_paid(agent, signin):
         if review == 'new':
             raise ValueError('A reviewer tab uses a free sign-in until the next update. Leave out --signin.')
         if not roles.paid_allowed(role, agent, signin):
+            if signin == antigravity_provider.VERTEX:
+                raise ValueError('vertex is a paid sign-in, and paid is off for the test role. '
+                                 'Mak turns it on for Antigravity on Vertex AI in Settings.')
             raise ValueError(f'{signin} is a paid sign-in, and paid is off for the {role or "new-tabs"} role. '
                              'Mak turns it on in Settings, or chooses the sign-in in Plan usage.')
 
@@ -191,7 +213,9 @@ def validate(body, entries, models=None):
     review = normalize_review(body.get('review', False))
     if 'signin' in body:
         _check_signin(agent, body['signin'], body.get('launch_role'), review)
-    explicit_credential = agent == 'antigravity' and ('signin' in body or body.get('credential') == antigravity_provider.VERTEX)
+    reviewer_fallback = (agent == 'antigravity' and review == 'new' and 'signin' not in body
+                         and antigravity_provider._choice()[0] == 'gemini')
+    explicit_credential = agent == 'antigravity' and ('signin' in body or reviewer_fallback)
     credential = _launch_credential(agent, entry, body) if explicit_credential else None
     if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
         models = task_models(codex_signin=body['signin'])

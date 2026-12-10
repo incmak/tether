@@ -36,7 +36,7 @@ FRIDAY_ENV = Path(os.environ.get('TETHER_FRIDAY_ENV') or paths.HOME / '.config/t
 VERTEX_HOME = Path(os.environ.get('TETHER_AGY_VERTEX_HOME') or paths.HOME / '.local/state/tether/agy-vertex-home')
 VERTEX_MISSING = ('Vertex test tabs need GOOGLE_APPLICATION_CREDENTIALS and TETHER_FRIDAY_GCP_PROJECT '
                   'in ~/.config/tether/friday.env.')
-VERTEX_TEST_ONLY = 'Agents start Antigravity only as test tabs: add --test. They run on Vertex AI (Friday project).'
+VERTEX_TEST_ONLY = 'Vertex AI is only for test tabs: add --test --signin vertex.'
 VERTEX_LAUNCHER = Path(__file__).with_name('agy_vertex.py').resolve()
 VERTEX_IDENTITY_ARG = '--tether-vertex-identity'
 MISSING_KEY = 'The Gemini API key is missing. Save it in Plan usage › Antigravity, or choose Google sign-in.'
@@ -203,9 +203,84 @@ def _apparmor_profile_loaded(names, candidates):
     return any(_label_matches(line.strip(), names) for line in loaded.splitlines())
 
 
+def _apparmor_profile_rules(text, candidates):
+    """Return (matched_names, depth1_statements) for top-level profiles matching any path in `candidates`."""
+    matched_names = set()
+    statements = []
+    outer_depth = 0
+    in_match = False
+    match_depth = 0
+    buf = []
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if in_match and match_depth == 1 and re.match(r'^include\b', line):
+            stmt = ''.join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf.clear()
+            continue
+        pos = 0
+        while pos < len(line):
+            if not in_match:
+                brace = line.find('{', pos)
+                close = line.find('}', pos)
+                if outer_depth == 0 and brace != -1 and (close == -1 or brace < close):
+                    header = line[pos:brace]
+                    name, attachments = _profile_header(header)
+                    if any(path in candidates for path in attachments):
+                        in_match = True
+                        match_depth = 1
+                        if name:
+                            matched_names.add(name)
+                        pos = brace + 1
+                        continue
+                    outer_depth = 1
+                    pos = brace + 1
+                    continue
+                if close != -1 and (brace == -1 or close < brace):
+                    outer_depth = max(0, outer_depth - 1)
+                    pos = close + 1
+                    continue
+                if brace != -1:
+                    outer_depth += 1
+                    pos = brace + 1
+                    continue
+                break
+            ch = line[pos]
+            pos += 1
+            if ch == '{':
+                if match_depth == 1:
+                    buf.clear()
+                match_depth += 1
+            elif ch == '}':
+                if match_depth == 1:
+                    stmt = ''.join(buf).strip()
+                    if stmt:
+                        statements.append(stmt)
+                    buf.clear()
+                    in_match = False
+                    match_depth = 0
+                else:
+                    match_depth -= 1
+            elif match_depth == 1:
+                if ch == ',':
+                    stmt = ''.join(buf).strip()
+                    if stmt:
+                        statements.append(stmt)
+                    buf.clear()
+                else:
+                    buf.append(ch)
+        if in_match and match_depth == 1 and buf:
+            buf.append(' ')
+    return matched_names, statements
+
+
 def _apparmor_allows_agy():
     """True when /etc/apparmor.d/agy is active (not disabled), matches agy_binary() exactly, positively grants userns
-    without denying it, and the kernel has confirmed the profile is loaded. Never runs sudo."""
+    at top-level profile depth (depth 1) without denying it, and the kernel has confirmed the profile is loaded.
+    Never runs sudo."""
     binary = agy_binary()
     if not binary:
         return False
@@ -221,41 +296,13 @@ def _apparmor_allows_agy():
         text = profile.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return False
-    in_match = False
-    depth = 0
-    matched_names = set()
+    matched_names, statements = _apparmor_profile_rules(text, candidates)
     granted = False
-    for raw in text.splitlines():
-        line = raw.split('#', 1)[0].strip()
-        if not line:
-            continue
-        if not in_match:
-            if '{' in line:
-                name, attachments = _profile_header(line)
-                if any(path in candidates for path in attachments):
-                    in_match = True
-                    if name:
-                        matched_names.add(name)
-                    depth = line.count('{') - line.count('}')
-                    after = line.split('{', 1)[1]
-                    for stmt in after.split(','):
-                        clean = stmt.strip().rstrip('}').strip()
-                        if re.fullmatch(r'(?:audit\s+)?deny\s+userns\b.*', clean):
-                            return False
-                        if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns', clean):
-                            granted = True
-                    if depth <= 0:
-                        in_match = False
-            continue
-        depth += line.count('{') - line.count('}')
-        if depth <= 0:
-            line = line.rsplit('}', 1)[0]
-        if re.search(r'\bdeny\s+(?:audit\s+)?userns\b', line):
+    for stmt in statements:
+        if re.fullmatch(r'(?:audit\s+)?deny\s+userns\b.*', stmt) or re.search(r'\bdeny\s+(?:audit\s+)?userns\b', stmt):
             return False
-        if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns\s*,', line.strip()):
+        if re.fullmatch(r'(?:audit\s+)?(?:allow\s+)?userns', stmt):
             granted = True
-        if depth <= 0:
-            in_match = False
     if not (matched_names and granted):
         return False
     return _apparmor_profile_loaded(matched_names, candidates)
@@ -391,6 +438,16 @@ def vertex_identity():
     if result.returncode == 0 and re.fullmatch(rb'[0-9a-f]{16}\n', result.stdout):
         return result.stdout.rstrip().decode('ascii')
     return None
+
+
+def google_ready():
+    """True when the default HOME holds a signed-in Antigravity Google OAuth token."""
+    try:
+        token = json.loads((paths.HOME / '.gemini/antigravity-cli/antigravity-oauth-token').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    email = token.get('id_token_email') if isinstance(token, dict) else None
+    return isinstance(email, str) and bool(email.strip())
 
 
 def vertex_ready():

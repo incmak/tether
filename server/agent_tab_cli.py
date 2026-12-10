@@ -32,8 +32,9 @@ def arguments(argv):
     start = actions.add_parser('start')
     start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
     start.add_argument('--signin', choices=('plan', 'foundry', 'google', 'gemini-key', 'vertex'),
-                       help='the sign-in for this tab; default: the one chosen in Plan usage. A paid one needs '
-                            "Mak's paid switch for the role in Settings")
+                       help='the sign-in for this tab; default: the one chosen in Plan usage (Google sign-in for '
+                            "Antigravity). vertex requires --test. A paid sign-in needs Mak's paid switch for the "
+                            'role in Settings')
     start.add_argument('--model')
     start.add_argument('--effort')
     review = start.add_mutually_exclusive_group()
@@ -41,7 +42,8 @@ def arguments(argv):
     review.add_argument('--reviews-me', action='store_true')
     start.add_argument('--test', action='store_true',
                        help="a throwaway tab to test a fix on a real agent: reuse this tab's idle test tab of the "
-                            'same agent, or start one')
+                            'same agent, or start one. Antigravity test tabs use Google sign-in by default; add '
+                            '--signin vertex for Vertex AI')
     start.add_argument('--context', action='store_true')
     start.add_argument('--name')
     start.add_argument('--role', choices=('advisor', 'second-advisor'), help='name the tab after this tab and mark it with the role icon')
@@ -95,6 +97,8 @@ def arguments(argv):
                 if used:
                     parser.error(f'--test cannot be used with --{flag}.')
             body['test'] = True
+        elif args.signin == 'vertex' and args.agent in (None, 'antigravity'):
+            parser.error('Vertex AI is only for test tabs: add --test --signin vertex.')
         message = sys.stdin.read() if args.task == '-' else args.task
         if not args.reviews_me and not message.strip():
             parser.error('a task is required unless --reviews-me is set')

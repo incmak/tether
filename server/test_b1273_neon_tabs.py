@@ -99,34 +99,114 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIs(delegate.validate(google_req, [self.caller]), self.caller)
             self.assertIsNone(delegate._launch_credential('antigravity', self.caller, google_req))
 
-    def test_vertex_paid_gate_and_spend_guard_stay_enforced(self):
-        # Non-test --signin vertex requires paid=True on new-tabs role.
-        req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
-                                         'signin': 'vertex', 'message': 'Task'}, self.caller)
-        with (patch.object(provider, 'status', return_value={'agy_installed': True}),
-              patch.object(provider, 'vertex_ready', return_value=True),
-              self.assertRaisesRegex(ValueError, 'paid is off for the new-tabs role')):
-            delegate.validate(req, [self.caller])
+    def test_vertex_only_on_explicit_test_request_and_stored_roles(self):
+        # Non-test --signin vertex is ALWAYS refused (CLI, _start_request, and delegate), even if new-tabs has paid=True.
         roles.set_role('new-tabs', choice('antigravity', provider.VERTEX, paid=True))
+        self.assertEqual(roles.read()['roles']['new-tabs']['signin'], provider.VERTEX)
+        self.assertEqual(roles.pick('new-tabs', 'claude'), ('antigravity', provider.VERTEX))
+        with self.assertRaisesRegex(ValueError, 'only for test tabs'):
+            agent_tab_cli.arguments(['start', '--agent', 'antigravity', '--signin', 'vertex', 'Task'])
+        with self.assertRaisesRegex(ValueError, 'only for test tabs'):
+            agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
+                                       'signin': 'vertex', 'message': 'Task'}, self.caller)
+        with self.assertRaisesRegex(ValueError, 'only for test tabs'):
+            delegate.validate({'session': self.caller['id'], 'thread': THREAD, 'agent': 'antigravity',
+                               'signin': 'vertex', 'launch_role': 'new-tabs', 'message': 'Task'}, [self.caller])
+
+        # Default --test --agent antigravity runs on Google sign-in (default HOME), NOT Vertex.
+        test_default = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
+                                                  'test': True, 'message': 'Probe'}, self.caller)
+        self.assertNotIn('credential', test_default)
+        self.assertNotIn('signin', test_default)
+        with (patch.object(provider, 'status', return_value={'agy_installed': True}),
+              patch.object(delegate, 'new_window_after', return_value='%22'),
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md'))):
+            self.assertIs(delegate.validate(test_default, [self.caller]), self.caller)
+            run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
+            delegate.start(self.caller, test_default, str(self.folder), run=run)
+        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto -i "$(cat /tmp/p.md)"')
+
+        # Stored Test-role choice of Antigravity on Vertex moves to Google sign-in unless --signin vertex is explicit.
+        roles.set_role('test', choice('antigravity', provider.VERTEX, paid=False))
+        self.assertEqual(roles.pick('test', 'claude'), ('antigravity', 'google'))
+        from_role = agent_tabs._start_request({'session': self.caller['id'], 'test': True, 'message': 'Probe'},
+                                              self.caller)
+        self.assertEqual((from_role['agent'], from_role['signin']), ('antigravity', 'google'))
+        self.assertIsNone(delegate._launch_credential('antigravity', self.caller, from_role))
+
+        # Explicit --test --signin vertex requires Test paid switch on, vertex_ready, and spend_guard, and uses VERTEX_HOME.
+        vertex_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
+                                                'test': True, 'signin': 'vertex', 'message': 'Probe'}, self.caller)
         with (patch.object(provider, 'status', return_value={'agy_installed': True}),
               patch.object(provider, 'vertex_ready', return_value=True),
-              patch.object(spend_guard, 'check') as guard):
-            self.assertIs(delegate.validate(req, [self.caller]), self.caller)
-            self.assertEqual(delegate._launch_credential('antigravity', self.caller, req), provider.VERTEX)
-        self.assertEqual([c.args for c in guard.call_args_list], [(spend_guard.VERTEX,), (spend_guard.VERTEX,)])
-        # Turning paid off between validate and start refuses under the send lock.
-        roles.set_role('new-tabs', choice('antigravity', provider.VERTEX, paid=False))
-        with self.assertRaisesRegex(ValueError, 'paid is off'):
-            delegate._launch_credential('antigravity', self.caller, req)
-        # --test keeps Vertex route and checks spend guard.
-        test_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
-                                              'test': True, 'message': 'Probe'}, self.caller)
-        self.assertEqual(test_req['credential'], provider.VERTEX)
+              self.assertRaisesRegex(ValueError, 'paid is off for the test role')):
+            delegate.validate(vertex_req, [self.caller])
+        roles.set_role('test', choice('antigravity', provider.VERTEX, paid=True))
+        # Even with Test paid=True, omitting --signin still moves to Google sign-in.
+        from_paid_role = agent_tabs._start_request({'session': self.caller['id'], 'test': True, 'message': 'Probe'},
+                                                   self.caller)
+        self.assertEqual((from_paid_role['agent'], from_paid_role['signin']), ('antigravity', 'google'))
+        with (patch.object(provider, 'status', return_value={'agy_installed': True}),
+              patch.object(provider, 'vertex_ready', return_value=True),
+              patch.object(spend_guard, 'check') as guard,
+              patch.object(delegate, 'new_window_after', return_value='%23'),
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md'))):
+            self.assertIs(delegate.validate(vertex_req, [self.caller]), self.caller)
+            self.assertEqual(delegate._launch_credential('antigravity', self.caller, vertex_req), provider.VERTEX)
+            run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
+            delegate.start(self.caller, vertex_req, str(self.folder), run=run)
+        self.assertEqual([c.args for c in guard.call_args_list], [(spend_guard.VERTEX,)] * 3)
+        self.assertIn('agy_vertex.py', run.call_args_list[-2].args[0][-1])
+        # Paused spend guard blocks explicit Vertex test launch.
         with (patch.object(provider, 'status', return_value={'agy_installed': True}),
               patch.object(provider, 'vertex_ready', return_value=True),
               patch.object(spend_guard, 'check', side_effect=spend_guard.Paused('Vertex limit hit')),
               self.assertRaisesRegex(ValueError, 'Vertex limit hit')):
-            delegate.validate(test_req, [self.caller])
+            delegate.validate(vertex_req, [self.caller])
+        # Turning paid off between validate and start refuses under the send lock.
+        roles.set_role('test', choice('antigravity', provider.VERTEX, paid=False))
+        with self.assertRaisesRegex(ValueError, 'paid is off'):
+            delegate._launch_credential('antigravity', self.caller, vertex_req)
+
+    def test_reviewer_paid_gate_applies_to_resolved_plan_usage_gemini_key(self):
+        self.key.write_text(FAKE_KEY)
+        self.choice_file.write_text(json.dumps({'provider': 'gemini', 'checked': True}))
+        token_file = paths.HOME / '.gemini/antigravity-cli/antigravity-oauth-token'
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
+                                             'review': 'new', 'message': ''}, self.caller)
+        # Paid is off for reviewers and Google sign-in is NOT ready -> refuses with a clear message.
+        with (patch.object(provider, 'status', return_value={'agy_installed': True}),
+              self.assertRaisesRegex(ValueError, 'paid is off for reviewers.*Google sign-in is not ready')):
+            delegate.validate(rev_req, [self.caller])
+        with self.assertRaisesRegex(ValueError, 'paid is off for reviewers.*Google sign-in is not ready'):
+            delegate._launch_credential('antigravity', self.caller, rev_req)
+        # When Google sign-in IS ready -> falls back to Google sign-in (free), even if Gemini spend guard is paused!
+        token_file.write_text(json.dumps({'id_token_email': 'user@example.com'}))
+        self.assertTrue(provider.google_ready())
+        with (patch.object(provider, 'status', return_value={'agy_installed': True}),
+              patch.object(antigravity_models, 'models', return_value=[{'id': 'google-only-model'}]) as models,
+              patch.object(spend_guard, 'check', side_effect=AssertionError('free Google fallback must not check guard')),
+              patch.object(delegate, 'new_window_after', return_value='%24'),
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/rev.md'))):
+            model_rev = dict(rev_req, model='google-only-model')
+            self.assertIs(delegate.validate(model_rev, [self.caller]), self.caller)
+            self.assertIsNone(delegate._launch_credential('antigravity', self.caller, model_rev))
+            run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
+            delegate.start(self.caller, model_rev, str(self.folder), run=run)
+        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --model google-only-model -i "$(cat /tmp/rev.md)"')
+        self.assertEqual([c.args for c in models.call_args_list], [(None,), (None,)])
+        # Ordinary (non-reviewer) task still uses Plan-usage Gemini API key + spend guard.
+        task_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
+                                              'message': 'Regular task'}, self.caller)
+        with patch.object(spend_guard, 'check') as guard:
+            self.assertEqual(delegate._launch_credential('antigravity', self.caller, task_req), provider.GEMINI_KEY)
+        guard.assert_called_once_with(spend_guard.GEMINI_KEY)
+        # If roles.paid_allowed allows paid for the reviewer tier, Plan-usage Gemini key is used (and spend-guarded).
+        with (patch.object(roles, 'paid_allowed', return_value=True),
+              patch.object(spend_guard, 'check') as guard):
+            self.assertEqual(delegate._launch_credential('antigravity', self.caller, rev_req), provider.GEMINI_KEY)
+        guard.assert_called_once_with(spend_guard.GEMINI_KEY)
 
     def test_antigravity_caller_without_agent_starts_antigravity_on_google_not_vertex(self):
         caller = agy_entry(id='%15')
@@ -274,6 +354,54 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             # A loaded profile with flags=(unconfined) reports `agy (unconfined)`, NOT `unconfined`.
             (pid_dir / 'attr/apparmor/current').write_text('agy (unconfined)\n')
             self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+
+    def test_apparmor_userns_matches_only_at_top_level_profile_depth_one(self):
+        self.userns.write_text('1\n')
+        self.apparmor.write_text('1\n')
+        # Multi-line child profile granting userns does NOT grant userns to the top-level agy profile.
+        self._write_profile(
+            f'profile agy {self.agy_bin} flags=(unconfined) {{\n'
+            f'  profile child /usr/bin/helper {{\n'
+            f'    userns,\n'
+            f'  }}\n'
+            f'}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # One-line child profile granting userns does NOT grant userns to the top-level agy profile.
+        self._write_profile(
+            f'profile agy {self.agy_bin} flags=(unconfined) {{\n'
+            f'  profile child /usr/bin/helper {{ userns, }}\n'
+            f'}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Child profile inside a non-matching outer profile whose attachment matches agy_binary is ignored.
+        self._write_profile(
+            f'profile outer /usr/bin/other {{\n'
+            f'  profile agy {self.agy_bin} {{\n'
+            f'    userns,\n'
+            f'  }}\n'
+            f'}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # Top-level (depth 1) userns after an include directive, glob rule, and child profile IS accepted.
+        self._write_profile(
+            f'profile agy {self.agy_bin} flags=(unconfined) {{\n'
+            f'  include if exists <local/agy>\n'
+            f'  /usr/{{lib,lib64}}/** r,\n'
+            f'  profile child /usr/bin/helper {{\n'
+            f'    network,\n'
+            f'  }}\n'
+            f'  userns,\n'
+            f'}}\n'
+        )
+        self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+        # Same valid profile still keeps Default mode when kernel load cannot be confirmed.
+        fake_proc = self.folder / 'proc_cold'
+        fake_proc.mkdir()
+        with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
+              patch.object(provider.procinfo, 'ROOT', fake_proc),
+              patch.object(provider.procinfo, 'pids', return_value=[])):
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
 
     def test_pane_mode_parses_argv_and_stops_at_double_dash(self):
         cases = (
@@ -633,21 +761,66 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             encoding='utf-8',
         )
         self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
-        # Valid JSON USER_INPUT with missing content or empty <USER_REQUEST> wrapper must clear current and withhold verdict.
+        # Malformed or unreadable user-boundary rows invalidate only the affected request; earlier closed requests
+        # and later valid requests in the same transcript still parse normally.
+        req_prev = f'{review_links.REQUEST_POINTER} Review id: 0000aaaa. Read the full text in /tmp/req0.txt'
+        req_next = f'{review_links.REQUEST_POINTER} Review id: bbbb2222. Read the full text in /tmp/req2.txt'
+        commit2 = 'c' * 40
         for bad_user in (
-            {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE'},
-            {'step_index': 1, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+            {'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE'},
+            {'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
              'content': '<USER_REQUEST>\n\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nMissing type\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'UNKNOWN_TYPE', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nUnknown type\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': None, 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nNull source\n</USER_REQUEST>'},
+            {'step_index': 4, 'source': '', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nBlank source\n</USER_REQUEST>'},
         ):
             with self.subTest(bad_user=bad_user):
                 write_jsonl(path, [
                     {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                     'content': f'<USER_REQUEST>\n{req_prev}\n</USER_REQUEST>'},
+                    {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                     'content': '1. Earlier finding'},
+                    {'step_index': 2, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                     'content': '<USER_REQUEST>\nClosed earlier turn\n</USER_REQUEST>'},
+                    {'step_index': 3, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
                      'content': f'<USER_REQUEST>\n{req1}\n</USER_REQUEST>'},
                     bad_user,
-                    {'step_index': 2, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                    {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
                      'content': f'APPROVED {commit}'},
+                    {'step_index': 6, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                     'content': f'<USER_REQUEST>\n{req_next}\n</USER_REQUEST>'},
+                    {'step_index': 7, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                     'content': f'APPROVED {commit2}'},
                 ])
+                # Earlier already-closed request stays intact.
+                self.assertEqual(server.review_reply(reviewer, '0000aaaa'), '1. Earlier finding')
+                # Affected active request is invalidated (not given step 5's APPROVED).
                 self.assertIsNone(server.review_reply(reviewer, 'aaaa1111'))
+                # Later valid request in the same transcript parses cleanly!
+                self.assertEqual(server.review_reply(reviewer, 'bbbb2222'), f'APPROVED {commit2}')
+        # Worker transcript also clears on malformed user boundary and parses later valid turns.
+        write_jsonl(path, [
+            {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nTask 1\n</USER_REQUEST>'},
+            {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'content': 'Done 1.'},
+            {'step_index': 2, 'source': None, 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nMalformed\n</USER_REQUEST>'},
+            {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'content': 'Reply after malformed.'},
+        ])
+        self.assertIsNone(server.review_worker_reply(reviewer))
+        with path.open('a', encoding='utf-8') as out:
+            out.write(json.dumps({'step_index': 4, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                                  'content': '<USER_REQUEST>\nTask 2\n</USER_REQUEST>'}) + '\n')
+            out.write(json.dumps({'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                                  'content': 'Done 2.'}) + '\n')
+        self.assertEqual(server.review_worker_reply(reviewer), 'Done 2.')
         # Normal non-review user turn clears the active request so a later APPROVED does not attach to aaaa1111.
         write_jsonl(path, [
             {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
@@ -674,17 +847,19 @@ class AntigravityReviewLoopTests(unittest.TestCase):
                         delegate.start(vertex_caller, req, str(self.folder))
                     win.assert_not_called()
         # Non-vertex caller cannot start a Vertex new tab for a review either.
-        for review_mode in ('source', 'new'):
+        for review_mode, error in (('source', 'Vertex AI test tabs cannot join review links'),
+                                   ('new', 'reviewer tab uses a free sign-in')):
             req = {'session': google_caller['id'], 'thread': THREAD, 'agent': 'antigravity',
-                   'review': review_mode, 'credential': provider.VERTEX, 'message': 'Check'}
+                   'review': review_mode, 'signin': provider.VERTEX, 'launch_role': 'test', 'message': 'Check'}
             with (self.subTest(new='vertex', review=review_mode),
+                  patch.object(roles, 'paid_allowed', return_value=True),
                   patch.object(provider, 'status', return_value={'agy_installed': True}),
                   patch.object(provider, 'vertex_ready', return_value=True),
                   patch.object(spend_guard, 'check')):
-                with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                with self.assertRaisesRegex(ValueError, error):
                     delegate.validate(req, [google_caller])
                 with patch.object(delegate, 'new_window_after') as win:
-                    with self.assertRaisesRegex(ValueError, 'Vertex AI test tabs cannot join review links'):
+                    with self.assertRaisesRegex(ValueError, error):
                         delegate.start(google_caller, req, str(self.folder))
                     win.assert_not_called()
         # session_row exposes agy_credential so UI hides Vertex test tabs from review linking.

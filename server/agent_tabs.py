@@ -352,19 +352,9 @@ def _start_request(body, caller):
         # The advisor command sends its stored model; a Foundry launch runs the model its profile names
         # (roles.launch_model), so the start drops it instead of failing (B1224 item 1).
         request.pop('model', None)
-    if test and request['agent'] == 'antigravity' and 'agent' not in body:
-        # The Test role names Antigravity: agent test tabs run on Vertex, a paid route, so the role's paid switch rules.
-        if 'signin' not in body:
-            request.pop('signin', None)
-        if not roles.paid_allowed('test', 'antigravity', antigravity_provider.VERTEX):
-            raise ValueError('The Test role names Antigravity, which runs on Vertex AI, and paid is off for it. '
-                             'Mak turns it on in Settings, or name an agent with --agent.')
     if request['agent'] == 'antigravity':
-        if test:
-            if 'signin' in body and body['signin'] != antigravity_provider.VERTEX:
-                raise ValueError('Antigravity test tabs run on Vertex AI. Leave out --signin.')
-            if 'signin' not in body:
-                request['credential'] = antigravity_provider.VERTEX
+        if not test and request.get('signin') == antigravity_provider.VERTEX:
+            raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
     elif request['agent'] not in ('claude', 'codex'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
     return request
@@ -401,14 +391,22 @@ def _test_mark(request, body):
     return mark
 
 
+def _expected_agy_credential(request):
+    signin = request.get('signin')
+    if signin == 'google':
+        return None
+    if signin in (antigravity_provider.VERTEX, antigravity_provider.GEMINI_KEY):
+        return signin
+    return antigravity_provider.GEMINI_KEY if antigravity_provider._choice()[0] == 'gemini' else None
+
+
 def _test_tabs(caller, entries, run):
     options = helper_tabs.read_panes(run)
     tabs = []
     for entry in entries:
         pane = entry['id']
         if (pane == caller['id'] or entry.get('tmux_session') != caller.get('tmux_session')
-                or entry.get('agent') not in helper_tabs.AGENTS
-                or (entry['agent'] == 'antigravity' and entry.get('agy_credential') != antigravity_provider.VERTEX)):
+                or entry.get('agent') not in helper_tabs.AGENTS):
             continue
         option = options.get(pane)
         record = option.record if option is not None else None
@@ -418,11 +416,15 @@ def _test_tabs(caller, entries, run):
 
 
 def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_reply, lock):
-    mark = _test_mark(_start_request(body, caller), body)
+    request = _start_request(body, caller)
+    mark = _test_mark(request, body)
+    expected_agy = _expected_agy_credential(request) if request['agent'] == 'antigravity' else None
     owner_thread = helper_tabs.verified_thread(caller)
     free, stale_panes = [], []
     for entry, record in _test_tabs(caller, entries, run):
         if record['test'] != mark:
+            continue
+        if entry['agent'] == 'antigravity' and entry.get('agy_credential') != expected_agy:
             continue
         thread = helper_tabs.verified_thread(entry)
         if thread is None:

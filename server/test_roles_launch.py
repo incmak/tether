@@ -63,13 +63,14 @@ class PaidGateTests(LaunchBase):
     def test_check_signin(self):
         for agent, signin, role, review, message in (
                 ('antigravity', 'foundry', 'new-tabs', None, 'does not belong'),
-                ('antigravity', 'vertex', 'new-tabs', None, 'paid is off for the new-tabs role'),
+                ('antigravity', 'vertex', 'new-tabs', None, 'only for test tabs'),
+                ('antigravity', 'vertex', 'test', None, 'paid is off for the test role'),
                 ('antigravity', 'gemini-key', 'new-tabs', None, 'paid is off for the new-tabs role'),
                 ('claude', 'foundry', 'new-tabs', None, 'does not belong'),
                 ('codex', ['plan'], 'new-tabs', None, 'does not belong'),
                 ('codex', 'foundry', 'new-tabs', None, 'paid is off for the new-tabs role'),
                 ('codex', 'foundry', None, None, 'paid is off for the new-tabs role')):
-            with self.subTest(agent=agent, signin=signin), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(agent=agent, signin=signin, role=role), self.assertRaisesRegex(ValueError, message):
                 delegate._check_signin(agent, signin, role, review)
         delegate._check_signin('codex', 'plan', None, 'new')
         delegate._check_signin('antigravity', 'google', 'new-tabs', 'new')
@@ -77,10 +78,15 @@ class PaidGateTests(LaunchBase):
         delegate._check_signin('codex', 'foundry', 'new-tabs', None)
         with self.assertRaisesRegex(ValueError, 'reviewer tab uses a free sign-in'):
             delegate._check_signin('codex', 'foundry', 'new-tabs', 'new')
+        # Even with new-tabs paid on, ordinary (non-test) tabs never run on Vertex.
         roles.set_role('new-tabs', choice('antigravity', antigravity_provider.VERTEX, paid=True))
-        delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', None)
+        with self.assertRaisesRegex(ValueError, 'only for test tabs'):
+            delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', None)
+        # Vertex passes only for the test role with its paid switch on, and never for reviewers.
+        roles.set_role('test', choice('antigravity', antigravity_provider.VERTEX, paid=True))
+        delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'test', None)
         with self.assertRaisesRegex(ValueError, 'reviewer tab uses a free sign-in'):
-            delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', 'new')
+            delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'test', 'new')
 
     def test_validate_runs_the_gate(self):
         entry = {'id': '%1', 'thread': THREAD, 'agent': 'codex'}
@@ -253,7 +259,10 @@ class PickTests(LaunchBase):
         self.usage = {'codex': full(time.time() + 60)}
         with self.assertRaises(roles.RoleError):
             roles.auto_agent('normal', 'claude')
-        # Antigravity's agent route is Vertex (paid): Auto never picks it.
+        # Antigravity defaults to Google sign-in (free), so Auto picks it for test when Codex is used up;
+        # when Plan usage chooses the paid Gemini API key, Auto skips Antigravity too.
+        self.assertEqual(roles.auto_agent('test', 'claude'), 'antigravity')
+        self.agy_choice.return_value = ('gemini', True)
         with self.assertRaises(roles.RoleError):
             roles.auto_agent('test', 'claude')
 
@@ -272,9 +281,9 @@ class PickTests(LaunchBase):
         with self.assertRaisesRegex(ValueError, 'No agent is free'):
             roles.tether_tab()
 
-    def test_read_shows_the_carried_over_route_and_round_trips(self):
+    def test_read_shows_no_carried_over_vertex_route_and_round_trips(self):
         state = roles.read()
-        self.assertEqual([row['route'] for row in state['carried_over']], ['antigravity:vertex'])
+        self.assertEqual(state['carried_over'], [])
         self.assertFalse(state['roles']['test']['paid'])
         roles.set_role('test', state['roles']['test'])  # a read choice posts back unchanged
 
@@ -282,20 +291,30 @@ class PickTests(LaunchBase):
 class StartRequestTests(LaunchBase):
     caller = {'id': '%1', 'agent': 'codex', 'thread': THREAD}
 
-    def test_agent_test_tabs_on_antigravity_stay_on_vertex(self):
-        """Pinned (item 8, carried over until Mak decides): the Test role's paid switch changes nothing here."""
+    def test_agent_test_tabs_on_antigravity_default_to_google_and_require_explicit_vertex(self):
+        """Mak (2026-12-10): Antigravity test tabs use Google sign-in by default; Vertex runs only on --test --signin vertex."""
         for paid in (False, True):
             roles.set_role('test', choice('claude', paid=paid))
             request = agent_tabs._start_request({'agent': 'antigravity', 'test': True, 'message': 'x'}, self.caller)
-            self.assertEqual((request['credential'], request['launch_role']), (antigravity_provider.VERTEX, 'test'))
+            self.assertNotIn('credential', request)
+            self.assertNotIn('signin', request)
+            self.assertEqual((request['agent'], request['launch_role']), ('antigravity', 'test'))
             self.assertEqual(agent_tabs._test_mark(request, {'model': None}),
                              {'agent': 'antigravity', 'model': None, 'effort': None, 'cwd': None})
-        # Non-test Antigravity starts use the Google / Plan-usage sign-in, not Vertex.
+        # Explicit --test --signin google is allowed; explicit --test --signin vertex records signin='vertex'.
+        google = agent_tabs._start_request({'agent': 'antigravity', 'test': True, 'signin': 'google', 'message': 'x'},
+                                           self.caller)
+        self.assertEqual(google['signin'], 'google')
+        vertex = agent_tabs._start_request({'agent': 'antigravity', 'test': True, 'signin': 'vertex', 'message': 'x'},
+                                           self.caller)
+        self.assertEqual((vertex['signin'], vertex['launch_role']), ('vertex', 'test'))
+        self.assertEqual(agent_tabs._test_mark(vertex, {})['signin'], 'vertex')
+        # Non-test Antigravity starts use the Google / Plan-usage sign-in and refuse Vertex.
         request = agent_tabs._start_request({'agent': 'antigravity', 'message': 'x'}, self.caller)
         self.assertEqual((request['agent'], request['launch_role']), ('antigravity', 'new-tabs'))
         self.assertNotIn('credential', request)
-        with self.assertRaisesRegex(ValueError, 'Vertex AI'):
-            agent_tabs._start_request({'agent': 'antigravity', 'test': True, 'signin': 'google', 'message': 'x'}, self.caller)
+        with self.assertRaisesRegex(ValueError, 'only for test tabs'):
+            agent_tabs._start_request({'agent': 'antigravity', 'signin': 'vertex', 'message': 'x'}, self.caller)
 
     def test_the_server_sets_the_role(self):
         for body, role in (({'launch_role': 'advisor'}, 'new-tabs'), ({'test': True}, 'test'),
@@ -309,12 +328,17 @@ class StartRequestTests(LaunchBase):
         self.assertEqual(agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)['agent'], 'codex')
         self.assertEqual(agent_tabs._start_request({'review': 'new', 'message': ''}, self.caller)['agent'], 'claude')
         roles.set_role('test', choice('antigravity'))
-        with self.assertRaisesRegex(ValueError, 'paid is off'):
-            agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)
+        request = agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)
+        self.assertEqual((request['agent'], request['launch_role']), ('antigravity', 'test'))
+        self.assertNotIn('signin', request)
+        self.assertNotIn('credential', request)
+        # A stored Test-role choice of Antigravity on Vertex moves to Google sign-in unless --signin vertex is asked.
         roles.set_role('test', choice('antigravity', antigravity_provider.VERTEX, paid=True))
         request = agent_tabs._start_request({'test': True, 'message': 'x'}, self.caller)
-        self.assertEqual((request['agent'], request['credential']), ('antigravity', antigravity_provider.VERTEX))
-        self.assertNotIn('signin', request)
+        self.assertEqual((request['agent'], request['signin']), ('antigravity', 'google'))
+        self.assertNotIn('credential', request)
+        explicit = agent_tabs._start_request({'test': True, 'signin': 'vertex', 'message': 'x'}, self.caller)
+        self.assertEqual((explicit['agent'], explicit['signin']), ('antigravity', 'vertex'))
 
     def test_a_list_role_is_not_a_helper_role(self):
         request = agent_tabs._start_request({'role': ['advisor'], 'agent': 'codex', 'message': 'x'}, self.caller)

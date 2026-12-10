@@ -72,13 +72,9 @@ OWN_DEFAULT = {'new-tabs': {'agent': 'last', 'signin': 'auto', 'model': 'auto', 
 LAST_FALLBACK = 'claude'
 # Auto tries agents in the Agents-list order (decision 3A).
 ORDER = ('claude', 'codex', 'antigravity')
-# Agents start Antigravity only as test tabs on Vertex AI (B1145, 2026-12-07). Mak's 2A (paid routes off by default)
-# came later; whether it ends this route is his decision. Until he decides, the route stays as it was, and the roles
-# read says so instead of showing the Test role's paid switch as the whole truth.
-CARRIED_OVER = ({'route': f'antigravity:{antigravity_provider.VERTEX}', 'role': 'test',
-                 'what': 'Agent test tabs started with --agent antigravity run on Vertex AI (B1145), '
-                         'with the Test role paid switch off. The Vertex AI daily limit applies to them.',
-                 'until': 'Mak decides whether paid-off-by-default ends this route.'},)
+# Mak (2026-12-10) ended the Vertex carry-over for Antigravity test tabs: every agent-started Antigravity tab
+# uses Google sign-in by default, and Vertex runs only on explicit --test --signin vertex with Test paid on.
+CARRIED_OVER = ()
 _LOCK = threading.RLock()
 # server.py sets these: the usage reader (used-up checks) and the push sender (the once-only notice).
 _USAGE = None
@@ -216,11 +212,13 @@ def plan_signin(agent):
     return 'plan'
 
 
-def paid_allowed(role, agent, signin, *, roles=None):
-    """The one paid gate. A free sign-in passes; so does the sign-in Mak chose in Plan usage. Any other paid sign-in
-    passes only when the role names this agent and sign-in with its paid switch on. Only Mak turns that switch on
-    (passkey); a request cannot name its own way past it."""
-    if not is_paid(agent, signin) or plan_signin(agent) == signin:
+def paid_allowed(role, agent, signin, *, roles=None, plan_ok=True):
+    """The one paid gate. A free sign-in passes; so does the sign-in Mak chose in Plan usage when plan_ok is true
+    (non-reviewer roles). Any other paid sign-in passes only when the role names this agent and sign-in with its paid
+    switch on. Only Mak turns that switch on (passkey); a request cannot name its own way past it."""
+    if not is_paid(agent, signin):
+        return True
+    if plan_ok and role not in TIERS and plan_signin(agent) == signin:
         return True
     if role not in ROLES:
         return False
@@ -284,9 +282,7 @@ def _tell_once(role, agent, signin, until):
 
 
 def _route_of(agent, signin):
-    """The sign-in a launch uses: an agent-started Antigravity tab runs on Vertex (B1145); 'auto' is Plan usage."""
-    if agent == 'antigravity':
-        return antigravity_provider.VERTEX
+    """The sign-in a launch uses: 'auto' (or None) is the Plan-usage choice."""
     return plan_signin(agent) if signin in (None, 'auto') else signin
 
 
@@ -316,6 +312,10 @@ def pick(role, caller_agent):
         raise RoleError(409, f'The {role} role is off.')
     agent = caller_agent if agent == 'same' else LAST_FALLBACK if agent == 'last' else agent
     signin = None if choice['signin'] == 'auto' else choice['signin']
+    if role == 'test' and agent == 'antigravity' and signin == antigravity_provider.VERTEX:
+        # Mak (2026-12-10): Vertex runs only on explicit --test --signin vertex; a stored Test-role choice of
+        # Antigravity on Vertex moves to the Google sign-in while keeping the stored route for paid_allowed().
+        signin = 'google'
     used_up = _used_up()
     if agent == 'auto':
         return _auto(role, caller_agent, used_up), None
@@ -394,6 +394,9 @@ def tether_tab():
         raise ValueError(str(exc)) from None
     fields = {'agent': agent, 'launch_role': 'new-tabs'}
     if agent == 'antigravity':
+        if (LAST_FALLBACK, _route_of(LAST_FALLBACK, None)) in _used_up():
+            raise ValueError('No agent is free for the new-tabs role: the others are used up or paid. '
+                             'Choose an agent with --agent, or wait for the usage to reset.')
         return dict(fields, agent=LAST_FALLBACK)
     if signin is not None:
         fields['signin'] = signin

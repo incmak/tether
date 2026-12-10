@@ -2746,16 +2746,24 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
     for _, (index, record) in sorted(steps.items()):
         kind = record.get('type')
         status = record.get('status')
-        if kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT':
+        source = record.get('source')
+        valid_user = kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT'
+        user_boundary = (valid_user or source == 'USER_EXPLICIT'
+                         or (kind == 'USER_INPUT' and (not isinstance(source, str) or not source.strip())))
+        if user_boundary:
+            message = antigravity_message(record, index, clean) if valid_user else None
+            if not message:
+                if current is not None:
+                    state['replies'].pop(current, None)
+                    state['interrupted'] = [key for key in state['interrupted'] if key != current]
+                elif request_key is not None:
+                    state['replies'].pop('worker', None)
+                    state['interrupted'] = [key for key in state['interrupted'] if key != 'worker']
+                current = None
+                continue
             if current is not None and state['replies'].get(current) is review_links.REPLY_PENDING:
                 state['replies'][current] = ''
             current = None
-            message = antigravity_message(record, index, clean)
-            if not message:
-                if request_key is None:
-                    return None
-                state['replies'].pop('worker', None)
-                continue
             text = message['text']
             if request_key is None:
                 match = review_links.REQUEST_PATTERN.search(text)

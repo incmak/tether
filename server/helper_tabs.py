@@ -20,7 +20,7 @@ import threading
 import time
 import unicodedata
 
-from antigravity_provider import VERTEX
+from antigravity_provider import GEMINI_KEY, VERTEX
 import optimizations
 import paths
 from agents import BOUND
@@ -323,8 +323,15 @@ def check(caller_pane, caller, helper, record, run, *, pane=None):
         raise ValueError('That tab is not a helper of this tab.')
     test = record.get('test')
     if (isinstance(test, dict) and test.get('agent') == 'antigravity' and helper is not None
-            and helper.get('agent') == 'antigravity' and helper.get('agy_credential') != VERTEX):
-        raise Stale('That test tab is no longer running on Vertex AI. Start a new test tab.')
+            and helper.get('agent') == 'antigravity'):
+        wanted = test.get('signin')
+        actual = helper.get('agy_credential')
+        if wanted == VERTEX and actual != VERTEX:
+            raise Stale('That test tab is no longer running on Vertex AI. Start a new test tab.')
+        if wanted == 'google' and actual is not None:
+            raise Stale('That test tab is no longer running on Google sign-in. Start a new test tab.')
+        if wanted == GEMINI_KEY and actual != GEMINI_KEY:
+            raise Stale('That test tab is no longer running on the Gemini API key. Start a new test tab.')
     pane = helper['id'] if helper is not None else pane
     bindings = {}
     for side, entry, subject, stale in (
