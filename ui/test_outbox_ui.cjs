@@ -2234,14 +2234,20 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       }
       try { db.transaction('entries'); return false } catch (error) { return error.name === 'InvalidStateError' }
     }, mode)
+    const formReady = () => page.waitForFunction(() => {
+      const form = document.querySelector('dialog[open] form.reminder-add')
+      return form && form.querySelector('textarea')?.value === '' && form.querySelector('button.reminder-submit')?.textContent === 'Add reminder'
+    })
     fault.set(route, 'reject')
     await add(sheet, 'Before IndexedDB disconnects')
     await queued(sheet, 'Before IndexedDB disconnects').waitFor()
+    await formReady()
     for (const [index, mode] of ['close', 'versionchange', null].entries()) {
       assert.equal(await close(mode), true)
       const text = 'Save after ' + (mode ?? 'an unannounced close')
       await add(sheet, text)
       await queued(sheet, text).waitFor()
+      await formReady()
       assert.equal(await page.evaluate(() => window.outboxOpens), index + 1)
     }
     fault.clear()
