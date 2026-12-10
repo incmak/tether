@@ -204,7 +204,7 @@ async function assertRailItems(rail, usageCount) {
         label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight }
   }))
   const labels = ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Layout', 'Panels', 'Needs you',
-    'Backlog', 'Reminders', 'Board', 'Waiting', 'Running', ...Array(usageCount).fill('Usage'), 'Settings']
+    'Backlog', 'Reminders', 'Board', 'Waiting', 'Running', ...Array(usageCount).fill('Used'), 'Settings']
   assert.deepEqual(items.map(item => item.label), labels)
   assert.deepEqual(items.filter(item => !(item.markGap > 0)), [], 'Every icon or meter must end above its label with space between them')
   assert.deepEqual(items.filter(item => item.width !== 54 || item.height !== 44 || !item.fits), [],
@@ -525,7 +525,7 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   }))
   assert.ok(itemSizes.every(([width, height]) => width === 54 && height >= 24))
   const sidebarToggle = topButton(/^Sessions panel/)
-  const usage = button(/^Usage: Codex: 7-day 16% left/)
+  const usage = button(/^Codex plan usage: Weekly limit 84% used, 16% left/)
   await visible(usage)
   await sidebarToggle.click()
   await hidden(sidebar)
@@ -835,10 +835,10 @@ test('rail usage lists only reported models and gives their lowest allowance, co
   claude.windows[1].resets_at = now + 2 * 86400
   const cases = [
     [{ claude: { windows: [], reported_at: now }, codex: null }, []],
-    [{ claude, codex: null }, [['Claude', 31, '--done', /Updated 3 min ago/]]],
-    [{ claude: report(75), codex: report(92) }, [['Claude', 25, '--attention'], ['Codex', 8, '--error']]],
+    [{ claude, codex: null }, [['Claude', 69, '--done', /Checked 3 min ago/]]],
+    [{ claude: report(75), codex: report(92) }, [['Claude', 75, '--attention'], ['Codex', 92, '--error']]],
     [{ claude: report(75, new Date((now - 7 * 3600) * 1000).toISOString()), codex: report(92, null) },
-      [['Claude', 25, '--muted', /Last report 7 hours ago/], ['Codex', 8, '--muted', /Last report time unavailable/]]],
+      [['Claude', 75, '--muted', /Checked 7 hr ago/], ['Codex', 92, '--muted', /Check time unknown/]]],
   ]
   for (const [usage, expected] of cases) {
     const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
@@ -850,17 +850,17 @@ test('rail usage lists only reported models and gives their lowest allowance, co
       if (!expected.length) {
         const fallback = rail.getByRole('button', { name: 'Plan usage', exact: true })
         await fallback.click()
-        await visible(sheet.getByText('No report yet.', { exact: false }).first())
+        await visible(sheet.getByText('Claude reports no plan limits for this account.', { exact: true }))
       }
-      for (const [name, left, color, updated] of expected) {
-        const meter = rail.getByRole('button', { name: new RegExp(`^Usage: ${name}: .* ${left}% left`) })
+      for (const [name, used, color, updated] of expected) {
+        const meter = rail.getByRole('button', { name: new RegExp(`^${name} plan usage: .* ${used}% used`) })
         await visible(meter)
-        assert.equal(await meter.locator('strong').textContent(), `${left}%`)
+        assert.equal(await meter.locator('strong').textContent(), `${used}%`)
         assert.deepEqual(await meter.locator('small').allTextContents(), expected.length > 1 ? [name] : [])
         const label = await meter.getAttribute('aria-label')
         assert.equal(await meter.getAttribute('title'), label)
         if (updated) assert.match(label, updated)
-        if (usage === cases[1][0]) assert.match(label, /5-hour 80% left, resets \d\d:\d\d\. 7-day 31% left, resets \w{3} \d\d:\d\d/)
+        if (usage === cases[1][0]) assert.match(label, /5h limit 20% used, 80% left, resets \d\d:\d\d\. Weekly limit 69% used, 31% left, resets /)
         const meterBar = await meter.locator('.meter-bar').evaluate((bar, color) => {
           const fill = bar.firstElementChild
           const reference = document.createElement('span')
@@ -870,9 +870,9 @@ test('rail usage lists only reported models and gives their lowest allowance, co
           reference.remove()
           return [Math.round(fill.getBoundingClientRect().width / bar.getBoundingClientRect().width * 100), colorsMatch]
         }, color)
-        assert.deepEqual(meterBar, [left, true])
+        assert.deepEqual(meterBar, [used, true])
         await meter.click()
-        await visible(sheet.getByText(`${100 - left}% used · ${left}% left`, { exact: true }))
+        await visible(sheet.getByText(`${used}% used · ${100 - used}% left`, { exact: true }))
         await close(page, sheet)
       }
       assert.equal(await meters.count(), expected.length)
@@ -1227,7 +1227,10 @@ test('slot, tab and stack drags keep their own actions', async t => {
   }
   await visible(tab('%1'))
   await visible(other)
+  // B1212: dragging a tab from the top strip into another window slot swaps them.
   await drag(tab('%1'), other)
+  assert.deepEqual(await ids(), ['%2', '%1'])
+  await drag(tab('%1'), first)
   assert.deepEqual(await ids(), ['%1', '%2'])
   await drag(first.locator('.chat-title'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
