@@ -1665,12 +1665,32 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 else:
                     self.git('config', 'core.worktree', str(sub), cwd=nested)
 
-                if layout in ('no-access', 'missing-commondir', 'gitfile-nul-tail', 'gitfile-search-only',
-                              'directory-head', 'self-loop', 'two-link-loop', 'not-a-directory', 'long-component'):
-                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected_dir))
                 info = expected_dir.stat()
                 expected_key = str(expected_dir.resolve()), info.st_dev, info.st_ino
                 entry = {**self.entry, 'cwd': str(sub)}
+                # Git 2.43 skips symlink loops, ENAMETOOLONG targets and FIFOs during repository discovery; newer
+                # Git versions (such as 2.56) refuse them instead. Match the installed Git live, and still verify
+                # passed_over/checkout_entries for the Git 2.43 skip path when Git refuses.
+                if layout in ('fifo', 'self-loop', 'two-link-loop', 'long-component'):
+                    probe = server.commit_gate._git(str(sub), 'rev-parse', '--absolute-git-dir', text=False)
+                    if probe is None or probe.returncode != 0:
+                        outer_dir = outer / '.git'
+                        outer_info = outer_dir.stat()
+                        outer_key = str(outer_dir.resolve()), outer_info.st_dev, outer_info.st_ino
+                        with self.failed_row_head_read(outer, simulate=True):
+                            _, resolved_key = server._review_target(entry)
+                            self.assertEqual(resolved_key, outer_key)
+                        with self.failed_row_head_read(outer, simulate=True):
+                            self.assertIsNone(server.review_scope_of(entry))
+                        with self.failed_row_head_read(outer, simulate=True), \
+                                patch.object(server.commit_gate, 'live_checkout',
+                                             return_value=(str(nested), expected_key)):
+                            _, resolved_key = server._review_target(entry)
+                            self.assertEqual(resolved_key, expected_key)
+                        continue
+                if layout in ('no-access', 'missing-commondir', 'gitfile-nul-tail', 'gitfile-search-only',
+                              'directory-head', 'self-loop', 'two-link-loop', 'not-a-directory', 'long-component'):
+                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected_dir))
                 with self.failed_row_head_read(outer, simulate=True):
                     _, resolved_key = server._review_target(entry)
                     self.assertEqual(resolved_key, expected_key)

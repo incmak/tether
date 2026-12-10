@@ -15050,7 +15050,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assert_unborn_gate_head_falls_back_to_gitfile(linked=False, search_only=False)
 
     def test_unborn_gate_head_falls_back_past_invalid_dot_git(self):
-        for layout in ("directory-head", "looping-git-link"):
+        for layout in ("directory-head", "dangling-git-link", "looping-git-link"):
             with self.subTest(layout=layout):
                 outer = self.root / layout
                 nested = outer / "nested"
@@ -15066,12 +15066,18 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
                 if layout == "directory-head":
                     for marker in ("HEAD", "objects", "refs"):
                         (dot_git / marker).mkdir(parents=True)
+                elif layout == "dangling-git-link":
+                    dot_git.symlink_to(sub / "missing")
                 else:
                     dot_git.symlink_to(".git")
                 self.worker["cwd"] = str(sub)
                 self.assertEqual(self.scope(self.worker)["commit"], outer_head)
                 self.git("symbolic-ref", "HEAD", "refs/heads/unborn", cwd=outer)
                 self.assertIsNone(review_scope.head(str(outer)))
+                if layout == "looping-git-link" and review_scope.head(str(sub)) is None:
+                    # Newer Git versions (such as 2.56) refuse a looping .git symlink instead of skipping it.
+                    self.assertIsNone(self.scope(self.worker))
+                    continue
                 self.assertEqual(self.git("rev-parse", "HEAD", cwd=sub), nested_head)
 
                 self.send.reset_mock()
