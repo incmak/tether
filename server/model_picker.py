@@ -226,12 +226,43 @@ AGY_PLAN_EXCLUSION = ' Not included with your current plan.'
 AGY_CURRENT_CONTEXT = re.compile(r'(?<= )\(current · [1-9][0-9]*(?:K(?P<end>\))?)?$')
 
 
+def _agy_screen_detail(agent):
+    if agent != 'antigravity':
+        return ''
+    from terminal_input import AGY_SCREEN_CHANGED
+    return AGY_SCREEN_CHANGED
+
+
+def _antigravity_picker_status_valid(status, rows):
+    from terminal_input import AGY_KNOWN_EFFORTS, AGY_KNOWN_MODES, AGY_TASKS_STATUS, _antigravity_known_status
+
+    if _antigravity_known_status(status):
+        return True
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    base = tasks[1] if tasks else status
+    # Captured pickers can also show the picker's own "(current)" model (e.g. Gemini 4 Argon in agy_models.txt).
+    current_models = []
+    for line in rows:
+        if line.startswith('  Effort '):
+            break
+        body = line[2:].strip()
+        if current := MODEL_CURRENT.search(body):
+            label = body[:current.start()].rstrip()
+            if label and not re.search(r'\([^()]*$', label) and not label.endswith(('…', '...')):
+                current_models.append(label)
+    return any(base == f'{mode}{model} · {effort}'
+               for mode in AGY_KNOWN_MODES
+               for model in current_models
+               for effort in AGY_KNOWN_EFFORTS)
+
+
 def antigravity_picker_frame(text):
     """Identify the visible picker for Escape even when the cursor or rows cannot be read."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     # The right-aligned mode/model status can follow the key hint.
+    status = None
     if lines and lines[-1].startswith('   ') and ' · ' in lines[-1]:
-        lines.pop()
+        status = lines.pop().strip()
     heading = next((index for index in reversed(range(len(lines))) if lines[index] == 'Switch Model'), None)
     if heading is None or heading + 1 == len(lines) or not lines[heading + 1].startswith('  Search:'):
         return None
@@ -251,7 +282,7 @@ def antigravity_picker_frame(text):
     # The unindented rule above the title spans the pane when the composer is visible.
     rule = lines[heading - 1] if heading else ''
     width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
-    return rows, width, shown_keys
+    return rows, width, shown_keys, status
 
 
 def antigravity_panel(text):
@@ -259,7 +290,7 @@ def antigravity_panel(text):
     frame = antigravity_picker_frame(text)
     if frame is None:
         return None
-    rows, width, shown_keys = frame
+    rows, width, shown_keys, status = frame
     lock_note = None
     if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
         if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
@@ -270,6 +301,8 @@ def antigravity_panel(text):
     if sum(line.startswith('> ') for line in rows) != 1 or any(
             RULE_LINE.match(line) or (' · ' in line and not (line.count(' · ') == 1 and AGY_CURRENT_CONTEXT.search(line)))
             for line in rows):
+        return None
+    if status is not None and not _antigravity_picker_status_valid(status, rows):
         return None
     return rows, width, lock_note
 
@@ -387,7 +420,7 @@ def redraw(entry, key, run, sleep, read, expected, *, unchanged_ok=False):
     before = visible(entry, run)
     agent = entry['agent']
     if not picker_open(agent, before):
-        raise PickerError('The model picker disappeared. Check the terminal view.')
+        raise PickerError('The model picker disappeared. Check the terminal view.' + _agy_screen_detail(agent))
     if read(before) != expected:
         raise PickerError('The model picker selection changed or could not be read. Check the terminal view.')
     press(entry, key, run=run)
@@ -501,7 +534,7 @@ def move_to(entry, target_id, run=subprocess.run, sleep=time.sleep, screen=None)
         screen = snapshot(entry, run)
     for _ in range(MAX_STEPS):
         if not screen:
-            raise PickerError('The picker disappeared. Try again.')
+            raise PickerError('The picker disappeared. Try again.' + _agy_screen_detail(entry['agent']))
         rows = screen.get('cursor_rows', screen['rows'])
         here = selected_index(rows)
         ids = [row['id'] for row in rows]
@@ -637,7 +670,7 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
 
 
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
-    from terminal_input import (AGY_SCREEN_CHANGED, PROMPT_MARKERS, antigravity_input_box,
+    from terminal_input import (AGY_SCREEN_CHANGED, PROMPT_MARKERS, antigravity_command_screen_ready,
                                 codex_composer_ready, codex_input_box, empty_prompt, live_status, verify)
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
@@ -653,11 +686,8 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
     def command_ready(text):
         lines = text.splitlines()
         if agent == 'antigravity':
-            box = antigravity_input_box(lines)
-            if box is None:
-                return False
-            start, end = box
-            return end == start + 1 and lines[start].rstrip() == '> /model' and not picker_open(agent, text)
+            return (not picker_open(agent, text)
+                    and antigravity_command_screen_ready(lines, '/model', allow_narrow_legend=True))
         start = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith(markers)), None)
         if start is None or lines[start][1:].strip() != '/model' or picker_open(agent, text):
             return False
@@ -915,7 +945,7 @@ def options(entry, run=subprocess.run, sleep=time.sleep):
             return claude_options(entry, run, sleep)
         screen = snapshot(entry, run)
         if not screen or screen['kind'] != 'models' or not screen['rows']:
-            raise PickerError('Could not read the model list. Use the terminal view.')
+            raise PickerError('Could not read the model list. Use the terminal view.' + _agy_screen_detail(entry['agent']))
         models = [{'id': row['id'], 'label': row['label'], 'current': row['current']} for row in screen['rows']]
         if entry['agent'] == 'antigravity':
             for model in models:
@@ -1208,7 +1238,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
     before = visible(entry, run)
     if not picker_open(agent, before):
-        raise PickerError('The model picker disappeared. Check the terminal view.')
+        raise PickerError('The model picker disappeared. Check the terminal view.' + _agy_screen_detail(agent))
     kind = expected.get('kind', 'effort') if agent == 'codex' else 'models'
     antigravity = parse_antigravity(before) if agent == 'antigravity' else None
     row = selected_row(antigravity['rows'] if antigravity else live_rows(agent, before, kind))

@@ -752,6 +752,90 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                 self.assertEqual(terminal.antigravity_panel(rows),
                                  {'name': 'help', 'keys': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape')})
 
+    def test_agy_1_5_28_open_picker_verifies_highlighted_row_and_footer(self):
+        import model_picker
+
+        entry = {'id': '%45', 'agent': 'antigravity'}
+        idle = terminal.ANSI_SGR.sub('', (self.menus128 / 'neon_high_auto_idle_w120.ansi').read_text())
+        menu = terminal.ANSI_SGR.sub('', (self.menus128 / 'neon_high_auto_model_menu_w120.ansi').read_text())
+        picker_screen = terminal.ANSI_SGR.sub('', (self.menus128 / 'neon_high_auto_model_picker_w120.ansi').read_text())
+
+        def run_open(after_type):
+            keys, frame = [], idle
+
+            def run(argv, **kwargs):
+                nonlocal frame
+                if argv[1] == 'send-keys':
+                    keys.append(argv[-1])
+                    if argv[-1] == '/model':
+                        frame = after_type
+                    elif argv[-1] == 'Enter':
+                        frame = picker_screen
+                return subprocess.CompletedProcess(argv, 0, stdout=frame)
+
+            with (patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'),
+                  patch.object(terminal, 'live_status', return_value={'state': 'Idle'})):
+                model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+            return keys
+
+        self.assertEqual(run_open(menu), ['/model', 'Enter'])
+
+        # Move only the menu highlight from /model to /example-skill-1 (keeping "> /model" in the composer).
+        wrong_row = menu.replace('> /model            ', '  /model            ', 1).replace(
+            '  /example-skill-1', '> /example-skill-1', 1)
+        for label, bad_menu in (
+            ('wrong highlighted row', wrong_row),
+            ('unknown mode', menu.replace('auto · Gemini 4 Neon · high', 'yolo · Gemini 4 Neon · high')),
+            ('unknown model', menu.replace('auto · Gemini 4 Neon · high', 'auto · Gemini 5 Neon · high')),
+            ('unknown effort', menu.replace('auto · Gemini 4 Neon · high', 'auto · Gemini 4 Neon · ultra')),
+        ):
+            with self.subTest(case=label):
+                keys, frame = [], idle
+
+                def run(argv, **kwargs):
+                    nonlocal frame
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                        if argv[-1] == '/model':
+                            frame = bad_menu
+                    return subprocess.CompletedProcess(argv, 0, stdout=frame)
+
+                with (patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'),
+                      patch.object(terminal, 'live_status', return_value={'state': 'Idle'})):
+                    with self.assertRaises(model_picker.PickerError) as error:
+                        model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['/model'])
+                self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+
+    def test_agy_1_5_28_model_picker_refuses_unknown_status_footer(self):
+        import model_picker
+
+        entry = {'id': '%45', 'agent': 'antigravity'}
+        expected = {'id': 'Gemini 4 Neon', 'selected': 'Gemini 4 Neon', 'effort': 'high'}
+        target = 'auto · Gemini 4 Neon · high'
+        for width in (120, 50):
+            panel = terminal.ANSI_SGR.sub('', (self.menus128 / f'neon_high_auto_model_picker_w{width}.ansi').read_text())
+            self.assertIn(target, panel)
+            # Captured layouts that omit the status footer remain valid.
+            omitted = '\n'.join(line for line in panel.splitlines() if target not in line)
+            with self.subTest(width=width, case='omitted footer'):
+                self.assertTrue(model_picker.antigravity_open(omitted))
+                self.assertIsNotNone(model_picker.parse_antigravity(omitted))
+            for bad in ('yolo · Gemini 4 Neon · high', 'auto · Gemini 5 Neon · high',
+                        'auto · Gemini 4 Neon · ultra', 'auto · Press Enter · high'):
+                mutated = panel.replace(target, bad)
+                with self.subTest(width=width, status=bad):
+                    self.assertFalse(model_picker.antigravity_open(mutated))
+                    self.assertIsNone(model_picker.parse_antigravity(mutated))
+                    # Escape frame recognition stays intact so close() can cancel an open picker.
+                    self.assertIsNotNone(model_picker.antigravity_picker_frame(mutated))
+                    with (patch.object(model_picker, 'visible', return_value=mutated),
+                          patch.object(model_picker, 'press') as press):
+                        with self.assertRaises(model_picker.PickerError) as error:
+                            model_picker.confirm_choice(entry, expected, 'high', Mock(), Mock(), active=True)
+                    self.assertEqual(press.call_args_list, [])
+                    self.assertTrue(str(error.exception).endswith(terminal.AGY_SCREEN_CHANGED))
+
     def test_retries_if_the_fresh_read_still_shows_the_same_command(self):
         self.submit('/help', self.empty, *[self.help_draft] * 3, self.help_panel)
         self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,

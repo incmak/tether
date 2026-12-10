@@ -5046,11 +5046,14 @@ def _antigravity_draft_footer(row):
     return row.startswith('  ') and _antigravity_known_status(row.strip())
 
 
-def _antigravity_slash_menu(rows, end):
+def _antigravity_slash_menu(rows, end, *, allow_narrow_legend=False):
     """The highlighted command names (the name and its aliases) of the slash menu below the composer's bottom rule
     at rows[end], or None when the rows below are not exactly that menu."""
     below = [row for row in rows[end + 1:] if row]  # agy draws a blank row above the legend
-    if len(below) < 3 or below[-2] != AGY_MENU_LEGEND or not _antigravity_menu_footer(below[-1]):
+    width = len(rows[end])
+    legend = (AGY_MENU_LEGEND if not allow_narrow_legend or width >= len(AGY_MENU_LEGEND)
+              else AGY_MENU_LEGEND[:width].rstrip())
+    if len(below) < 3 or len(legend) < len(AGY_MENU_HINT) or below[-2] != legend or not _antigravity_menu_footer(below[-1]):
         return None
     names = None
     for row in below[:-2]:
@@ -5064,6 +5067,21 @@ def _antigravity_slash_menu(rows, end):
                 return None
             names = [match[2]] + ['/' + alias.strip() for alias in (match[3] or '').split(',') if alias.strip()]
     return names
+
+
+def antigravity_command_screen_ready(lines, command, *, allow_narrow_legend=False):
+    """Verify a single-row Antigravity slash command in the composer, its highlighted menu row, and its footer."""
+    box = antigravity_input_box(lines)
+    if box is None:
+        return False
+    start, end = box
+    rows = [line.rstrip() for line in lines]
+    if end != start + 1 or rows[start] != f'> {command}':
+        return False
+    if plain := _antigravity_composer(rows):
+        return _antigravity_draft_footer(plain[2])
+    names = _antigravity_slash_menu(rows, end, allow_narrow_legend=allow_narrow_legend)
+    return names is not None and command in names
 
 
 AGY_UNCHECKABLE = ('Tether checks an Antigravity command on screen before it presses Enter, and it cannot check '
