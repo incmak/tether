@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -451,8 +452,15 @@ class WorktreeReleaseTest(unittest.TestCase):
     def test_tmux_pane_path_reads_without_utf8_locale_or_term(self):
         wt = self.delivered()
         # The server process runs with LC_ALL=C and no TERM, TMUX or UTF-8 locale. A None value removes a variable.
+        tmux_bin = shutil.which('tmux')
         private = private_tmux(self, 'twr', env={'LC_ALL': 'C', 'TERM': None, 'LANG': None, 'LC_CTYPE': None})
-        private.tmux('new-session', '-d', '-c', str(wt), 'sleep 60').check_returncode()
+        # Wait for the pane child to enter wt before reading #{pane_current_path}; new-session -d returns after fork,
+        # before the child's chdir(wt) finishes, so an immediate read can still see the server's cwd.
+        private.tmux('wait-for', '-L', 'ready').check_returncode()
+        private.tmux('new-session', '-d', '-c', str(wt),
+                     f'{shlex.quote(tmux_bin)} -N -S {shlex.quote(private.socket)} wait-for -U ready; exec sleep 60'
+                     ).check_returncode()
+        private.tmux('wait-for', '-L', 'ready').check_returncode()
 
         def run(args, **kwargs):
             # A client with TMUX set assumes UTF-8. The server process has no TMUX: drop it, as there.
