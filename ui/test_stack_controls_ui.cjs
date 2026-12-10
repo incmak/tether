@@ -2,7 +2,7 @@
 // Unstacked, and the New stack popover with its folder picker. Every API request stays in this page's fixtures.
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore, overlaysClosed } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -170,6 +170,8 @@ async function main() {
       check(`${width}: no side scroll with the sheet open`, await noSideScroll())
       await page.screenshot({ path: path.join(SHOTS, `suggest-stacks-${width}.png`) })
       await Promise.all([waitForPost('groups/arrange'), sheet.getByRole('button', { name: 'Apply stacks' }).click()])
+      await sheet.waitFor({ state: 'hidden' })
+      await overlaysClosed(page)
       const body = posted('groups/arrange').at(-1)
       check(`${width}: Apply sends the stacks and the tabs for Unstacked`, JSON.stringify(body) === JSON.stringify({ session: '$1', stacks: [{ name: 'Login', panes: ['%2', '%3'] }], unstack: ['%4'] }), JSON.stringify(body))
       check(`${width}: the suggestion went to the tabs kind`, posted('suggest-groups').at(-1)?.kind === 'tabs')
