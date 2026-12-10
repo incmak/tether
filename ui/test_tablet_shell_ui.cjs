@@ -20,6 +20,9 @@ const IDLE_BROWSER = { enabled: true, available: true, reason: '', agents: [], a
 const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'friday-notes': emptyApiFixtures['friday-notes'],
+  'friday-think': emptyApiFixtures['friday-think'],
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   'browser/bookmarks': { bookmarks: [] },
   footer: { observed: true, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -237,7 +240,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
     const { width, height } = item.getBoundingClientRect()
     return [item.lastElementChild.textContent, width, height]
   }))
-  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Running', 'Usage', 'Settings'].map(label => [label, 56, 46]))
+  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Running', 'Used', 'Settings'].map(label => [label, 56, 46]))
   assert.equal(await usage.locator('.tablet-rail-attention').textContent(), '84%')
   await assertFocusRings(page, rail.locator('button'))
 
@@ -336,6 +339,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await page.getByRole('button', { name: 'Close the browser' }).tap()
   await more.tap()
   await menu.getByRole('menuitem', { name: 'Friday' }).tap()
+  await page.getByRole('button', { name: 'Call Friday' }).tap()
   await visible(page.locator('.live'))
   await page.getByRole('button', { name: 'End Live mode' }).tap()
   await hidden(page.locator('.live'))
@@ -402,7 +406,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await empty.page.screenshot({ path: path.join(SHOTS, 'tablet-no-terminal.png') })
   await emptyRail.getByRole('button', { name: 'Plan usage', exact: true }).tap()
   const noUsage = empty.page.getByRole('dialog', { name: 'Plan usage' })
-  await visible(noUsage.getByText(/^No report yet/).first())
+  await visible(noUsage.getByText(/^No reply from Claude yet/).first())
   await hidden(noUsage.getByText('Loading usage…'))
   assert.deepEqual(empty.errors, [])
   await empty.page.close()
