@@ -27,6 +27,9 @@ const messages = Array.from({ length: 40 }, (_, i) => ({
 }))
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'friday-notes': emptyApiFixtures['friday-notes'],
+  'friday-think': emptyApiFixtures['friday-think'],
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   sessions: { sessions: panes, default_thread: 't1' },
   chat: { messages, busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
@@ -179,6 +182,7 @@ async function checkControl(page, cdp, { selector, opened, resting }, side, labe
     if (cdp) {
       await page.getByRole('button', { name: /^More/ }).click()
       await page.getByRole('menuitem', { name: 'Friday', exact: true }).click()
+      await page.getByRole('button', { name: 'Call Friday' }).click()
     } else {
       await page.locator('.app-rail').getByRole('button', { name: 'More', exact: true }).click()
       await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Friday Live mode', exact: true }).click()

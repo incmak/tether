@@ -14,7 +14,10 @@ const reply = sentences.join(' ')
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  'friday-notes': emptyApiFixtures['friday-notes'],
+  'friday-think': emptyApiFixtures['friday-think'],
   reminders: emptyApiFixtures.reminders,
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   undo: emptyApiFixtures.undo,
   sessions: { sessions: [{ id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Read aloud', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null, ask: null }], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Check the statements', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
@@ -360,6 +363,7 @@ function silenceWav() {
     const openLive = async tab => {
       await tab.getByRole('button', { name: /^More/ }).click()
       await tab.getByRole('menuitem', { name: /Friday/ }).click()
+      await tab.getByRole('button', { name: 'Call Friday' }).click()
       await tab.getByRole('dialog', { name: 'Friday Live mode' }).waitFor()
     }
     const closeLive = async tab => {
@@ -536,10 +540,15 @@ function silenceWav() {
     await starter.goto(`${origin}/chat/?session=%251&auto-read&no-hands-free`)
     await starter.getByText('The phone reads the next reply after Live mode ends.').first().waitFor()
     const starterPrefWrites = await page.evaluate(() => window.__voice.prefWrites ?? 0)
+    // Open the Friday page first so lazy-loading it does not race with the paused clock below.
+    await starter.getByRole('button', { name: /^More/ }).click()
+    await starter.getByRole('menuitem', { name: /Friday/ }).click()
+    const callFriday = starter.getByRole('button', { name: 'Call Friday' })
+    await callFriday.waitFor()
     // Stop the page clock before Live starts. The target is 60 s ahead, so the real time that passes before the call
     // cannot reach it. Then move the clock in 100 ms steps until the hold waits for the play lock.
     await starter.clock.pauseAt(await starter.evaluate(() => Date.now() + 60000))
-    const opened = openLive(starter)
+    const opened = callFriday.click().then(() => starter.getByRole('dialog', { name: 'Friday Live mode' }).waitFor())
     for (let step = 0; step < 100 && !(await starter.evaluate(() => !!window.__voice.playWaitPerf)); step++) await starter.clock.runFor(100)
     await opened
     const live = starter.getByRole('dialog', { name: 'Friday Live mode' })
