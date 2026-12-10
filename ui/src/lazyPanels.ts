@@ -10,6 +10,14 @@ export const loaders = {
   share: () => import('./Share'),
   live: () => import('./Live'),
   fridayPage: () => import('./FridayPage'),
+  settings: () => import('./Settings'),
+  lessonsReview: () => import('./LessonsReview'),
+  upkeep: () => import('./Upkeep'),
+  factory: () => import('./Factory'),
+  savedLayouts: () => import('./SavedLayouts'),
+  backlog: () => import('./Backlog'),
+  backlogAdd: () => import('./BacklogAdd'),
+  workBoard: () => import('./WorkBoard'),
 }
 
 export const Explorer = lazy(() => loadLazyModule(loaders.explorer()).then(module => ({ default: module.Explorer })))
@@ -17,6 +25,14 @@ export const ExplorerPhone = lazy(() => loadLazyModule(loaders.explorerPhone()).
 export const Share = lazy(() => loadLazyModule(loaders.share()).then(module => ({ default: module.Share })))
 export const Live = lazy(() => loadLazyModule(loaders.live()).then(module => ({ default: module.Live })))
 export const FridayPage = lazy(() => loadLazyModule(loaders.fridayPage()).then(module => ({ default: module.FridayPage })))
+export const Settings = lazy(() => loadLazyModule(loaders.settings()).then(module => ({ default: module.Settings })))
+export const LessonsReview = lazy(() => loadLazyModule(loaders.lessonsReview()).then(module => ({ default: module.LessonsReview })))
+export const CleanUp = lazy(() => loadLazyModule(loaders.upkeep()).then(module => ({ default: module.CleanUp })))
+export const Factory = lazy(() => loadLazyModule(loaders.factory()).then(module => ({ default: module.Factory })))
+export const SavedLayoutsSheet = lazy(() => loadLazyModule(loaders.savedLayouts()).then(module => ({ default: module.SavedLayoutsSheet })))
+export const BacklogSheet = lazy(() => loadLazyModule(loaders.backlog()).then(module => ({ default: module.BacklogSheet })))
+export const BacklogAddSheet = lazy(() => loadLazyModule(loaders.backlogAdd()).then(module => ({ default: module.BacklogAddSheet })))
+export const WorkSheet = lazy(() => loadLazyModule(loaders.workBoard()).then(module => ({ default: module.WorkSheet })))
 
 type Idle = (run: () => void) => void
 const whenIdle: Idle = run => {

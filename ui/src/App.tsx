@@ -31,19 +31,17 @@ import { PlanUsage, Sidebar, groupSessions, isArchived, isDone, needsYou, paneTi
 import type { Session } from './Sidebar'
 import { hasTabRows, quietTabVisibility } from './sidebarModel'
 import { withColor, withGroup } from './Organize'
-import { PaneActions, ResumeChat, SessionActions, Settings } from './Sheets'
+import { PaneActions, ResumeChat, SessionActions } from './Sheets'
 import type { SettingsStart } from './Sheets'
 import { NO_SELECTION, choose, keepLive, stamp } from './tabSelection'
 import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
 import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
-import { BacklogSheet, type BacklogHold } from './Backlog'
+import type { BacklogHold } from './Backlog'
 import { RemindersSheet } from './Reminders'
-import { SavedLayoutsSheet } from './SavedLayouts'
 import { resolveSaved, useSavedLayouts, type SavedLayout } from './savedLayouts'
 import { groupReminders, useReminders } from './reminders'
-import { BacklogAddSheet } from './BacklogAdd'
 import { OUTBOX_REJECTED } from './outbox'
 import { orderPanes, PaneTabs, reorderPanes } from './PaneTabs'
 import type { StackTabs } from './PaneTabs'
@@ -64,8 +62,6 @@ import { Inbox } from './Inbox'
 import { inboxItems } from './needs'
 import { AskChips, OldestButton, WaitingBox } from './Attention'
 import { ActionDeck, useUrgentDeck } from './ActionDeck'
-import { LessonsReview } from './LessonsReview'
-import { CleanUp } from './Upkeep'
 import { reviewReason, useLessonsReview } from './lessonsReview'
 import { deckItems, laterAsks, useNow, visibleAsk, waitingAsks } from './attention'
 import { Home, NoTerminal } from './Home'
@@ -94,13 +90,12 @@ import { useKeyboardState } from './keyboardState'
 import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
-import { Explorer, ExplorerPhone, FridayPage, Live, prefetchPanels, Share } from './lazyPanels'
+import { BacklogAddSheet, BacklogSheet, CleanUp, Explorer, ExplorerPhone, Factory, FridayPage, LessonsReview, Live, prefetchPanels, SavedLayoutsSheet, Settings, Share, WorkSheet } from './lazyPanels'
 import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
 import { SidePins } from './SidePins'
 import { AgentsPage } from './AgentsView'
-import { Factory } from './Factory'
 import { choosePhoneScreen, isWorkspaceScreen, screenDestination, type WorkspaceDestination, type WorkspaceScreen } from './phoneScreen'
 import { WordsContext, wordsFor } from './words'
 import { GroupBar, GroupMenu } from './Groups'
@@ -115,8 +110,7 @@ import { useTitlebarGeometry, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
-import { WorkSheet } from './WorkBoard'
-import type { WorkView } from './WorkBoard'
+import type { WorkView } from './WorkTrigger'
 import { PANELS as SIDE_PANEL_SELECTORS, RAIL_WIDTH, columnOverhead, sizeVars } from './panelEdges'
 import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
@@ -1598,8 +1592,8 @@ function App() {
     {!showStatusChips && pinsControl()}
     {!tablet && phoneNavigation && <PhoneTabs {...phoneNavigation} />}
     {browserSheet && pane && !browserInWindow && <BrowserSheet api={api} pane={pane} onClose={() => setBrowserSheet(false)} />}
-    {reviewing && <LessonsReview api={api} onClose={() => { setReviewing(false); void refreshReview() }} />}
-    {cleanup && <CleanUp api={api} onClose={() => setCleanup(false)} />}
+    {reviewing && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening lessons review…" />}><LessonsReview api={api} onClose={() => { setReviewing(false); void refreshReview() }} /></Suspense>}
+    {cleanup && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening clean-up…" />}><CleanUp api={api} onClose={() => setCleanup(false)} /></Suspense>}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
     {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} sessions={sessions} visibleSidebarTab={visibleSidebarTab} home={groups} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
     {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
@@ -1610,8 +1604,8 @@ function App() {
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
     {view && picking !== null && picking < view.slots.length && <SlotPicker index={picking} sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} slots={view.slots} onPane={id => { showInSlot(id, picking); setPicking(null) }} onSession={target => { showSession(target); setPicking(null) }} onClose={() => setPicking(null)} />}
     {project && sessions.some(item => item.id === project.session && (!project.group || item.groups?.some(group => group.id === project.group))) && <ProjectSheet key={`${project.session}/${project.group ?? ''}`} api={api} session={sessions.find(item => item.id === project.session)!} group={project.group ? sessions.find(item => item.id === project.session)!.groups?.find(item => item.id === project.group) : undefined} mark={marks[project.session]} pin={project.pin} onChanged={loadMarks} onClose={() => setProject(null)} />}
-    {backlog && <BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
-      onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} />}
+    {backlog && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening backlog…" />}><BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
+      onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} /></Suspense>}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} tabsReady={!!data} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
       onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => { setRemindersOpen(false); setReminderFocus(null) }} focus={reminderFocus ?? undefined}
       onOpenWith={(target, context) => {
@@ -1624,8 +1618,8 @@ function App() {
         setNotice(`Added the reminder to the message for ${paneTitle(target)}. Nothing is sent.`)
       }}
       onOpenNew={(id, note) => { setNotice(note); void openNewPane(id).catch(error => setNotice(errorText(error))) }} />}
-    {backlogAdd && <BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} />}
-    {settings && <Settings key={String(settings)} api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} />}
+    {backlogAdd && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening backlog…" />}><BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} /></Suspense>}
+    {settings && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening settings…" />}><Settings key={String(settings)} api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} /></Suspense>}
     {!settings && <TrialBar onRevert={revertLook} />}
     {tabTask && <NewTask api={api} pane={tabTask.pane} at={tabTask.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} onClose={() => setTabTask(null)}
       onEmpty={() => { const target = tabTask.pane; setTabTask(null); void split('right', target) }}
@@ -1659,14 +1653,14 @@ function App() {
     {planSheet && !tablet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
     {menu === 'commands' && <CommandMenu sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} seen={prefs.seen} selected={readingId} slots={view && multi ? view.slots : []} commands={commands} onPane={target => openPane(target, 'chats', true)} onSession={target => showSession(target, true)} onClose={() => setMenu(null)} groups={prefs} stacks={data?.groups} backlog={menuBacklog} work={menuWork} create={quick.create}
       layouts={view && savedLayouts.layouts ? { list: savedLayouts.layouts, panes, open: openSaved } : undefined} />}
-    {savedSheet && view && <SavedLayoutsSheet saved={savedLayouts} panes={panes} current={shownSnap} saving={savedSheet === 'save'} onOpen={openSaved} onClose={() => setSavedSheet(null)} />}
+    {savedSheet && view && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening saved layouts…" />}><SavedLayoutsSheet saved={savedLayouts} panes={panes} current={shownSnap} saving={savedSheet === 'save'} onOpen={openSaved} onClose={() => setSavedSheet(null)} /></Suspense>}
     {quick.toast}
     {menu === 'shortcuts' && <Shortcuts onClose={() => setMenu(null)} />}
     <UndoCenter api={api} onChanged={() => void refresh()} history={undoHistory} onHistory={setUndoHistory} current={pane?.id}
       onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target, 'chats'); else openById(id) }} />
-    {workSheet && <WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
-      onBacklog={query => setBacklog({ mode: 'page', query })} />}
-    {factory && <Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} />}
+    {workSheet && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening work board…" />}><WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
+      onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
+    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && <div className="update-banner" role="status"><span>A new version of Tether is ready.</span><button type="button" onClick={reload}>Reload</button></div>}
     {!updated && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}

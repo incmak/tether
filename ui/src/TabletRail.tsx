@@ -6,7 +6,7 @@ import { useBacklogNews } from './backlogNews'
 import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
 import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
 import { headlineWindow, percentUsed, usePlanUsage } from './usage'
-import type { WorkLinks } from './WorkBoard'
+import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
 
 interface Props {

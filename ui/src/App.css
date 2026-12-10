@@ -2466,3 +2466,12 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
 .live-actions button.danger:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 86%, #000); }
 /* B1212: a popover row dragged into a window slot: the popover steps aside so the slots under it take the drop. */
 .agent-pop.drag-away { opacity: 0; pointer-events: none; transition: none; }
+/* Sidebar triggers and rail saved-layout list kept in the entry sheet while Backlog and SavedLayouts load lazily. */
+.sidebar-backlog { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: calc(100% - 24px); min-height: 32px; margin: 0 12px 8px; padding: 4px 10px; border: 0; border-radius: var(--radius); background: none; color: var(--text); font-size: 13px; text-align: left; cursor: pointer; }
+.sidebar-backlog:hover { background: var(--hover); }
+.sidebar-backlog > span:first-of-type { flex: 1; }
+.sidebar-backlog-count { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.sidebar-backlog-new { flex: none; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
+.rail-menu-label { margin: 2px 6px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.rail-saved-layouts { display: flex; flex-direction: column; }
+.rail-saved-name { min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -19,7 +19,7 @@ import type { SavedLayout } from './savedLayouts'
 import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
 import { planUsageMeters, usePlanUsage } from './usage'
 import { useWords } from './words'
-import type { WorkLinks } from './WorkBoard'
+import type { WorkLinks } from './WorkTrigger'
 import { hasPanel, panelCols } from './workspace'
 import { useTetherZone } from './zone'
 

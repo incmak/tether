@@ -415,7 +415,6 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
   </dialog>
 }
 
-export { Settings } from './Settings'
 export type { SettingsStart } from './Settings'
 
 // Everything the agent in this pane can use: tap a command or skill to put it in the message box.
