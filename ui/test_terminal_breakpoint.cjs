@@ -39,11 +39,12 @@ const tallImageReply = messages.map(message => message.id === 'message-25' ? {
 
 async function layoutAt(page, width, touch = false) {
   const wide = !touch && width >= 900
+  const tablet = touch && width >= 744
   await page.waitForFunction(({ query, wide }) => matchMedia(query).matches === wide, { query: workspaceQuery, wide })
   const workspace = page.locator('.app-shell .workspace')
-  if (wide) await workspace.waitFor({ state: 'visible' })
+  if (wide || tablet) await workspace.waitFor({ state: 'visible' })
   else await workspace.waitFor({ state: 'detached' })
-  if (touch) await page.locator(width >= 1024 ? '.tablet-shell' : '.phone-tabs').waitFor()
+  if (touch) await page.locator(tablet ? '.tablet-shell' : '.phone-tabs').waitFor()
 }
 
 async function cross(page, width, touch = false) {
@@ -956,12 +957,13 @@ async function windowControls(browser) {
 }
 
 async function compactCrossing(browser, { recentStrip, touch = false }) {
-  const [startWidth, narrow] = touch ? [1180, 1000] : [1366, 800]
+  // TABLET_NARROW stays in the tablet shell down to 744 px on coarse pointers, so touch crosses below 744 px.
+  const [startWidth, narrow] = touch ? [1180, 700] : [1366, 800]
   await fixture(browser, async controls => {
     const { page, chat, frameLoads } = controls
     const input = chat.locator('.composer textarea')
     const row = page.locator('.recent-tabs-row')
-    const showsStrip = recentStrip && !touch
+    const showsStrip = recentStrip
     assert.equal(await row.count(), Number(showsStrip), `Unexpected strip count at ${startWidth}px (${touch ? 'touch' : 'mouse'})`)
     const draft = 'Keep this compact-shell draft.'
     await input.fill(draft)
