@@ -10,9 +10,7 @@ const ORIGIN = 'http://localhost:7813'
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
 const pane = { id: '%1', tmux_session: '$1', label: 'test:0.0', pane_name: 'Test chat', agent: 'claude', dir: '/srv/test', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
-  'autonomy/review': emptyApiFixtures['autonomy/review'],
-  reminders: emptyApiFixtures.reminders,
-  undo: emptyApiFixtures.undo,
+  ...emptyApiFixtures,
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
