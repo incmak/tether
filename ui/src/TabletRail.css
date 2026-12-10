@@ -23,7 +23,8 @@
 .app-shell.tablet-shell.phone-home > .home { left: calc(var(--tablet-rail-width) + var(--tablet-panel-space)); }
 .app-shell.tablet-shell > :is(.xp, .share.narrow, .lazy-panel.cover) { left: var(--tablet-rail-width); }
 .app-shell.tablet-shell > .xp .xp-actionbar {
-  position: absolute;
+  position: static;
+  flex-shrink: 0;
   height: calc(56px + env(safe-area-inset-bottom));
 }
 .app-shell.tablet-shell .browser-bubble { bottom: calc(16px + env(safe-area-inset-bottom)); }

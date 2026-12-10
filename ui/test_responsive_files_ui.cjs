@@ -194,7 +194,8 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%253&prefs=${encodeURIComponent(JSON.stringify({ voiceOff: true }))}`, { waitUntil: 'load' })
       await page.locator('.chat-panel').first().waitFor()
       const wide = width >= 900
-      const nav = page.locator(wide ? '.app-rail' : '.phone-tabbar')
+      const tablet = !wide && width >= 744 && height >= 600
+      const nav = page.locator(wide ? '.app-rail' : tablet ? '.tablet-rail' : '.phone-tabbar')
       if (screen === 'Files') await nav.getByRole('button', { name: 'Files', exact: true }).click()
       else {
         await nav.getByRole('button', { name: 'More', exact: true }).click()
