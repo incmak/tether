@@ -154,7 +154,7 @@ async function main() {
       await drawer.getByRole('textbox', { name: 'Tab name' }).fill('Search work')
       await drawer.getByRole('button', { name: 'Save name' }).click()
       await renameButton.waitFor()
-      check('rename posts pane-name', state.posts.some(post => JSON.stringify(post) === JSON.stringify({ endpoint: 'pane-name', body: { pane: '%1', name: 'Search work' } })), JSON.stringify(state.posts.slice(-3)))
+      check('rename posts pane-name', state.posts.some(post => JSON.stringify(post) === JSON.stringify({ endpoint: 'pane-name', body: { pane: '%1', name: 'Search work', thread: 'thread-1' } })), JSON.stringify(state.posts.slice(-3)))
       check('save returns the focus to Rename', await focusedOnRename())
       // A new chat in the same pane: a draft from the old chat must not save to the new one.
       await drawer.getByRole('button', { name: 'Edit' }).click()
