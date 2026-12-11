@@ -67,12 +67,17 @@ const rolesDefault = () => ({
     'new-tabs': ['last', 'claude', 'codex', 'antigravity'],
     lane: ['codex'],
     test: ['same', 'claude', 'codex', 'antigravity'],
-    background: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+    background: ['auto', 'none', 'claude', 'codex'],
     advisor: ['none', 'claude', 'codex', 'antigravity'],
     second: ['none', 'claude', 'codex', 'antigravity'],
     critical: ['auto', 'none', 'claude', 'codex', 'antigravity'],
     normal: ['auto', 'none', 'claude', 'codex', 'antigravity'],
     light: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+  },
+  disabled_agents: {
+    background: {
+      antigravity: 'Gemini for background jobs needs a safe headless mode; not yet available',
+    },
   },
   disabled_signins: {
     'new-tabs': { 'antigravity:vertex': 'Vertex AI is only for test tabs.' },
@@ -484,6 +489,14 @@ async function main() {
       last = await settle(() => rolePosts('critical'), mark)
       await sheet.waitFor({ state: 'hidden' })
       check(`${at} reviewer antigravity saves cleanly`, last && last.agent === 'antigravity' && last.signin === 'google', JSON.stringify(last))
+      await row('background').click()
+      await sheet.waitFor()
+      const bgAgy = sheet.getByRole('radio', { name: /^Antigravity/ })
+      check(`${at} background jobs shows antigravity disabled with reason`,
+        await bgAgy.isDisabled()
+        && await sheet.getByText('Gemini for background jobs needs a safe headless mode; not yet available', { exact: false }).isVisible())
+      await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await sheet.waitFor({ state: 'hidden' })
       await search.fill('learning from feedback')
       const learnSwitch = page.getByRole('switch', { name: /Learn from your feedback/ })
       await learnSwitch.waitFor()

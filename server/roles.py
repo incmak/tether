@@ -58,12 +58,13 @@ MAX_USD = 1000.0
 AGENTS = {
     'new-tabs': ('last', 'claude', 'codex', 'antigravity'),
     'test': ('same', 'claude', 'codex', 'antigravity'),
-    'background': ('auto', 'claude', 'codex', 'antigravity', 'none'),
+    'background': ('auto', 'claude', 'codex', 'none'),
     'lane': ('codex',),
     'advisor': ('claude', 'codex', 'antigravity', 'none'),
     'second': ('claude', 'codex', 'antigravity', 'none'),
     **{tier: ('auto', 'claude', 'codex', 'antigravity', 'none') for tier in TIERS},
 }
+BACKGROUND_AGY_DISABLED = 'Gemini for background jobs needs a safe headless mode; not yet available'
 CHOICE = ('agent', 'signin', 'model', 'effort', 'paid')
 OWN_DEFAULT = {'new-tabs': {'agent': 'last', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False},
                'test': {'agent': 'same', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False}}
@@ -190,12 +191,30 @@ def read(now=None):
         roles[role] = choice
     routes = {route: _route(stored['routes'].get(route), now) for route in ROUTES}
     return {'roles': roles, 'routes': routes, 'agents': {role: list(AGENTS[role]) for role in ROLES},
+            'disabled_agents': disabled_agents(),
             'disabled_signins': disabled_signins(),
             'paid_signins': list(ROUTES), 'limit_enforced': True,
             'carried_over': [dict(row) for row in CARRIED_OVER]}
 
 
 REVIEWER_FREE_ONLY = 'A reviewer tab uses a free sign-in until the next update.'
+
+
+def agent_disabled_reason(role, agent):
+    """Why this agent cannot be chosen for this role yet, or None when allowed."""
+    if role == 'background' and agent == 'antigravity':
+        return BACKGROUND_AGY_DISABLED
+    return None
+
+
+def disabled_agents():
+    """{role: {agent: reason}} for catalog agents shown as unavailable for a role."""
+    out = {}
+    for role in ROLES:
+        blocked = {agent: reason for agent in SIGNINS if (reason := agent_disabled_reason(role, agent))}
+        if blocked:
+            out[role] = blocked
+    return out
 
 
 def signin_disabled_reason(role, agent, signin):
@@ -498,6 +517,9 @@ def _check(role, choice):
     if not isinstance(choice, dict) or set(choice) != keys:
         raise RoleError(400, 'Choose an agent, a sign-in, a model, an effort and the paid switch.')
     agent, signin = choice['agent'], choice['signin']
+    blocked_agent = agent_disabled_reason(role, agent)
+    if blocked_agent:
+        raise RoleError(400, blocked_agent)
     if agent not in AGENTS[role]:
         raise RoleError(400, 'That agent cannot do this job.')
     if not isinstance(choice['paid'], bool):

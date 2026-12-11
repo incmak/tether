@@ -97,9 +97,8 @@ class PickAgentTest(unittest.TestCase):
         self.assertEqual(quick_tab.pick_agent('none', which), (None, None))
         self.assertEqual(quick_tab.pick_agent('auto', which), ('claude', '/bin/claude'))
         self.assertEqual(quick_tab.pick_agent('claude', which), ('claude', '/bin/claude'))
-        # Codex and Antigravity never route: their tools cannot all be turned off, so they could read local files.
+        # Codex never routes: its tools cannot all be turned off, so it could read local files.
         self.assertEqual(quick_tab.pick_agent('codex', which), (None, None))
-        self.assertEqual(quick_tab.pick_agent('antigravity', which), (None, None))
         self.assertEqual(quick_tab.pick_agent('auto', {'codex': '/bin/codex'}.get), (None, None))
         with self.assertRaises(ValueError):
             quick_tab.pick_agent('gpt', which)

@@ -54,7 +54,6 @@ Reply with one JSON object and nothing else: {"name": "...", "description": "...
 - Leave out secrets, keys, passwords, email addresses, people's names and full file paths."""
 NOT_SENT = {
     'foundry': 'Tab briefs are off for Foundry Codex tabs.',
-    'agy-paid': 'Tab briefs are off for paid Antigravity tabs.',
     'other': 'Tab briefs are off for this provider.',
     'off': 'Tab briefs are off: Settings › Agents & roles › Background jobs is Local only.',
 }
@@ -187,34 +186,21 @@ def parse(output):
 
 
 def provider(entry):
-    """'claude', 'plan' (Codex on the ChatGPT plan), 'agy-google' (Antigravity on Google sign-in), 'foundry',
-    'agy-paid' or 'other'. Read from the thread, not the default."""
+    """'claude', 'plan' (Codex on the ChatGPT plan), 'foundry' or 'other'. Read from the thread, not the default."""
     if entry.get('agent') == 'claude':
         return 'claude'
-    if entry.get('agent') == 'antigravity':
-        return 'agy-google' if not entry.get('agy_credential') else 'agy-paid'
     import continuations
     return {'codex-plan': 'plan', 'codex-foundry': 'foundry'}.get(continuations.current(entry), 'other')
 
 
-def command(kind, folder, prompt_text=None):
-    """The model command, or None when its CLI is not installed. kind: 'claude', 'plan' or 'agy-google'."""
+def command(kind, folder):
+    """The model command, or None when its CLI is not installed. kind: 'claude' or 'plan'."""
     if kind == 'claude':
         executable = shutil.which('claude')
         return executable and [executable, '-p', '--model', 'haiku', '--output-format', 'json',
                                '--json-schema', json.dumps(SCHEMA), '--tools', '', '--setting-sources', '',
                                '--settings', '{"disableAllHooks":true}', '--disable-slash-commands',
                                '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
-    if kind == 'agy-google':
-        import antigravity_provider
-        import suggest_groups
-        executable = antigravity_provider.agy_binary()
-        if not executable:
-            return None
-        try:
-            return suggest_groups.isolated_agy_command(executable, prompt_text or '', TIMEOUT)
-        except ValueError:
-            return None
     executable = shutil.which('codex')
     if not executable:
         return None
@@ -229,32 +215,26 @@ def command(kind, folder, prompt_text=None):
 def generate(entry, pairs, popen=subprocess.Popen):
     """Ask the tab's own provider for a name and a description. Raises RuntimeError with a reason for the person."""
     kind = provider(entry)
-    if kind not in ('claude', 'plan', 'agy-google'):
+    if kind not in ('claude', 'plan'):
         raise RuntimeError(NOT_SENT[kind])
     prompt = model_input(pairs)
     with tempfile.TemporaryDirectory(prefix='tether-brief-') as root:
         folder = os.path.join(root, 'work')  # the model's cwd is empty; the schema and reply sit beside it
         os.mkdir(folder)
-        argv = command(kind, root, prompt_text=prompt) if kind == 'agy-google' else command(kind, root)
+        argv = command(kind, root)
         if not argv:
-            name = 'Claude' if kind == 'claude' else 'Antigravity' if kind == 'agy-google' else 'Codex'
-            raise RuntimeError(f'{name} is not installed on the server.')
+            raise RuntimeError(f'{"Claude" if kind == "claude" else "Codex"} is not installed on the server.')
         env = dict(os.environ, ENABLE_CLAUDEAI_MCP_SERVERS='false', CLAUDE_CODE_AUTO_CONNECT_IDE='0')
         for key in ('TMUX', 'TMUX_PANE', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID',
                     'CODEX_THREAD_ID'):
             env.pop(key, None)
-        if kind == 'agy-google':
-            import suggest_groups
-            suggest_groups.write_agy_deny_hooks(folder)
-            env = suggest_groups.agy_clean_env(env)
         try:
-            process = popen(argv, cwd=folder, env=env,
-                            stdin=subprocess.DEVNULL if kind == 'agy-google' else subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+            process = popen(argv, cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         except OSError as error:
             raise RuntimeError('The model could not start.') from error
         try:
-            output, _ = process.communicate(input=None if kind == 'agy-google' else prompt, timeout=TIMEOUT)
+            output, _ = process.communicate(input=prompt, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -264,12 +244,6 @@ def generate(entry, pairs, popen=subprocess.Popen):
             raise RuntimeError(f'The model did not answer in {TIMEOUT} seconds.') from None
         if process.returncode:
             raise RuntimeError('The model returned an error.')
-        if kind == 'agy-google':
-            import suggest_groups
-            try:
-                output = suggest_groups.parse_agy_json(output, argv[0], env)
-            except ValueError as error:
-                raise RuntimeError('The model gave no answer.') from error
         if kind == 'plan':
             try:
                 with open(os.path.join(root, 'reply.txt'), encoding='utf-8') as stream:
@@ -379,7 +353,7 @@ class Briefer:
         was already idle when the server started waits for its next finished turn, so a restart briefs nothing."""
         for entry in entries:
             thread = entry.get('thread')
-            if (entry.get('agent') not in ('claude', 'codex', 'antigravity') or entry.get('pending_conversation') or entry.get('role')
+            if (entry.get('agent') not in ('claude', 'codex') or entry.get('pending_conversation') or entry.get('role')
                     or entry.get('canary') or not isinstance(thread, str) or not CHAT_ID.fullmatch(thread)):
                 continue
             finished = finished_of(entry)

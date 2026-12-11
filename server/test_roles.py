@@ -195,12 +195,17 @@ class WriteTests(Base):
         roles.set_role('advisor', choice('codex', 'foundry', 'latest', 'high', paid=True))
         self.assertEqual(roles.read()['roles']['advisor']['signin'], 'foundry')
 
-    def test_antigravity_works_on_review_advice_and_background_and_waits_only_on_lane(self):
+    def test_antigravity_works_on_review_and_advice_and_is_refused_on_lane_and_background(self):
         with self.assertRaises(roles.RoleError):
             roles.set_role('lane', choice('antigravity', fast=False))
-        roles.set_role('background', choice('antigravity'))
-        self.assertEqual(roles.read()['roles']['background']['agent'], 'antigravity')
-        self.assertEqual(prefs_sync.load()['prefs']['mainModel'], 'antigravity')
+        # Background jobs refuse antigravity with the safe-headless reason and expose it in disabled_agents.
+        self.assertNotIn('antigravity', roles.AGENTS['background'])
+        self.assertEqual(roles.read()['disabled_agents']['background']['antigravity'], roles.BACKGROUND_AGY_DISABLED)
+        with self.assertRaises(roles.RoleError) as bg_err:
+            roles.set_role('background', choice('antigravity'))
+        self.assertEqual(bg_err.exception.status, 400)
+        self.assertEqual(str(bg_err.exception), roles.BACKGROUND_AGY_DISABLED)
+        self.assertEqual(roles.read()['roles']['background']['agent'], 'auto')
         for role in ('advisor', 'second', 'critical', 'normal', 'light'):
             with self.subTest(role=role):
                 roles.set_role(role, choice('antigravity', 'google', 'gemini-4-neon', 'high'))

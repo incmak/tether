@@ -506,43 +506,5 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(row['brief']['name'], 'Files search')
 
 
-class AntigravityGenerate(unittest.TestCase):
-    def test_antigravity_google_tab_generates_brief_and_paid_agy_does_not(self):
-        import antigravity_models
-        import antigravity_provider
-        self.assertEqual(tab_brief.provider({'agent': 'antigravity'}), 'agy-google')
-        self.assertEqual(tab_brief.provider({'agent': 'antigravity', 'agy_credential': 'vertex'}), 'agy-paid')
-        with self.assertRaisesRegex(RuntimeError, 'paid Antigravity'):
-            tab_brief.generate({'agent': 'antigravity', 'agy_credential': 'vertex'}, [('Fix bug', 'Done.')])
-        import suggest_groups
-        payload = json.dumps({'conversation_id': 'cccc1111-2222-3333-4444-555555555555', 'status': 'SUCCESS',
-                              'response': '{"name": "Fix Gemini bug", "description": "Resolves background brief handling."}'})
-        seen = {}
-        def fake_popen(argv, **kwargs):
-            seen['hook'] = json.loads((Path(kwargs['cwd']) / '.agents' / 'hooks.json').read_text())
-            return mock.Mock(returncode=0, communicate=mock.Mock(return_value=(payload, None)))
-        popen = mock.Mock(side_effect=fake_popen)
-        with (mock.patch.object(antigravity_provider, 'agy_binary', return_value='/bin/agy'),
-              mock.patch.object(antigravity_provider, '_choice', return_value=('google', False)),
-              mock.patch.object(antigravity_provider, 'google_ready', return_value=True),
-              mock.patch.object(antigravity_models, 'models', return_value=[{'id': 'gemini-4-hydrogen-low'}]),
-              mock.patch.object(suggest_groups.subprocess, 'run') as clean_run):
-            brief = tab_brief.generate({'agent': 'antigravity'}, [('Fix bug', 'Done.')], popen=popen)
-        self.assertEqual(brief['name'], 'Fix Gemini bug')
-        self.assertEqual(seen['hook']['deny-all-tools']['PreToolUse'][0]['matcher'], '*')
-        clean_run.assert_called_once()
-        # Empty response fails cleanly.
-        empty = json.dumps({'conversation_id': 'dddd1111-2222-3333-4444-555555555555', 'status': 'SUCCESS', 'response': ''})
-        with (mock.patch.object(antigravity_provider, 'agy_binary', return_value='/bin/agy'),
-              mock.patch.object(antigravity_provider, '_choice', return_value=('google', False)),
-              mock.patch.object(antigravity_provider, 'google_ready', return_value=True),
-              mock.patch.object(suggest_groups.subprocess, 'run'),
-              self.assertRaisesRegex(RuntimeError, 'no answer')):
-            tab_brief.generate({'agent': 'antigravity'}, [('Fix bug', 'Done.')],
-                               popen=mock.Mock(return_value=mock.Mock(returncode=0, communicate=mock.Mock(return_value=(empty, None)))))
-        self.assertIn('--model', popen.call_args.args[0])
-        self.assertEqual(popen.call_args.args[0][popen.call_args.args[0].index('--model') + 1], 'gemini-4-hydrogen-low')
-
-
 if __name__ == '__main__':
     unittest.main()

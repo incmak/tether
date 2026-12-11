@@ -26,13 +26,14 @@ import {
   reviewCostFor,
   ROLE_DEFS,
   ROLE_GROUPS,
+  roleAgentDisabledReason,
   roleChip,
   roleSigninDisabledReason,
   roleSummary,
+  sheetAgentIds,
   signinChip,
   signinForChoice,
   spendLimitSummary,
-  supportedAgentIds,
   usableSignin,
 } from './agentsRolesModel'
 import type {
@@ -141,9 +142,6 @@ function backgroundNote(agentId: string): string {
   if (agentId === 'codex') {
     return 'Suggest groups, Quick Create and tab briefs use Codex at low effort on your Codex sign-in.'
   }
-  if (agentId === 'antigravity') {
-    return 'Suggest groups and AI tab names use Antigravity (Gemini 4 Hydrogen, low) on your Google account. Paid sign-ins are never used for background jobs.'
-  }
   return 'No agent runs background jobs. Suggest groups uses local rules and folders, and AI tab names and briefs are off.'
 }
 
@@ -212,10 +210,15 @@ export function AgentsRoles({
       // Turning advisor off turns second advisor off atomically on the server; turning it back on restores second.
       if (role.id === 'advisor' && current.agent === 'none' && normalized.agent !== 'none' && rolesState.roles.second.agent === 'none') {
         const other = normalized.agent === 'claude' ? 'codex' : 'claude'
-        await api<RolesApiState>('roles', {
-          role: 'second',
-          choice: { agent: other, signin: 'auto', model: 'latest', effort: 'high', paid: false },
-        })
+        try {
+          await api<RolesApiState>('roles', {
+            role: 'second',
+            choice: { agent: other, signin: 'auto', model: 'latest', effort: 'high', paid: false },
+          })
+        } catch (failure) {
+          await Promise.all([refreshRoles(), refreshAutonomy(), refreshCodexLevel()])
+          throw new Error(`Advisor saved, but restoring Second advisor failed: ${errorText(failure)}`, { cause: failure })
+        }
       }
     }
 
@@ -496,8 +499,8 @@ function RoleSheet({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
-  const allowedAgents = supportedAgentIds(role.id, rolesState, catalog)
-  const agentObjects = allowedAgents
+  const visibleAgents = sheetAgentIds(role.id, rolesState, catalog)
+  const agentObjects = visibleAgents
     .map(id => catalog.agents.find(item => item.id === id))
     .filter((item): item is CatalogAgent => !!item)
 
@@ -559,11 +562,12 @@ function RoleSheet({
 
   const paidSpend = route && route.signin.paid ? rolesState.spend[route.routeKey] : null
   const reviewCost = route && route.model ? reviewCostFor(route.agent.id, route.model.id) : null
+  const activeAgentRoleBlock = roleAgentDisabledReason(role.id, draft.agent, rolesState)
   const activeSigninRoleBlock = isConcreteAgent && activeSignin
     ? roleSigninDisabledReason(role.id, route.agent.id, activeSignin.id, rolesState)
     : null
   const signinUnavailable = isConcreteAgent && activeSignin && !usableSignin(activeSignin)
-  const canSave = !saving && !signinUnavailable && !activeSigninRoleBlock
+  const canSave = !saving && !signinUnavailable && !activeSigninRoleBlock && !activeAgentRoleBlock
 
   async function submit() {
     setSaving(true)
@@ -647,6 +651,8 @@ function RoleSheet({
               )
             })}
             {agentObjects.map(agent => {
+              const agentBlock = roleAgentDisabledReason(role.id, agent.id, rolesState)
+              const checked = draft.agent === agent.id
               const statusLine = !agent.installed
                 ? 'Not installed on this server.'
                 : agent.signins.map(signin => `${signin.name}: ${signinChip(signin).short}`).join(' · ')
@@ -656,16 +662,19 @@ function RoleSheet({
                     type="radio"
                     name={`${sheetId}-agent`}
                     value={agent.id}
-                    checked={draft.agent === agent.id}
+                    checked={checked}
+                    disabled={!!agentBlock && !checked}
                     onChange={() => pickAgent(agent.id)}
                   />
                   <span className="ar-mark" aria-hidden="true" />
                   <span className="ar-option-text">
                     <strong>
                       {agent.name}
-                      {!agent.installed && <span className="ar-badge">Not installed</span>}
+                      {agentBlock
+                        ? <span className="ar-chip off">unavailable</span>
+                        : !agent.installed && <span className="ar-badge">Not installed</span>}
                     </strong>
-                    <small>{statusLine}</small>
+                    <small>{agentBlock ?? statusLine}</small>
                   </span>
                 </label>
               )

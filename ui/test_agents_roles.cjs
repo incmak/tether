@@ -139,12 +139,17 @@ const rolesState = {
     'new-tabs': ['last', 'claude', 'codex', 'antigravity'],
     lane: ['codex'],
     test: ['same', 'claude', 'codex', 'antigravity'],
-    background: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+    background: ['auto', 'none', 'claude', 'codex'],
     advisor: ['none', 'claude', 'codex', 'antigravity'],
     second: ['none', 'claude', 'codex', 'antigravity'],
     critical: ['auto', 'none', 'claude', 'codex', 'antigravity'],
     normal: ['auto', 'none', 'claude', 'codex', 'antigravity'],
     light: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+  },
+  disabled_agents: {
+    background: {
+      antigravity: 'Gemini for background jobs needs a safe headless mode; not yet available',
+    },
   },
   paid_signins: ['antigravity:vertex', 'antigravity:gemini-key', 'codex:foundry'],
   limit_enforced: true,
@@ -162,11 +167,17 @@ assert.equal(model.ROLE_DEFS.length, 9)
 assert.deepEqual(plain(model.ROLE_GROUPS), ['Doing the work', 'Before they ask you', 'After they finish'])
 assert.deepEqual(plain(model.LANE_LEVEL_NAMES), ['Off', 'Review only', 'Assist', 'Split', 'Implementer first', 'Implementer does all'])
 
-// 2. Supported agents follow server rolesState.agents (lane is Codex-only until phase 5; reviews/advisors include antigravity).
+// 2. Supported agents follow server rolesState.agents (lane is Codex-only until phase 5; background keeps Claude/Codex and shows Antigravity disabled).
 assert.deepEqual(plain(model.supportedAgentIds('lane', rolesState, catalog)), ['codex'])
 assert.deepEqual(plain(model.supportedAgentIds('critical', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
 assert.deepEqual(plain(model.supportedAgentIds('advisor', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
-assert.deepEqual(plain(model.supportedAgentIds('background', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
+assert.deepEqual(plain(model.supportedAgentIds('background', rolesState, catalog)), ['claude', 'codex'])
+assert.deepEqual(plain(model.sheetAgentIds('background', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
+assert.equal(
+  model.roleAgentDisabledReason('background', 'antigravity', rolesState),
+  'Gemini for background jobs needs a safe headless mode; not yet available',
+)
+assert.equal(model.roleAgentDisabledReason('advisor', 'antigravity', rolesState), null)
 
 // 3. Antigravity summaries and chips across Google, Vertex (paid/paused/no-cap/paid-off on test; blocked on critical/advisor), and unconfigured Gemini key.
 const agyGoogle = { agent: 'antigravity', signin: 'google', model: 'gemini-4-neon', effort: 'high', paid: false }
@@ -208,9 +219,10 @@ assert.equal(usedChip.tone, 'warn')
 assert(usedChip.text.includes('Quota used up'))
 assert(usedChip.text.includes('Until then: Auto.'))
 
-// 5. Background jobs summaries cover Local only, Auto, Claude, Codex, and Antigravity.
+// 5. Background jobs summaries cover Local only, Auto, Claude, and Codex.
 assert.equal(model.roleSummary(roleById('background'), { agent: 'none', signin: 'auto', model: 'auto', effort: 'auto', paid: false }, catalog), 'Local only: simple local rules; AI tab briefs are off')
-assert.equal(model.roleSummary(roleById('background'), { agent: 'antigravity', signin: 'auto', model: 'auto', effort: 'auto', paid: false }, catalog), 'Antigravity · Google account · Gemini 4 Hydrogen (low)')
+assert.equal(model.roleSummary(roleById('background'), { agent: 'claude', signin: 'auto', model: 'auto', effort: 'auto', paid: false }, catalog), 'Claude Code · Claude Haiku')
+assert.equal(model.roleSummary(roleById('background'), { agent: 'codex', signin: 'auto', model: 'auto', effort: 'auto', paid: false }, catalog), 'Codex · ChatGPT plan · low effort')
 
 // 6. Passkey trigger raisesRolePaid.
 assert.equal(model.raisesRolePaid({ agent: 'antigravity', signin: 'vertex', model: 'auto', effort: 'auto', paid: true }, { agent: 'antigravity', signin: 'vertex', model: 'auto', effort: 'auto', paid: false }), true)
@@ -240,8 +252,8 @@ assert.deepEqual(
   { agent: 'codex', signin: 'plan', model: 'auto', effort: 'auto', paid: false, fast: true },
 )
 assert.deepEqual(
-  plain(model.normalizeChoiceForSave('background', { agent: 'antigravity', signin: 'vertex', model: 'gemini-4-neon', effort: 'high', paid: true })),
-  { agent: 'antigravity', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+  plain(model.normalizeChoiceForSave('background', { agent: 'codex', signin: 'foundry', model: 'gpt-5.4', effort: 'high', paid: true })),
+  { agent: 'codex', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
 )
 
 // 8. Settings index has "Agents & roles" and search aliases from REPORT.md section 6 match.

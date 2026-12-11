@@ -104,6 +104,11 @@ class LessonsCheck(unittest.TestCase):
         self.settings.return_value = {'main': advisor.OFF}
         with self.assertRaisesRegex(ValueError, 'Turn on the advisor in Settings › Agents & roles first.'):
             check.start()
+        self.settings.return_value = {'main': {'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}}
+        with self.assertRaisesRegex(ValueError, 'safe headless mode; not yet available'):
+            check.start()
+        self.thread.assert_not_called()
+        self.run.assert_not_called()
         self.settings.return_value = {'main': self.main}
         with self.assertRaisesRegex(ValueError, 'There are no lessons to check.'):
             check.start()
@@ -368,51 +373,6 @@ class LessonsCheck(unittest.TestCase):
             result = self.run_job(json.dumps({'lessons': [self.entry(row)]}))
         self.assertEqual((result['state'], result['error']), ('failed', check.FAILED))
         self.assertFalse(check._running)
-
-    def test_antigravity_advisor_runs_headless_on_google_signin_without_paid_env(self):
-        import antigravity_models
-        import antigravity_provider
-        row = self.add()
-        self.main.update(agent='antigravity', model='gemini-4-neon', effort='high')
-        reply = json.dumps({'lessons': [self.entry(row)]})
-        agy_json = json.dumps({'conversation_id': '11111111-2222-3333-4444-555555555555',
-                               'status': 'SUCCESS', 'response': reply})
-        seen = {}
-        def fake_run(argv, **kwargs):
-            if argv[1:3] == ['conversations', 'clean']:
-                seen['cleaned'] = argv
-                return SimpleNamespace(returncode=0, stdout='')
-            seen['argv'] = argv
-            seen['cwd'] = kwargs['cwd']
-            seen['env'] = kwargs['env']
-            hook_file = Path(kwargs['cwd']) / '.agents' / 'hooks.json'
-            seen['hook'] = json.loads(hook_file.read_text()) if hook_file.exists() else None
-            return SimpleNamespace(returncode=0, stdout=agy_json)
-        self.run.side_effect = fake_run
-        with (patch.object(antigravity_provider, 'agy_binary', return_value='/mock/agy'),
-              patch.object(antigravity_provider, 'google_ready', return_value=True),
-              patch.object(antigravity_provider, '_choice', return_value=('google', False)),
-              patch.object(antigravity_models, 'state',
-                           return_value=([{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'}], False)),
-              patch.dict('os.environ', {'GEMINI_API_KEY': 'secret', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/creds'})):
-            check.start()
-            target = self.thread.call_args.kwargs
-            target['target'](*target['args'])
-        result = check.status()
-        self.assertEqual(result['state'], 'done')
-        self.assertEqual(result['advice'][row['id']]['verdict'], 'keep')
-        argv = seen['argv']
-        self.assertEqual(argv[:6], ['/mock/agy', '--sandbox', '--disable-slash-commands', '--output-format', 'json', '--print-timeout'])
-        self.assertNotIn('--mode', argv)
-        self.assertIn('--model', argv)
-        self.assertEqual(argv[argv.index('--model') + 1], 'gemini-4-neon-high')
-        self.assertNotIn('--effort', argv)
-        # Runs in a fresh temp folder with deny-all PreToolUse hook, never in paths.TETHER / 'projects'.
-        self.assertNotEqual(seen['cwd'], str(paths.TETHER / 'projects'))
-        self.assertEqual(seen['hook']['deny-all-tools']['PreToolUse'][0]['matcher'], '*')
-        self.assertEqual(seen['cleaned'], ['/mock/agy', 'conversations', 'clean', '--yes', '11111111-2222-3333-4444-555555555555'])
-        self.assertNotIn('GEMINI_API_KEY', seen['env'])
-        self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', seen['env'])
 
 
 if __name__ == '__main__':

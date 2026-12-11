@@ -56,6 +56,7 @@ export interface RolesApiState {
   roles: Record<RoleId, RoleChoice>
   routes: Record<string, RouteLimit & { every_day?: RouteLimit }>
   agents?: Record<string, string[]>
+  disabled_agents?: Record<string, Record<string, string>>
   disabled_signins?: Record<string, Record<string, string>>
   paid_signins: string[]
   limit_enforced: boolean
@@ -205,6 +206,23 @@ export function formatReset(epoch: number | null): string {
   }
 }
 
+export const BACKGROUND_AGY_DISABLED = 'Gemini for background jobs needs a safe headless mode; not yet available'
+
+export function roleAgentDisabledReason(
+  roleId: RoleId,
+  agentId: string,
+  rolesState: RolesApiState | null,
+): string | null {
+  if (!agentId) return null
+  if (rolesState?.disabled_agents) {
+    return rolesState.disabled_agents[roleId]?.[agentId] ?? null
+  }
+  if (roleId === 'background' && agentId === 'antigravity') {
+    return BACKGROUND_AGY_DISABLED
+  }
+  return null
+}
+
 export function supportedAgentIds(role: RoleId, rolesState: RolesApiState | null, catalog: AgentCatalogState | null): string[] {
   const catalogIds = catalog ? catalog.agents.map(item => item.id) : ['claude', 'codex', 'antigravity']
   const allowed = rolesState?.agents?.[role]
@@ -213,7 +231,14 @@ export function supportedAgentIds(role: RoleId, rolesState: RolesApiState | null
     return catalogIds.filter(id => set.has(id))
   }
   if (role === 'lane') return catalogIds.filter(id => id === 'codex')
+  if (role === 'background') return catalogIds.filter(id => id !== 'antigravity')
   return catalogIds
+}
+
+export function sheetAgentIds(role: RoleId, rolesState: RolesApiState | null, catalog: AgentCatalogState | null): string[] {
+  const catalogIds = catalog ? catalog.agents.map(item => item.id) : ['claude', 'codex', 'antigravity']
+  const allowed = new Set(supportedAgentIds(role, rolesState, catalog))
+  return catalogIds.filter(id => allowed.has(id) || !!roleAgentDisabledReason(role, id, rolesState))
 }
 
 export function usableSignin(signin: CatalogSignin): boolean {
@@ -391,7 +416,6 @@ export function roleSummary(
   if (role.id === 'background') {
     if (route.agent.id === 'claude') return 'Claude Code · Claude Haiku'
     if (route.agent.id === 'codex') return 'Codex · ChatGPT plan · low effort'
-    if (route.agent.id === 'antigravity') return 'Antigravity · Google account · Gemini 4 Hydrogen (low)'
     return route.agent.name
   }
   const parts: string[] = [route.agent.name]

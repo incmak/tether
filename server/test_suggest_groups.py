@@ -144,64 +144,12 @@ class SuggestGroupsTests(unittest.TestCase):
         self.popen.assert_not_called()
 
     def test_main_agent_not_installed_uses_local_model(self):
-        for main, binary in (('claude', 'claude'), ('codex', 'codex'), ('antigravity', 'agy')):
+        for main in ('claude', 'codex'):
             with self.subTest(main=main):
                 self.which.reset_mock()
                 self.reply('Project: 6 9')
                 self.assertEqual(suggest_groups.suggest({'sessions': self.entries, 'agent': main})['source'], 'llm')
-                self.which.assert_called_once_with(binary)
-        self.popen.assert_not_called()
-
-    def test_antigravity_uses_headless_print_mode_on_google_signin_only(self):
-        import antigravity_models
-        import antigravity_provider
-        self.which.side_effect = lambda name: '/bin/agy' if name == 'agy' else None
-        seen = {}
-        def agy_proc(command, **kwargs):
-            seen['hook'] = json.loads((Path(kwargs['cwd']) / '.agents' / 'hooks.json').read_text())
-            return Mock(returncode=0, communicate=Mock(return_value=(
-                json.dumps({'conversation_id': 'aaaa1111-2222-3333-4444-555555555555',
-                            'status': 'SUCCESS', 'response': 'Project: 6 9'}), None)))
-        self.popen.side_effect = agy_proc
-        with (patch.object(antigravity_provider, '_choice', return_value=('google', False)),
-              patch.object(antigravity_provider, 'google_ready', return_value=True),
-              patch.object(antigravity_models, 'models',
-                           return_value=[{'id': 'gemini-4-neon-high'}, {'id': 'gemini-4-hydrogen-low'}]),
-              patch.object(suggest_groups.subprocess, 'run') as clean_run,
-              patch.dict(os.environ, {'GEMINI_API_KEY': 'secret', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/sa.json'})):
-            result = suggest_groups.suggest({'sessions': self.entries, 'agent': 'antigravity'})
-        self.assertEqual(result['source'], 'antigravity')
-        command = self.popen.call_args.args[0]
-        self.assertEqual(command[:6], ['/bin/agy', '--sandbox', '--disable-slash-commands',
-                                       '--output-format', 'json', '--print-timeout'])
-        self.assertNotIn('--mode', command)
-        self.assertIn('--model', command)
-        self.assertEqual(command[command.index('--model') + 1], 'gemini-4-hydrogen-low')
-        self.assertTrue(command[-1].startswith('-p='))
-        self.assertEqual(seen['hook']['deny-all-tools']['PreToolUse'][0]['matcher'], '*')
-        clean_run.assert_called_once()
-        self.assertEqual(clean_run.call_args.args[0],
-                         ['/bin/agy', 'conversations', 'clean', '--yes', 'aaaa1111-2222-3333-4444-555555555555'])
-        env = self.popen.call_args.kwargs['env']
-        self.assertNotIn('GEMINI_API_KEY', env)
-        self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', env)
-        # Empty response after a denied tool call is treated as failure (falls back to local model).
-        empty_proc = Mock(returncode=0, communicate=Mock(return_value=(
-            json.dumps({'conversation_id': 'bbbb1111-2222-3333-4444-555555555555', 'status': 'SUCCESS', 'response': ''}), None)))
-        self.popen.side_effect = lambda *a, **kw: empty_proc
-        with (patch.object(antigravity_provider, '_choice', return_value=('google', False)),
-              patch.object(antigravity_provider, 'google_ready', return_value=True),
-              patch.object(suggest_groups.subprocess, 'run')):
-            self.reply('Project: 6 9')
-            self.assertEqual(suggest_groups.suggest({'sessions': self.entries, 'agent': 'antigravity'})['source'], 'llm')
-        # Paid provider (Gemini API key) or signed-out Google refuses and falls back to local model.
-        self.popen.reset_mock()
-        for choice_val, ready in ((('gemini', True), True), (('google', False), False)):
-            with (self.subTest(choice=choice_val, ready=ready),
-                  patch.object(antigravity_provider, '_choice', return_value=choice_val),
-                  patch.object(antigravity_provider, 'google_ready', return_value=ready)):
-                self.reply('Project: 6 9')
-                self.assertEqual(suggest_groups.suggest({'sessions': self.entries, 'agent': 'antigravity'})['source'], 'llm')
+                self.which.assert_called_once_with(main)
         self.popen.assert_not_called()
 
     def test_codex_command_uses_luna_model_when_available(self):

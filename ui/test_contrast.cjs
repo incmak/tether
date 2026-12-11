@@ -88,6 +88,20 @@ const vars = text => Object.fromEntries([...text.matchAll(/--([a-z-]+):\s*(#[0-9
 const palette = v => ({ bg: v.bg, sidebar: v.sidebar, surface: v.surface, bubble: v.bubble, hover: v.hover, muted: v.muted, text: v.text, accent: v.accent, accentText: v['accent-text'], fill: v['accent-fill'], ink: v['accent-ink'] })
 let checked = 0
 
+// Verify src/AgentsRoles.css actually binds .ar-chip.{ok,warn,paid,error} text to var(--text) and .ar-chip.off to var(--muted) on var(--bubble).
+const expectedChipDots = { ok: '--done', warn: '--attention', paid: '--accent-ink', error: '--error' }
+for (const [cls, token, share] of AR_CHIPS) {
+  const m = arCss.match(new RegExp(`\\.ar-chip\\.${cls}\\s*\\{([^}]*)\\}`))
+  assert.ok(m, `AgentsRoles.css: missing .ar-chip.${cls} rule`)
+  assert.match(m[1], /\bcolor:\s*var\(--text\)\s*;/, `AgentsRoles.css: .ar-chip.${cls} must use color: var(--text)`)
+  assert.match(m[1], new RegExp(`--chip-dot:\\s*var\\(${expectedChipDots[cls]}\\)\\s*;`), `AgentsRoles.css: .ar-chip.${cls} dot token mismatch`)
+  assert.match(m[1], new RegExp(`color-mix\\(in srgb,\\s*var\\(--${token}\\)\\s+${Math.round(share * 100)}%,\\s*var\\(--surface\\)\\)`), `AgentsRoles.css: .ar-chip.${cls} background mix mismatch`)
+}
+const offChip = arCss.match(/\.ar-chip\.off\s*\{([^}]*)\}/)
+assert.ok(offChip, 'AgentsRoles.css: missing .ar-chip.off rule')
+assert.match(offChip[1], /\bcolor:\s*var\(--muted\)\s*;/, 'AgentsRoles.css: .ar-chip.off must use color: var(--muted)')
+assert.match(offChip[1], /\bbackground:\s*var\(--bubble\)\s*;/, 'AgentsRoles.css: .ar-chip.off must use background: var(--bubble)')
+
 // 1. The built-in palette, as index.css states it.
 const css = readFileSync('src/index.css', 'utf8')
 const light = vars(css.match(/^:root \{([^}]*)\}/m)[1])

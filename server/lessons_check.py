@@ -1,7 +1,6 @@
 """One read-only advisor check at a time; suggestions never change lessons."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -54,7 +53,7 @@ def _read():
                 or data.get('state') not in ('running', 'done', 'failed')
                 or not lessons._timestamp(data.get('started'))
                 or not (data.get('finished') is None or lessons._timestamp(data['finished']))
-                or 'finished' not in data or data.get('agent') not in ('claude', 'codex', 'antigravity')
+                or 'finished' not in data or data.get('agent') not in ('claude', 'codex')
                 or any(not isinstance(data.get(key), str) for key in ('label', 'error'))
                 or any(type(data.get(key)) is not int or data[key] < 0 for key in ('count', 'skipped'))
                 or not isinstance(data.get('advice'), dict)):
@@ -102,6 +101,9 @@ def start():
         main = advisor.read()['main']
         if main['agent'] == 'none':
             raise ValueError('Turn on the advisor in Settings › Agents & roles first.')
+        if main['agent'] == 'antigravity':
+            raise ValueError('Lesson checks with Antigravity need a safe headless mode; not yet available. '
+                             'Choose Claude Code or Codex as the advisor in Settings › Agents & roles to check lessons.')
         rows = [row for group in lessons.review()['groups'] for row in group['lessons']]
         if not rows:
             raise ValueError('There are no lessons to check.')
@@ -152,37 +154,17 @@ def _first_object(text):
 
 
 def _agent(main, prompt):
-    agent = main['agent']
-    if agent == 'antigravity':
-        import antigravity_provider
-        import suggest_groups
-        binary = antigravity_provider.agy_binary()
-        if not binary:
-            raise ValueError('Install Antigravity (agy) to use it as the advisor.')
-        if not antigravity_provider.google_ready():
-            raise ValueError('Sign in to Antigravity with Google in Plan usage to run lesson checks.')
-        launch_model, launch_effort = advisor.launch_choice('antigravity', main['model'], main['effort'], signin='google')
-        env = suggest_groups.agy_clean_env()
-        command = suggest_groups.isolated_agy_command(
-            binary, prompt, TIMEOUT, model=launch_model or None, effort=launch_effort or None)
-        with tempfile.TemporaryDirectory(prefix='tether-lessons-check-') as folder:
-            suggest_groups.write_agy_deny_hooks(folder)
-            result = subprocess.run(command, cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=TIMEOUT + 15)
-        if result.returncode:
-            raise ValueError('The advisor could not check the lessons. Try again.')
-        try:
-            return suggest_groups.parse_agy_json(result.stdout, binary, env)
-        except ValueError:
-            raise ValueError('The advisor could not check the lessons. Try again.') from None
-    binary = shutil.which(agent)
+    if main['agent'] == 'antigravity':
+        raise ValueError('Lesson checks with Antigravity need a safe headless mode; not yet available. '
+                         'Choose Claude Code or Codex as the advisor in Settings › Agents & roles to check lessons.')
+    binary = shutil.which(main['agent'])
     if not binary:
         raise ValueError('Install Claude or Codex to use the advisor.')
-    model = advisor.resolve(agent, main['model'])
+    model = advisor.resolve(main['agent'], main['model'])
     cwd = str(paths.TETHER / 'projects')
     with tempfile.TemporaryDirectory(prefix='tether-lessons-check-') as folder:
         output = Path(folder) / 'reply.txt'
-        if agent == 'claude':
+        if main['agent'] == 'claude':
             # The prompt goes in on stdin: one argument is capped at 128 KiB on Linux.
             command = [binary, '-p']
             if model:
@@ -206,7 +188,7 @@ def _agent(main, prompt):
                                 text=True, timeout=TIMEOUT)
         if result.returncode:
             raise ValueError('The advisor could not check the lessons. Try again.')
-        if agent == 'codex':
+        if main['agent'] == 'codex':
             return output.read_text(encoding='utf-8')
         envelope = _first_object(result.stdout)
         if envelope.get('is_error'):

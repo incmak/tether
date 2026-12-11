@@ -155,9 +155,9 @@ def parse(output, count):
 
 
 def pick_agent(choice, which=shutil.which):
-    """The main AI model from Settings. auto or claude: Claude when installed. none, codex or antigravity: no call (module doc)."""
-    if choice not in ('auto', 'none', *AGENTS, 'antigravity'):
-        raise ValueError('Choose auto, none, claude, codex or antigravity.')
+    """The main AI model from Settings. auto or claude: Claude when installed. none or codex: no call (module doc)."""
+    if choice not in ('auto', 'none', *AGENTS):
+        raise ValueError('Choose auto, none, claude or codex.')
     executable = which('claude') if choice in ('auto', 'claude') else None
     return ('claude', executable) if executable else (None, None)
 
@@ -186,8 +186,7 @@ class Router:
         found = places(entries, all_groups, folder_of)
         if agent is None:
             why = {'none': 'No AI model is set for Tether.',
-                   'codex': 'Tether chooses places only with Claude, and the main AI model is Codex.',
-                   'antigravity': 'Tether chooses places only with Claude, and the main AI model is Antigravity.'}
+                   'codex': 'Tether chooses places only with Claude, and the main AI model is Codex.'}
             return {'place': None, 'source': 'default', 'why': why.get(body.get('agent'), 'Claude is not installed.')}
         if not found:
             return {'place': None, 'source': 'default', 'why': 'There is no other place yet.'}
