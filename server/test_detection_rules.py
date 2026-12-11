@@ -45,7 +45,7 @@ ORIGINALS = [
     ('terminal_input', ('antigravity', 'AGY_PANEL_FOOTER'), 'AGY_PANEL_FOOTER',
      r'(?P<help>Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close)|(?P<usage>↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close)', 0),
     ('terminal_input', ('antigravity', 'AGY_PANEL_MODEL_STATUS'), 'AGY_PANEL_MODEL_STATUS', r' {2,}\S(?:.*\S)? · [a-z]+(?: · [1-9]\d* task\(s\) · /tasks)?', 0),
-    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {1,2}\S', 0),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {2}\S', 0),
     ('terminal_input', ('antigravity', 'AGY_STATUS_TIP'), 'AGY_STATUS_TIP', r'^└ Tip: ', 0),
     ('terminal_input', ('antigravity', 'AGY_QUEUED_LAST'), 'AGY_QUEUED_LAST', r'^▸ .*\(alt\+m to send immediately\)$', 0),
     ('terminal_input', ('antigravity', 'AGY_TASK_ROW'), 'AGY_TASK_ROW', r'^  ● \[\d{2}:\d{2}:\d{2}\] \S', 0),

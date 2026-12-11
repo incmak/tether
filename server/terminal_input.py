@@ -3412,6 +3412,8 @@ AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
 def agy_screen_changed(entry=None):
     version = _agent_version(entry) if entry else None
     if version:
+        if version == AGY_CHECKED_VERSION:
+            return f' Tether does not recognize this Antigravity CLI {version} screen.'
         return (f' Antigravity CLI {version} may have changed the screen. '
                 f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
     return AGY_SCREEN_CHANGED
@@ -3643,24 +3645,22 @@ def _antigravity_footer_hint(footer):
     return hint[1] if hint else None
 
 
-_AGY_STEP_STYLES = (
-    # agy 1.5.29 (fixtures/antigravity_1.5.29_tasks): "  ⎿  ✓ ...", "     ● ...", optional "     ⋮ N more".
-    (re.compile(r'^  ⎿  [✓●○–✗] \S'), re.compile(r'^     [✓●○–✗] \S'), re.compile(r'^     ⋮ [1-9]\d* more$')),
-    # agy 1.5.28 (B1310 screenshot): "└ ✓ ...", "  ● ...", optional "  ⋮ N more".
-    (re.compile(r'^└ [✓●○–✗] \S'), re.compile(r'^  [✓●○–✗] \S'), re.compile(r'^  ⋮ [1-9]\d* more$')),
-)
+# Verified agy 1.5.29 update_steps checklist (fixtures/antigravity_1.5.29_tasks):
+# "  ⎿  ✓ ...", "     ● ...", optional "     ⋮ N more".
+_AGY_STEP_HEAD = re.compile(r'^  ⎿  [✓●○–✗] \S')
+_AGY_STEP_ITEM = re.compile(r'^     [✓●○–✗] \S')
+_AGY_STEP_MORE = re.compile(r'^     ⋮ [1-9]\d* more$')
 
 
 def _antigravity_steps_top(rows, index):
     """If rows[:index + 1] ends with a verified update_steps checklist, return the row index above its header."""
-    for head_re, item_re, more_re in _AGY_STEP_STYLES:
-        cursor = index
-        if cursor >= 0 and more_re.fullmatch(rows[cursor]):
-            cursor -= 1
-        while cursor >= 0 and item_re.match(rows[cursor]):
-            cursor -= 1
-        if cursor >= 0 and head_re.match(rows[cursor]):
-            return cursor - 1
+    cursor = index
+    if cursor >= 0 and _AGY_STEP_MORE.fullmatch(rows[cursor]):
+        cursor -= 1
+    while cursor >= 0 and _AGY_STEP_ITEM.match(rows[cursor]):
+        cursor -= 1
+    if cursor >= 0 and _AGY_STEP_HEAD.match(rows[cursor]):
+        return cursor - 1
     return None
 
 

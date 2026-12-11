@@ -729,15 +729,16 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                     self.assertEqual(terminal.antigravity_panel([r.rstrip() for r in rows]),
                                      {'name': 'tasks', 'keys': ('Up', 'Down', 'Left', 'Right', 'Enter')})
 
-    def test_1528_steps_checklist_layout_reads_as_working_not_attention(self):
+    def test_captured_steps_checklist_layout_reads_as_working_and_refuses_uncaptured_indent(self):
         rule = '─' * 68
         screen = '\n'.join([
             '● Running (python3 probe.py) (ctrl+o to expand)',
-            '⣿ 1/5 steps · Running command... 16s',
-            '└ ✓ Create worktree and inspect existing code',
-            '  ● Capture agy 1.5.28 commands and live behavior',
-            '  ○ Add command fixtures, data, and UI/server routing',
-            '  ⋮ 2 more',
+            '⣿  1/5 steps · Running command... 16s',
+            '  ⎿  ✓ Create worktree and inspect existing code',
+            '     ● Capture agy 1.5.28 commands and live behavior',
+            '     ○ Add command fixtures, data, and UI/server routing',
+            '     ○ Add unit tests and verify live behavior',
+            '     ○ Run UI checks, screenshots, commit, and write NOTES.md',
             rule,
             '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
             rule,
@@ -745,7 +746,7 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
         ])
         rows = screen.splitlines()
         self.assertIsNone(terminal.antigravity_input_box(rows))
-        self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), (7, 8))
+        self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), (8, 9))
         self.assertIs(terminal.antigravity_screen_working(screen), True)
         self.assertIs(terminal.antigravity_stop_state(screen), True)
         self.assertFalse(terminal._has_input_hint(rows, 'antigravity'))
@@ -756,6 +757,17 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             now[0] += terminal.ATTENTION_DELAY + 1
             status = terminal._live_status(self.entry, self.run, screen)
         self.assertEqual(status, {'state': 'Working', 'approval': None})
+
+        # Uncaptured 1-space spinner or column-0 "└" checklist layout must be refused.
+        for label, bad_screen in (
+            ('one-space spinner', screen.replace('⣿  1/5', '⣿ 1/5', 1)),
+            ('col-0 box drawing header', screen.replace('  ⎿  ✓', '└ ✓', 1).replace('\n     ', '\n  ')),
+        ):
+            with self.subTest(case=label):
+                bad_rows = bad_screen.splitlines()
+                self.assertIs(terminal.antigravity_screen_working(bad_screen), False)
+                self.assertIsNone(terminal.antigravity_stop_state(bad_screen))
+                self.assertIsNone(terminal.antigravity_input_box(bad_rows, busy_ok=True))
 
     def test_unknown_task_and_step_rows_are_refused(self):
         # Orphan "  ↓ 2 more" without task rows above it must be refused.
@@ -825,6 +837,13 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             with (patch.object(server_paths, 'CACHE', root),
                   patch.object(antigravity, 'CACHE', root / 'antigravity'),
                   patch.object(antigravity.procinfo, 'start_ms', return_value=0)):
+                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.29',
+                                            'agent_state': 'idle'})
+                self.assertEqual(terminal._agent_version(self.entry), '1.5.29')
+                same_detail = terminal.agy_screen_changed(self.entry)
+                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.5.29 screen.')
+                self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(same_detail))
+
                 antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.30',
                                             'agent_state': 'idle'})
                 self.assertEqual(terminal._agent_version(self.entry), '1.5.30')
