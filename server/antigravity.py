@@ -551,7 +551,9 @@ def ensure_status_line(home=None, *, binary=_UNSET, script=None):
         return False
     if not isinstance(data, dict) or 'statusLine' in data:
         return False
-    script_path = Path(script) if script is not None else Path(__file__).resolve().with_name('antigravity_status.py')
+    # Keep the path as loaded (not resolved): a release install runs from the stable `current` link, as install.py
+    # writes it, so the status line survives an update that replaces releases/<version>/.
+    script_path = Path(script) if script is not None else Path(os.path.abspath(__file__)).with_name('antigravity_status.py')
     data['statusLine'] = {
         'type': 'command',
         'command': shlex.join([sys.executable, str(script_path)]),
