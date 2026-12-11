@@ -161,10 +161,12 @@ class WriteTests(Base):
             roles.set_role('critical', choice('codex', model='gpt-z'))
         self.assertFalse((paths.CONFIG / 'roles.json').exists())
 
-    def test_antigravity_works_on_review_and_advice_and_waits_only_on_lane_and_background(self):
-        for role in ('lane', 'background'):
-            with self.subTest(role=role), self.assertRaises(roles.RoleError):
-                roles.set_role(role, choice('antigravity', **({'fast': False} if role == 'lane' else {})))
+    def test_antigravity_works_on_review_advice_and_background_and_waits_only_on_lane(self):
+        with self.assertRaises(roles.RoleError):
+            roles.set_role('lane', choice('antigravity', fast=False))
+        roles.set_role('background', choice('antigravity'))
+        self.assertEqual(roles.read()['roles']['background']['agent'], 'antigravity')
+        self.assertEqual(prefs_sync.load()['prefs']['mainModel'], 'antigravity')
         for role in ('advisor', 'second', 'critical', 'normal', 'light'):
             with self.subTest(role=role):
                 roles.set_role(role, choice('antigravity', 'google', 'gemini-4-neon', 'high'))

@@ -58,7 +58,7 @@ MAX_USD = 1000.0
 AGENTS = {
     'new-tabs': ('last', 'claude', 'codex', 'antigravity'),
     'test': ('same', 'claude', 'codex', 'antigravity'),
-    'background': ('auto', 'claude', 'codex', 'none'),
+    'background': ('auto', 'claude', 'codex', 'antigravity', 'none'),
     'lane': ('codex',),
     'advisor': ('claude', 'codex', 'antigravity', 'none'),
     'second': ('claude', 'codex', 'antigravity', 'none'),

@@ -17,8 +17,10 @@ BODY_LIMIT = 4 * 1024 * 1024
 # The local model runs on the CPU. Output tokens cost most, so the reply is one short line per group.
 MODEL_TIMEOUT = 90
 AGENT_TIMEOUT = 45
-# Agent CLIs in the order Automatic tries them. Add a new agent here and in agent_output.
-AGENTS = ('claude', 'codex')
+# Agent CLIs in the order Automatic tries them. Add a new agent here, in BINARIES, and in run_agent.
+AGENTS = ('claude', 'codex', 'antigravity')
+BINARIES = {'claude': 'claude', 'codex': 'codex', 'antigravity': 'agy'}
+AGY_PROMPT_LIMIT = 100 * 1024
 CODEX_OFF = ('hooks', 'plugins', 'apps', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
              'shell_tool', 'multi_agent', 'image_generation', 'view_image', 'skill_mcp_dependency_install',
              'tool_suggest', 'memories')
@@ -187,26 +189,71 @@ def isolated_codex_command(executable):
             '-c', 'model_reasoning_effort=low']
 
 
+def agy_fast_model():
+    """Prefer a low-cost Gemini model on the Google sign-in for short background jobs."""
+    import antigravity_models
+    try:
+        rows = antigravity_models.models(None)
+    except Exception:
+        rows = []
+    ids = [row['id'] for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str)]
+    for wanted in ('gemini-4-hydrogen-low', 'gemini-4-carbon-low'):
+        if wanted in ids:
+            return wanted
+    for model_id in ids:
+        if model_id.endswith('-low'):
+            return model_id
+    return 'gemini-4-hydrogen-low'
+
+
+def isolated_agy_command(executable, prompt_text, timeout):
+    """Headless agy -p on the free Google sign-in only (never Gemini API key or Vertex)."""
+    import antigravity_provider
+    if antigravity_provider._choice()[0] != 'google' or not antigravity_provider.google_ready():
+        raise ValueError('Antigravity background jobs require Google sign-in.')
+    if len(prompt_text.encode('utf-8')) > AGY_PROMPT_LIMIT:
+        raise ValueError('Prompt too large for Antigravity print mode.')
+    model = agy_fast_model()
+    return [executable, '--mode', 'plan', '--disable-slash-commands', '--output-format', 'text',
+            '--print-timeout', f'{max(1, int(timeout))}s', '--model', model, f'-p={prompt_text}']
+
+
+def agy_clean_env(base=None):
+    import antigravity
+    source = os.environ if base is None else base
+    return {key: value for key, value in source.items() if key not in antigravity._GEMINI_STRIP_ENV}
+
+
 def run_agent(agent, executable, prompt, content, timeout, started=None):
     """One tool-free, settings-free agent CLI call in a fresh temporary folder. started(process) lets a caller kill a
     call that a newer one replaces. A timeout kills the whole process group."""
     with tempfile.TemporaryDirectory(prefix='tether-ask-') as folder:
         outfile = Path(folder) / 'groups.txt'
+        extra_kwargs = {}
         if agent == 'claude':
             command = [executable, '-p', '--model', 'haiku', '--tools', '', '--setting-sources', '',
                        '--settings', '{"disableAllHooks":true}', '--disable-slash-commands',
                        '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
                        '--no-session-persistence', '--system-prompt', prompt]
             model_input_text = content
+            stdin = subprocess.PIPE
+            stdout = subprocess.PIPE
+        elif agent == 'antigravity':
+            command = isolated_agy_command(executable, prompt + '\n\n' + content, timeout)
+            model_input_text = None
+            stdin = subprocess.DEVNULL
+            stdout = subprocess.PIPE
+            extra_kwargs['env'] = agy_clean_env()
         else:
             # The isolated command pins the ChatGPT plan. Send nothing when the user moved Codex to another provider.
             if codex_provider.chosen() != 'plan' or codex_provider.default_provider() != 'openai':
                 raise ValueError('Codex runs on another provider.')
             command = [*isolated_codex_command(executable), '-o', str(outfile), '-']
             model_input_text = prompt + '\n\n' + content
-        process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE if agent == 'claude' else subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+            stdin = subprocess.PIPE
+            stdout = subprocess.DEVNULL
+        process = subprocess.Popen(command, cwd=folder, stdin=stdin, stdout=stdout,
+                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True, **extra_kwargs)
         if started:
             started(process)
         try:
@@ -220,7 +267,7 @@ def run_agent(agent, executable, prompt, content, timeout, started=None):
             raise
         if process.returncode:
             raise ValueError('The agent did not answer.')
-        return output if agent == 'claude' else outfile.read_text(encoding='utf-8')
+        return output if agent in ('claude', 'antigravity') else outfile.read_text(encoding='utf-8')
 
 
 def agent_output(agent, executable, entries, prompt=PROMPT):
@@ -241,8 +288,8 @@ def suggest(body):
         return _result([], entries, kind, 'folder')
     try:
         if agent == 'auto':
-            agent = next((name for name in AGENTS if shutil.which(name)), None)
-        executable = shutil.which(agent) if agent in AGENTS else None
+            agent = next((name for name in AGENTS if shutil.which(BINARIES[name])), None)
+        executable = shutil.which(BINARIES[agent]) if agent in AGENTS else None
         if executable:
             output = agent_output(agent, executable, entries, prompt)
             return _result(output_groups(output, entries, prefix, kind), entries, kind, agent)

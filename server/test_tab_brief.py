@@ -506,5 +506,26 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(row['brief']['name'], 'Files search')
 
 
+class AntigravityGenerate(unittest.TestCase):
+    def test_antigravity_google_tab_generates_brief_and_paid_agy_does_not(self):
+        import antigravity_models
+        import antigravity_provider
+        self.assertEqual(tab_brief.provider({'agent': 'antigravity'}), 'agy-google')
+        self.assertEqual(tab_brief.provider({'agent': 'antigravity', 'agy_credential': 'vertex'}), 'agy-paid')
+        with self.assertRaisesRegex(RuntimeError, 'paid Antigravity'):
+            tab_brief.generate({'agent': 'antigravity', 'agy_credential': 'vertex'}, [('Fix bug', 'Done.')])
+        proc = mock.Mock(returncode=0, communicate=mock.Mock(
+            return_value=('{"name": "Fix Gemini bug", "description": "Resolves background brief handling."}', None)))
+        popen = mock.Mock(return_value=proc)
+        with (mock.patch.object(antigravity_provider, 'agy_binary', return_value='/bin/agy'),
+              mock.patch.object(antigravity_provider, '_choice', return_value=('google', False)),
+              mock.patch.object(antigravity_provider, 'google_ready', return_value=True),
+              mock.patch.object(antigravity_models, 'models', return_value=[{'id': 'gemini-4-hydrogen-low'}])):
+            brief = tab_brief.generate({'agent': 'antigravity'}, [('Fix bug', 'Done.')], popen=popen)
+        self.assertEqual(brief['name'], 'Fix Gemini bug')
+        self.assertIn('--model', popen.call_args.args[0])
+        self.assertEqual(popen.call_args.args[0][popen.call_args.args[0].index('--model') + 1], 'gemini-4-hydrogen-low')
+
+
 if __name__ == '__main__':
     unittest.main()

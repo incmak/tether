@@ -131,8 +131,8 @@ def suggest(body):
     agent = info['agent']
     try:
         if agent == 'auto':
-            agent = next((name for name in suggest_groups.AGENTS if shutil.which(name)), None)
-        executable = shutil.which(agent) if agent in suggest_groups.AGENTS else None
+            agent = next((name for name in suggest_groups.AGENTS if shutil.which(suggest_groups.BINARIES[name])), None)
+        executable = shutil.which(suggest_groups.BINARIES[agent]) if agent in suggest_groups.AGENTS else None
         if executable:
             names = pick(agent_output(agent, executable, prompt, content).splitlines(), info)
             if names:

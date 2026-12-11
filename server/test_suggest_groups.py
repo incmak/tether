@@ -144,12 +144,43 @@ class SuggestGroupsTests(unittest.TestCase):
         self.popen.assert_not_called()
 
     def test_main_agent_not_installed_uses_local_model(self):
-        for main in ('claude', 'codex'):
+        for main, binary in (('claude', 'claude'), ('codex', 'codex'), ('antigravity', 'agy')):
             with self.subTest(main=main):
                 self.which.reset_mock()
                 self.reply('Project: 6 9')
                 self.assertEqual(suggest_groups.suggest({'sessions': self.entries, 'agent': main})['source'], 'llm')
-                self.which.assert_called_once_with(main)
+                self.which.assert_called_once_with(binary)
+        self.popen.assert_not_called()
+
+    def test_antigravity_uses_headless_print_mode_on_google_signin_only(self):
+        import antigravity_models
+        import antigravity_provider
+        self.which.side_effect = lambda name: '/bin/agy' if name == 'agy' else None
+        self.popen.side_effect = self.agent_process
+        with (patch.object(antigravity_provider, '_choice', return_value=('google', False)),
+              patch.object(antigravity_provider, 'google_ready', return_value=True),
+              patch.object(antigravity_models, 'models',
+                           return_value=[{'id': 'gemini-4-neon-high'}, {'id': 'gemini-4-hydrogen-low'}]),
+              patch.dict(os.environ, {'GEMINI_API_KEY': 'secret', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/sa.json'})):
+            result = suggest_groups.suggest({'sessions': self.entries, 'agent': 'antigravity'})
+        self.assertEqual(result['source'], 'antigravity')
+        command = self.popen.call_args.args[0]
+        self.assertEqual(command[:7], ['/bin/agy', '--mode', 'plan', '--disable-slash-commands',
+                                       '--output-format', 'text', '--print-timeout'])
+        self.assertIn('--model', command)
+        self.assertEqual(command[command.index('--model') + 1], 'gemini-4-hydrogen-low')
+        self.assertTrue(command[-1].startswith('-p='))
+        env = self.popen.call_args.kwargs['env']
+        self.assertNotIn('GEMINI_API_KEY', env)
+        self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', env)
+        # Paid provider (Gemini API key) or signed-out Google refuses and falls back to local model.
+        self.popen.reset_mock()
+        for choice_val, ready in ((('gemini', True), True), (('google', False), False)):
+            with (self.subTest(choice=choice_val, ready=ready),
+                  patch.object(antigravity_provider, '_choice', return_value=choice_val),
+                  patch.object(antigravity_provider, 'google_ready', return_value=ready)):
+                self.reply('Project: 6 9')
+                self.assertEqual(suggest_groups.suggest({'sessions': self.entries, 'agent': 'antigravity'})['source'], 'llm')
         self.popen.assert_not_called()
 
     def test_codex_command_uses_luna_model_when_available(self):

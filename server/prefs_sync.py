@@ -155,7 +155,7 @@ def _validate_changes(changes):
             raise ValueError('Invalid preference: groupBy.')
         if key == 'waitingOrder' and value not in ('oldest', 'newest'):
             raise ValueError('Invalid preference: waitingOrder.')
-        if key == 'mainModel' and value not in ('auto', 'none', 'claude', 'codex'):
+        if key == 'mainModel' and value not in ('auto', 'none', 'claude', 'codex', 'antigravity'):
             raise ValueError('Invalid preference: mainModel.')
         if key == 'sidebarUsageHidden':
             if not (len(value) <= 64 and all(isinstance(item, str) and 0 < len(item) <= 128 for item in value)
