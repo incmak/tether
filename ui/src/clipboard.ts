@@ -4,7 +4,7 @@ export async function copyText(text: string): Promise<void> {
     if (navigator.clipboard) { await navigator.clipboard.writeText(text); return }
   } catch { /* Try the browser's native copy command. */ }
   const previous = document.activeElement
-  const selection = window.getSelection()
+  const selection = document.getSelection?.() ?? null  // document, not window: also present in the unit-test DOM stubs
   const ranges = selection && !selection.isCollapsed
     ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index).cloneRange())
     : []

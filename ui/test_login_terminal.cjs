@@ -177,10 +177,10 @@ async function main() {
   const native = load('src/clipboard.ts', {}, { navigator: { clipboard: { writeText: async value => copied.push(value) } } }).copyText
   await native(url); assert.equal(copied[0], url)
   let removed = false, restored = false, selected = false
-  class Element { focus() { restored = true } }
+  class Element { isConnected = true; focus() { restored = true } }
   const fallback = load('src/clipboard.ts', {}, { navigator: {}, HTMLElement: Element, document: {
     activeElement: new Element(), body: { append() {} }, execCommand: command => command === 'copy',
-    createElement: () => ({ style: {}, select() { selected = true }, remove() { removed = true } }),
+    createElement: () => ({ style: {}, dataset: {}, select() { selected = true }, remove() { removed = true } }),
   } }).copyText
   await fallback(url); assert.ok(removed && restored && selected)
   console.log('PASS Clipboard API and HTTP native-copy fallback')
