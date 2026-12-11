@@ -1,4 +1,5 @@
 """Agent-started Antigravity tabs run in full auto inside agy's sandbox (Mak 2026-12-11, 1A)."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import unittest
 from unittest import mock
 
