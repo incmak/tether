@@ -171,8 +171,8 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
 }
 
 /** The "When" field: typed text, its parsed time below it, and quick picks that fill it. */
-function WhenField({ id, when, onChange, schedule, now, label, picks }: {
-  id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]
+function WhenField({ id, when, onChange, schedule, now, label, picks, disabled = false }: {
+  id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]; disabled?: boolean
 }) {
   const value = when.text
   const { time, previewTime, invalid, pending, checkingOffset, offline, estimateZone, error, retry } = schedule
@@ -185,12 +185,12 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
       : fullLabel(previewTime.due, previewTime.due_local, previewTime.due_local?.zone))
   return <div className="reminder-when">
     <label htmlFor={id}>When <span className="reminder-zone">({label})</span></label>
-    <input id={id} ref={input} type="text" value={value} autoComplete="off" enterKeyHint="done" placeholder="tomorrow 10:00, in 2 h, fri 18:00"
+    <input id={id} ref={input} type="text" value={value} disabled={disabled} autoComplete="off" enterKeyHint="done" placeholder="tomorrow 10:00, in 2 h, fri 18:00"
       aria-describedby={hint} aria-invalid={invalid} onChange={event => onChange({ text: event.target.value })} />
     <p id={hint} className={invalid || error ? 'reminder-parsed bad' : 'reminder-parsed'} aria-live="polite">{message}</p>
-    {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
+    {error && <button type="button" className="secondary sm" disabled={disabled} onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
-      {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
+      {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick" disabled={disabled}
         aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => {
           const steady = performance.now()
           const click = 'due' in pick.schedule ? capturePickClick(steady) : undefined
@@ -204,27 +204,27 @@ const UNITS: RepeatUnit[] = ['day', 'week', 'month', 'year']
 
 /** Repeat: a menu of common rules; Custom adds "Every [N] [unit]" below it, with the rule in words.
  *  rule: the kept rule of an edit whose time stays, so a clamped copy (28 Feb of a 31st series) still names the 31st. */
-function RepeatField({ id, value, at, local, rule, onChange }: {
-  id: string; value: RepeatChoice; at: number | null; local?: WallOffset | null; rule?: RepeatRule | null; onChange: (value: RepeatChoice) => void
+function RepeatField({ id, value, at, local, rule, onChange, disabled = false }: {
+  id: string; value: RepeatChoice; at: number | null; local?: WallOffset | null; rule?: RepeatRule | null; onChange: (value: RepeatChoice) => void; disabled?: boolean
 }) {
   const custom = value.pick === 'custom'
   const valid = choiceValid(value)
   const hint = `${id}-every-hint`
   return <div className="reminder-repeat-field">
     <span className="reminder-field-label" id={`${id}-label`}>Repeat</span>
-    <SelectMenu id={id} value={value.pick} label="Repeat" minWidth={240} className="sm-field reminder-repeat-select"
+    <SelectMenu id={id} value={value.pick} label="Repeat" minWidth={240} disabled={disabled} className="sm-field reminder-repeat-select"
       icon={<RepeatIcon size={14} aria-hidden="true" />} options={repeatOptions(at, rule, value.pick, local)} onChange={next => onChange({ ...value, pick: next as RepeatPick })} />
     {custom && <div className="reminder-every" role="group" aria-labelledby={`${id}-every-label`}>
       <span id={`${id}-every-label`}>Every</span>
-      <input id={`${id}-every`} type="number" inputMode="numeric" min={1} max={INTERVAL_MAX[value.unit]} step={1} aria-label="Repeat every"
+      <input id={`${id}-every`} type="number" inputMode="numeric" min={1} max={INTERVAL_MAX[value.unit]} step={1} disabled={disabled} aria-label="Repeat every"
         aria-describedby={hint} aria-invalid={!valid} value={Number.isNaN(value.interval) ? '' : value.interval}
         onChange={event => onChange({ ...value, interval: event.target.value === '' ? NaN : Number(event.target.value) })} />
-      <SelectMenu id={`${id}-unit`} value={value.unit} label="Repeat unit" minWidth={140} className="sm-field reminder-unit-select"
+      <SelectMenu id={`${id}-unit`} value={value.unit} label="Repeat unit" minWidth={140} disabled={disabled} className="sm-field reminder-unit-select"
         options={UNITS.map(unit => ({ value: unit, label: unitName(unit, Number.isNaN(value.interval) ? 2 : value.interval) }))}
         onChange={next => onChange({ ...value, unit: next as RepeatUnit })} />
     </div>}
     {custom && value.unit === 'month' && <label className="reminder-link-tab reminder-every-last">
-      <input type="checkbox" checked={value.lastDay} aria-describedby={hint} onChange={event => onChange({ ...value, lastDay: event.target.checked })} />
+      <input type="checkbox" checked={value.lastDay} disabled={disabled} aria-describedby={hint} onChange={event => onChange({ ...value, lastDay: event.target.checked })} />
       On the last day of the month
     </label>}
     {custom && <p id={hint} className={valid ? 'reminder-parsed reminder-every-hint' : 'reminder-parsed reminder-every-hint bad'} aria-live="polite">
@@ -407,6 +407,8 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
   const [repeat, setRepeat] = useState<RepeatChoice>(NO_REPEAT)
   const [linkTab, setLinkTab] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [savedCount, setSavedCount] = useState(0)
+  const refocusAfterSave = useRef(false)
   const [problem, setProblem] = useState('')
   const [notice, setNotice] = useState('')
   useOutboxNotice('reminders', setNotice)
@@ -415,6 +417,12 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<unknown> }>(null)
   const textRef = useRef<HTMLTextAreaElement>(null)
   const ids = useId()
+  useEffect(() => {
+    if (!saving && refocusAfterSave.current) {
+      refocusAfterSave.current = false
+      textRef.current?.focus()
+    }
+  }, [saving, savedCount])
   useEffect(() => {
     if (!undo) return
     const timer = window.setTimeout(() => setUndo(null), UNDO_MS)
@@ -452,7 +460,8 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
       const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim(), elapsedPick?.click)
       if (result.queued) setNotice('Saved on this device. Tether sends it when the server answers. It cannot remind you until then.')
       setText(''); setWhen(EMPTY); setRepeat(NO_REPEAT); setLinkTab(false)
-      textRef.current?.focus()
+      refocusAfterSave.current = true
+      setSavedCount(count => count + 1)
     } catch (error) {
       if (isClockRefusal(error)) setNow(nowSeconds())
       setProblem(errorText(error))
@@ -510,15 +519,15 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
     <p className="sheet-sub sheet-note">Tether notifies you at the time, like an urgent ask. Times are in {zoneName}{zoneName === zone ? '' : ` (${zone})`}.</p>
     <form className="reminder-add" onSubmit={add} aria-label="New reminder">
       <label htmlFor={`${ids}-text`}>Remind me to</label>
-      <textarea id={`${ids}-text`} ref={textRef} rows={2} maxLength={TEXT_LIMIT} value={text} placeholder="Check the deploy"
+      <textarea id={`${ids}-text`} ref={textRef} rows={2} maxLength={TEXT_LIMIT} value={text} disabled={saving} placeholder="Check the deploy"
         onChange={event => setText(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void add(event) }} />
-      <WhenField id={`${ids}-when`} when={when} onChange={next => {
+      <WhenField id={`${ids}-when`} when={when} disabled={saving} onChange={next => {
         setNow(nowSeconds())
         setWhen(next)
       }} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
-      <RepeatField id={`${ids}-repeat`} value={repeat} at={schedule.previewTime?.due ?? null} local={schedule.time?.due_local} onChange={setRepeat} />
-      {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} onChange={event => setLinkTab(event.target.checked)} />
+      <RepeatField id={`${ids}-repeat`} value={repeat} disabled={saving} at={schedule.previewTime?.due ?? null} local={schedule.time?.due_local} onChange={setRepeat} />
+      {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} disabled={saving} onChange={event => setLinkTab(event.target.checked)} />
         <span>Link to this tab: {chatTitle(current)}</span></label>}
       <button type="submit" className="primary reminder-submit" disabled={!ready || saving}><BellRing size={15} aria-hidden="true" />{saving ? 'Adding…' : 'Add reminder'}</button>
     </form>
