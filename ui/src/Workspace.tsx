@@ -48,8 +48,11 @@ export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choi
 }
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-// Targets that do their own thing on a click. A click anywhere else in a window puts the caret in its message box.
-const OWN_CLICK = 'a[href], button, input, textarea, select, summary, label, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="tab"], [role="option"], dialog, [draggable="true"]'
+// Targets that do their own thing on a click, plus selectable chat content.
+// Activating an unfocused window on its title or empty chat area puts the caret in its message box (B1207).
+// Clicking inside the already-focused window or on message text must not hijack focus into the composer,
+// which would expand the compact composer and jump the chat mid-selection or double-click.
+const OWN_CLICK = 'a[href], button, input, textarea, select, summary, label, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="tab"], [role="option"], dialog, [draggable="true"], [data-msg-id], .assistant-message, .user-message, .peer-message, .terminal-block, .shell-command, .shell-output, .status-content, .choice-text, .tool-row, .notice-line, .watch-row, .working-line, .notice-stack, pre, code'
 
 function focusComposer(slot: Element) {
   const box = slot.querySelector<HTMLTextAreaElement>('.composer textarea')
@@ -99,10 +102,10 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
     const first = activating.current === index
     activating.current = null
     // Keyboard clicks (detail 0) keep their action: the Tab key already moved the focus into this window.
-    if (event.detail === 0 || event.button !== 0) return
+    if (!first || event.detail === 0 || event.button !== 0) return
     const target = event.target as Element
     const touch = pressType.current === 'touch'
-    if (first && target.closest('.chat-title')) {
+    if (target.closest('.chat-title')) {
       event.preventDefault()
       event.stopPropagation()
       if (!touch) focusComposer(event.currentTarget)

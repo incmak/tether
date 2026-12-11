@@ -298,6 +298,7 @@ export function CopyButton({ text, label, className = 'icon-button', wide = fals
   const [done, setDone] = useState<'' | 'ok' | 'fail'>('')
   useEffect(() => { if (!done) return; const timer = setTimeout(() => setDone(''), 1500); return () => clearTimeout(timer) }, [done])
   return <button type="button" className={className} aria-label={done === 'ok' ? 'Copied' : label} title={label}
+    onMouseDown={event => event.preventDefault()}
     onClick={() => copyText(typeof text === 'string' ? text : text()).then(() => setDone('ok'), () => setDone('fail'))}>
     {done === 'ok' ? <Check size={16} /> : <Copy size={16} />}{className !== 'icon-button' && <span>{done === 'ok' ? 'Copied' : done === 'fail' ? 'Failed' : wide ? shown ?? label : 'Copy'}</span>}
   </button>
