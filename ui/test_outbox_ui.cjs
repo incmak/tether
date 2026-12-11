@@ -88,11 +88,19 @@ async function open(t, browser, origin, info, options = {}) {
   })
   t.after(() => context.close())
   await context.addCookies([{ ...info.cookie, url: origin }])
-  await context.addInitScript(({ pane, fallback }) => {
+  await context.addInitScript(({ pane, fallback, paused }) => {
     if (fallback) Object.defineProperty(navigator, 'locks', { value: undefined })
+    if (paused) {
+      // Chromium's native AbortSignal.timeout ignores Playwright's fake clock; bind it to setTimeout.
+      AbortSignal.timeout = ms => {
+        const controller = new AbortController()
+        setTimeout(() => controller.abort(new DOMException('signal timed out', 'TimeoutError')), ms)
+        return controller.signal
+      }
+    }
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: pane, theme: 'light', voiceOff: true }))
-  }, { pane: info.pane, fallback: !!options.fallback })
+  }, { pane: info.pane, fallback: !!options.fallback, paused: !!options.paused })
   // paused: the outbox timers (the 30 s interval and the first-send timer) never fire on their own, so a test that
   // counts sends only sees its own wakes. The calls go to the context before the page exists: Playwright then replays
   // them in the new document, and a replayed pause sets the time without a fast-forward, so a slow runner cannot
@@ -604,7 +612,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
   for (const status of [500, 401]) {
     await t.test(`A late first-send ${status} cannot override a successful replay`, async t => {
       const { origin, fault, attempts } = await proxy(t, info)
-      const { context, page, sheet } = await open(t, browser, origin, info)
+      const { context, page, sheet } = await open(t, browser, origin, info, { paused: true })
       const first = await holdPost(page, route)
       const text = `Resolve the late ${status} in the other tab`
       await add(sheet, text)
@@ -629,7 +637,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
 
   await t.test('A first POST released after another tab discards gets a definite rejection', async t => {
     const { origin, fault } = await proxy(t, info)
-    const { page, context, sheet } = await open(t, browser, origin, info)
+    const { page, context, sheet } = await open(t, browser, origin, info, { paused: true })
     const text = 'Do not send after discarding'
     const held = await holdPost(page, route)
     await add(sheet, text)
@@ -661,9 +669,8 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
 
   await t.test('A late lease holder gets the receipt after the new holder removes the row', async t => {
     const { origin, attempts } = await proxy(t, info)
-    const { context, page } = await open(t, browser, origin, info, { fallback: true })
     const now = Date.now()
-    await page.clock.setFixedTime(now)
+    const { context, page } = await open(t, browser, origin, info, { fallback: true, paused: true, time: now })
     const text = 'One reminder when the lease expires'
     const entry = pending(route, { text, due: now / 1000 + 3600 }, text)
     const first = await holdPost(page, route)
