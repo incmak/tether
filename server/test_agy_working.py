@@ -14,6 +14,7 @@ from prompt_actions import plain
 FIXTURES = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.22_working'
 BUSY_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_busy')
 TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
+TASK_1529_FIXTURES = FIXTURES.with_name('antigravity_1.5.29_tasks')
 QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
 VERTEX_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_vertex')
 
@@ -656,3 +657,182 @@ class AntigravityQueue1525Tests(unittest.TestCase):
         ):
             with self.subTest(case=case), self.assertRaises(terminal.DeliveryUnknown):
                 self.send(screen, screen, self.MESSAGE, history_before=old, change_history=change)
+
+
+class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
+    def setUp(self):
+        self.entry = {'id': '%agy29', 'agent': 'antigravity', 'thread': 'agy29-thread',
+                      'process_start': '1234', 'transcript': 'unused', 'writable': True}
+        self.run = Mock(side_effect=AssertionError('status must not touch tmux'))
+        self.enterContext(patch.object(terminal, 'capture_notices'))
+        self.enterContext(patch.object(terminal, '_attention_seen', {}))
+        self.enterContext(patch.object(terminal.prompt_actions, 'ledger'))
+        self.enterContext(patch.object(terminal.prompt_actions, 'metadata',
+                                       side_effect=AssertionError('status must not read pane metadata')))
+
+    def test_captured_1529_screens_readers_and_attention(self):
+        expected = {
+            'idle_1_task_120': ((16, 17), (16, 17), False, False, 'Idle', None),
+            'idle_1_task_50': ((23, 24), (23, 24), False, False, 'Idle', None),
+            'idle_1_task_draft_120': ((16, 17), (16, 17), False, False, 'Idle', None),
+            'idle_1_long_task_120': ((27, 28), (27, 28), False, False, 'Idle', None),
+            'idle_1_long_task_50': ((27, 28), (27, 28), False, False, 'Idle', None),
+            'idle_3_tasks_120': ((23, 24), (23, 24), False, False, 'Idle', None),
+            'idle_3_tasks_50': ((25, 26), (25, 26), False, False, 'Idle', None),
+            'idle_5_tasks_120': ((18, 19), (18, 19), False, False, 'Idle', None),
+            'busy_no_tasks_120': (None, (12, 13), True, True, 'Working', None),
+            'busy_no_tasks_50': (None, (19, 20), True, True, 'Working', None),
+            'busy_steps_no_tasks_120': (None, (21, 22), True, True, 'Working', None),
+            'busy_steps_no_tasks_50': (None, (29, 30), True, True, 'Working', None),
+            'busy_steps_queued_120': (None, (22, 23), True, True, 'Working', None),
+            'busy_steps_queued_50': (None, (29, 30), True, True, 'Working', None),
+            'busy_turn_with_tasks_120': (None, (25, 26), True, True, 'Working', None),
+            'busy_turn_with_tasks_50': (None, (25, 26), True, True, 'Working', None),
+            'busy_3_tasks_120': (None, (25, 26), True, True, 'Working', None),
+            'busy_3_tasks_50': (None, (25, 26), True, True, 'Working', None),
+            'busy_10steps_5tasks_120': (None, (24, 25), True, True, 'Working', None),
+            'busy_queued_with_tasks_120': (None, (25, 26), True, True, 'Working', None),
+            'busy_queued_with_tasks_50': (None, (25, 26), True, True, 'Working', None),
+            'overlay_tasks_120': (None, None, None, None, 'Idle', 'panel'),
+            'overlay_tasks_50': (None, None, None, None, 'Input needed', 'prompt'),
+            'permission_120': (None, None, None, None, 'Approval', None),
+            'permission_50': (None, None, None, None, 'Approval', None),
+        }
+        paths = sorted(TASK_1529_FIXTURES.glob('*.ansi'))
+        self.assertCountEqual([path.stem for path in paths], expected.keys())
+        for path in paths:
+            with self.subTest(frame=path.name):
+                box, busy_box, working, stop_state, state, attention_reason = expected[path.stem]
+                raw = path.read_text(encoding='utf-8')
+                screen = plain(raw)
+                rows = screen.splitlines()
+                self.assertEqual(terminal.antigravity_input_box(rows), box)
+                self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), busy_box)
+                self.assertIs(terminal.antigravity_screen_working(screen), working)
+                self.assertIs(terminal.antigravity_stop_state(screen), stop_state)
+                now = [100.0]
+                with own_time(terminal, monotonic=lambda: now[0]), patch.object(terminal, 'current_report', return_value={}):
+                    terminal._attention_seen.clear()
+                    terminal._live_status(self.entry, self.run, raw)
+                    now[0] += terminal.ATTENTION_DELAY + 1
+                    status = terminal._live_status(self.entry, self.run, raw)
+                self.assertEqual(status['state'], state)
+                if state == 'Approval':
+                    self.assertTrue(status['approval']['actionable'])
+                    self.assertEqual(status['approval']['answers'], {'approve': 1, 'reject': 4})
+                elif attention_reason is None:
+                    self.assertIsNone(status.get('attention'))
+                    self.assertIsNone(status.get('approval'))
+                else:
+                    self.assertEqual(status['attention']['reason'], attention_reason)
+                if path.stem == 'overlay_tasks_120':
+                    self.assertEqual(terminal.antigravity_panel([r.rstrip() for r in rows]),
+                                     {'name': 'tasks', 'keys': ('Up', 'Down', 'Left', 'Right', 'Enter')})
+
+    def test_1528_steps_checklist_layout_reads_as_working_not_attention(self):
+        rule = '─' * 68
+        screen = '\n'.join([
+            '● Running (python3 probe.py) (ctrl+o to expand)',
+            '⣿ 1/5 steps · Running command... 16s',
+            '└ ✓ Create worktree and inspect existing code',
+            '  ● Capture agy 1.5.28 commands and live behavior',
+            '  ○ Add command fixtures, data, and UI/server routing',
+            '  ⋮ 2 more',
+            rule,
+            '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+            rule,
+            'esc to cancel                            auto · Gemini 4 Neon · high',
+        ])
+        rows = screen.splitlines()
+        self.assertIsNone(terminal.antigravity_input_box(rows))
+        self.assertEqual(terminal.antigravity_input_box(rows, busy_ok=True), (7, 8))
+        self.assertIs(terminal.antigravity_screen_working(screen), True)
+        self.assertIs(terminal.antigravity_stop_state(screen), True)
+        self.assertFalse(terminal._has_input_hint(rows, 'antigravity'))
+        now = [100.0]
+        with own_time(terminal, monotonic=lambda: now[0]), patch.object(terminal, 'current_report', return_value={}):
+            terminal._attention_seen.clear()
+            terminal._live_status(self.entry, self.run, screen)
+            now[0] += terminal.ATTENTION_DELAY + 1
+            status = terminal._live_status(self.entry, self.run, screen)
+        self.assertEqual(status, {'state': 'Working', 'approval': None})
+
+    def test_unknown_task_and_step_rows_are_refused(self):
+        # Orphan "  ↓ 2 more" without task rows above it must be refused.
+        rows = plain(capture('idle_5_tasks_120', TASK_1529_FIXTURES)).rstrip().splitlines()
+        orphan_more = [row for row in rows if not terminal.AGY_TASK_ROW.match(row)]
+        self.assertIsNone(terminal.antigravity_input_box(orphan_more))
+        self.assertIsNone(terminal.antigravity_input_box(orphan_more, busy_ok=True))
+
+        # Unknown row inside the task block must be refused.
+        bad_task = list(rows)
+        task_i = next(i for i, row in enumerate(bad_task) if terminal.AGY_TASK_ROW.match(row))
+        bad_task[task_i] = '  ● [bad] unknown task row'
+        self.assertIsNone(terminal.antigravity_input_box(bad_task))
+        self.assertIsNone(terminal.antigravity_input_box(bad_task, busy_ok=True))
+
+        # Unknown row inside a busy steps block must refuse busy composer & stop state.
+        busy_rows = plain(capture('busy_10steps_5tasks_120', TASK_1529_FIXTURES)).rstrip().splitlines()
+        step_i = next(i for i, row in enumerate(busy_rows) if row.startswith('     ● '))
+        bad_step = busy_rows[:step_i] + ['     ? unexpected step marker'] + busy_rows[step_i + 1:]
+        self.assertIs(terminal.antigravity_screen_working('\n'.join(bad_step)), False)
+        self.assertIsNone(terminal.antigravity_stop_state('\n'.join(bad_step)))
+        self.assertIsNone(terminal.antigravity_input_box(bad_step, busy_ok=True))
+
+        # Orphan "     ⋮ 4 more" without a steps header must refuse.
+        head_i = next(i for i, row in enumerate(busy_rows) if row.startswith('  ⎿  '))
+        no_head = busy_rows[:head_i] + busy_rows[head_i + 1:]
+        self.assertIs(terminal.antigravity_screen_working('\n'.join(no_head)), False)
+        self.assertIsNone(terminal.antigravity_stop_state('\n'.join(no_head)))
+        self.assertIsNone(terminal.antigravity_input_box(no_head, busy_ok=True))
+
+        # Steps header clipped at row 0 (spinner scrolled off top) must read as unknown, not idle or working.
+        clipped = busy_rows[head_i:]
+        self.assertIsNone(terminal.antigravity_screen_working('\n'.join(clipped)))
+        self.assertIsNone(terminal.antigravity_stop_state('\n'.join(clipped)))
+        self.assertIsNone(terminal.antigravity_input_box(clipped, busy_ok=True))
+
+        # Idle chat bullets ending right above the composer stay Idle (not Working or Unknown).
+        idle_rows = plain(capture('idle_1_task_120', TASK_1529_FIXTURES)).rstrip().splitlines()
+        top_rule = idle_rows.index('─' * 120)
+        bullet_idle = idle_rows[:top_rule] + ['  ● bullet in assistant reply', '  ○ second bullet'] + idle_rows[top_rule:]
+        self.assertIs(terminal.antigravity_screen_working('\n'.join(bullet_idle)), False)
+        self.assertIs(terminal.antigravity_stop_state('\n'.join(bullet_idle)), False)
+        self.assertIsNotNone(terminal.antigravity_input_box(bullet_idle))
+
+    def test_read_only_draft_handles_empty_and_nonempty_composers_with_tasks(self):
+        for name in ('idle_1_task_120', 'idle_1_task_50', 'idle_1_long_task_120',
+                     'idle_1_long_task_50', 'idle_3_tasks_120', 'idle_3_tasks_50', 'idle_5_tasks_120'):
+            with self.subTest(frame=name):
+                styled = capture(name, TASK_1529_FIXTURES)
+                self.assertEqual(terminal._captured_draft(self.entry, Mock(), styled, read_only=True), [])
+        draft_styled = capture('idle_1_task_draft_120', TASK_1529_FIXTURES)
+        self.assertEqual(terminal._captured_draft(self.entry, Mock(), draft_styled, read_only=True),
+                         ['draft while task runs'])
+
+    def test_agy_version_from_status_report_and_screen_changed_messages(self):
+        import antigravity
+        import antigravity_status
+        import model_picker
+        import paths as server_paths
+
+        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.5.29')
+        self.assertIn('Antigravity CLI 1.5.29', terminal.AGY_SCREEN_CHANGED)
+        self.assertEqual(terminal.agy_screen_changed({'agent': 'antigravity'}), terminal.AGY_SCREEN_CHANGED)
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            with (patch.object(server_paths, 'CACHE', root),
+                  patch.object(antigravity, 'CACHE', root / 'antigravity'),
+                  patch.object(antigravity.procinfo, 'start_ms', return_value=0)):
+                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.30',
+                                            'agent_state': 'idle'})
+                self.assertEqual(terminal._agent_version(self.entry), '1.5.30')
+                detail = terminal.agy_screen_changed(self.entry)
+                self.assertEqual(
+                    detail,
+                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.',
+                )
+                self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(detail))
+                self.assertTrue(str(terminal.AntigravityStopRefused(None, self.entry)).endswith(detail))
+                self.assertEqual(model_picker._agy_screen_detail(self.entry), detail)

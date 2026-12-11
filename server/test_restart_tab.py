@@ -614,7 +614,7 @@ class RestartTests(unittest.TestCase):
             (True, 'Tether cannot verify the Antigravity input box, so it did not restart the tab. '
              'Open the tab to check. An Antigravity update may have changed its screen.'),
             (False, 'Cannot verify the Antigravity input box on screen. Open the pane in Terminals to see what it shows. '
-             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.'),
+             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.'),
         ]
         for screen in ['>\n', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE[:-1]}\n']:
             self.screen = screen

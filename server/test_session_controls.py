@@ -3096,7 +3096,7 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsNone(model_picker.antigravity_panel(changed))
                 replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
                 run = Mock(side_effect=replay)
-                with self.assertRaisesRegex(model_picker.PickerError, r'did not finish redrawing.*1\.5\.25'):
+                with self.assertRaisesRegex(model_picker.PickerError, r'did not finish redrawing.*1\.5\.29'):
                     model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Down', 'Escape'])
                 self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],

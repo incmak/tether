@@ -99,7 +99,9 @@ def fingerprints():
                                                    # B1304's agy 1.5.28 menu/picker/status captures: test_terminal_input checks them.
                                                    'antigravity_1.5.28_menus',
                                                    # agy 1.5.28 slash command, panel and mode captures.
-                                                   'antigravity_1.5.28_commands'))
+                                                   'antigravity_1.5.28_commands',
+                                                   # B1310's agy 1.5.29 task, step-checklist, busy and approval captures.
+                                                   'antigravity_1.5.29_tasks'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
