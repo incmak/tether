@@ -36,7 +36,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, usageTone, usePlanUsage, useSharedUsage, windowName } from './usage'
+import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -668,7 +668,7 @@ export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuiet
     <footer className="sidebar-footer">
       {!compact && <RunningNow sessions={sessions} selected={selected} onOpen={onOpen} />}
       <UpdateBanner />
-      {!compact && (onSharedUsage ? <SharedUsage onOpen={onSharedUsage} /> : <Usage api={api} />)}
+      {!compact && (onSharedUsage ? <SharedUsage hidden={prefs.sidebarUsageHidden} onOpen={onSharedUsage} /> : <Usage api={api} hidden={prefs.sidebarUsageHidden} />)}
       <div className="footer-row">
         <HostMenu host={host} hosts={prefs.hosts ?? []} onChange={hosts => update(() => ({ hosts }))} />
         {compact && <>{factory}{messageAll}</>}
@@ -1115,35 +1115,36 @@ function Meter({ name, window }: { name: string; window: UsageWindow }) {
   </li>
 }
 
-// A short window name for the sidebar meter: "Week", "Session", "5h", or a scoped row's model ("Fable").
-function shortWindow(window: UsageWindow) {
-  const scoped = /\(([^)]+)\)$/.exec(windowName(window))?.[1]
-  if (window.period === 'weekly_scoped' && scoped) return scoped
-  return ({ weekly: 'Week', session: 'Session', five_hour: '5h' } as Record<string, string>)[window.period ?? ''] ?? window.label
-}
-
-function UsageMeters({ data, onOpen }: { data: UsageData; onOpen: () => void }) {
-  const rows = [['Claude', data.claude], ['Codex', data.codex]] as const
+function UsageMeters({ data, hidden, onOpen }: { data: UsageData; hidden: readonly string[]; onOpen: () => void }) {
+  const reported = sidebarUsageRows(data)
+  if (reported.length) {
+    const visible = visibleSidebarUsageRows(data, hidden)
+    if (!visible.length) return null
+    return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
+      <ul className="usage">
+        {visible.map(row => <Meter key={row.id} name={row.agentName} window={row.window} />)}
+      </ul>
+    </button>
+  }
+  const empty = ['Claude', 'Codex']
   return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
     <ul className="usage">
-      {rows.map(([name, report]) => report?.windows.length
-        ? report.windows.map(window => <Meter key={name + window.label} name={name} window={window} />)
-        : <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
+      {empty.map(name => <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
     </ul>
   </button>
 }
 
-function SharedUsage({ onOpen }: { onOpen: () => void }) {
+function SharedUsage({ hidden, onOpen }: { hidden: readonly string[]; onOpen: () => void }) {
   const data = useSharedUsage()
-  return data ? <UsageMeters data={data} onOpen={onOpen} /> : null
+  return data ? <UsageMeters data={data} hidden={hidden} onOpen={onOpen} /> : null
 }
 
-function Usage({ api }: { api: Api }) {
+function Usage({ api, hidden }: { api: Api; hidden: readonly string[] }) {
   const { data, refresh } = usePlanUsage(api)
   const [details, setDetails] = useState(false)
   if (!data) return null
   return <>
-    <UsageMeters data={data} onOpen={() => { void refresh(); setDetails(true) }} />
+    <UsageMeters data={data} hidden={hidden} onOpen={() => { void refresh(); setDetails(true) }} />
     {details && <UsageSheet data={data} api={api} onDone={refresh} onClose={() => setDetails(false)} />}
   </>
 }
@@ -1211,7 +1212,18 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
     {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
     <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
-    <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} refresh={refreshTick} /></section>
+    <section className="usage-detail">
+      <h3>Antigravity{data.gemini?.reported_at != null && <small>Last Gemini report {ageText(reportAge(data.gemini, now)) ?? 'time unknown'}</small>}</h3>
+      <AntigravityProviderSwitch api={api} refresh={refreshTick} />
+      {data.gemini?.windows.length ? data.gemini.windows.map(window => {
+        const percent = percentUsed(window.percent)
+        return <div key={'gemini:' + window.label + windowName(window)} className="usage-row">
+          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
+          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
+        </div>
+      }) : null}
+    </section>
     <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>
 }

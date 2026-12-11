@@ -10,9 +10,30 @@ const allowedContexts = new WeakSet()
 const crashes = []
 let crashExitListener = false
 
+function cpuThrottleRate(env = process.env) {
+  const rate = Number(env.UI_TEST_CPU_THROTTLE)
+  return Number.isFinite(rate) && rate > 1 ? rate : 0
+}
+
+async function applyCpuThrottle(page, rate) {
+  if (!rate) return
+  try { await pageCdp(page).send('Emulation.setCPUThrottlingRate', { rate }) } catch { /* Page closed or unsupported target. */ }
+}
+
 function guardCrashScreen(context) {
   if (guardedContexts.has(context)) return
   guardedContexts.add(context)
+  const rate = cpuThrottleRate()
+  if (rate) {
+    const newPage = context.newPage.bind(context)
+    context.newPage = async (...args) => {
+      const page = await newPage(...args)
+      await applyCpuThrottle(page, rate)
+      return page
+    }
+    context.on('page', page => { void applyCpuThrottle(page, rate) })
+    for (const page of context.pages()) void applyCpuThrottle(page, rate)
+  }
   context.on('console', message => {
     if (allowedContexts.has(context) || message.type() !== 'error') return
     const text = message.text()

@@ -1,0 +1,40 @@
+   ▄▀▀    ▀▀▄     /workspace/project
+  ▄▀▀      ▀▀▄
+
+> /credits
+  ⎿  Exited /credits command
+
+> /agents
+  ⎿  Exited /agents command
+
+> /artifact
+  ⎿  Exited /artifact command
+
+> /diff
+  ⎿  Exited /diff command
+
+> /tasks
+  ⎿  Exited /tasks command
+
+> /skills
+  ⎿  Exited /skills command
+
+> /open
+  ⎿  Usage: /open <file_path>
+
+> /hooks
+  ⎿  Exited /hooks command
+
+> /config
+  ⎿  Exited /config command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+MCP Servers
+
+  No MCP servers configured.
+
+Keyboard: ↑/↓ Navigate  enter Actions  esc Exit
+
+                                                                                           auto · Gemini 4 Neon · medium

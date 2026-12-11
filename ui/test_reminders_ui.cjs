@@ -1596,4 +1596,91 @@ test('Reminders in Chromium', async t => {
     assert.ok(scrollWidth <= width, `document scroll width ${scrollWidth} exceeds viewport ${width}`)
     assert.ok(sheetScroll <= sheetWidth, `sheet scroll width ${sheetScroll} exceeds sheet width ${sheetWidth}`)
   })
+
+  await t.test('add locks form fields while saving and refreshes outbox before announcing the new row', async t => {
+    const { page, sheet } = await open(t, browser, origin, phone)
+    await empty(sheet).waitFor()
+    const text = sheet.getByRole('textbox', { name: 'Remind me to' })
+    const when = sheet.getByRole('textbox', { name: `When (${KOLKATA_LABEL})` })
+    const tomorrow = button(sheet, 'Tomorrow 10:00')
+    const link = sheet.getByRole('checkbox', { name: 'Link to this tab: Deploy check' })
+    const add = button(sheet, 'Add reminder')
+
+    // Hold the first POST /reminders/add in flight to confirm fields lock while saving.
+    let releaseAdd, addSeen, heldAdd = false
+    const addGate = new Promise(resolve => { releaseAdd = resolve })
+    const addStarted = new Promise(resolve => { addSeen = resolve })
+    t.after(() => releaseAdd())
+    await page.route(`**${API}reminders/add`, async route => {
+      if (!heldAdd) {
+        heldAdd = true
+        addSeen()
+        await addGate
+      }
+      return route.fallback()
+    })
+
+    // Gate all readonly tether-outbox transactions (including outbox.refresh() after commitOutcome).
+    await page.evaluate(() => {
+      window.__holdOutboxRead = false
+      window.__outboxReadWaiting = 0
+      const releases = []
+      window.__releaseOutboxRead = () => {
+        window.__holdOutboxRead = false
+        while (releases.length) releases.shift()()
+      }
+      const origTx = IDBDatabase.prototype.transaction
+      IDBDatabase.prototype.transaction = function(names, mode) {
+        const tx = origTx.call(this, names, mode)
+        if (window.__holdOutboxRead && this.name === 'tether-outbox' && (!mode || mode === 'readonly')) {
+          const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')
+          Object.defineProperty(tx, 'oncomplete', {
+            set(fn) {
+              desc.set.call(this, function(ev) {
+                window.__outboxReadWaiting += 1
+                releases.push(() => fn && fn.call(this, ev))
+              })
+            },
+            get() { return desc.get.call(this) },
+          })
+        }
+        return tx
+      }
+    })
+
+    await text.fill('First reminder')
+    await tomorrow.click()
+    await sheet.getByText(`Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true }).waitFor()
+    const firstPost = postWallPick(page, () => add.click(), { text: 'First reminder', ...KOLKATA_TOMORROW, repeat: null })
+    await addStarted
+    await button(sheet, 'Adding…').waitFor()
+    assert.ok(await text.isDisabled(), 'textarea should be disabled while saving')
+    assert.ok(await when.isDisabled(), 'When input should be disabled while saving')
+    assert.ok(await tomorrow.isDisabled(), 'quick picks should be disabled while saving')
+    assert.ok(await link.isDisabled(), 'tab link checkbox should be disabled while saving')
+
+    // Arm the outbox refresh() gate before letting POST /reminders/add resolve.
+    await page.evaluate(() => { window.__holdOutboxRead = true })
+    releaseAdd()
+    await firstPost
+    await page.waitForFunction(() => window.__outboxReadWaiting > 0)
+    // Outbox must finish refresh() before acknowledging REMINDERS_CHANGED, so the row is not shown before form reset.
+    assert.equal(await sheet.getByRole('listitem').filter({ hasText: 'First reminder' }).count(), 0)
+    assert.ok(await text.isDisabled())
+
+    await page.evaluate(() => window.__releaseOutboxRead())
+    await sheet.getByText('First reminder', { exact: true }).waitFor()
+    assert.equal(await text.isDisabled(), false)
+    assert.equal(await text.inputValue(), '')
+    await text.and(page.locator(':focus')).waitFor()
+
+    // Immediately add a second reminder with tab link; nothing from the first save can wipe it.
+    await text.fill('Second reminder')
+    await tomorrow.click()
+    await link.check()
+    await postWallPick(page, () => add.click(), {
+      text: 'Second reminder', ...KOLKATA_TOMORROW, link: { pane: PANE.id, thread: PANE.thread }, repeat: null,
+    })
+    await sheet.getByText('Second reminder', { exact: true }).waitFor()
+  })
 })

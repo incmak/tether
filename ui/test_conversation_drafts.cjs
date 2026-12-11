@@ -282,7 +282,7 @@ async function main() {
         }
         const dock = page.getByRole('region', { name: 'Claude is waiting', exact: true })
         const status = dock.getByRole('status')
-        await status.waitFor()
+        await status.filter({ hasText: updating }).waitFor()
         assert.equal(await status.textContent(), updating)
         assert.equal(await dock.locator('button, input, textarea').count(), 0)
         assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
@@ -342,7 +342,7 @@ async function main() {
         await page.locator('.side-pin-action').click()
         const quick = page.locator('.side-pin-quick')
         const status = quick.getByRole('status')
-        await status.waitFor()
+        await status.filter({ hasText: updating }).waitFor()
         assert.equal(await status.textContent(), updating)
         assert.equal(await quick.locator('input, textarea, button[type=submit]').count(), 0)
       })

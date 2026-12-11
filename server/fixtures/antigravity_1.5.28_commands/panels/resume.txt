@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /workspace/project_vkoxyu
+  ▄▀▀      ▀▀▄
+
+> /diff
+  ⎿  Exited /diff command
+
+> /theme
+  ⎿  Exited /theme command
+
+> /effort
+  ⎿  Exited /effort command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   CLI    Other   (tab to cycle)
+
+  Conversations
+  Type to search conversations...  (type title:<query> to filter by title)
+> Update API docs                                                                     sample     588 steps       19m ago
+  Refactor parser module                                                              sample     117 steps        1h ago
+  Add dark theme tokens                                                               sample     329 steps        1h ago
+  Fix flaky build step                                                                sample     142 steps        1h ago
+  Quick question                                                                      sample       2 steps        1h ago
+  Investigate timeout error                                                           sample     331 steps        7h ago
+  Check lint configuration                                                            tether    1365 steps        8h ago
+  Review deployment notes                                                             sample     273 steps       10h ago
+  Verify prompt formatting                                                            sample       4 steps       11h ago
+  Review deployment notes                                                             sample     248 steps       11h ago
+  [1-10 of 135 items]
+
+Keyboard: ↑/↓ Navigate  ←/→ Page  ctrl+f Grouped View  enter Select  f2 Rename  f4 Delete  tab Switch Tab
+  esc Go back / Clear search
+
+                                                                                           auto · Gemini 4 Neon · medium
+

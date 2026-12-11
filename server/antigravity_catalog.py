@@ -9,61 +9,31 @@ from catalog_metadata import front_matter, metadata_text, short
 import paths
 
 
-# Antigravity CLI 1.5.19 slash menu, in menu order. Argument syntax and secondary aliases
-# come from https://antigravity.google/docs/cli/reference#core-slash-commands.
-COMMANDS = (
-    ('add-dir', 'Add a folder to this workspace', (), '<path>'),
-    ('agents', 'List available custom agents', (), ''),
-    ('artifact', 'View and review artifacts', (), ''),
-    ('btw', 'Ask a side question while the main task runs', (), '<question>'),
-    ('changelog', 'View Antigravity CLI release notes', (), ''),
-    ('clear', 'Start a new conversation', ('new',), ''),
-    ('codesearch', 'Search code in the workspace', ('cs', 'search'), '<query>'),
-    ('config', 'Open Antigravity settings', ('settings',), ''),
-    ('context', 'View context usage', (), ''),
-    ('copy', 'Copy an agent response or side answer', (), '[n|btw]'),
-    ('credits', 'View AI credits and purchase links', (), ''),
-    ('diff', 'Review changes and diffs by turn', (), ''),
-    ('effort', 'View or set reasoning effort', (), '[level]'),
-    ('exit', 'Exit Antigravity CLI', ('quit',), ''),
-    ('feedback', 'Open the feedback panel', (), ''),
-    ('fork', 'Branch the current conversation', ('branch',), '[name]'),
-    ('help', 'View commands and keyboard shortcuts', (), ''),
-    ('hooks', 'View and manage lifecycle hooks', (), ''),
-    ('keybindings', 'Edit keyboard shortcuts', (), ''),
-    ('logout', 'Sign out of Antigravity CLI', (), ''),
-    ('mcp', 'Open the MCP server manager', (), ''),
-    ('model', 'Choose a model or run one prompt with another model', (), '[model] [prompt]'),
-    ('open', 'Open a file in your editor', (), '<path>'),
-    ('permissions', 'View and manage tool permissions', (), ''),
-    ('plugin', 'Browse and manage plugins', ('plugins',), '[action]'),
-    ('projects', 'Create and edit projects', (), ''),
-    ('record', 'Dictate a prompt', (), ''),
-    ('remote-control', 'Toggle Remote Control for this session', (), '[on|off]'),
-    ('rename', 'Rename the current conversation', (), '<name>'),
-    ('resume', 'Browse and resume past conversations', ('switch', 'conversation'), ''),
-    ('rewind', 'Return to an earlier message', ('undo',), ''),
-    ('skills', 'Browse available skills or reload them from disk', (), '[reload]'),
-    ('statusline', 'Configure the terminal status line', (), ''),
-    ('tasks', 'View background tasks', (), ''),
-    ('thinking', 'Toggle streaming of the model’s thinking', (), ''),
-    ('title', 'Toggle updates to the terminal title', (), '[on|off]'),
-    ('usage', 'View model quota usage', ('quota',), ''),
-    ('voice', 'Dictate a prompt or start a live voice session', (), '[live|dictate]'),
-    ('goal', 'Run until the specified goal is complete', (), '<objective>'),
-    ('compact', 'Summarize the conversation to free context', (), '[message]'),
-    ('schedule', 'Schedule a one-time or recurring instruction', (), '<when> <task>'),
-    ('browser', 'Ask the browser agent to complete a web task', (), '<task>'),
-    ('plan', 'Explore a task and draft a plan', (), '[task]'),
-    ('grill-me', 'Discuss a plan one question at a time', (), '[task]'),
-    ('learn', 'Propose reusable skills or rules from this conversation', (), '[instruction]'),
-)
-BUNDLED_SKILLS = (
-    ('agy-customizations', 'Get help with rules, skills, plugins, hooks and MCP', '[request]'),
-    ('antigravity-guide', 'Get help with Antigravity from Google’s documentation', '[question]'),
-    ('run-workflow', 'Write and run a dynamic workflow', '[task]'),
-    ('swarm', 'Run a swarm of agents or open the swarm board', '[board|task]'),
-)
+# Antigravity CLI 1.5.28 slash menu, captured live in server/fixtures/antigravity_1.5.28_commands.
+COMMANDS_FILE = Path(__file__).with_name('antigravity_commands.json')
+COMMANDS_VERSION = '1.5.28'
+
+
+def _load_commands():
+    try:
+        data = json.loads(COMMANDS_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return (), ()
+    builtins = tuple(
+        (item['name'], item['description'], tuple(item.get('aliases') or ()), item.get('hint', ''),
+         bool(item.get('takes_arg')), item.get('opens', 'none'))
+        for item in data.get('commands') or ()
+        if isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('description'), str)
+    )
+    skills = tuple(
+        (item['name'], item['description'], item.get('hint', ''), bool(item.get('takes_arg')))
+        for item in data.get('bundled_skills') or ()
+        if isinstance(item, dict) and isinstance(item.get('name'), str) and isinstance(item.get('description'), str)
+    )
+    return builtins, skills
+
+
+COMMANDS, BUNDLED_SKILLS = _load_commands()
 
 CUSTOM_DIRS = ('.agents', '.agent', '_agents', '_agent')
 SKILL_FILE = ('SKILL.md',)
@@ -224,8 +194,13 @@ def build(cwd):
     global_config = gemini / 'config'
     roots = list(workspace_roots(cwd))
     global_root = (global_config, global_config, global_config, 'global')
-    commands = {name: {'name': name, 'description': text, 'aliases': list(aliases), 'hint': hint, 'kind': 'builtin'}
-                for name, text, aliases, hint in COMMANDS}
+    commands = {}
+    for name, text, aliases, hint, takes_arg, opens in COMMANDS:
+        entry = {'name': name, 'description': short(text), 'aliases': list(aliases), 'hint': hint,
+                 'kind': 'builtin', 'takesArg': takes_arg}
+        if opens != 'none':
+            entry['opens'] = opens
+        commands[name] = entry
     for folder in (paths.ANTIGRAVITY / 'skills', gemini / 'skills'):
         for _, skill in customizations(folder, SKILL_FILE):
             add_skill(commands, skill)
@@ -260,8 +235,9 @@ def build(cwd):
                 add_skill(commands, skill, prefix=name + ':', hidden=hidden)
             add_mcp(mcp, folder / 'mcp_config.json', 'plugin ' + name, prefix=name + '_')
 
-    for name, text, hint in BUNDLED_SKILLS:
+    for name, text, hint, takes_arg in BUNDLED_SKILLS:
         if name not in hidden:
-            commands.setdefault(name, {'name': name, 'description': text, 'aliases': [], 'hint': hint, 'kind': 'skill'})
+            commands.setdefault(name, {'name': name, 'description': short(text), 'aliases': [], 'hint': hint,
+                                       'kind': 'skill', 'takesArg': takes_arg})
     return {'commands': list(commands.values()), 'plugins': list(plugins.values()), 'mcp': list(mcp.values()),
-            'note': 'Based on local files and Antigravity CLI 1.5.19. Check the terminal for your active commands and servers.'}
+            'note': f'Based on local files and Antigravity CLI {COMMANDS_VERSION}. Check the terminal for your active commands and servers.'}

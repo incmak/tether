@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com
+    ▀▀▀▀▀▀▀▀      /workspace/project_vkoxyu
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+> /diff
+  ⎿  Exited /diff command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Projects
+  Type to search projects...
+> + New project...
+  ● CLI Project  current
+  ● demo/board       
+  ● sample
+
+Keyboard: ↑/↓ Navigate  enter New Project  esc Close
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

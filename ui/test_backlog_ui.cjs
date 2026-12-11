@@ -813,7 +813,8 @@ async function main() {
     // The order and "Added by" stay per browser; the search does not.
     await page.setViewportSize({ width: 1280, height: 860 })
     await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
-    await page.waitForTimeout(400)
+    await page.locator('.app-shell').waitFor()
+    await page.getByRole('button', { name: /^Backlog/ }).first().waitFor()
     await page.keyboard.press('Alt+KeyB')
     const small = page.locator('dialog.backlog-sheet:not(.backlog-page)')
     await small.locator('.backlog-row[data-backlog-key]').first().waitFor()

@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /workspace/project_vkoxyu
+  ▄▀▀      ▀▀▄
+
+> /diff
+  ⎿  Exited /diff command
+
+> /theme
+  ⎿  Exited /theme command
+
+> /effort
+  ⎿  Exited /effort command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Plugins
+  Installed (1)    Discover (133)   (tab to cycle)
+  Type to search plugins...
+> [enabled]  swarm (built-in) Unlock the power of agent swarms.
+
+Keyboard: ↑/↓ Navigate  ←/→ Page  tab Cycle Tabs  enter Expand Details  space Toggle Enable  esc Exit
+
+                                                                                           auto · Gemini 4 Neon · medium
+
+
+
+
+
+
+
+
+
+
+
+
+

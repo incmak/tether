@@ -538,7 +538,7 @@ export interface AntigravityProvider {
   account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
-export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
+export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
@@ -794,7 +794,7 @@ export function prefixedErrorText(error: unknown, prefix: string) {
   const text = errorText(error)
   return error instanceof ApiError && error.hold ? text : prefix + text
 }
-export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string }
+export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string; takesArg?: boolean; opens?: 'panel' | 'picker' | 'native' | 'refused' }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }
 
 export interface FooterAgent { name: string; task: string; detail: string; main: boolean }

@@ -617,11 +617,221 @@ class BackendTests(unittest.TestCase):
                     'period': 'weekly', 'headline': True, 'severity': 'normal'}]
         with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
             empty = server.usage_summary(now=100)
-            self.assertEqual((empty['claude'], empty['codex']), (None, None))
+            self.assertEqual((empty['claude'], empty['codex'], empty['gemini']), (None, None, None))
             plan_usage.save('claude', {'reported_at': 45, 'source': 'live', 'session_limit': True, 'windows': windows})
             report = server.usage_summary(now=100)['claude']
             self.assertEqual(report['windows'], [windows[0], dict(windows[1], percent=0, resets_at=None)])
             self.assertEqual(plan_usage.latest('claude')['windows'], windows)
+
+    def test_usage_summary_includes_google_gemini_quota_without_email(self):
+        agy_cache = self.root / 'antigravity'
+        agy_cache.mkdir(parents=True)
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
+            self.assertIsNone(server.usage_summary(now=100)['gemini'])
+            # Non-Gemini buckets (3p-*) and model-specific sub-buckets do not duplicate Gemini Week/5h.
+            (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
+                'conversation_id': '11111111-2222-4333-8444-555555555555',
+                'reported_at': 95,
+                'email': 'private@example.com',
+                'quota': {
+                    'gemini-5h': {'remaining_fraction': 0.25, 'reset_time': '1970-01-01T00:05:00Z'},
+                    'gemini-weekly': {'remaining_fraction': 0.7, 'reset_time': 200},
+                    'gemini-argon-wtu-weekly': {'remaining_fraction': 0.0, 'reset_time': 250},
+                    '3p-weekly': {'remaining_fraction': 0.1, 'reset_time': 250},
+                },
+            }))
+            report = server.usage_summary(now=100)['gemini']
+            self.assertEqual(report, {
+                'windows': [
+                    {'label': '7d', 'name': 'Weekly limit', 'percent': 30.0, 'resets_at': 200,
+                     'period': 'weekly', 'headline': False, 'severity': None},
+                    {'label': '5h', 'name': '5h limit', 'percent': 75.0, 'resets_at': 300.0,
+                     'period': 'five_hour', 'headline': True, 'severity': None},
+                ],
+                'reported_at': 95,
+                'source': 'saved',
+                'session_limit': True,
+            })
+            self.assertNotIn('@', json.dumps(report))
+            # Expired Gemini windows reset to 0% on a copy.
+            after_reset = server.usage_summary(now=250)['gemini']
+            self.assertEqual(after_reset['windows'][0]['percent'], 0)
+            self.assertIsNone(after_reset['windows'][0]['resets_at'])
+            self.assertEqual(after_reset['windows'][1]['percent'], 75.0)
+
+    def test_gemini_cli_fallback_throttles_refreshes_and_keeps_email_out(self):
+        payload = {
+            'status': 'SUCCESS',
+            'email': 'private@example.com',
+            'command': {
+                'name': 'usage',
+                'data': {
+                    'groups': [
+                        {
+                            'name': 'Gemini Models',
+                            'buckets': [
+                                {'id': 'gemini-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h',
+                                 'remaining_fraction': 0.86, 'reset_time': '2026-12-11T07:57:45Z'},
+                                {'id': 'gemini-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly',
+                                 'remaining_fraction': 0.83, 'reset_time': '2026-12-17T08:08:39Z'},
+                                {'id': 'gemini-argon-wtu-weekly', 'name': 'Argon Weekly', 'window': 'weekly',
+                                 'remaining_fraction': 0.1, 'reset_time': '2026-12-17T08:08:39Z'},
+                            ],
+                        },
+                        {
+                            'name': 'Partner Models',
+                            'buckets': [
+                                {'id': '3p-weekly', 'name': 'Weekly', 'window': 'weekly',
+                                 'remaining_fraction': 0.2, 'reset_time': '2026-12-17T08:08:39Z'},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+        calls = []
+
+        def ask():
+            calls.append(len(calls) + 1)
+            return payload
+
+        agy_cache = self.root / 'antigravity'
+        agy_cache.mkdir(parents=True)
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.dict(server.antigravity._gemini_usage_cache, {}, clear=True)):
+            # Without Google sign-in token, fallback does not invoke agy.
+            res = server.antigravity.check_gemini_usage(600, now=1000, ask=ask, available=lambda: False)
+            self.assertEqual(calls, [])
+            self.assertIsNone(res['report'])
+            self.assertIsNone(res['error'])
+
+            # Fresh status report (< 10 min) satisfies passive check without calling agy.
+            server.antigravity._gemini_usage_cache.clear()
+            (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
+                'reported_at': 950,
+                'quota': {'gemini-weekly': {'remaining_fraction': 0.5, 'reset_time': 2000}},
+            }))
+            res = server.antigravity.check_gemini_usage(600, now=1000, ask=ask, available=lambda: True)
+            self.assertEqual(calls, [])
+            self.assertEqual(res['report']['source'], 'saved')
+
+            # Once status report is older than 10 min, fallback calls agy usage --json once.
+            res = server.antigravity.check_gemini_usage(600, now=1600, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res['report']['source'], 'live')
+            self.assertEqual([(w['label'], w['period'], w['percent']) for w in res['report']['windows']], [
+                ('7d', 'weekly', 17.0),
+                ('5h', 'five_hour', 14.0),
+            ])
+            self.assertNotIn('@', json.dumps(res))
+
+            # Within 10 min passive window, no second call.
+            server.antigravity.check_gemini_usage(600, now=1800, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+
+            # Manual Refresh (30 s) is throttled inside 30 s, then runs after 30 s.
+            server.antigravity.check_gemini_usage(30, now=1620, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+            server.antigravity.check_gemini_usage(30, now=1635, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 2)
+
+            # Errors never leak email addresses.
+            def fail_with_email():
+                raise RuntimeError('token failed for private@example.com')
+
+            err = server.antigravity.check_gemini_usage(30, now=1700, ask=fail_with_email, available=lambda: True)
+            self.assertIsNotNone(err['error'])
+            self.assertNotIn('@', err['error'])
+
+    def test_ask_gemini_usage_strips_paid_env_vars_and_uses_google_signin_only(self):
+        token = self.root / '.gemini/antigravity-cli/antigravity-oauth-token'
+        token.parent.mkdir(parents=True)
+        token.write_text(json.dumps({'id_token_email': 'user@example.com'}))
+        fake_env = {'PATH': '/usr/bin', 'HOME': str(self.root), 'GEMINI_API_KEY': 'secret',
+                    'GOOGLE_API_KEY': 'secret2', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/sa.json',
+                    'GOOGLE_CLOUD_PROJECT': 'proj', 'AGY_CLI_CUSTOM': '1'}
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured['cmd'] = cmd
+            captured['kwargs'] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"groups": []}', stderr='')
+
+        with (patch.dict(os.environ, fake_env, clear=True),
+              patch.object(server.antigravity.antigravity_provider, 'agy_binary', return_value='/usr/local/bin/agy'),
+              patch.object(server.antigravity.subprocess, 'run', side_effect=fake_run)):
+            self.assertEqual(server.antigravity.ask_gemini_usage(timeout=9), {'groups': []})
+        self.assertEqual(captured['cmd'], ['/usr/local/bin/agy', 'usage', '--json'])
+        self.assertEqual(captured['kwargs']['timeout'], 9)
+        for forbidden in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
+                          'GOOGLE_CLOUD_PROJECT', 'AGY_CLI_CUSTOM'):
+            self.assertNotIn(forbidden, captured['kwargs']['env'])
+
+    def test_usage_summary_passive_poll_triggers_background_refresh_for_stale_gemini(self):
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def create_worker(*args, **kwargs):
+            worker = threading.Thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        def refresh(age):
+            started.set()
+            release.wait(5)
+
+        fresh = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.object(server, 'threading', Mock(Thread=create_worker)),
+              patch.object(server, '_usage_refresh_lock', threading.Lock()),
+              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
+              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
+              patch.object(server.antigravity, 'gemini_usage_available', return_value=True),
+              patch.object(server.antigravity, 'gemini_usage_status', return_value=(0, None)),
+              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
+            for agent in ('claude', 'codex'):
+                plan_usage.save(agent, fresh)
+            try:
+                summary = server.usage_summary(now=200, live_age=600, wait=False)
+                self.assertIsNone(summary['gemini'])
+                self.assertTrue(started.wait(5))
+                self.assertEqual(len(workers), 1)
+                check.assert_called_once_with(600)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+
+    def test_ensure_status_line_adds_when_missing_and_preserves_existing(self):
+        agy_dir = self.root / '.gemini/antigravity-cli'
+        settings = agy_dir / 'settings.json'
+        script = self.root / 'server/antigravity_status.py'
+
+        # Not installed -> does nothing.
+        self.assertFalse(server.antigravity.ensure_status_line(self.root, binary=None, script=script))
+        self.assertFalse(settings.exists())
+
+        # Installed, settings.json exists with model + trustedWorkspaces and no statusLine -> adds statusLine.
+        agy_dir.mkdir(parents=True)
+        settings.write_text(json.dumps({'model': 'gemini-4-neon', 'trustedWorkspaces': ['/tmp/ws']}, indent=2) + '\n')
+        self.assertTrue(server.antigravity.ensure_status_line(self.root, binary='/usr/bin/agy', script=script))
+        updated = json.loads(settings.read_text())
+        self.assertEqual(updated['model'], 'gemini-4-neon')
+        self.assertEqual(updated['trustedWorkspaces'], ['/tmp/ws'])
+        self.assertEqual(updated['statusLine'], {
+            'type': 'command',
+            'command': f'{server.antigravity.sys.executable} {script}',
+            'enabled': True,
+            'stack_with_default': True,
+        })
+        self.assertTrue(settings.with_name('settings.json.before-tether').exists())
+
+        # Existing statusLine is never changed.
+        custom = json.dumps({'model': 'gemini-4-neon', 'statusLine': {'type': 'command', 'command': 'custom-bar'}})
+        settings.write_text(custom)
+        self.assertFalse(server.antigravity.ensure_status_line(self.root, binary='/usr/bin/agy', script=script))
+        self.assertEqual(settings.read_text(), custom)
 
     def test_newest_codex_report_wins_and_old_labels_are_normalized(self):
         rates = self.root / 'codex_rates.json'

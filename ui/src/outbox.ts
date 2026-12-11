@@ -303,13 +303,13 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   }
   if (data !== undefined && validReply(entry, data)) {
     await commitOutcome(entry, null, { firstSend: true }).catch(() => false)
-    acknowledge(path)
     await refresh().catch(console.error)
+    acknowledge(path)
     return { queued: false as const, data }
   }
   const applied = await commitOutcome(entry, rejection ? null : pending, { firstSend: true, persist: !rejection }).catch(() => false)
-  if (applied && !rejection) notify()
   await refresh().catch(console.error)
+  if (applied && !rejection) notify()
   if (rejection && (applied || rejection.status === 409 && rejection.code === 'discarded')) {
     window.dispatchEvent(new CustomEvent(OUTBOX_REJECTED, { detail: rejection }))
     if (isClockRefusal(rejection)) {

@@ -29,13 +29,23 @@ export function distance(a: string, b: string) {
 export const named = (item: CatalogItem, name: string) => item.name.toLowerCase() === name || !!item.aliases?.some(alias => alias.toLowerCase() === name)
 // A required argument (<path>) means the command needs more text before it runs.
 export const needsMore = (item: CatalogItem) => /</.test(item.hint ?? '')
-export const agentName: Record<string, string> = { claude: 'Claude', codex: 'Codex' }
+export const agentName: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
+
+export type AntigravityNativeAction = { kind: 'usage' } | { kind: 'model' }
+
+/** Commands Tether handles with its own sheet on Antigravity tabs instead of typing into the CLI. */
+export function antigravityNativeCommand(text: string): AntigravityNativeAction | null {
+  const trimmed = text.trim()
+  if (/^\/(usage|quota)$/i.test(trimmed)) return { kind: 'usage' }
+  if (/^\/(model|effort)$/i.test(trimmed)) return { kind: 'model' }
+  return null
+}
 
 // True when the text starts with a command this agent does not have. The agent would run its closest
 // command for a partial name (Enter accepts the top match in its menu), or reply "Unknown command".
 export function unknownCommand(text: string, agent: string, commands: CatalogItem[]) {
   const match = /^\/([^\s/]+)(?:\s|$)/.exec(text.trim())
-  if (!match || !commands.length || (agent !== 'claude' && agent !== 'codex')) return false
+  if (!match || !commands.length || (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity')) return false
   const name = match[1].toLowerCase()
   // Codex /ls becomes !ls on the server. MCP prompts (/mcp__server__name) are not in the list.
   if ((agent === 'codex' && name === 'ls') || name.includes('__')) return false

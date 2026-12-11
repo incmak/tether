@@ -90,7 +90,7 @@ export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions
       .map(item => ({ item, at: rank(item, query) }))
       .filter(entry => entry.at >= 0)
       .sort((a, b) => a.at - b.at || (a.at >= 3 ? a.item.name.length - b.item.name.length : 0))
-      .slice(0, 40)
+      .slice(0, 50)
       .map(({ item, at }) => ({ item, hint: item.hint, label: item.name.startsWith('$') ? item.name : '/' + item.name,
         detail: at === 2 ? `Also /${item.aliases!.find(alias => bare(alias).startsWith(bare(query)))}. ${item.description}` : item.description,
         icon: item.kind === 'skill' ? <Sparkles size={16} /> : item.name.includes(':') ? <Blocks size={16} /> : <Slash size={16} />,
@@ -133,7 +133,7 @@ export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions
   if (!open) return null
   const kind = typo ? 'typo' : found?.kind
   return <div ref={list} className="suggest" role="listbox" aria-label={kind === 'file' ? 'Files' : kind === 'typo' ? 'Unknown command' : 'Commands and skills'}>
-    <div className={kind === 'typo' ? 'suggest-head warn' : 'suggest-head'}>{kind === 'file' ? <><AtSign size={13} />Files in {pane.dir}</> : kind === 'typo' ? <><CircleHelp size={13} />/{typo![1]} is not a {agentName[pane.agent]} command. Did you mean:</> : <><Slash size={13} />Commands and skills</>}</div>
+    <div className={kind === 'typo' ? 'suggest-head warn' : 'suggest-head'}>{kind === 'file' ? <><AtSign size={13} />Files in {pane.dir}</> : kind === 'typo' ? <><CircleHelp size={13} />/{typo![1]} is not {pane.agent === 'antigravity' ? 'an' : 'a'} {agentName[pane.agent]} command. Did you mean:</> : <><Slash size={13} />Commands and skills</>}</div>
     {status && <p className="suggest-status">{status}</p>}
     {items.map((item, index) => <button key={item.label} type="button" role="option" aria-selected={index === selected} className={index === selected ? 'active' : ''}
       onPointerDown={event => event.preventDefault()} onClick={() => pick(index)}>

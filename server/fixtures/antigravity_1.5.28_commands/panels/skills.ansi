@@ -1,0 +1,40 @@
+[1m[34m  ⎿  [0m[37mExited /diff command[39m
+
+[1m[34m> /tasks[0m
+[1m[34m  ⎿  [0m[37mExited /tasks command[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39mSkills[0m
+[90m87 skills[39m
+
+[1mCreate new skills[0m
+  [90mWorkspace: /workspace/project/.agents/skills/{skill_name}/SKILL.md[39m
+  [90mGlobal:    ~/.gemini/antigravity-cli/skills/{skill_name}/SKILL.md[39m
+  [90mShared:    ~/.gemini/skills/{skill_name}/SKILL.md[39m
+
+[1m/srv/user/.agents/skills · [37mFrom ~/.agents[0m
+[94m› animate[39m: [37mBuild an animation from scratch, making the decisions in the order that determines whether it feels right...[39m
+  [94manimate-expo[39m: [37mBuild animations in React Native and Expo, making the decisions in the order that determines whether...[39m
+  [94manimation-performance[39m: [37mKeep web animations inside the frame budget — animate composite-only properties, keep motio...[39m
+  [94manimation-vocabulary[39m: [37mReverse-lookup glossary that turns a vague description of a web animation or motion effect i...[39m
+  [94manti-slop-design[39m: [37mApply the user's visual standards when designing, changing, or reviewing interfaces. Excludes no...[39m
+  [94mapple-design[39m: [37mApple's approach to interface design and fluid, physical motion, translated for the web. Use when bu...[39m
+  [94mask-matt[39m: [37mAsk which skill or flow fits your situation. A router over the skills in this repo.[39m
+  [94mask-sonner[39m: [37mGuide to Sonner, the React toast library — install and wire up the Toaster, pick the right toast() cal...[39m
+  [94mbetter-accessibility[39m: [37mReviews and fixes keyboard and focus behavior, ARIA, accessible names, forms, screen-reader ...[39m
+  [94mbetter-colors[39m: [37mBuilds and checks color systems by generating palettes, naming semantic tokens, converting between ...[39m
+  [94mbetter-interface[39m: [37mReviews a screen, flow or whole interface across accessibility, layout, writing, typography, col...[39m
+  [94mbetter-layout[39m: [37mSets grouping, alignment, reading order, responsive structure and room for translated text, so a la...[39m
+  [94mbetter-typography[39m: [37mSets and reviews how text renders, from the type scale and spacing to font features, wrapping, ...[39m
+  [94mbetter-ui[39m: [37mPolishes surfaces, icons and motion with exact values for border radius, optical alignment, shadows, ic...[39m
+  [94mbetter-writing[39m: [37mWrites and reviews interface copy, from labels and errors to empty states and confirmations, so it...[39m
+  [94mbreak-ui[39m: [37mTry to break a piece of UI by feeding it worst-case data — long names, unbreakable emails, one-letter na...[39m
+  [94mcanvas-design[39m: [37mCreate beautiful visual art in .png and .pdf documents using design philosophy. You should use this...[39m
+  [94mchief-of-staff[39m: [37mPursue a long-running goal in a single session by co-ordinating subagents.[39m
+[90m  [1-19 of 90 items][39m
+
+[1mKeyboard: [0m[94m↑/↓[39m [90mNavigate[39m  [94menter[39m [90mView[39m  [94mesc[39m [90mCancel[39m
+
+                                                                                           [33mauto[2m[39m · Gemini 4 Neon · medium

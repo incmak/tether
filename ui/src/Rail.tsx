@@ -17,7 +17,7 @@ import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } 
 import type { DesktopLayout, PanelKind } from './prefs'
 import type { SavedLayout } from './savedLayouts'
 import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
-import { planUsageMeters, usePlanUsage } from './usage'
+import { planUsageMeters, sidebarUsageRows, usePlanUsage } from './usage'
 import { useWords } from './words'
 import type { WorkLinks } from './WorkTrigger'
 import { hasPanel, panelCols } from './workspace'
@@ -75,6 +75,7 @@ interface RailProps {
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
   usageOpen: boolean
+  usageHidden: readonly string[]
   onUsage: () => void
   onSettings: () => void
 }
@@ -250,7 +251,7 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
 }
 
 export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, oldest, loading, error, sessions, selected,
-  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
+  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'more' | 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const close = () => setMenu(null)
@@ -261,7 +262,8 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
   const reminderName = ['Reminders', reminders.due && `${reminders.due} due`, ...reminderOutbox.labels].filter(Boolean).join(', ')
   const { data: usage } = usePlanUsage(api)
   useTetherZone()
-  const meters = planUsageMeters(usage, now)
+  const meters = planUsageMeters(usage, now, usageHidden)
+  const allUsageHidden = sidebarUsageRows(usage).length > 0 && meters.length === 0
   const running = runningPanes(sessions)
   const working = running.filter(item => item.pane.state === 'Working').length
   const runningName = `Running now: ${runningSummary(running)}`
@@ -333,7 +335,7 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
             <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used}%` }} /></span>
             {meters.length > 1 && <small>{name}</small>}
             <span className="desktop-rail-label">Used</span>
-          </button>) : <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"
+          </button>) : !allUsageHidden && <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"
             title="Plan usage" aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
             <span aria-hidden="true">–</span><span className="desktop-rail-label">Usage</span>
           </button>}

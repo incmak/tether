@@ -1,0 +1,494 @@
+{
+  "version": "1.5.28",
+  "source": "Antigravity CLI 1.5.28 live / menu capture (server/fixtures/antigravity_1.5.28_commands)",
+  "commands": [
+    {
+      "name": "add-dir",
+      "description": "Add a directory to the workspace",
+      "aliases": [],
+      "hint": "<path>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "agents",
+      "description": "List available custom agents",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "artifact",
+      "description": "View and review artifacts",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "btw",
+      "description": "Ask a side question without interrupting the current task",
+      "aliases": [],
+      "hint": "<question>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "changelog",
+      "description": "Show release notes and changes",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "panel"
+    },
+    {
+      "name": "clear",
+      "description": "Clear conversation and start a new one",
+      "aliases": ["new"],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "none"
+    },
+    {
+      "name": "config",
+      "description": "Open settings panel",
+      "aliases": ["settings"],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "context",
+      "description": "Visualize current context usage",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "panel"
+    },
+    {
+      "name": "copy",
+      "description": "Copy the last planner response to the clipboard, the n-th with '/copy n', or the /btw answer with '/copy btw'",
+      "aliases": [],
+      "hint": "[n|btw]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "credits",
+      "description": "Show remaining G1 credits and purchase link",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "diff",
+      "description": "View uncommitted changes and per-turn diffs",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "panel"
+    },
+    {
+      "name": "effort",
+      "description": "Set the reasoning effort",
+      "aliases": [],
+      "hint": "[level]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "native"
+    },
+    {
+      "name": "exit",
+      "description": "Exit the CLI",
+      "aliases": ["quit"],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "none"
+    },
+    {
+      "name": "feedback",
+      "description": "Submit qualitative feedback to improve the agent",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "fork",
+      "description": "Create a branch of the current conversation at this point, optionally specifying a project ID to fork into",
+      "aliases": ["branch"],
+      "hint": "[project]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "help",
+      "description": "Show available commands and keybindings",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "panel"
+    },
+    {
+      "name": "hooks",
+      "description": "Manage hook configurations for tool events",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "keybindings",
+      "description": "Set custom keybindings (terminal editor only)",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "refused"
+    },
+    {
+      "name": "logout",
+      "description": "Log out",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "none"
+    },
+    {
+      "name": "mcp",
+      "description": "Manage MCP servers",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "model",
+      "description": "Set a model, or run a single prompt on another model",
+      "aliases": [],
+      "hint": "[model] [prompt]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "native"
+    },
+    {
+      "name": "open",
+      "description": "Open a file in the terminal editor (terminal only)",
+      "aliases": [],
+      "hint": "<path>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "refused"
+    },
+    {
+      "name": "permissions",
+      "description": "Manage tool permissions",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "projects",
+      "description": "Create and edit projects",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "record",
+      "description": "Dictate a prompt using the host microphone (use Tether's mic button instead)",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "refused"
+    },
+    {
+      "name": "remote-control",
+      "description": "Turn on remote control for this session (off to disable)",
+      "aliases": [],
+      "hint": "[off]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "rename",
+      "description": "Rename the current conversation",
+      "aliases": [],
+      "hint": "<name>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "resume",
+      "description": "Browse and resume past conversations",
+      "aliases": ["switch", "conversation"],
+      "hint": "[id]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "picker"
+    },
+    {
+      "name": "rewind",
+      "description": "Rewind conversation to a previous message",
+      "aliases": ["undo"],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "picker"
+    },
+    {
+      "name": "skills",
+      "description": "List available skills",
+      "aliases": [],
+      "hint": "[reload]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "picker"
+    },
+    {
+      "name": "statusline",
+      "description": "Toggle the statusline",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "none"
+    },
+    {
+      "name": "tasks",
+      "description": "View background tasks",
+      "aliases": [],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "panel"
+    },
+    {
+      "name": "theme",
+      "description": "Select the CLI color scheme",
+      "aliases": [],
+      "hint": "[scheme]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "picker"
+    },
+    {
+      "name": "thinking",
+      "description": "Toggle streaming the model's full thinking in the transcript",
+      "aliases": [],
+      "hint": "[on|off]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "title",
+      "description": "Toggle custom terminal window title",
+      "aliases": [],
+      "hint": "[on|off]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "usage",
+      "description": "View model quota usage",
+      "aliases": ["quota"],
+      "hint": "",
+      "kind": "builtin",
+      "takes_arg": false,
+      "opens": "native"
+    },
+    {
+      "name": "voice",
+      "description": "Dictate or talk with the host microphone (use Tether's mic button instead)",
+      "aliases": [],
+      "hint": "[live|dictate|stop|mute|speaker|duplex|volume|speed]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "refused"
+    },
+    {
+      "name": "goal",
+      "description": "Run until the specified goal is completely finished",
+      "aliases": [],
+      "hint": "<objective>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "plugin",
+      "description": "Manage, discover, install, uninstall, enable, and disable plugins",
+      "aliases": [],
+      "hint": "[install|uninstall|enable|disable|list]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "picker"
+    },
+    {
+      "name": "compact",
+      "description": "Compact the conversation now (summarize history to free up the context window)",
+      "aliases": [],
+      "hint": "[message]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "schedule",
+      "description": "Run an instruction on a recurring schedule or as a one-time timer",
+      "aliases": [],
+      "hint": "<when> <task>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "browser",
+      "description": "Invoke a browser agent for web tasks",
+      "aliases": [],
+      "hint": "<task>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "plan",
+      "description": "Plan carefully before executing a task",
+      "aliases": [],
+      "hint": "[task]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "grill-me",
+      "description": "A relentless interview to sharpen a plan or design",
+      "aliases": [],
+      "hint": "[task]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "teamwork",
+      "description": "Invoke a team of agents to autonomously tackle large projects",
+      "aliases": [],
+      "hint": "<task>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "learn",
+      "description": "Reflect on recent successes or corrections to capture reusable skills or rules",
+      "aliases": [],
+      "hint": "[instruction]",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "boost",
+      "description": "Invoke the Boost multi-agent orchestrator for complex tasks",
+      "aliases": [],
+      "hint": "<task>",
+      "kind": "builtin",
+      "takes_arg": true,
+      "opens": "none"
+    }
+  ],
+  "bundled_skills": [
+    {
+      "name": "agy-customizations",
+      "description": "Comprehensive guide and reference for the Antigravity Customization System",
+      "aliases": [],
+      "hint": "[request]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "antigravity-guide",
+      "description": "Comprehensive guide, quick reference, and sitemap for Google Antigravity",
+      "aliases": [],
+      "hint": "[question]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "automation",
+      "description": "Design, create, verify, and troubleshoot scheduled background automations",
+      "aliases": [],
+      "hint": "[task]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "migrate-agent-settings",
+      "description": "Migrate MCP servers, skills, slash commands, subagents, and rules into an Antigravity plugin",
+      "aliases": [],
+      "hint": "[request]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "migrate-workflows",
+      "description": "Migrate legacy workflows to modern skills across global and workspace configurations",
+      "aliases": [],
+      "hint": "[request]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "run-workflow",
+      "description": "Write and run a dynamic Python workflow script",
+      "aliases": [],
+      "hint": "[task]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    },
+    {
+      "name": "swarm",
+      "description": "Run a swarm of agents or open the swarm board",
+      "aliases": [],
+      "hint": "[board|task]",
+      "kind": "skill",
+      "takes_arg": true,
+      "opens": "none"
+    }
+  ]
+}

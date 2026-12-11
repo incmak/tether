@@ -686,6 +686,13 @@ async function main() {
         const viewportWidth = Math.max(500, Math.floor(windowStage.width))
         const windowFrame = await (await frame.elementHandle()).contentFrame()
         assert.equal(await windowFrame.evaluate(() => innerWidth), viewportWidth)
+        // The frame resizes after the toggle shows pressed: wait for its layout, not a fixed delay (B1306).
+        await page.waitForFunction(width => {
+          const stage = document.querySelector('.browser-stage')?.getBoundingClientRect()
+          const box = document.querySelector('iframe.browser-live')?.getBoundingClientRect()
+          return !!stage && !!box && Math.abs(box.width - stage.width) < 1
+            && Math.abs(box.height - stage.height * stage.width / width) < 1
+        }, viewportWidth)
         const windowBox = await frame.boundingBox()
         assert(Math.abs(windowBox.width - windowStage.width) < 1)
         assert(Math.abs(windowBox.height - windowStage.height * windowStage.width / viewportWidth) < 1)
