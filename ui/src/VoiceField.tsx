@@ -28,7 +28,7 @@ export function VoiceField({ value, setValue, label, multiline, fieldRef, field,
       onMouseDown={event => event.preventDefault()} onClick={() => { if (transcribing) dictation.cancelConverting(); else void dictation.toggle() }}>
       {transcribing ? <X size={19} /> : listening ? <Square size={18} /> : <Mic size={20} />}
     </button>}
-    {(listening || transcribing) && <span className="composer-status" role="status">{transcribing ? 'Converting…' : `${dictation.seconds}s`}</span>}
+    {(listening || transcribing) && <span className="composer-status" role="status">{transcribing ? 'Converting (server)…' : `${dictation.source === 'server' ? 'Server' : 'Browser'} · ${dictation.seconds}s`}</span>}
     {dictation.error && <p className="error" role="alert">{dictation.error}</p>}
   </div>
 }

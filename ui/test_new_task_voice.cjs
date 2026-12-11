@@ -90,7 +90,7 @@ function setup(env, options = {}) {
   const h = harness()
   let text = options.text || '', done = 0
   const { useDictation } = load('useDictation.ts', {
-    react: h.hooks, './api': { errorText: error => error.message, SESSION_NAME: /^[^.:]{1,64}$/, SESSION_NAME_HELP: '' },
+    react: h.hooks, './androidBrowser': load('androidBrowser.ts', {}), './api': { errorText: error => error.message, SESSION_NAME: /^[^.:]{1,64}$/, SESSION_NAME_HELP: '' },
     './sound': { prepareChime: () => env.chimes.push('prepare'), playChime: async () => env.chimes.push('play') },
     './speech': { stopSpeaking: () => env.spoken++ },
     './voiceLog': { reportVoice() {} },
