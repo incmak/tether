@@ -25,7 +25,9 @@ jobs:
       - name: Ensure tmux is installed
         run: |
           if ! command -v tmux >/dev/null; then
-            sudo apt-get update
+            # A runner image can carry a third-party source that refuses (packages.microsoft.com 403, 2026-12-11).
+            # The install below still fails if the Ubuntu index it needs is missing.
+            sudo apt-get update || echo 'apt-get update reported errors; the install below checks what it needs'
             sudo apt-get install -y --no-install-recommends tmux
           fi
       # The Python tests load ui/src TypeScript, so install the UI packages first.
@@ -90,7 +92,9 @@ jobs:
         run: |
           # The responsive chat sweep uses U+754C. Keep a real glyph on minimal images.
           if [ -z "$(fc-list ':charset=754c' family)" ]; then
-            sudo apt-get update
+            # A runner image can carry a third-party source that refuses (packages.microsoft.com 403, 2026-12-11).
+            # The install below still fails if the Ubuntu index it needs is missing.
+            sudo apt-get update || echo 'apt-get update reported errors; the install below checks what it needs'
             sudo apt-get install -y --no-install-recommends fonts-unifont
           fi
       - name: Real Chromium smoke, bridge device, and context tests
