@@ -36,7 +36,7 @@ const ago = (seconds?: number | null) => {
   const minutes = Math.max(0, Math.round((Date.now() / 1000 - seconds) / 60))
   return minutes < 1 ? 'Just now' : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min ago` : `${Math.floor(minutes / 1440)} d ago`
 }
-const BRIEF_MODEL: Partial<Record<Pane['agent'], string>> = { claude: 'Claude Haiku', codex: 'the fast model of your ChatGPT plan' }
+const BRIEF_MODEL: Partial<Record<Pane['agent'], string>> = { claude: 'Claude Haiku', codex: 'the fast model of your ChatGPT plan', antigravity: 'Antigravity (Gemini 4 Hydrogen)' }
 
 // One line of the drawer: a label over a value. With onClick the whole line is one button; with copy, a copy button sits at the end.
 function Row({ label, children, onClick, copy, icon, hint }: { label: string; children: ReactNode; onClick?: () => void; copy?: string; icon?: ReactNode; hint?: string }) {
@@ -70,7 +70,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
     if (!editing && lastEdit.current) document.querySelector<HTMLElement>(`.session-details [data-sd-edit="${lastEdit.current}"]`)?.focus()
     lastEdit.current = editing
   }, [editing])
-  const briefed = pane.agent === 'claude' || pane.agent === 'codex'
+  const briefed = pane.agent === 'claude' || pane.agent === 'codex' || pane.agent === 'antigravity'
   // Shells have no brief. A brief that is being written shows up on the next look, 4 seconds later at most.
   const fetcher = useCallback((signal: AbortSignal) => briefed
     ? api<BriefReply>(`tab-brief?pane=${encodeURIComponent(pane.id)}${thread ? `&thread=${encodeURIComponent(thread)}` : ''}`, undefined, signal)
@@ -119,7 +119,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
   const statusParts = (footer.status ?? '').split('|').map(part => part.trim()).filter(Boolean)
   const usageLabel = pane.agent === 'claude' ? 'Plan usage' : 'Usage and credits'
   const disclosure = foundry ? 'Tether does not write descriptions for Foundry tabs.'
-    : !enabled ? (brief?.error || 'AI descriptions are off: Settings › Models & helpers › Main AI model is Local only.')
+    : !enabled ? (brief?.error || 'AI descriptions are off: Settings › Agents & roles › Background jobs is Local only.')
     : `Once per chat, Tether sends the first two prompts and replies, shortened, to ${BRIEF_MODEL[pane.agent] ?? 'a small model'} to write the name and description.`
 
   return <dialog {...modal} className="sheet session-details" aria-label={`Session details: ${title}`} aria-describedby={description ? 'sd-description' : undefined}>

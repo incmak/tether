@@ -9,7 +9,7 @@ export const SETTINGS_GROUPS = [
   { id: 'voice', section: 'Tether', title: 'Voice', description: 'Microphone, read aloud, the assistant and its history', icon: Mic },
   { id: 'notifications', section: 'Tether', title: 'Notifications', description: 'Push alerts and urgent calls', icon: Bell },
   { id: 'agents', section: 'Agents', title: 'Autonomy', description: 'How far agents go alone, setup, watches and done tasks', icon: Bot },
-  { id: 'helpers', section: 'Agents', title: 'Models & helpers', description: 'Main model, advisors, reviewers and Codex', icon: Sparkles },
+  { id: 'helpers', section: 'Agents', title: 'Agents & roles', description: 'Roles, sign-ins, advisors, reviewers and implementer lane', icon: Sparkles },
   { id: 'optimize', section: 'Agents', title: 'Optimizations', description: 'Smaller context, capped effort, fewer tools and reused tabs', icon: Gauge },
   { id: 'spend', section: 'Agents', title: 'Spend limits', description: 'Daily limits for paid sign-ins', icon: Wallet },
   { id: 'gates', section: 'Agents', title: 'Commit & merge', description: 'The commit gate and auto-merge', icon: GitMerge },

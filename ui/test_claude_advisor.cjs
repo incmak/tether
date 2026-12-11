@@ -20,6 +20,26 @@ const fixture = {
   sessions: { sessions: [owner], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: footer('Fable 5.2', []), 'claude-advisor': advisorState([]),
+  'agent-catalog': {
+    at: 1797000000,
+    agents: [
+      { id: 'claude', name: 'Claude Code', installed: true, signins: [{ id: 'plan', name: 'Claude plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Max' }, used_up_until: null, loading: false, default_model: 'claude-opus-4-6', models: [] }] },
+    ],
+  },
+  roles: {
+    roles: {
+      'new-tabs': { agent: 'last', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      lane: { agent: 'codex', signin: 'plan', model: 'auto', effort: 'auto', paid: false, fast: false, level: 0 },
+      test: { agent: 'same', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      background: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      advisor: { agent: 'claude', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+      second: { agent: 'codex', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+      critical: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      normal: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      light: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    },
+    routes: {}, paid_signins: [], limit_enforced: true, carried_over: [], spend: {},
+  },
   'model-options': { agent: 'claude', models: [{ id: 'fable', label: 'Fable 5.2', current: true, effort: true }], efforts: ['high'], current_effort: 'high' },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
@@ -111,13 +131,14 @@ async function main() {
         await page.screenshot({ path: path.join(SHOTS, `model-sheet-${width}-${main.split(' ')[0].toLowerCase()}-${warned ? 'problem' : 'clean'}.png`) })
         await page.keyboard.press('Escape')
         await sheet.waitFor({ state: 'detached' })
-        // Settings > Claude Code advisor.
+        // Settings > Agents & roles > Claude Code > Claude's built-in advisor.
         if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
         await page.getByRole('button', { name: 'Settings' }).first().click()
         const search = page.getByPlaceholder(/Search settings/)
         await search.waitFor()
         await search.fill('Claude Code advisor')
-        const group = page.locator('section.settings-group[aria-labelledby="settings-claude-advisor"]')
+        await page.locator('#agent-row-claude').click()
+        const group = page.locator('dialog.agent-sheet[open] section.settings-group[aria-labelledby="settings-claude-advisor"]')
         await group.getByRole('radio', { name: 'Fable' }).waitFor()
         await group.scrollIntoViewIfNeeded()
         const text = await group.innerText()

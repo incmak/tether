@@ -1619,7 +1619,7 @@ function App() {
       }}
       onOpenNew={(id, note) => { setNotice(note); void openNewPane(id).catch(error => setNotice(errorText(error))) }} />}
     {backlogAdd && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening backlog…" />}><BacklogAddSheet key={backlogAdd.text} api={api} text={backlogAdd.text} pane={backlogAdd.pane} onClose={() => setBacklogAdd(null)} onAdded={setNotice} /></Suspense>}
-    {settings && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening settings…" />}><Settings key={String(settings)} api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} start={settings === true ? undefined : settings || undefined} /></Suspense>}
+    {settings && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening settings…" />}><Settings key={String(settings)} api={api} prefs={prefs} update={update} rejectedZone={rejectedZone} onReload={reload} onClose={() => setSettings(false)} onOpenUsage={() => { setSettings(false); setPlanSheet(true) }} start={settings === true ? undefined : settings || undefined} /></Suspense>}
     {!settings && <TrialBar onRevert={revertLook} />}
     {tabTask && <NewTask api={api} pane={tabTask.pane} at={tabTask.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} onClose={() => setTabTask(null)}
       onEmpty={() => { const target = tabTask.pane; setTabTask(null); void split('right', target) }}

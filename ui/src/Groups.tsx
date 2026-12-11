@@ -428,7 +428,7 @@ export function NewGroup({ api, session, panes, mainModel, onClose, onDone }: { 
   </form>
 }
 
-interface StackSuggestion { groups: { name: string; sessions: string[] }[]; unstacked?: string[]; source: 'claude' | 'codex' | 'llm' | 'folder' }
+interface StackSuggestion { groups: { name: string; sessions: string[] }[]; unstacked?: string[]; source: 'claude' | 'codex' | 'antigravity' | 'llm' | 'folder' }
 
 /**
  * "Suggest stacks": ask the main AI model (then the local model, then folders) to sort the session's tabs into stacks.
@@ -459,7 +459,7 @@ export function SuggestStacks({ api, session, mainModel, onBack, onDone }: { api
       onDone(made.groups.length)
     } catch (failure) { setError(errorText(failure)); setApplying(false) }
   }
-  const source = suggestion?.source === 'claude' ? 'Suggested by Claude.' : suggestion?.source === 'codex' ? 'Suggested by Codex.' : suggestion?.source === 'llm' ? 'Suggested by the local model.' : 'The model gave no useful stacks. These stacks follow the folders.'
+  const source = suggestion?.source === 'claude' ? 'Suggested by Claude.' : suggestion?.source === 'codex' ? 'Suggested by Codex.' : suggestion?.source === 'antigravity' ? 'Suggested by Antigravity.' : suggestion?.source === 'llm' ? 'Suggested by the local model.' : 'The model gave no useful stacks. These stacks follow the folders.'
   return <section className="suggest-box suggest-stacks" aria-live="polite" aria-busy={asking || undefined}>
     {!suggestion && <>
       <p className="suggest-note">Sort the {session.panes.length} tabs of {session.name} into stacks by task. Nothing moves until you apply.</p>

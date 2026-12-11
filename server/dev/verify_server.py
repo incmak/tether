@@ -118,8 +118,8 @@ REFUSED = {
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
         'dev-preview', 'foundry-spend', 'friday-notes', 'friday-think/friday-grant', 'host-stats', 'host-stats/group', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
-        # Paid-route spend and limits (Settings › Spend limits). A recipe stubs the listing.
-        'roles',
+        # Agent catalog and paid-route spend and limits (Settings › Agents & roles / Spend limits). A recipe stubs them.
+        'agent-catalog', 'roles',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
         'files/search', 'files/size', 'files/stat', 'files/zip', 'office/copy',
@@ -141,8 +141,8 @@ REFUSED = {
     # WebRTC signaling connects to the live voice worker.
     'PATCH': {'live/offer'},
     'POST': {
-        # Raising a spend limit needs the passkey; lowering one changes what agents may spend.
-        'roles',
+        # Raising a spend limit needs the passkey; agent-catalog recheck probes live agent CLIs.
+        'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.
         'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
         'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'input-draft',

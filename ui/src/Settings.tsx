@@ -10,13 +10,11 @@ import { useModal } from './hooks'
 import { SCHEMES, schemeById } from './schemes'
 import { canReadAloud } from './speech'
 import { playChime, prepareChime } from './sound'
-import { GlobalCodexLevel } from './CodexLevel'
 import { GlobalCommitGate } from './CommitGate'
-import { GlobalClaudeAdvisor } from './ClaudeAdvisor'
 import { AutoMergeSettings } from './AutoMerge'
 import { GlobalAutonomy } from './Autonomy'
 import { LevelUndoProvider } from './LevelUndo'
-import { HelperSettings } from './Helpers'
+import { AgentsRoles } from './AgentsRoles'
 import { LearningSettings } from './Learning'
 import { CleanUpSettings, OpsSettings } from './Upkeep'
 import { AutonomySetup } from './AutonomySetup'
@@ -134,7 +132,7 @@ function SidebarUsageSetting({ api, hidden, onChange }: { api: Api; hidden: stri
 
 /** A deep link into Settings: the layout maker, the push switch, or the spend limits (a paused paid route's push). */
 export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits'
-export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; start?: SettingsStart }) {
+export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, onOpenUsage, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; onOpenUsage?: () => void; start?: SettingsStart }) {
   const modal = useModal(true, onClose, undefined, { view: 'settings' })
   const wide = useWide()
   const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : start === 'spend-limits' ? 'spend' : null)
@@ -185,10 +183,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('watches', 'agents', 'Watches', 'watch watches monitor events wake script poll ci chat logs background daemon', <Field scope="This server"><Watches api={api} /></Field>),
     item('agy-full-auto', 'agents', 'Antigravity full auto', 'antigravity agy neon gemini full auto sandbox permission approve prompt skip', <Toggle title="Antigravity full auto" note="Antigravity tabs that an agent starts approve their own commands inside agy's sandbox. Tabs you start keep Auto mode, which asks before risky commands. Without a working sandbox, every tab uses Auto mode." checked={prefs.agyFullAuto} onChange={agyFullAuto => update(() => ({ agyFullAuto }))} />),
     item('task-auto-close', 'agents', TASK_AUTO_CLOSE, 'done tasks auto close 24 hours tabs untouched', <TaskAutoClose api={api} />),
-    item('main-model', 'helpers', 'Main AI model', 'main model ai claude codex haiku local suggest groups helper tab name description brief', <Field scope="All devices"><Choice legend="Main AI model" name="main-model" value={prefs.mainModel} options={[["auto", "Automatic"], ["claude", "Claude"], ["codex", "Codex"], ["none", "Local only"]]} onChange={mainModel => update(() => ({ mainModel }))} /><p className="setting-note">{prefs.mainModel === 'auto' ? 'Suggest groups uses the first installed agent: Claude, then Codex. It sends session, folder and tab names to that agent. With no agent, it uses the local model.' : prefs.mainModel === 'claude' ? 'Suggest groups uses Claude Haiku. It sends session, folder and tab names to Claude.' : prefs.mainModel === 'codex' ? 'Suggest groups uses Codex at low effort. It sends session, folder and tab names to Codex.' : 'Suggest groups uses the local model on this server, then folders.'} {prefs.mainModel === 'none' ? 'AI tab names and descriptions are off.' : 'AI tab names and descriptions use the tab’s own agent: Claude Haiku, or Codex at low effort. They send the first prompts and replies of that tab.'}</p></Field>),
-    item('advisor', 'helpers', 'Advisor and reviewers', 'advisor reviewers review reviewer second opinion consult never guess decide critical normal light latest model effort claude codex fable opus gpt', <Field scope="This server"><HelperSettings api={api} /></Field>),
-    item('claude-advisor', 'helpers', 'Claude Code advisor', 'advisor tool advisormodel opus fable consult stronger model second opinion credits', <Field scope="This server"><GlobalClaudeAdvisor api={api} /></Field>),
-    item('codex', 'helpers', 'Codex helper', 'claude delegation level model effort fast runs limits', <Field scope="This server"><GlobalCodexLevel api={api} /></Field>),
+    item('agents-roles', 'helpers', 'Agents & roles', 'agents roles models helpers main ai model background jobs suggest groups tab name description brief friday new tabs test tabs implementer lane codex level codex helper delegation fast runs advisor second advisor second opinion claude advisor claude code advisor built-in advisormodel reviewers review reviewer consult decide critical normal light latest model effort claude codex antigravity agy gemini neon hydrogen carbon vertex google foundry sign-in fable opus haiku gpt local credits', <Field scope="This server"><AgentsRoles api={api} update={update} onOpenSpend={() => choose('spend')} onOpenUsage={onOpenUsage} /></Field>),
     item('optimizations', 'optimize', 'Agent optimizations', 'optimization optimizations performance cost tokens save saving context compact compaction trim effort default medium by job cap ceiling xhigh max connectors mcp tools unplug reuse test tabs reviewers warm quiet wake pings watches verification gates proof rules lean right-size toolbelt recycling', <OptimizationSettings api={api} onOpenGroup={group => choose(group)} />),
     item('spend-limits', 'spend', 'Spend limits', 'spend cost money dollars usd budget daily limit cap paid sign-in route vertex gemini api key azure foundry pause paused raise passkey today', <Field scope="This server"><SpendLimits api={api} /></Field>),
     item('commit-gate', 'gates', 'Commit gate', 'commit gate verified trailer stamp verification observe enforce block false block rate git', <Field scope="This server"><GlobalCommitGate api={api} /></Field>),

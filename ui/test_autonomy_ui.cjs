@@ -20,6 +20,62 @@ const levels = [['Check-in', 'Confirms the plan first.'], ['Guided', 'Confirms t
   .map(([name, summary], level) => ({ level, name, summary }))
 const auto = { agent: 'auto', model: 'auto', effort: 'auto' }
 const advisorDefault = () => ({ main: { agent: 'claude', model: 'latest', effort: 'high' }, second: { agent: 'codex', model: 'latest', effort: 'high' } })
+const agentCatalog = {
+  at: now,
+  agents: [
+    {
+      id: 'claude', name: 'Claude Code', installed: true,
+      signins: [{ id: 'plan', name: 'Claude plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Max' }, used_up_until: null, loading: false, default_model: 'claude-fable-5-2',
+        models: [
+          { id: 'claude-fable-5-2', name: 'Fable 5.2', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], launch: {}, access: 'ok', used_up_until: null },
+          { id: 'claude-mythos-5-2', name: 'Mythos 5.2', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], launch: {}, access: 'no-access', used_up_until: null },
+          { id: 'claude-opus-5-5', name: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], launch: {}, access: 'ok', used_up_until: null },
+        ] }],
+    },
+    {
+      id: 'codex', name: 'Codex', installed: true,
+      signins: [{ id: 'plan', name: 'ChatGPT plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Pro' }, used_up_until: null, loading: false, default_model: 'gpt-6.1-sol',
+        models: [
+          { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], launch: {}, access: 'ok', used_up_until: null },
+          { id: 'gpt-6-luna', name: 'GPT-6 Luna', efforts: ['low', 'medium'], launch: {}, access: 'ok', used_up_until: null },
+        ] }],
+    },
+    {
+      id: 'antigravity', name: 'Antigravity', installed: true,
+      signins: [{ id: 'google', name: 'Google account', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Google AI Ultra' }, used_up_until: null, loading: false, default_model: 'gemini-4-neon',
+        models: [
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], launch: {}, access: 'ok', used_up_until: null },
+          { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high'], launch: {}, access: 'ok', used_up_until: null },
+        ] }],
+    },
+  ],
+}
+let rolesState = {
+  roles: {
+    'new-tabs': { agent: 'last', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    lane: { agent: 'codex', signin: 'plan', model: 'auto', effort: 'auto', paid: false, fast: false, level: 0 },
+    test: { agent: 'same', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    background: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    advisor: { agent: 'claude', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+    second: { agent: 'codex', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+    critical: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    normal: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    light: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+  },
+  routes: {},
+  agents: {
+    'new-tabs': ['last', 'claude', 'codex', 'antigravity'],
+    lane: ['codex'],
+    test: ['same', 'claude', 'codex', 'antigravity'],
+    background: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+    advisor: ['none', 'claude', 'codex', 'antigravity'],
+    second: ['none', 'claude', 'codex', 'antigravity'],
+    critical: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+    normal: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+    light: ['auto', 'none', 'claude', 'codex', 'antigravity'],
+  },
+  paid_signins: [], limit_enforced: true, carried_over: [], spend: {},
+}
 let autonomy = { levels, global: 2, level: 2, source: 'global', project: null, reviewers: { critical: auto, normal: auto, light: auto }, tiers: ['critical', 'normal', 'light'],
   models: { claude: [{ slug: 'opus', name: 'Opus' }, { slug: 'claude-fable-5-2', name: 'Fable 5.2' }], codex: [{ slug: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] }, { slug: 'gpt-6-luna', name: 'GPT-6 Luna', efforts: ['low', 'medium'] }] },
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'], advisor: advisorDefault(), latest: { claude: 'Fable 5.2', codex: 'GPT-6.1 Sol' },
@@ -128,6 +184,8 @@ async function main() {
             || (endpoint === 'autonomy' && body.level !== undefined && !body.project && body.level > autonomy.global)
           if (gated && !approved(body)) return route.fulfill(needsKey())
           if (endpoint === 'autonomy') { autonomy = { ...autonomy, ...(body.level !== undefined && !body.project ? { global: body.level, level: body.level } : {}), ...(body.reviewers ? { reviewers: body.reviewers } : {}), ...(body.advisor ? { advisor: body.advisor } : {}) }; return route.fulfill({ json: autonomy }) }
+          if (endpoint === 'roles' && body.role && body.choice) { rolesState = { ...rolesState, roles: { ...rolesState.roles, [body.role]: body.choice } }; return route.fulfill({ json: rolesState }) }
+          if (endpoint === 'agent-catalog') return route.fulfill({ json: agentCatalog })
           if (endpoint === 'autonomy/setup') {
             if (body.action === 'hook') setup = { ...setup, hook: { ...setup.hook, state: 'ok' } }
             if (body.action === 'ping') setup = { ...setup, ping: { ...setup.ping, state: 'on', preset: body.preset, fields: body.fields, base_url: body.base_url } }
@@ -156,6 +214,9 @@ async function main() {
         if (endpoint === 'autonomy/setup') return route.fulfill({ json: setup })
         if (endpoint === 'passkeys') return route.fulfill({ json: { passkeys: keys, here: keys.length } })
         if (endpoint === 'autonomy/review') return reviewFail ? route.fulfill({ status: 500, json: { error: 'Tether could not read the lessons.' } }) : route.fulfill({ json: reviewState })
+        if (endpoint === 'agent-catalog') return route.fulfill({ json: agentCatalog })
+        if (endpoint === 'roles') return route.fulfill({ json: rolesState })
+        if (endpoint === 'claude-advisor') return route.fulfill({ json: { models: [{ model: 'off', name: 'Off', summary: 'Off.' }, { model: 'opus', name: 'Opus', summary: 'Opus.' }], global: 'off', model: 'off', source: 'global', project: null, user_setting: '', problems: {} } })
         if (endpoint.startsWith('autonomy')) return route.fulfill({ json: autonomy })
         if (endpoint.startsWith('codex-level')) return route.fulfill({ json: { level: 0, global: 0, levels: [], project: null, models: [] } })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
@@ -330,31 +391,27 @@ async function main() {
       await level.check({ force: true })
       for (let tries = 0; tries < 50 && autonomy.global !== 5; tries++) await page.waitForTimeout(100)
       check(`${at} level raise carries a passkey approval`, posts.slice(first).some(post => post.endpoint === 'autonomy' && post.body.level === 5 && approved(post.body)) && autonomy.global === 5, JSON.stringify(posts.slice(first).filter(post => post.endpoint === 'autonomy' || post.endpoint === 'passkeys').map(post => [post.endpoint, post.body.op || post.body.level, !!post.body.approval])))
-      // Advisor and reviewers: one list of rows; each row opens one sheet with agent, model and effort.
-      const advisorPosts = () => posts.filter(post => post.endpoint === 'autonomy' && post.body.advisor).map(post => post.body.advisor)
-      const reviewerPosts = () => posts.filter(post => post.endpoint === 'autonomy' && post.body.reviewers).map(post => post.body.reviewers)
+      // Agents & roles: nine role rows in three groups; each row opens a sheet with Agent, Sign-in, Model and Effort.
+      const rolePosts = role => posts.filter(post => post.endpoint === 'roles' && post.body.role === role).map(post => post.body.choice)
       const settle = async (list, mark) => { for (let tries = 0; tries < 30 && list().length === mark; tries++) await page.waitForTimeout(100); return list().at(-1) }
-      const row = name => page.locator('.helper-row', { hasText: name })
-      // A save disables the sheet's fieldsets until it answers; wait before the next pick or focus.
-      const enabled = async locator => { await page.waitForFunction(node => !node.matches(':disabled'), await locator.elementHandle(), { timeout: 5000 }).catch(() => {}); return locator }
-      const pick = async name => (await enabled(sheet.getByRole('radio', { name, exact: true }))).check({ force: true })
-      const sheet = page.locator('dialog.helper-sheet')
+      const row = id => page.locator(`#role-row-${id}`)
+      const sheet = page.locator('dialog.role-sheet[open]')
       if (await search.count()) await search.fill('reviewers')
-      await row('Critical tasks').waitFor()
+      await row('critical').waitFor()
       if (await search.count()) await search.fill('advisor reviewers')
-      const advisorRow = row('Advisor').first()
+      const advisorRow = row('advisor')
       await advisorRow.waitFor()
       await advisorRow.scrollIntoViewIfNeeded()
-      check(`${at} five helper rows in two groups`, await page.locator('.helper-row').count() === 5 && await page.getByRole('heading', { name: 'Before they ask you' }).isVisible() && await page.getByRole('heading', { name: 'After they finish' }).isVisible())
-      check(`${at} advisor row names the concrete model`, (await advisorRow.innerText()).includes('Claude · Latest (Fable 5.2) · high effort'), await advisorRow.innerText())
-      check(`${at} second opinion row: Codex latest`, (await row('Second opinion').innerText()).includes('Codex · Latest (GPT-6.1 Sol)'))
+      check(`${at} nine role rows in three groups`, await page.locator('button[id^="role-row-"]').count() === 9 && await page.getByRole('heading', { name: 'Doing the work' }).isVisible() && await page.getByRole('heading', { name: 'Before they ask you' }).isVisible() && await page.getByRole('heading', { name: 'After they finish' }).isVisible())
+      check(`${at} advisor row names the concrete model`, (await advisorRow.innerText()).includes('Claude Code · Latest (Fable 5.2) · high effort'), await advisorRow.innerText())
+      check(`${at} second advisor row: Codex latest`, (await row('second').innerText()).includes('Codex · Latest (GPT-6.1 Sol)'))
       check(`${at} access notice names Mythos`, await page.getByText('Mythos 5.2: your account has no access.', { exact: false }).isVisible())
-      const rechecks = () => posts.filter(post => post.endpoint === 'autonomy' && post.body.catalog)
+      const rechecks = () => posts.filter(post => post.endpoint === 'agent-catalog' && post.body.action === 'recheck')
       let mark0 = posts.length
       const recheckMark = rechecks().length
       await page.getByRole('button', { name: 'Check access again' }).click()
       await settle(rechecks, recheckMark)
-      check(`${at} check access posts recheck`, posts.slice(mark0).some(post => post.body.catalog === 'recheck'))
+      check(`${at} check access posts recheck`, posts.slice(mark0).some(post => post.endpoint === 'agent-catalog' && post.body.action === 'recheck'))
       check(`${at} release notice shows`, await page.getByText('Fable 5.2 replaced Fable 5.1').isVisible())
       check(`${at} no page overflow (helpers)`, !(await overflow()))
       await page.screenshot({ path: path.join(SHOTS, `settings-helpers-${width}.png`) })
@@ -365,51 +422,48 @@ async function main() {
       check(`${at} sheet: model without access is disabled and says why`, await sheet.getByRole('radio', { name: /^Mythos 5.2/ }).isDisabled() && await sheet.getByText('Your account has no access.', { exact: false }).isVisible())
       check(`${at} no page overflow (advisor sheet)`, !(await overflow()))
       await page.screenshot({ path: path.join(SHOTS, `settings-advisor-sheet-${width}.png`) })
-      let mark = advisorPosts().length
-      await pick('Codex')
-      let last = await settle(advisorPosts, mark)
-      check(`${at} codex advisor uses latest and keeps effort`, last && last.main.agent === 'codex' && last.main.model === 'latest' && last.main.effort === 'high' && last.second.agent === 'codex', JSON.stringify(last))
+      await sheet.getByRole('radio', { name: /^Codex/ }).check({ force: true })
       await sheet.getByRole('radio', { name: /Latest: GPT-6.1 Sol/ }).waitFor()
       check(`${at} codex efforts include ultra`, await sheet.getByRole('radio', { name: 'Ultra', exact: true }).count() === 1)
-      mark = advisorPosts().length
-      await pick('Ultra')
-      last = await settle(advisorPosts, mark)
-      mark = advisorPosts().length
-      await sheet.getByText('GPT-6 Luna', { exact: true }).click()
-      last = await settle(advisorPosts, mark)
-      check(`${at} effort the model lacks resets to auto`, last && last.main.model === 'gpt-6-luna' && last.main.effort === 'auto', JSON.stringify(last))
-      // Keyboard: arrow keys move between agent radios.
-      await (await enabled(sheet.getByRole('radio', { name: 'Codex', exact: true }))).focus()
-      mark = advisorPosts().length
-      await page.keyboard.press('ArrowRight')
-      last = await settle(advisorPosts, mark)
-      check(`${at} keyboard: arrow picks Off`, last && last.main.agent === 'none' && last.second.agent === 'none', JSON.stringify(last))
-      check(`${at} off hides model and effort`, await sheet.getByRole('group', { name: 'Model' }).count() === 0 && await sheet.getByRole('group', { name: 'Effort' }).count() === 0)
-      await sheet.getByRole('button', { name: 'Done' }).click()
+      await sheet.getByRole('radio', { name: 'Ultra', exact: true }).check({ force: true })
+      await sheet.getByRole('radio', { name: /^GPT-6 Luna/ }).check({ force: true })
+      let mark = rolePosts('advisor').length
+      await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+      let last = await settle(() => rolePosts('advisor'), mark)
       await sheet.waitFor({ state: 'hidden' })
-      // Closing moves focus in the next animation frame (Helpers.tsx onClose).
+      check(`${at} effort the model lacks resets to auto`, last && last.agent === 'codex' && last.model === 'gpt-6-luna' && last.effort === 'auto', JSON.stringify(last))
       check(`${at} focus returns to the row`, await page.waitForFunction(node => node === document.activeElement, await advisorRow.elementHandle(), { timeout: 2000 }).then(() => true, () => false))
-      check(`${at} off: rows say agents ask you`, (await advisorRow.innerText()).includes('Off. Agents ask you') && await row('Second opinion').isDisabled())
-      mark = advisorPosts().length
       await advisorRow.click()
-      await pick('Claude')
-      last = await settle(advisorPosts, mark)
-      check(`${at} advisor back on restores second opinion`, last && last.main.agent === 'claude' && last.second.agent === 'codex' && last.second.model === 'latest', JSON.stringify(last))
-      await page.keyboard.press('Escape')
-      await sheet.waitFor({ state: 'hidden' })
-      check(`${at} advisor changes need no passkey`, !posts.some(post => post.endpoint === 'autonomy' && post.body.advisor && post.body.approval))
-      if (await search.count()) await search.fill('reviewers')
-      await row('Critical tasks').click()
       await sheet.waitFor()
-      check(`${at} reviewer sheet starts on Auto`, await sheet.getByRole('radio', { name: 'Auto', exact: true }).first().isChecked())
-      mark = reviewerPosts().length
-      await pick('Codex')
-      last = await settle(reviewerPosts, mark)
-      check(`${at} reviewer codex uses latest, high`, last && last.critical.agent === 'codex' && last.critical.model === 'latest' && last.critical.effort === 'high', JSON.stringify(last))
-      check(`${at} reviewer offers latest model`, await sheet.getByRole('radio', { name: /Latest: GPT-6.1 Sol/ }).isChecked())
-      await page.screenshot({ path: path.join(SHOTS, `settings-reviewer-sheet-${width}.png`) })
-      await sheet.getByRole('button', { name: 'Done' }).click()
+      await sheet.getByRole('radio', { name: /^Off/ }).check({ force: true })
+      check(`${at} off hides model and effort`, await sheet.getByRole('group', { name: 'Model' }).count() === 0 && await sheet.getByRole('group', { name: 'Effort' }).count() === 0)
+      mark = rolePosts('second').length
+      await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+      const secondOff = await settle(() => rolePosts('second'), mark)
       await sheet.waitFor({ state: 'hidden' })
+      check(`${at} off: advisor turns second advisor off`, secondOff && secondOff.agent === 'none', JSON.stringify(secondOff))
+      check(`${at} off: rows say agents ask you`, (await advisorRow.innerText()).includes('Off. Agents ask you') && await row('second').isDisabled())
+      mark = rolePosts('second').length
+      await advisorRow.click()
+      await sheet.waitFor()
+      await sheet.getByRole('radio', { name: /^Claude Code/ }).check({ force: true })
+      await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+      const secondBack = await settle(() => rolePosts('second'), mark)
+      await sheet.waitFor({ state: 'hidden' })
+      check(`${at} advisor back on restores second advisor`, secondBack && secondBack.agent === 'codex' && secondBack.model === 'latest', JSON.stringify(secondBack))
+      check(`${at} free advisor changes need no passkey`, !posts.some(post => post.endpoint === 'roles' && post.body.role === 'advisor' && post.body.approval))
+      if (await search.count()) await search.fill('reviewers')
+      await row('critical').click()
+      await sheet.waitFor()
+      check(`${at} reviewer sheet starts on Auto`, await sheet.getByRole('radio', { name: /^Auto/ }).first().isChecked())
+      await sheet.getByRole('radio', { name: /^Antigravity/ }).check({ force: true })
+      await sheet.getByRole('radio', { name: /^Gemini 4 Neon/ }).waitFor()
+      await page.screenshot({ path: path.join(SHOTS, `settings-reviewer-sheet-${width}.png`) })
+      mark = rolePosts('critical').length
+      await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+      last = await settle(() => rolePosts('critical'), mark)
+      await sheet.waitFor({ state: 'hidden' })
+      check(`${at} reviewer antigravity saves cleanly`, last && last.agent === 'antigravity' && last.signin === 'google', JSON.stringify(last))
       await search.fill('learning from feedback')
       const learnSwitch = page.getByRole('switch', { name: /Learn from your feedback/ })
       await learnSwitch.waitFor()

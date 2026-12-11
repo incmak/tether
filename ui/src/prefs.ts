@@ -101,7 +101,7 @@ export interface Prefs {
   /** Settings › Main AI model: the agent CLI that Tether's own helpers (Suggest groups) use. auto: the first installed agent. none: the local model only. */
   mainModel: MainModel
 }
-export type MainModel = 'auto' | 'none' | 'claude' | 'codex'
+export type MainModel = 'auto' | 'none' | 'claude' | 'codex' | 'antigravity'
 export interface Host { name: string; url: string }
 export interface DesktopLayout { count: 1 | 2 | 3 | 4; panes: string[]; focus: number; cols: Record<string, number[]>; row: number; inbox: boolean; sidebar: boolean; /** With 2 slots: one above the other. */ stack?: boolean; /** Panes of other sessions that the user placed in this layout. */ guests?: string[]
   /** The right-hand panel column. Absent in older prefs: no panels open. */ panels?: PanelLayout }
