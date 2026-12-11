@@ -54,7 +54,7 @@ class DiscoveryTests(unittest.TestCase):
         with TemporaryDirectory() as temp, mock.patch.object(updates.paths, 'CACHE', Path(temp)), \
                 mock.patch.object(updates, 'mode', return_value='notify'), \
                 mock.patch.object(updates, 'fetch_release', return_value={
-                    'tag_name': 'v0.2.0', 'html_url': 'https://example.invalid/release', 'body': 'Changes'}) as fetch:
+                    'tag_name': 'v99.0.0', 'html_url': 'https://example.invalid/release', 'body': 'Changes'}) as fetch:
             with mock.patch.object(updates.threading, 'Thread') as thread:
                 first = updates.payload()
                 self.assertIsNone(first['latest'])
@@ -76,7 +76,7 @@ class DiscoveryTests(unittest.TestCase):
             updates._ATTEMPTED.clear()
             with mock.patch.object(updates, 'fetch_release', side_effect=OSError('offline')):
                 updates.refresh(file, cache)
-            self.assertEqual(updates.read_cache(file)['latest'], 'v0.2.0')
+            self.assertEqual(updates.read_cache(file)['latest'], 'v99.0.0')
             self.assertGreater(updates.read_cache(file)['checked_at'], cache['checked_at'])
             with mock.patch.object(updates.threading, 'Thread') as thread:
                 self.assertFalse(updates.payload()['checking'])
