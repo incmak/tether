@@ -2308,9 +2308,10 @@ def usage_summary(now=None, live_age=None, wait=True):
     switched = saved_accounts.switched_at('codex')
     codex = max((report for report in (codex, saved, rollout) if report is not None and report['reported_at'] >= switched),
                 key=lambda report: report['reported_at'], default=None)
-    claude, codex = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
-                     if report is not None else None for report in (claude, codex))
-    return {'claude': claude, 'codex': codex, 'accounts': accounts.summary(), 'live_errors': errors}
+    gemini = antigravity.gemini_usage_report()
+    claude, codex, gemini = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
+                             if report is not None else None for report in (claude, codex, gemini))
+    return {'claude': claude, 'codex': codex, 'gemini': gemini, 'accounts': accounts.summary(), 'live_errors': errors}
 
 
 def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, tier=''):

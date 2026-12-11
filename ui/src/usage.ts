@@ -36,6 +36,60 @@ export const percentUsed = (used: number) => 100 - percentLeft(used)
 const LABEL_NAMES: Record<string, string> = { '5h': '5h limit', '7d': 'Weekly limit', '168h': 'Weekly limit' }
 export const windowName = (window: UsageWindow) => window.name || LABEL_NAMES[window.label] || window.label
 
+// A short window name for the sidebar meter: "Week", "Session", "5h", or a scoped row's model ("Fable").
+export function shortWindow(window: UsageWindow) {
+  const scoped = /\(([^)]+)\)$/.exec(windowName(window))?.[1]
+  if (window.period === 'weekly_scoped' && scoped) return scoped
+  return ({ weekly: 'Week', session: 'Session', five_hour: '5h' } as Record<string, string>)[window.period ?? ''] ?? window.label
+}
+
+export type UsageAgent = 'claude' | 'codex' | 'gemini'
+export interface SidebarUsageRow {
+  id: string
+  agent: UsageAgent
+  agentName: string
+  windowLabel: string
+  label: string
+  window: UsageWindow
+}
+
+const SIDEBAR_USAGE_AGENTS: [UsageAgent, string][] = [['claude', 'Claude'], ['codex', 'Codex'], ['gemini', 'Gemini']]
+
+/** Every plan usage row the server currently reports, in sidebar display order. */
+export function sidebarUsageRows(data: UsageData | undefined | null): SidebarUsageRow[] {
+  if (!data) return []
+  const rows: SidebarUsageRow[] = []
+  const seen = new Set<string>()
+  for (const [agent, agentName] of SIDEBAR_USAGE_AGENTS) {
+    const report = data[agent]
+    if (!report?.windows.length) continue
+    for (const window of report.windows) {
+      const id = `${agent}:${window.label}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      const windowLabel = shortWindow(window)
+      rows.push({ id, agent, agentName, windowLabel, label: `${agentName} ${windowLabel}`, window })
+    }
+  }
+  return rows
+}
+
+/** Rows shown in the sidebar after applying hidden row ids. Any new row not listed in `hidden` shows by default. */
+export function visibleSidebarUsageRows(data: UsageData | undefined | null, hidden: readonly string[] = []): SidebarUsageRow[] {
+  const hiddenSet = new Set(hidden)
+  return sidebarUsageRows(data).filter(row => !hiddenSet.has(row.id))
+}
+
+/** Return the updated hidden list after setting one sidebar usage row on (`show: true`) or off (`show: false`). */
+export function toggleSidebarUsageRow(hidden: readonly string[], id: string, show: boolean): string[] {
+  const next = hidden.filter(item => item !== id)
+  return show ? next : [...next, id]
+}
+
+export function normalizeUsageData(data: UsageData | null | undefined): UsageData {
+  return { ...data, claude: validReport(data?.claude), codex: validReport(data?.codex), gemini: validReport(data?.gemini) }
+}
+
 /** The window a single figure shows: the agent's own pick, else the most used one. */
 export function headlineWindow(report: UsageReport) {
   return report.windows.find(window => window.headline)
@@ -77,27 +131,42 @@ function resetLabel(reset: number | null, now: number) {
   return sameDay(at, now * 1000) ? `resets ${time}` : `resets ${fmtDate(at, { weekday: 'short', day: 'numeric', month: 'short' })} ${time}`
 }
 
-/** One rail figure per agent: the headline window's percent used. The label names every window, used and left, its reset and the check time. */
-export function planUsageMeters(data: UsageData | undefined, now: number) {
-  return Object.entries(data ?? {}).flatMap(([id, value]) => {
-    const report = validReport(value)
-    const top = report && headlineWindow(report)
-    if (!report || !top) return []
-    const name = id.charAt(0).toUpperCase() + id.slice(1)
+/** One rail figure per agent: the headline window's percent used. The label names every visible window, used and left, its reset and the check time. */
+export function planUsageMeters(data: UsageData | undefined, now: number, hidden: readonly string[] = []) {
+  const hiddenSet = new Set(hidden)
+  return SIDEBAR_USAGE_AGENTS.flatMap(([id, name]) => {
+    const report = validReport(data?.[id])
+    if (!report) return []
+    const visible = report.windows.filter(window => !hiddenSet.has(`${id}:${window.label}`))
+    const top = headlineWindow({ ...report, windows: visible })
+    if (!top) return []
     const age = reportAge(report, now)
     const stale = age === null || age > STALE_AFTER
     const used = percentUsed(top.percent)
     const tone = stale ? 'stale' : usageTone(top)
-    const windows = report.windows.map(window =>
+    const windows = visible.map(window =>
       `${windowName(window)} ${percentUsed(window.percent)}% used, ${percentLeft(window.percent)}% left, ${resetLabel(window.resets_at, now)}.`)
     return [{ id, name, used, tone, label: `${name} plan usage: ${windows.join(' ')} ${checkedLabel(age)}.` }]
   })
 }
 
+/** Highest headline percent across visible agents, for the tablet rail's single Used figure. */
+export function highestPlanUsage(data: UsageData | undefined | null, hidden: readonly string[] = []): number | null {
+  const hiddenSet = new Set(hidden)
+  const headlines = SIDEBAR_USAGE_AGENTS.flatMap(([id]) => {
+    const report = validReport(data?.[id])
+    if (!report) return []
+    const visible = report.windows.filter(window => !hiddenSet.has(`${id}:${window.label}`))
+    const top = headlineWindow({ ...report, windows: visible })
+    return top ? [percentUsed(top.percent)] : []
+  })
+  return headlines.length ? Math.max(...headlines) : null
+}
+
 export function usePlanUsage(api: Api) {
   const fetcher = useCallback(async (signal: AbortSignal) => {
     const data = await api<UsageData | null>('usage', undefined, signal)
-    return { ...data, claude: validReport(data?.claude), codex: validReport(data?.codex) }
+    return normalizeUsageData(data)
   }, [api])
   const polled = usePolling(fetcher, 60000)
   useEffect(() => shareUsage(polled.data), [polled.data])

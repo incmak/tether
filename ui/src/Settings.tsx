@@ -2,9 +2,10 @@ import { errorText } from './api'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeft, ChevronRight, Search, X } from 'lucide-react'
-import type { Api } from './api'
+import type { Api, UsageData } from './api'
 import { RECENT_MODES, recentModeChoice } from './prefs'
 import type { Prefs } from './prefs'
+import { normalizeUsageData, shareUsage, sidebarUsageRows, toggleSidebarUsageRow, useSharedUsage } from './usage'
 import { useModal } from './hooks'
 import { SCHEMES, schemeById } from './schemes'
 import { canReadAloud } from './speech'
@@ -95,6 +96,42 @@ function TaskAutoClose({ api }: { api: Api }) {
   </>
 }
 
+function SidebarUsageSetting({ api, hidden, onChange }: { api: Api; hidden: string[]; onChange: (next: string[]) => void }) {
+  const shared = useSharedUsage()
+  const [fetched, setFetched] = useState<UsageData | null | undefined>(undefined)
+  useEffect(() => {
+    if (shared) return
+    const controller = new AbortController()
+    api<UsageData | null>('usage', undefined, controller.signal).then(
+      reply => {
+        if (controller.signal.aborted) return
+        const normalized = normalizeUsageData(reply)
+        shareUsage(normalized)
+        setFetched(normalized)
+      },
+      () => { if (!controller.signal.aborted) setFetched(null) },
+    )
+    return () => controller.abort()
+  }, [api, shared])
+  const data = shared ?? fetched
+  const loading = data === undefined
+  const rows = sidebarUsageRows(data)
+  const hiddenSet = new Set(hidden)
+  return <fieldset className="choice sidebar-usage-setting">
+    <legend>Usage in the sidebar</legend>
+    {rows.length ? <div className="sidebar-usage-rows">
+      {rows.map(row => {
+        const shown = !hiddenSet.has(row.id)
+        return <label key={row.id} className="sidebar-usage-row">
+          <input type="checkbox" checked={shown} onChange={event => onChange(toggleSidebarUsageRow(hidden, row.id, event.target.checked))} />
+          <span>{row.label}</span>
+        </label>
+      })}
+    </div> : <p className="setting-note">{loading ? 'Loading usage rows…' : 'No usage reports yet. Rows appear here once Claude, Codex, or Gemini reports plan usage.'}</p>}
+    <p className="setting-note">Choose which meters appear in the sidebar and rail. Turning every row off hides them. Plan usage still shows every window.</p>
+  </fieldset>
+}
+
 /** A deep link into Settings: the layout maker, the push switch, or the spend limits (a paused paid route's push). */
 export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits'
 export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; start?: SettingsStart }) {
@@ -121,6 +158,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('app-identity', 'appearance', 'Installed app name and icon', 'app name icon colour color home screen pwa install installed launcher two servers hosts tell apart manifest', <Field scope="This server"><AppIdentitySettings api={api} /></Field>),
     item('sort', 'workspace', 'Session order', 'sidebar sort smart manual recent', <Field scope="All devices"><Choice legend="Session order" name="sort" value={prefs.sort} options={[["smart", "Smart"], ["recent", "Recent"], ["name", "Name"], ["manual", "Manual"]]} onChange={sort => update(() => ({ sort }))} /><p className="setting-note">{prefs.sort === 'smart' ? 'Needs you, then Done, Working, and most recent.' : prefs.sort === 'recent' ? 'Needs you, then the latest agent activity.' : prefs.sort === 'name' ? 'Needs you, then A to Z.' : 'Use Reorder in the sidebar to arrange sessions.'}</p></Field>),
     item('paths', 'workspace', 'Folder paths', 'sidebar location directory', <Toggle title="Folder paths" note="Show the folder under each session name." checked={prefs.showPaths} onChange={showPaths => update(() => ({ showPaths }))} />),
+    item('sidebar-usage', 'workspace', 'Usage in the sidebar', 'sidebar usage meters plan quota claude codex gemini fable week 5h hide show', <Field scope="All devices"><SidebarUsageSetting api={api} hidden={prefs.sidebarUsageHidden} onChange={sidebarUsageHidden => update(() => ({ sidebarUsageHidden }))} /></Field>),
     item('terms', 'workspace', 'tmux words', 'pane split tab terminology ctrl-b', <Toggle title="tmux words" note="Use pane, split and Ctrl-b in place of Tether’s terms." checked={prefs.tmuxWords} onChange={tmuxWords => update(() => ({ tmuxWords }))} />),
     item('header-swipe', 'workspace', 'Swipe on the tab bar scrolls it', 'trackpad two finger swipe gesture header tab bar stacks scroll back forward history mac', <Toggle title="Swipe on the tab bar scrolls it" note="On a trackpad, swipe with two fingers over a chat’s tabs or stacks, or just above them, to scroll that row. The swipe does not go Back or Forward anywhere in the chat’s header. Off: it goes Back or Forward, as on the rest of the page." scope="This device" checked={prefs.headerSwipe} onChange={headerSwipe => update(() => ({ headerSwipe }))} />),
     item('tab-fit', 'workspace', TAB_FIT_LABEL, 'workspace tab bar width squeeze scroll fit', <Field scope="This device"><Choice legend={TAB_FIT_LABEL} name="tab-fit" value={prefs.tabFit} options={[[ 'squeeze', 'Squeeze' ], [ 'scroll', 'Scroll' ]]} onChange={tabFit => update(() => ({ tabFit }))} /></Field>),

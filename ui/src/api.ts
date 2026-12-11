@@ -538,7 +538,7 @@ export interface AntigravityProvider {
   account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
-export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
+export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }

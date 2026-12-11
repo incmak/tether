@@ -617,11 +617,47 @@ class BackendTests(unittest.TestCase):
                     'period': 'weekly', 'headline': True, 'severity': 'normal'}]
         with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
             empty = server.usage_summary(now=100)
-            self.assertEqual((empty['claude'], empty['codex']), (None, None))
+            self.assertEqual((empty['claude'], empty['codex'], empty['gemini']), (None, None, None))
             plan_usage.save('claude', {'reported_at': 45, 'source': 'live', 'session_limit': True, 'windows': windows})
             report = server.usage_summary(now=100)['claude']
             self.assertEqual(report['windows'], [windows[0], dict(windows[1], percent=0, resets_at=None)])
             self.assertEqual(plan_usage.latest('claude')['windows'], windows)
+
+    def test_usage_summary_includes_google_gemini_quota_without_email(self):
+        agy_cache = self.root / 'antigravity'
+        agy_cache.mkdir(parents=True)
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
+            self.assertIsNone(server.usage_summary(now=100)['gemini'])
+            # Non-Gemini buckets (3p-*) and model-specific sub-buckets do not duplicate Gemini Week/5h.
+            (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
+                'conversation_id': '11111111-2222-4333-8444-555555555555',
+                'reported_at': 95,
+                'email': 'private@example.com',
+                'quota': {
+                    'gemini-5h': {'remaining_fraction': 0.25, 'reset_time': '1970-01-01T00:05:00Z'},
+                    'gemini-weekly': {'remaining_fraction': 0.7, 'reset_time': 200},
+                    'gemini-argon-wtu-weekly': {'remaining_fraction': 0.0, 'reset_time': 250},
+                    '3p-weekly': {'remaining_fraction': 0.1, 'reset_time': 250},
+                },
+            }))
+            report = server.usage_summary(now=100)['gemini']
+            self.assertEqual(report, {
+                'windows': [
+                    {'label': '7d', 'name': 'Weekly limit', 'percent': 30.0, 'resets_at': 200,
+                     'period': 'weekly', 'headline': False, 'severity': None},
+                    {'label': '5h', 'name': '5h limit', 'percent': 75.0, 'resets_at': 300.0,
+                     'period': 'five_hour', 'headline': True, 'severity': None},
+                ],
+                'reported_at': 95,
+                'source': 'saved',
+                'session_limit': True,
+            })
+            self.assertNotIn('@', json.dumps(report))
+            # Expired Gemini windows reset to 0% on a copy.
+            after_reset = server.usage_summary(now=250)['gemini']
+            self.assertEqual(after_reset['windows'][0]['percent'], 0)
+            self.assertIsNone(after_reset['windows'][0]['resets_at'])
+            self.assertEqual(after_reset['windows'][1]['percent'], 75.0)
 
     def test_newest_codex_report_wins_and_old_labels_are_normalized(self):
         rates = self.root / 'codex_rates.json'

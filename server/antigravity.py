@@ -17,12 +17,18 @@ from activity import merge as merge_activity, notice as notice_item, action as a
 from antigravity_catalog import object_value
 from antigravity_provider import CREDENTIAL_BILLING, VERTEX
 import paths
+import plan_usage
 import procinfo
 
 ROOT = paths.ANTIGRAVITY
-CACHE = paths.CACHE / 'antigravity'
+_DEFAULT_CACHE = paths.CACHE / 'antigravity'
+CACHE = _DEFAULT_CACHE
 NOTICES_LOCK = threading.Lock()
 BUSY_STATES = ('thinking', 'working', 'tool_use', 'running')
+
+
+def _cache_dir():
+    return CACHE if CACHE != _DEFAULT_CACHE else paths.CACHE / 'antigravity'
 
 
 def current_report(entry, *, metrics=None):
@@ -311,14 +317,71 @@ def account_quota():
             return path.stat().st_mtime
         except OSError:
             return 0
-    for path in sorted(CACHE.glob('*-*-*-*-*.json'), key=modified, reverse=True):  # newest report first: the first with a quota wins
+    for path in sorted(_cache_dir().glob('*-*-*-*-*.json'), key=modified, reverse=True):  # newest report first: the first with a quota wins
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError, RecursionError):
             continue
         if quota := object_value(object_value(data).get('quota')):
-            return {'quota': quota}
+            reported = finite_number(data.get('reported_at'))
+            if reported is None:
+                mtime = modified(path)
+                reported = mtime if mtime > 0 else None
+            return {'quota': quota, 'reported_at': reported}
     return {}
+
+
+_GEMINI_PERIODS = {
+    'weekly': ('7d', 'Weekly limit', 'weekly', 0),
+    'week': ('7d', 'Weekly limit', 'weekly', 0),
+    '7d': ('7d', 'Weekly limit', 'weekly', 0),
+    '5h': ('5h', '5h limit', 'five_hour', 1),
+    'five-hour': ('5h', '5h limit', 'five_hour', 1),
+    'five_hour': ('5h', '5h limit', 'five_hour', 1),
+}
+
+
+def gemini_usage_report():
+    """Consumer Google sign-in Gemini quota in the same shape as Claude/Codex plan usage, or None."""
+    report = account_quota()
+    quotas = object_value(report.get('quota'))
+    if not quotas:
+        return None
+    by_period = {}
+    for name, quota in quotas.items():
+        if not isinstance(name, str) or not isinstance(quota, dict):
+            continue
+        low = name.lower()
+        if not low.startswith('gemini-'):
+            continue
+        meta = _GEMINI_PERIODS.get(low[len('gemini-'):])
+        if meta is None:
+            continue
+        fraction = finite_number(quota.get('remaining_fraction'))
+        if fraction is None or not (0 <= fraction <= 1):
+            continue
+        label, display, period, order = meta
+        if period in by_period:
+            continue
+        by_period[period] = (order, {
+            'label': label,
+            'name': display,
+            'percent': round((1 - fraction) * 100, 2),
+            'resets_at': plan_usage.epoch(quota.get('reset_time')),
+            'period': period,
+            'headline': False,
+            'severity': None,
+        })
+    if not by_period:
+        return None
+    windows = [window for _, window in sorted(by_period.values(), key=lambda item: item[0])]
+    reported_at = finite_number(report.get('reported_at'))
+    return {
+        'windows': plan_usage.headline(windows),
+        'reported_at': reported_at,
+        'source': 'saved',
+        'session_limit': any(window['period'] == 'five_hour' for window in windows),
+    }
 
 
 USER_REQUEST = re.compile(r'\A<USER_REQUEST>(.*)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?\s*\Z', re.DOTALL)
