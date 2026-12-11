@@ -22,6 +22,20 @@ class CommandTests(unittest.TestCase):
             self.assertNotIn('--dangerously', command)
             self.assertIn('agentMode', command)
 
+    def test_full_auto_rechecks_a_failed_sandbox_check_before_falling_back(self):
+        with mock.patch.object(antigravity_provider, 'sandbox_status', side_effect=[NO_SANDBOX, AUTO]), \
+                mock.patch.object(terminal_input.time, 'sleep'):
+            self.assertTrue(terminal_input.antigravity_command(None, full_auto=True).endswith(' --mode auto' + FLAGS))
+        with mock.patch.object(antigravity_provider, 'sandbox_status', return_value=NO_SANDBOX) as status, \
+                mock.patch.object(terminal_input.time, 'sleep'):
+            self.assertNotIn('--dangerously', terminal_input.antigravity_command(None, full_auto=True))
+        self.assertEqual(status.call_count, 3)
+
+    def test_auto_mode_without_full_auto_checks_once(self):
+        with mock.patch.object(antigravity_provider, 'sandbox_status', return_value=NO_SANDBOX) as status:
+            terminal_input.antigravity_command(None)
+        self.assertEqual(status.call_count, 1)
+
     def test_preserve_mode_never_adds_the_flags(self):
         self.assertNotIn('--dangerously', terminal_input.antigravity_command(None, mode='preserve', full_auto=True))
 
