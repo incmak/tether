@@ -584,7 +584,7 @@ export function useStoredPrefs(): Prefs {
     const refresh = () => {
       void db.run('readonly', rows => rows as Snapshot).then(snapshot => {
         if (snapshot?.meta.browser) rememberBrowser(snapshot.meta.browser)
-        if (active) setPrefs(snapshot ? snapshotPrefs(snapshot) : initialPrefs().prefs)
+        if (active) setPrefs(snapshot ? normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords()))) : initialPrefs().prefs)
       }).catch(reportError)
     }
     const listener = listenToPrefs(refresh)
@@ -757,9 +757,9 @@ function createPrefsSync(
     observe(snapshot.pending)
     if (!active) return
     previous = snapshot
-    const prefs = snapshot === fallbackState
-      ? normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords(recordKey), true)))
-      : snapshotPrefs(snapshot)
+    // Overlay unapplied localStorage queue records so the initial IndexedDB read before move()
+    // never reverts a freshly written pref (e.g. a layout Back right before reload).
+    const prefs = normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords(recordKey), snapshot === fallbackState)))
     const drafts = prefs.drafts
     const seen = prefs.seen
     Object.assign(prefs, entryValues(entries))
