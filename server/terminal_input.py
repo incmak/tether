@@ -1257,13 +1257,12 @@ def require_antigravity_type_screen(entry, run=subprocess.run):
 
 
 class AntigravityStopRefused(ScreenPromptChanged):
-    def __init__(self, working):
+    def __init__(self, working, entry=None):
         if working is False:
             message = 'Antigravity already finished this turn, so Tether did not send Escape.'
         else:
-            # A live entry has no agy version (agy writes none Tether can read), so name the version Tether knows.
             message = ('Tether cannot verify that Antigravity is working, so it did not send Escape. '
-                       'Open the tab to check.' + AGY_SCREEN_CHANGED)
+                       'Open the tab to check.' + agy_screen_changed(entry))
         RuntimeError.__init__(self, message)
 
 
@@ -1556,6 +1555,8 @@ def _agent_version(entry):
                 version = first['payload'].get('cli_version')
         except (KeyError, AttributeError, OSError, TypeError, ValueError):
             pass
+    if entry['agent'] == 'antigravity' and not version:
+        version = current_report(entry).get('version')
     if isinstance(version, str) and re.fullmatch(r'v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?', version):
         return version
     return None
@@ -3401,9 +3402,28 @@ def codex_input_box(lines, start, end, *, slash_menu=False):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_SCREEN_CHANGED = ' An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.'
+AGY_CHECKED_VERSION = '1.5.29'
+AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
+                      f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
                       'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
+
+
+def agy_screen_changed(entry=None):
+    version = _agent_version(entry) if entry else None
+    if version:
+        if version == AGY_CHECKED_VERSION:
+            return f' Tether does not recognize this Antigravity CLI {version} screen.'
+        return (f' Antigravity CLI {version} may have changed the screen. '
+                f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
+    return AGY_SCREEN_CHANGED
+
+
+def agy_unverified_box(entry=None):
+    return ('Cannot verify the Antigravity input box on screen. '
+            'Open the pane in Terminals to see what it shows.' + agy_screen_changed(entry))
+
+
 AGY_WORKING = 'Antigravity is working. Send the command when it finishes.'
 AGY_BUSY_HINT = 'esc to cancel'
 AGY_QUEUE_HINT = ' (alt+m to send immediately)'
@@ -3411,6 +3431,7 @@ AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
 AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
 AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
+AGY_TASK_MORE = detection_rules.pattern('antigravity', 'AGY_TASK_MORE')
 AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
 AGY_PANEL_HEADER = detection_rules.pattern('antigravity', 'AGY_PANEL_HEADER')
 AGY_PANEL_FOOTER = detection_rules.pattern('antigravity', 'AGY_PANEL_FOOTER')
@@ -3521,12 +3542,17 @@ def _antigravity_composer(rows):
         return None
     rule = rows[index]
     index -= 1
-    if index >= 0 and AGY_TASK_ROW.match(rows[index]):
-        while index >= 0 and AGY_TASK_ROW.match(rows[index]):
-            index -= 1
-        if index < 0 or rows[index] != rule:
+    task_index = index
+    if task_index >= 0 and AGY_TASK_MORE.fullmatch(rows[task_index]):
+        task_index -= 1
+    if task_index >= 0 and AGY_TASK_ROW.match(rows[task_index]):
+        while task_index >= 0 and AGY_TASK_ROW.match(rows[task_index]):
+            task_index -= 1
+        if task_index < 0 or rows[task_index] != rule:
             return None
-        index -= 1
+        index = task_index - 1
+    elif task_index != index:
+        return None  # An orphan "  ↓ N more" row without task rows above it is unverified.
     end = index + 1
     while index >= 0 and (not rows[index] or rows[index].startswith('  ')):
         index -= 1
@@ -3619,6 +3645,25 @@ def _antigravity_footer_hint(footer):
     return hint[1] if hint else None
 
 
+# Verified agy 1.5.29 update_steps checklist (fixtures/antigravity_1.5.29_tasks):
+# "  ⎿  ✓ ...", "     ● ...", optional "     ⋮ N more".
+_AGY_STEP_HEAD = re.compile(r'^  ⎿  [✓●○–✗] \S')
+_AGY_STEP_ITEM = re.compile(r'^     [✓●○–✗] \S')
+_AGY_STEP_MORE = re.compile(r'^     ⋮ [1-9]\d* more$')
+
+
+def _antigravity_steps_top(rows, index):
+    """If rows[:index + 1] ends with a verified update_steps checklist, return the row index above its header."""
+    cursor = index
+    if cursor >= 0 and _AGY_STEP_MORE.fullmatch(rows[cursor]):
+        cursor -= 1
+    while cursor >= 0 and _AGY_STEP_ITEM.match(rows[cursor]):
+        cursor -= 1
+    if cursor >= 0 and _AGY_STEP_HEAD.match(rows[cursor]):
+        return cursor - 1
+    return None
+
+
 def _antigravity_working_above(rows, start):
     # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
     index = start - 2
@@ -3631,8 +3676,12 @@ def _antigravity_working_above(rows, start):
         index -= len(_antigravity_queue_rows(rows, start))
     while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
         index -= 1
+    if (steps_top := _antigravity_steps_top(rows, index)) is not None:
+        index = steps_top
+        while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
+            index -= 1
     if index < 0 and start >= 2:
-        return None  # A queue or tip reached row zero and may hide the spinner.
+        return None  # A queue, tip, or steps checklist reached row zero and may hide the spinner.
     working = index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
     return None if queued and not working else working
 
@@ -3927,7 +3976,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                 raise RuntimeError(AGY_WORKING)
             if read_only:
                 raise _unverified_restart_prompt(entry)
-            raise RuntimeError(AGY_UNVERIFIED_BOX)
+            raise RuntimeError(agy_unverified_box(entry))
         start, end = box
     claude_box = agent == 'claude' and claude_input_box(lines, start)
     if (agent != 'antigravity' and not claude_box
@@ -4075,9 +4124,11 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
             return []
     if read_only and agent != 'claude':
         if not has_text:
-            if agent == 'antigravity' and end + 1 < len(lines) and lines[end + 1].startswith('? for shortcuts'):
-                # agy 1.5.25 draws no placeholder. Its idle footer right under the verified box proves an empty draft.
-                return []
+            if agent == 'antigravity':
+                comp = _antigravity_composer([line.rstrip() for line in lines])
+                if comp and comp[0] == start and comp[1] == end and comp[2].startswith('? for shortcuts'):
+                    # agy draws no placeholder in default mode or after a turn. Its verified idle footer proves an empty draft.
+                    return []
             raise _unverified_restart_prompt(entry)
         return draft
     # Older unstyled captures have no attributes. Retain only their exact known hints.
@@ -4441,7 +4492,7 @@ def stop_antigravity(entry, run=subprocess.run):
     verify(entry, run)
     working = antigravity_stop_state(capture(entry, run, join_wrapped=True))
     if working is not True:
-        raise AntigravityStopRefused(working)
+        raise AntigravityStopRefused(working, entry)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
         check=True, capture_output=True, timeout=5)
     return {}
@@ -4807,7 +4858,7 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
     lines = screen.splitlines()
     box = antigravity_input_box(lines, busy_ok=True)
     if box is None:
-        raise RuntimeError(AGY_UNVERIFIED_BOX)
+        raise RuntimeError(agy_unverified_box(entry))
     rows = [row.rstrip() for row in lines]
     # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
     check_queue = _antigravity_working_above(rows, box[0]) is not False
@@ -4867,7 +4918,7 @@ def antigravity_command_submit(entry, message, run):
             if attempt:
                 return  # The earlier Enter took effect during the retry pause.
             if ready == 'hidden':
-                raise RuntimeError(AGY_UNVERIFIED_BOX)
+                raise RuntimeError(agy_unverified_box(entry))
             raise DraftError('The command did not reach the Antigravity input box, '
                              'so Tether did not press Enter. Send it again.')
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
@@ -5283,13 +5334,13 @@ def _antigravity_command_ready(entry, run, message):
         # No menu: Enter sends the composer text. The footer must be a known one too (B878 confirm round).
         if not _antigravity_draft_footer(plain[2]):
             raise DraftError('Tether cannot verify the Antigravity screen under the input box, so it did not press '
-                             'Enter. Check the tab before you retry.' + AGY_SCREEN_CHANGED)
+                             'Enter. Check the tab before you retry.' + agy_screen_changed(entry))
     else:
         # Only the slash menu branch found the box. Enter runs the menu's highlighted row.
         names = _antigravity_slash_menu(rows, end)
         if names is None:
             raise DraftError('Tether cannot verify the Antigravity command menu, so it did not press Enter. '
-                             'Check the tab before you retry.' + AGY_SCREEN_CHANGED)
+                             'Check the tab before you retry.' + agy_screen_changed(entry))
         if command not in names:
             raise DraftError(f'Antigravity’s command menu highlights {names[0]}, not {command}, so Tether did not '
                              'press Enter. Check the tab before you retry.')
@@ -5709,7 +5760,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 raise ScreenPromptChanged(entry)
             if not current and entry['agent'] == 'antigravity':
                 # No chooser Tether knows: it was answered, or a renamed row hides it (B967).
-                raise RuntimeError(error + AGY_SCREEN_CHANGED)
+                raise RuntimeError(error + agy_screen_changed(entry))
             raise RuntimeError(error)
         return current
 
@@ -5751,7 +5802,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         if entry['agent'] == 'antigravity':
             option = 'one-time' if action == 'approve' else 'reject'
             raise RuntimeError(f'This approval has no {option} option Tether knows. Answer it in the app.'
-                               + AGY_SCREEN_CHANGED)
+                               + agy_screen_changed(entry))
         raise RuntimeError('That approval choice is unavailable. Review it again.')
     if feedback is not None:
         if (entry.get('agent') != 'claude' or not plan_menu(pending)

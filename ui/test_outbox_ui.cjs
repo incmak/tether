@@ -782,6 +782,9 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.deepEqual(await (await reply).json(), { outcome: 'applied' })
     await sheet.getByRole('status').filter({ hasText: 'This change was already saved.' }).waitFor()
     await sheet.getByRole('button', { name: 'Done: ' + label }).waitFor()
+    // On a slow runner the saved reminder can render before the outbox row leaves: wait for one row, not a delay.
+    // A duplicate that stays still fails here (B1306 follow-up).
+    await sheet.getByRole('listitem').filter({ hasText: label }).nth(1).waitFor({ state: 'detached' })
     assert.equal(await sheet.getByRole('listitem').filter({ hasText: label }).count(), 1)
     assert.equal(await storedEntry(page, entry.op), undefined)
     assert.equal((await reminders(label)).length, 1)

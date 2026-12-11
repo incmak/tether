@@ -15,7 +15,7 @@ def capture(data):
     folder = paths.CACHE / 'antigravity'
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     target = folder / (conversation + '.json')
-    payload = {key: data[key] for key in ('context_window', 'quota', 'model', 'transcript_path', 'agent_state', 'cwd', 'pending_input_count', 'tool_confirmation_pending', 'cycle_mode') if key in data}
+    payload = {key: data[key] for key in ('context_window', 'quota', 'model', 'transcript_path', 'agent_state', 'cwd', 'pending_input_count', 'tool_confirmation_pending', 'cycle_mode', 'version') if key in data}
     payload.setdefault('cycle_mode', '')
     payload['conversation_id'] = conversation
     payload['reported_at'] = time.time()

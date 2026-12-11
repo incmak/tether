@@ -213,6 +213,7 @@ class AntigravityModeSwitchingTests(unittest.TestCase):
         handler.respond = lambda code, body: responses.append((code, body))
         with patch.object(server, 'choose', return_value=entry), \
                 patch.object(server, 'verify'), \
+                patch('terminal_input.prompt_draft', return_value=[]), \
                 patch.object(server, 'capture', side_effect=fake_capture), \
                 patch.object(server.subprocess, 'run', side_effect=fake_run), \
                 patch.object(footer.time, 'sleep'):

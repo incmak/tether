@@ -141,7 +141,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const controller = useRef<AbortController | null>(null)
   const creating = useRef(false)
   const dictation = useDictation({ text, setText, chime, onFinished: () => { if (finePointer()) field.current?.focus() } })
-  const { listening, transcribing, seconds, canRecord } = dictation
+  const { listening, transcribing, source, seconds, canRecord } = dictation
   useEffect(() => () => controller.current?.abort(), [])
   useEffect(() => {
     const abort = new AbortController()
@@ -344,7 +344,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           </label>}
           {/* The voice status and the mic stay together: when the row wraps, they move to the next row as one. */}
           <span className="task-voice">
-            <span className="composer-status" aria-live="polite">{listening ? <><span className="task-rec-word">Recording </span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting…' : ''}</span>
+            <span className="composer-status" aria-live="polite" title={source === 'server' ? 'Server voice' : source === 'browser' ? 'Browser voice' : undefined}>{listening ? <><span className="task-rec-word">{source === 'server' ? 'Server voice · ' : 'Browser voice · '}</span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting (server)…' : ''}</span>
             {micOk && canRecord && !shell && (transcribing
               ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" disabled={pending} onClick={() => dictation.cancelConverting()}><X size={19} /></button>
               : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={pending} onClick={() => void dictation.toggle()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}

@@ -5771,6 +5771,10 @@ class Handler(BaseHTTPRequestHandler):
                     press_btab = lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'],
                                                         check=True, capture_output=True, timeout=5)
                     if config['agent'] == 'antigravity':
+                        # A pending approval or trust prompt refuses first, with its own message, before any read
+                        # of the mode footer and before Shift+Tab (the other write routes do the same).
+                        import terminal_input
+                        terminal_input.prompt_draft(config, subprocess.run)
                         result = footer.set_antigravity_mode(
                             lambda: footer.antigravity_mode_screen(capture(config, styled=True)),
                             press_btab, body.get('mode'))

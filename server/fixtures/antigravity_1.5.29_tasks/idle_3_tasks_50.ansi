@@ -1,0 +1,32 @@
+[1m[34m  run_command with WaitMsBeforeAsync=500 so it[0m
+[1m[34m  becomes a background task, then immediately[0m
+[1m[34m  reply "started1" without waiting for it.[0m
+
+[33m○[39m [1m[33mRunning[0m [37m(sleep 180)[39m [37m(ctrl+o to expand)[39m
+
+  started1
+
+[1m[34m> /tasks[0m
+[1m[34m  ⎿  [0m[37mExited /tasks command[39m
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> First call update_steps with 3 steps (step 1[0m
+[1m[34m  done, step 2 in_progress, step 3 pending). Then[0m
+[1m[34m  run two separate background commands `sleep[0m
+[1m[34m  190` and `sleep 200` with WaitMsBeforeAsync=500[0m
+[1m[34m  so there are 3 running tasks total, then run[0m
+[1m[34m  `sleep 8` synchronously, then reply "started3".[0m
+
+[37m○[39m [37mThought for 15.0s[39m [37m(Execution plan requires...)[39m
+[32m●[39m [1m[33mRan[0m 3 commands [37m(sleep...)[39m [37m(ctrl+o to expand)[39m
+
+  started3
+
+[90m──────────────────────────────────────────────────
+[94m>[39m
+[90m──────────────────────────────────────────────────
+[39m  [33m●[39m [15:10:03] [94msleep 200[39m [33mrunning[39m
+  [33m●[39m [15:10:02] [94msleep 190[39m [33mrunning[39m
+  [33m●[39m [15:09:31] [94msleep 180[39m [33mrunning[39m
+[90m──────────────────────────────────────────────────
+? for shortcuts[39m        [33mauto[2m[39m · Gemini 4 Neon · high

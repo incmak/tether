@@ -429,7 +429,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                 self.screen = self.screen.replace(old, new)
                 identifier = self.identifier() if new != 'Decline' else 'shown-before-the-update'
                 self.keys.clear()
-                with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
                     terminal.respond_approval(self.entry, identifier, run=self.run_tmux,
                                               **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
                 self.assertEqual(self.keys, [])
@@ -454,7 +454,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                     self.assertIsNone(card['answers']['approve'])
                     self.assertIsNone(push.quick_approval(card))
                     self.keys.clear()
-                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                    with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
                         terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
                     self.assertEqual(self.keys, [])
 
@@ -496,7 +496,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                         self.assertIsNone(push.quick_approval(card))
                         identifier = card['id']
                     self.keys.clear()
-                    with self.assertRaisesRegex(RuntimeError, r'Tether recognizes Antigravity CLI 1\.5\.25\.$'):
+                    with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
                         terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
                     self.assertEqual(self.keys, [])
 

@@ -27,9 +27,9 @@
       "comment": "Match the help or usage key hints. The narrow usage capture drops the separator at its row break."
     },
     "AGY_PANEL_MODEL_STATUS": {
-      "regex": " {2,}\\S(?:.*\\S)? · [a-z]+",
+      "regex": " {2,}\\S(?:.*\\S)? · [a-z]+(?: · [1-9]\\d* task\\(s\\) · /tasks)?",
       "flags": [],
-      "comment": "Match the right-aligned model status row (model, middle dot, one effort word) below a panel."
+      "comment": "Match the right-aligned model status row (model, middle dot, one effort word, optional task count) below a panel."
     },
     "MODEL_CURRENT": {
       "regex": "\\(curr",
@@ -65,6 +65,11 @@
       "regex": "^  ● \\[\\d{2}:\\d{2}:\\d{2}\\] \\S",
       "flags": [],
       "comment": "Find a timestamped background task below the composer."
+    },
+    "AGY_TASK_MORE": {
+      "regex": "^  ↓ [1-9]\\d* more$",
+      "flags": [],
+      "comment": "Find the overflow count row at the bottom of a capped background-task list."
     },
     "AGY_FOOTER": {
       "regex": "^(?:\\? for shortcuts|esc to cancel|  Press up to edit queued messages)?(?: {2,}\\S.*)?$",

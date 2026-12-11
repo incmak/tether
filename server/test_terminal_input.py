@@ -56,7 +56,7 @@ class AntigravityStopTests(unittest.TestCase):
     STOP = FIXTURES / 'antigravity_1.5.25_stop'
     IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
     UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
-               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.25.')
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.')
 
     def setUp(self):
         self.tmux = Mock()

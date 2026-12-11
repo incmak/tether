@@ -283,7 +283,7 @@ class BackendTests(unittest.TestCase):
              'The list is no longer open'),
             ('model-options', {}, 503, 'waiting for you'),
             ('model', {'model': '0', 'label': 'Gemini 4 Hydrogen'}, 503, 'waiting for you'),
-            ('mode', {'mode': 'plan'}, 400, 'Modes are for Claude sessions'),
+            ('mode', {'mode': 'plan'}, 503, 'Respond to the pending approval'),
             ('key', {'key': 'Escape', 'escape': 'key'}, 409, 'Answer with Yes or No in the chat'),
             ('clear-draft', {}, 503, 'Respond to the pending approval'),
             ('unqueue', {}, 400, 'Invalid message'),
