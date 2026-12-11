@@ -1084,6 +1084,26 @@ class Learning(Base):
                 else:
                     autonomy.set_reviewers(choice)
 
+    def test_antigravity_reviewers_validate_and_format_rules_without_conflicting_effort(self):
+        import antigravity_models
+        agy_rows = [{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'},
+                    {'id': 'gemini-4-neon-low', 'label': 'Gemini 4 Neon (Low)'}]
+        with mock.patch.object(antigravity_models, 'state', return_value=(agy_rows, False)):
+            value = reviewers(
+                critical={'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+                normal={'agent': 'antigravity', 'model': 'auto', 'effort': 'high'},
+                light={'agent': 'antigravity', 'model': 'latest', 'effort': 'low'},
+            )
+            autonomy.set_reviewers(value)
+            self.assertEqual(autonomy.read_reviewers(), value)
+            text = autonomy.reviewer_rules(autonomy.read_reviewers())
+            self.assertIn('The user set the Critical reviewer: Antigravity, model gemini-4-neon-high.', text)
+            self.assertNotIn('gemini-4-neon-high, effort', text)
+            self.assertIn('The user set the Normal reviewer: Antigravity, effort high.', text)
+            self.assertIn('The user set the Light reviewer: Antigravity, model gemini-4-neon-low.', text)
+            with self.assertRaises(autonomy.LevelError):
+                autonomy.set_reviewers(reviewers(critical={'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'max'}))
+
 
 @unittest.skipUnless(HAS_CRYPTO, 'cryptography is not installed')
 class LessonApproval(PasskeyCase):

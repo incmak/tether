@@ -52,17 +52,17 @@ PAID = frozenset({('codex', 'foundry'), ('antigravity', antigravity_provider.GEM
 ROUTES = tuple(f'{agent}:{signin}' for agent, signin in sorted(PAID))
 LIMIT_USD = 10.0
 MAX_USD = 1000.0
-# Which agents each role takes in phase 2. Antigravity reviews and advises only after phase 3; the lane runs Codex
-# only until phase 5. 'last' is the agent of the last new tab; 'same' is the agent of the tab that asks; 'auto' lets
-# Tether choose; 'none' turns the role off.
+# Which agents each role takes. Phase 3 enables Antigravity on advisor, second advisor and reviewers;
+# the lane runs Codex only until phase 5. 'last' is the agent of the last new tab; 'same' is the agent of the tab
+# that asks; 'auto' lets Tether choose; 'none' turns the role off.
 AGENTS = {
     'new-tabs': ('last', 'claude', 'codex', 'antigravity'),
     'test': ('same', 'claude', 'codex', 'antigravity'),
     'background': ('auto', 'claude', 'codex', 'none'),
     'lane': ('codex',),
-    'advisor': ('claude', 'codex', 'none'),
-    'second': ('claude', 'codex', 'none'),
-    **{tier: ('auto', 'claude', 'codex', 'none') for tier in TIERS},
+    'advisor': ('claude', 'codex', 'antigravity', 'none'),
+    'second': ('claude', 'codex', 'antigravity', 'none'),
+    **{tier: ('auto', 'claude', 'codex', 'antigravity', 'none') for tier in TIERS},
 }
 CHOICE = ('agent', 'signin', 'model', 'effort', 'paid')
 OWN_DEFAULT = {'new-tabs': {'agent': 'last', 'signin': 'auto', 'model': 'auto', 'effort': 'auto', 'paid': False},
@@ -189,7 +189,8 @@ def read(now=None):
         choice['paid'] = extra.get('paid') is True
         roles[role] = choice
     routes = {route: _route(stored['routes'].get(route), now) for route in ROUTES}
-    return {'roles': roles, 'routes': routes, 'paid_signins': list(ROUTES), 'limit_enforced': True,
+    return {'roles': roles, 'routes': routes, 'agents': {role: list(AGENTS[role]) for role in ROLES},
+            'paid_signins': list(ROUTES), 'limit_enforced': True,
             'carried_over': [dict(row) for row in CARRIED_OVER]}
 
 
@@ -240,10 +241,11 @@ def _used_up():
     import agent_catalog
     usage, now = _USAGE() or {}, time.time()
     found = {}
-    for agent in ('claude', 'codex'):
-        until = agent_catalog._used_up_until(((usage.get(agent) or {}).get('windows')), now)
+    for agent, key, signin in (('claude', 'claude', 'plan'), ('codex', 'codex', 'plan'),
+                               ('antigravity', 'gemini', 'google')):
+        until = agent_catalog._used_up_until(((usage.get(key) or {}).get('windows')), now)
         if until is not None:
-            found[(agent, 'plan')] = until
+            found[(agent, signin)] = until
     return found
 
 
@@ -352,6 +354,15 @@ def role_launch(role, agent, signin):
     fields = {}
     if choice['agent'] != agent:
         return fields
+    if agent == 'antigravity':
+        default_effort = 'high' if role in ('advisor', 'second', *TIERS) else 'medium'
+        model, effort = advisor.launch_choice(agent, choice['model'], choice['effort'],
+                                              signin=signin or choice['signin'], default_effort=default_effort)
+        if model is not None:
+            fields['model'] = model
+        elif effort is not None:
+            fields['effort'] = effort
+        return fields
     model = launch_model(agent, signin, choice['model'])
     if model is not None:
         fields['model'] = model
@@ -360,10 +371,12 @@ def role_launch(role, agent, signin):
     return fields
 
 
-def launch_model(agent, signin, model):
+def launch_model(agent, signin, model, effort='auto'):
     """The model a launch passes for a stored role model, or None for the agent's own default. 'latest' is the
     catalog's newest model; a Foundry launch runs the model its profile names, so it passes none."""
     import model_catalog
+    if agent == 'antigravity':
+        return advisor.launch_choice('antigravity', model, effort, signin=signin)[0]
     if model == 'auto' or agent not in ('claude', 'codex'):
         return None
     if agent == 'codex' and _route_of(agent, signin) == 'foundry':
@@ -386,18 +399,15 @@ def _check_launch(agent, signin, model):
 
 
 def tether_tab():
-    """Launch fields for a tab that Tether starts itself (work fix, triage, canary fix): the new-tabs role. These tabs
-    go through review, and Antigravity tabs get review links only after phase 3, so Antigravity becomes Claude."""
+    """Launch fields for a tab that Tether starts itself (work fix, triage, canary fix): the new-tabs role."""
     try:
         agent, signin = pick('new-tabs', LAST_FALLBACK)
     except RoleError as exc:
         raise ValueError(str(exc)) from None
     fields = {'agent': agent, 'launch_role': 'new-tabs'}
-    if agent == 'antigravity':
-        if (LAST_FALLBACK, _route_of(LAST_FALLBACK, None)) in _used_up():
-            raise ValueError('No agent is free for the new-tabs role: the others are used up or paid. '
-                             'Choose an agent with --agent, or wait for the usage to reset.')
-        return dict(fields, agent=LAST_FALLBACK)
+    if agent == 'antigravity' and signin == antigravity_provider.VERTEX:
+        # Non-test tabs never run on Vertex (B1273 stage 2): fall back to Google sign-in.
+        signin = 'google'
     if signin is not None:
         fields['signin'] = signin
     return dict(fields, **role_launch('new-tabs', agent, signin))
@@ -436,8 +446,8 @@ def _check_model(agent, signin, model, effort):
         if not advisor.valid_choice('codex', 'latest' if model == 'auto' else model, effort):
             raise RoleError(400, 'That Codex model or effort is not available.')
         return
-    if model == 'auto':
-        if effort not in ('auto', *codex_level.EFFORTS):
+    if model in ('auto', 'latest'):
+        if effort not in ('auto', *delegate.EFFORTS):
             raise RoleError(400, 'Choose an effort.')
         return
     models, loading = _agy_models('google' if signin == 'auto' else signin)
@@ -457,15 +467,14 @@ def _check(role, choice):
         raise RoleError(400, 'Choose an agent, a sign-in, a model, an effort and the paid switch.')
     agent, signin = choice['agent'], choice['signin']
     if agent not in AGENTS[role]:
-        raise RoleError(400, 'Antigravity reviews and advises after the next update.' if agent == 'antigravity'
-                        else 'That agent cannot do this job.')
+        raise RoleError(400, 'That agent cannot do this job.')
     if not isinstance(choice['paid'], bool):
         raise RoleError(400, 'Paid must be on or off.')
     if signin != 'auto' and signin not in SIGNINS.get(agent, ()):
         raise RoleError(400, 'That sign-in does not belong to this agent.')
     if role == 'background' and (signin != 'auto' or choice['paid']):
         raise RoleError(400, 'Background jobs use the agent’s own sign-in.')
-    if role in OWN:
+    if role in OWN or (agent == 'antigravity' and role in ('advisor', 'second', *TIERS)):
         _check_model(agent, signin, choice['model'], choice['effort'])
     if role in ('new-tabs', 'test'):
         _check_launch(agent, signin, choice['model'])
@@ -531,18 +540,22 @@ def set_role(role, choice):
         elif role in ('advisor', 'second'):
             with autonomy._SETTINGS_LOCK:
                 settings = copy.deepcopy(advisor.read())
-                settings['main' if role == 'advisor' else 'second'] = {
-                    key: choice[key] for key in ('agent', 'model', 'effort')}
+                slot = 'main' if role == 'advisor' else 'second'
+                settings[slot] = {key: choice[key] for key in ('agent', 'model', 'effort')}
+                other = 'second' if slot == 'main' else 'main'
+                signins = {slot: choice['signin'], other: read()['roles']['second' if slot == 'main' else 'advisor']['signin']}
                 try:
-                    autonomy._save_advisor({'main': settings['main'], 'second': settings['second']})
+                    autonomy._save_advisor({'main': settings['main'], 'second': settings['second']}, signins=signins)
                 except advisor.LevelError as error:
                     raise RoleError(error.status, str(error)) from None
         elif role in TIERS:
             with autonomy._SETTINGS_LOCK:
                 reviewers = copy.deepcopy(autonomy.read_reviewers())
                 reviewers[role] = {key: choice[key] for key in ('agent', 'model', 'effort')}
+                current_roles = read()['roles']
+                signins = {tier: (choice['signin'] if tier == role else current_roles[tier]['signin']) for tier in TIERS}
                 try:
-                    autonomy._save_reviewers(reviewers)
+                    autonomy._save_reviewers(reviewers, signins=signins)
                 except (autonomy.LevelError, advisor.LevelError) as error:
                     raise RoleError(error.status, str(error)) from None
         stored = _stored()

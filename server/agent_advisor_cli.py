@@ -13,6 +13,7 @@ import audit
 import codex_level
 import paths
 import projects
+import roles
 
 TAB_CLI = Path(__file__).resolve().with_name('agent_tab_cli.py')
 PANE = re.compile(r'%[0-9]+')
@@ -122,18 +123,44 @@ def ask(settings, args, key, replies):
         state = {}
     if not isinstance(state, dict):
         state = {}
+    role_choices = roles.read()['roles']
+    def slot_signin(role_key, agent):
+        row = role_choices.get(role_key, {})
+        return row.get('signin', 'auto') if row.get('agent') == agent else 'auto'
+
+    def resolved_slot(slot_name, role_key, raw):
+        signin = slot_signin(role_key, raw['agent'])
+        launch_model, launch_effort = advisor.launch_choice(
+            raw['agent'], raw['model'], raw['effort'], signin=signin)
+        choice = {'agent': raw['agent'], 'model': launch_model, 'effort': launch_effort or 'auto'}
+        if signin != 'auto':
+            choice['signin'] = signin
+        return slot_name, choice
+
     main = settings['main']
-    wanted = [('main', dict(main, model=advisor.resolve(main['agent'], main['model'])))]
+    wanted = [resolved_slot('main', 'advisor', main)]
     second = advisor.second_opinion(settings) if args.critical else None
     if second:
-        wanted.append(('second', second))
+        signin = slot_signin('second', second['agent'])
+        if second['agent'] == 'antigravity':
+            raw_second = settings['second'] if settings['second']['agent'] == 'antigravity' else second
+            launch_model, launch_effort = advisor.launch_choice(
+                'antigravity', raw_second['model'], raw_second['effort'], signin=signin)
+            second_choice = {'agent': 'antigravity', 'model': launch_model, 'effort': launch_effort or 'auto'}
+        else:
+            second_choice = dict(second)
+        if signin != 'auto':
+            second_choice['signin'] = signin
+        wanted.append(('second', second_choice))
     prompt = PROMPT + args.question
     # Submit every question before waiting, so both advisors can work at once.
     for role, choice in wanted:
         stored = state.get(role)
         pane = stored.get('pane') if isinstance(stored, dict) else None
         reuse = False
-        if isinstance(pane, str) and PANE.fullmatch(pane) and all(stored.get(k) == v for k, v in choice.items()):
+        if (isinstance(pane, str) and PANE.fullmatch(pane)
+                and all(stored.get(k) == v for k, v in choice.items())
+                and stored.get('signin') == choice.get('signin')):
             live = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_id}'],
                                   capture_output=True, text=True, timeout=5)
             reuse = live.returncode == 0
@@ -146,7 +173,7 @@ def ask(settings, args, key, replies):
             command = ['start', '--agent', choice['agent']]
             if choice['model'] is not None:
                 command += ['--model', choice['model']]
-            if choice['effort'] != 'auto':
+            if choice['effort'] != 'auto' and not (choice['agent'] == 'antigravity' and choice['model'] is not None):
                 command += ['--effort', choice['effort']]
             command += ['--role', 'advisor' if role == 'main' else 'second-advisor', '--cwd', os.getcwd()]
             if args.stack is not None:
@@ -187,7 +214,7 @@ def ask(settings, args, key, replies):
 
 def log(pid, question, result, settings):
     main = settings['main']
-    model = advisor.resolve(main['agent'], main['model']) if main['agent'] != 'none' else 'latest'
+    model = advisor.resolve(main['agent'], main['model'], main['effort']) if main['agent'] != 'none' else 'latest'
     advisor_log.append(paths.TETHER / 'projects' / pid, advisor_log.make(question, result, main['agent'], model or 'default'))
 
 

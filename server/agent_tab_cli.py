@@ -40,6 +40,8 @@ def arguments(argv):
     review = start.add_mutually_exclusive_group()
     review.add_argument('--review-it', action='store_true')
     review.add_argument('--reviews-me', action='store_true')
+    start.add_argument('--tier', choices=('critical', 'normal', 'light'),
+                       help='reviewer tier from Settings (only with --reviews-me)')
     start.add_argument('--test', action='store_true',
                        help="a throwaway tab to test a fix on a real agent: reuse this tab's idle test tab of the "
                             'same agent, or start one. Antigravity test tabs use Google sign-in by default; add '
@@ -99,12 +101,14 @@ def arguments(argv):
             body['test'] = True
         elif args.signin == 'vertex' and args.agent in (None, 'antigravity'):
             parser.error('Vertex AI is only for test tabs: add --test --signin vertex.')
+        if args.tier is not None and not args.reviews_me:
+            parser.error('--tier requires --reviews-me.')
         message = sys.stdin.read() if args.task == '-' else args.task
         if not args.reviews_me and not message.strip():
             parser.error('a task is required unless --reviews-me is set')
         body.update(message=message, context=args.context,
                     review='new' if args.reviews_me else 'source' if args.review_it else False)
-        for key in ('agent', 'signin', 'model', 'effort', 'name', 'role', 'cwd', 'worktree', 'owner', 'group'):
+        for key in ('agent', 'signin', 'model', 'effort', 'name', 'role', 'tier', 'cwd', 'worktree', 'owner', 'group'):
             value = getattr(args, key)
             if value is not None:
                 body[key] = os.path.abspath(value) if key == 'cwd' else value

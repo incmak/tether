@@ -251,16 +251,20 @@ class PickTests(LaunchBase):
     def test_auto_takes_another_agent_and_skips_used_up_and_paid(self):
         self.assertEqual(roles.auto_agent('normal', 'codex'), 'claude')
         self.assertEqual(roles.auto_agent('normal', 'claude'), 'codex')
-        self.chosen.return_value = 'foundry'  # Codex tabs run on Foundry: paid, so Auto skips Codex
+        self.chosen.return_value = 'foundry'  # Codex tabs run on Foundry: paid, so Auto skips Codex -> Antigravity
+        self.assertEqual(roles.auto_agent('normal', 'claude'), 'antigravity')
+        self.agy_choice.return_value = ('gemini', True)  # Antigravity on paid Gemini key: Auto skips it too
         with self.assertRaises(roles.RoleError) as caught:
             roles.auto_agent('normal', 'claude')
         self.assertEqual(caught.exception.status, 409)
         self.chosen.return_value = 'plan'
-        self.usage = {'codex': full(time.time() + 60)}
+        self.agy_choice.return_value = ('google', False)
+        self.usage = {'codex': full(time.time() + 60), 'gemini': full(time.time() + 60)}
         with self.assertRaises(roles.RoleError):
             roles.auto_agent('normal', 'claude')
-        # Antigravity defaults to Google sign-in (free), so Auto picks it for test when Codex is used up;
-        # when Plan usage chooses the paid Gemini API key, Auto skips Antigravity too.
+        # When Gemini usage is not full, Auto picks Antigravity on free Google sign-in for both reviewers and test.
+        self.usage = {'codex': full(time.time() + 60)}
+        self.assertEqual(roles.auto_agent('normal', 'claude'), 'antigravity')
         self.assertEqual(roles.auto_agent('test', 'claude'), 'antigravity')
         self.agy_choice.return_value = ('gemini', True)
         with self.assertRaises(roles.RoleError):
@@ -272,12 +276,14 @@ class PickTests(LaunchBase):
         self.assertEqual(self.sent, [])
 
     def test_off_role_and_tether_tabs(self):
-        roles.set_role('new-tabs', choice('antigravity'))
-        self.assertEqual(roles.tether_tab()['agent'], 'claude')  # these tabs need review links
+        roles.set_role('new-tabs', choice('antigravity', 'google', 'gemini-4-neon', 'high'))
+        self.assertEqual(roles.tether_tab(), {'agent': 'antigravity', 'launch_role': 'new-tabs',
+                                              'signin': 'google', 'model': 'gemini-4-neon-high'})
         roles.set_role('new-tabs', choice('codex', 'plan', 'gpt-a', 'high'))
         self.assertEqual(roles.tether_tab(), {'agent': 'codex', 'launch_role': 'new-tabs', 'signin': 'plan',
                                               'model': 'gpt-a', 'effort': 'high'})
-        self.usage = {'codex': full(time.time() + 60), 'claude': full(time.time() + 60)}
+        self.usage = {'codex': full(time.time() + 60), 'claude': full(time.time() + 60),
+                      'gemini': full(time.time() + 60)}
         with self.assertRaisesRegex(ValueError, 'No agent is free'):
             roles.tether_tab()
 
@@ -364,6 +370,23 @@ class StartRequestTests(LaunchBase):
         delegate._check_signin('codex', request['signin'], request['launch_role'], None)
         request = agent_tabs._start_request({'role': 'advisor', 'agent': 'claude', 'message': 'x'}, self.caller)
         self.assertNotIn('signin', request)
+
+    def test_tier_reviewer_starts_use_the_role_store_including_antigravity(self):
+        for tier in ('critical', 'normal', 'light'):
+            with self.subTest(tier=tier):
+                roles.set_role(tier, choice('antigravity', 'google', 'gemini-4-neon', 'high'))
+                req = agent_tabs._start_request({'review': 'new', 'tier': tier, 'message': ''}, self.caller)
+                self.assertEqual((req['agent'], req['signin'], req['model'], req['launch_role']),
+                                 ('antigravity', 'google', 'gemini-4-neon-high', tier))
+                self.assertNotIn('effort', req)
+        roles.set_role('light', choice('none'))
+        with self.assertRaisesRegex(ValueError, 'light reviewer role is off'):
+            agent_tabs._start_request({'review': 'new', 'tier': 'light', 'message': ''}, self.caller)
+        roles.set_role('critical', choice('antigravity', 'google', 'auto', 'high'))
+        req = agent_tabs._start_request({'review': 'new', 'tier': 'critical', 'message': ''}, self.caller)
+        self.assertEqual((req['agent'], req['signin'], req['effort'], req['launch_role']),
+                         ('antigravity', 'google', 'high', 'critical'))
+        self.assertNotIn('model', req)
 
 
 class LowFindingsTests(LaunchBase):

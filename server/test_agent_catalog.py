@@ -204,6 +204,37 @@ class BuildTests(unittest.TestCase):
         self.assertTrue(catalog.handles('/mobile/api/agent-catalog?x=1'))
         self.assertFalse(catalog.handles('/mobile/api/agent-catalogs'))
 
+    def test_agy_default_model_error_and_recheck_post(self):
+        import io
+        import json
+        signins = self.signins()
+        self.assertEqual(signins[('antigravity', 'google')]['default_model'], 'gemini-4-hydrogen')
+        self.assertEqual(signins[('antigravity', 'vertex')]['default_model'], 'gemini-4-carbon')
+        self.lists[None] = ([], False)
+        with (patch.object(antigravity_models, '_source', return_value=('google:abc:1', ['agy', 'models'], None)),
+              patch.dict(antigravity_models._failed, {'google:abc:1': 'agy models exited with code 1.'}, clear=True)):
+            google = self.signins()[('antigravity', 'google')]
+        self.assertEqual(google['error'], 'agy models exited with code 1.')
+
+        class FakeHandler:
+            def __init__(self, body):
+                raw = json.dumps(body).encode()
+                self.headers = {'Content-Length': str(len(raw))}
+                self.rfile = io.BytesIO(raw)
+                self.status = self.body = None
+
+            def respond(self, status, body):
+                self.status, self.body = status, body
+
+        with patch.object(catalog, 'recheck') as recheck:
+            handler = FakeHandler({'action': 'recheck'})
+            catalog.post(handler, lambda: None)
+        self.assertEqual(handler.status, 200)
+        recheck.assert_called_once_with()
+        bad = FakeHandler({'action': 'other'})
+        catalog.post(bad, lambda: None)
+        self.assertEqual(bad.status, 400)
+
 
 if __name__ == '__main__':
     unittest.main()

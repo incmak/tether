@@ -369,6 +369,33 @@ class LessonsCheck(unittest.TestCase):
         self.assertEqual((result['state'], result['error']), ('failed', check.FAILED))
         self.assertFalse(check._running)
 
+    def test_antigravity_advisor_runs_headless_on_google_signin_without_paid_env(self):
+        import antigravity_models
+        import antigravity_provider
+        row = self.add()
+        self.main.update(agent='antigravity', model='gemini-4-neon', effort='high')
+        reply = json.dumps({'lessons': [self.entry(row)]})
+        with (patch.object(antigravity_provider, 'agy_binary', return_value='/mock/agy'),
+              patch.object(antigravity_provider, 'google_ready', return_value=True),
+              patch.object(antigravity_models, 'state',
+                           return_value=([{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'}], False)),
+              patch.dict('os.environ', {'GEMINI_API_KEY': 'secret', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/creds'})):
+            check.start()
+            self.run.return_value = SimpleNamespace(returncode=0, stdout=reply)
+            target = self.thread.call_args.kwargs
+            target['target'](*target['args'])
+        result = check.status()
+        self.assertEqual(result['state'], 'done')
+        self.assertEqual(result['advice'][row['id']]['verdict'], 'keep')
+        argv = self.run.call_args.args[0]
+        self.assertEqual(argv[:6], ['/mock/agy', '--mode', 'plan', '--disable-slash-commands', '--output-format', 'text'])
+        self.assertIn('--model', argv)
+        self.assertEqual(argv[argv.index('--model') + 1], 'gemini-4-neon-high')
+        self.assertNotIn('--effort', argv)
+        env = self.run.call_args.kwargs['env']
+        self.assertNotIn('GEMINI_API_KEY', env)
+        self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', env)
+
 
 if __name__ == '__main__':
     unittest.main()

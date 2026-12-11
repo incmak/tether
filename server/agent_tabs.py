@@ -325,10 +325,34 @@ def _start_request(body, caller):
     request.pop('credential', None)
     test = body.get('test') is True
     role = body.get('role')
-    request['launch_role'] = 'test' if test else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs'
+    tier = body.get('tier') if body.get('review') == 'new' and body.get('tier') in roles.TIERS else None
+    if 'tier' in body and tier is None:
+        raise ValueError('Choose critical, normal or light for --tier (with --reviews-me).')
+    request['launch_role'] = ('test' if test else tier if tier is not None
+                              else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs')
     caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex', 'antigravity') else 'claude'
     if 'agent' not in body:
-        if body.get('review') == 'new' and body.get('model') is None:
+        if body.get('review') == 'new' and tier is not None:
+            tier_choice = roles.read()['roles'][tier]
+            if tier_choice['agent'] == 'none':
+                raise ValueError(f'The {tier} reviewer role is off.')
+            if tier_choice['agent'] == 'auto':
+                if body.get('model') is None:
+                    try:
+                        request['agent'] = roles.auto_agent(tier, caller.get('agent'))
+                    except roles.RoleError as exc:
+                        raise ValueError(str(exc)) from None
+                else:
+                    request['agent'] = caller_agent
+                if 'effort' not in body and tier_choice['effort'] != 'auto' and 'model' not in body:
+                    request['effort'] = tier_choice['effort']
+            else:
+                request['agent'], signin = _role_choice(tier, caller_agent)
+                if signin is not None and 'signin' not in body:
+                    request['signin'] = signin
+                if 'model' not in body and 'effort' not in body:
+                    request.update(roles.role_launch(tier, request['agent'], request.get('signin')))
+        elif body.get('review') == 'new' and body.get('model') is None:
             # Auto reviewer (3A): another agent than the worker, neither used up nor paid. A named model belongs to
             # the worker's agent, so a start with a model and no agent keeps that agent.
             try:
@@ -344,7 +368,7 @@ def _start_request(body, caller):
                 request.update(roles.role_launch('test', request['agent'], request.get('signin')))
         else:
             request['agent'] = caller_agent
-    elif request['launch_role'] in ('advisor', 'second') and 'signin' not in body:
+    elif request['launch_role'] in ('advisor', 'second', *roles.TIERS) and 'signin' not in body:
         choice = roles.read()['roles'][request['launch_role']]
         if choice['agent'] == request['agent'] and choice['signin'] != 'auto':
             request['signin'] = choice['signin']

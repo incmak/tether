@@ -197,6 +197,18 @@ def resolve(pid=None, *, strict=False):
 
 
 def advisor_label(choice):
+    if choice['agent'] == 'antigravity':
+        import agent_catalog
+        import antigravity_models
+        grouped = agent_catalog.group_agy(antigravity_models.models())
+        if choice['model'] == 'latest':
+            label = (grouped[0]['name'] if grouped else 'default model') + ' (latest)'
+        elif choice['model'] == 'auto':
+            label = 'default model'
+        else:
+            names = {row['id']: row['name'] for row in grouped}
+            label = names.get(choice['model']) or antigravity_models.label_for(choice['model']) or choice['model']
+        return f'Antigravity, {label}, {choice["effort"]} effort'
     provider = (model_catalog.claude() if choice['agent'] == 'claude' else model_catalog.codex())
     if choice['model'] == 'latest':
         latest = provider['latest']
@@ -340,15 +352,16 @@ def reviewers_path():
     return paths.CONFIG / 'reviewers.json'
 
 
-def _valid_reviewers(reviewers):
+def _valid_reviewers(reviewers, *, check_catalog=True, signins=None):
     if not isinstance(reviewers, dict) or set(reviewers) != set(TIERS):
         return False
     available = None
-    for tier in reviewers.values():
+    signins = signins or {}
+    for tier_name, tier in reviewers.items():
         if not isinstance(tier, dict) or set(tier) != set(TIER_DEFAULT):
             return False
         agent, model, effort = tier['agent'], tier['model'], tier['effort']
-        if (agent not in ('auto', 'claude', 'codex', 'none') or not isinstance(effort, str)
+        if (agent not in ('auto', 'claude', 'codex', 'antigravity', 'none') or not isinstance(effort, str)
                 or not isinstance(model, str) or not (model == 'auto' or SLUG.fullmatch(model))):
             return False
         if agent != 'codex' and effort not in ('auto', *EFFORTS):
@@ -357,6 +370,10 @@ def _valid_reviewers(reviewers):
             return False
         if agent == 'auto' and model != 'auto':
             return False
+        if agent == 'antigravity':
+            if not advisor.valid_choice('antigravity', model, effort,
+                                        signin=signins.get(tier_name), check_catalog=check_catalog):
+                return False
         if agent == 'claude' and any(row['slug'] == model and (row.get('available') is False or row.get('access') == 'checking')
                                      for row in model_catalog.claude()['models']):
             return False
@@ -381,15 +398,15 @@ def read_reviewers():
         reviewers = json.loads(reviewers_path().read_text(encoding='utf-8', errors='replace'))
     except (OSError, ValueError):
         return {tier: dict(TIER_DEFAULT) for tier in TIERS}
-    return reviewers if _valid_reviewers(reviewers) else {tier: dict(TIER_DEFAULT) for tier in TIERS}
+    return reviewers if _valid_reviewers(reviewers, check_catalog=False) else {tier: dict(TIER_DEFAULT) for tier in TIERS}
 
 
-def set_reviewers(reviewers):
+def set_reviewers(reviewers, *, signins=None):
     if isinstance(reviewers, dict):
         for choice in reviewers.values():
             if isinstance(choice, dict):
                 advisor.require_available(choice.get('agent'), choice.get('model'))
-    if not _valid_reviewers(reviewers):
+    if not _valid_reviewers(reviewers, check_catalog=True, signins=signins):
         raise LevelError(400, 'Choose a reviewer, a model and an effort for each tier.')
     _write(reviewers_path(), json.dumps(reviewers) + '\n')
 
@@ -442,12 +459,20 @@ def reviewer_rules(reviewers):
         elif tier['agent'] == 'auto':
             lines.append(f'The user set the {name.title()} reviewer effort: {tier["effort"]}.')
         else:
-            parts = ['Claude' if tier['agent'] == 'claude' else 'Codex']
-            model = advisor.resolve(tier['agent'], tier['model'])
-            if model and model != 'auto':
-                parts.append(f'model {model}')
-            if tier['effort'] != 'auto':
-                parts.append(f'effort {tier["effort"]}')
+            agent_name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[tier['agent']]
+            parts = [agent_name]
+            if tier['agent'] == 'antigravity':
+                launch_model, launch_effort = advisor.launch_choice('antigravity', tier['model'], tier['effort'])
+                if launch_model:
+                    parts.append(f'model {launch_model}')
+                elif launch_effort:
+                    parts.append(f'effort {launch_effort}')
+            else:
+                model = advisor.resolve(tier['agent'], tier['model'])
+                if model and model != 'auto':
+                    parts.append(f'model {model}')
+                if tier['effort'] != 'auto':
+                    parts.append(f'effort {tier["effort"]}')
             lines.append(f'The user set the {name.title()} reviewer: {", ".join(parts)}. This overrides the default.')
     return '\n'.join(lines)
 
@@ -688,17 +713,17 @@ def _choice_value(choice):
     return f'{choice["agent"]} · {choice["model"]} · {choice["effort"]}'
 
 
-def _save_advisor(settings):
+def _save_advisor(settings, *, signins=None):
     previous = advisor.read()
-    advisor.write(settings)
+    advisor.write(settings, signins=signins)
     old, new = (' / '.join(f'{role}: {_choice_value(value[role])}' for role in ('main', 'second'))
                 for value in (previous, settings))
     audit.record('setting.advisor', 'Advisor settings changed', old=old, new=new)
 
 
-def _save_reviewers(settings):
+def _save_reviewers(settings, *, signins=None):
     previous = read_reviewers()
-    set_reviewers(settings)
+    set_reviewers(settings, signins=signins)
     tiers = [tier for tier in TIERS if previous[tier] != settings[tier]]
     if tiers:
         old, new = (' / '.join(f'{tier}: {_choice_value(value[tier])}' for tier in tiers)
@@ -784,7 +809,9 @@ def post(handler):
         pid = body.get('project')
         change = None
         if body.get('catalog') == 'recheck':
+            import antigravity_models
             model_catalog.recheck()
+            antigravity_models.recheck('all')
         else:
             with _SETTINGS_LOCK:
                 if 'advisor' in body:

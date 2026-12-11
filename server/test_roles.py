@@ -161,10 +161,23 @@ class WriteTests(Base):
             roles.set_role('critical', choice('codex', model='gpt-z'))
         self.assertFalse((paths.CONFIG / 'roles.json').exists())
 
-    def test_antigravity_waits_for_phase_3_on_review_and_advice(self):
-        for role in ('advisor', 'second', 'critical', 'normal', 'light', 'lane', 'background'):
+    def test_antigravity_works_on_review_and_advice_and_waits_only_on_lane_and_background(self):
+        for role in ('lane', 'background'):
             with self.subTest(role=role), self.assertRaises(roles.RoleError):
                 roles.set_role(role, choice('antigravity', **({'fast': False} if role == 'lane' else {})))
+        for role in ('advisor', 'second', 'critical', 'normal', 'light'):
+            with self.subTest(role=role):
+                roles.set_role(role, choice('antigravity', 'google', 'gemini-4-neon', 'high'))
+                self.assertEqual(roles.read()['roles'][role], choice('antigravity', 'google', 'gemini-4-neon', 'high'))
+        # Model validation uses the chosen sign-in and refuses invalid efforts or loading lists with 409.
+        with self.assertRaises(roles.RoleError) as bad_effort:
+            roles.set_role('critical', choice('antigravity', 'google', 'gemini-4-neon', 'max'))
+        self.assertEqual(bad_effort.exception.status, 400)
+        self.agy.return_value = ([], True)
+        with self.assertRaises(roles.RoleError) as loading:
+            roles.set_role('advisor', choice('antigravity', 'google', 'gemini-4-neon', 'low'))
+        self.assertEqual(loading.exception.status, 409)
+        self.agy.return_value = (AGY_ROWS, False)
         roles.set_role('test', choice('antigravity', 'vertex', 'gemini-4-neon', 'low'))
         self.assertEqual(roles.read()['roles']['test'], choice('antigravity', 'vertex', 'gemini-4-neon', 'low'))
         self.agy.assert_called_with('vertex')

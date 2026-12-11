@@ -22,6 +22,7 @@ _ROW = re.compile(r'([a-z0-9][a-z0-9.-]{0,79})\t([^\t\x00-\x1f]{1,80})')
 _lock = threading.Lock()
 _jobs = {}  # In insertion order, including the running job until it finishes.
 _retry_at = {}
+_failed = {}  # key -> short error message from the last failed refresh
 _worker = None
 _run = subprocess.run
 
@@ -148,9 +149,11 @@ def _refresh(key, job):
         return None
     try:
         result = _run_models(argv, secret)
-        rows = _parse(result.stdout) if result.returncode == 0 else []
+        if result.returncode != 0:
+            return f'agy models exited with code {result.returncode}.'
+        rows = _parse(result.stdout)
         if not rows:
-            return False
+            return 'agy models returned no readable models.'
         if identity(credential) != key:
             return None
         cache = _read()
@@ -159,8 +162,10 @@ def _refresh(key, job):
         newest = sorted(cache, key=lambda item: cache[item]['at'])[-4:]
         _write({item: cache[item] for item in newest})
         return True
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return False
+    except subprocess.TimeoutExpired:
+        return 'agy models timed out.'
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return str(exc) or 'Could not run agy models.'
 
 
 def _work():
@@ -178,27 +183,30 @@ def _work():
         finally:
             with _lock:
                 del _jobs[key]
-                if success is False:
+                if success is True:
+                    _failed.pop(key, None)
+                elif isinstance(success, str) or success is False:
                     _retry_at[key] = time.monotonic() + _RETRY_SECONDS
+                    _failed[key] = success if isinstance(success, str) else 'Could not read Antigravity models.'
 
 
-def state(credential=_CURRENT):
-    """(rows, loading) for one sign-in, read once: the current one, or the launch credential given
-    (Google sign-in, Gemini API key or Vertex). Schedules a refresh when the list is missing or stale;
-    never runs agy on the caller's thread."""
+def state_info(credential=_CURRENT):
+    """(rows, loading, error) for one sign-in, read once. error is a short string when no cached models exist and
+    the last refresh failed."""
     global _worker
     source = _source(credential)
     if source is None:
-        return [], False
+        return [], False, None
     key, argv, secret = source
     with _lock:
         cached = _read().get(key)
         if cached and time.time() - cached['at'] < _FRESH_SECONDS:
-            return cached['models'], False
+            return cached['models'], False, None
         now = time.monotonic()
         for expired in [item for item, at in _retry_at.items() if at <= now]:
             del _retry_at[expired]
         if key not in _jobs and key not in _retry_at:
+            _failed.pop(key, None)
             _jobs[key] = argv, secret
             if _worker is None:
                 _worker = threading.Thread(target=_work, name='antigravity-models', daemon=True)
@@ -208,7 +216,42 @@ def state(credential=_CURRENT):
                     _worker = None
                     del _jobs[key]
                     _retry_at[key] = now + _RETRY_SECONDS
-        return (cached['models'], False) if cached else ([], key in _jobs)
+                    _failed[key] = 'Could not start the Antigravity model refresh.'
+        if cached:
+            return cached['models'], False, None
+        return [], key in _jobs, None if key in _jobs else _failed.get(key)
+
+
+def state(credential=_CURRENT):
+    """(rows, loading) for one sign-in, read once: the current one, or the launch credential given
+    (Google sign-in, Gemini API key or Vertex). Schedules a refresh when the list is missing or stale;
+    never runs agy on the caller's thread."""
+    rows, loading, _ = state_info(credential)
+    return rows, loading
+
+
+def recheck(credential='all'):
+    """Clear backoff and schedule a fresh read of Antigravity models for one sign-in or all configured sign-ins."""
+    targets = (None, antigravity_provider.GEMINI_KEY, antigravity_provider.VERTEX) if credential == 'all' else (credential,)
+    sources = [source for item in targets if (source := _source(item)) is not None]
+    if not sources:
+        return
+    with _lock:
+        cache = _read()
+        changed = False
+        for key, _, _ in sources:
+            _retry_at.pop(key, None)
+            _failed.pop(key, None)
+            if key in cache:
+                cache[key] = dict(cache[key], at=0)
+                changed = True
+        if changed:
+            try:
+                _write(cache)
+            except OSError:
+                pass
+    for item in targets:
+        state_info(item)
 
 
 def models(credential=_CURRENT):

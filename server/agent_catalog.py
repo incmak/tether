@@ -120,9 +120,9 @@ def group_agy(rows):
 
 
 def _signin(signin_id, name, *, paid, current, status, hint=None, account=None, used_up_until=None,
-            loading=False, default_model=None, models=()):
+            loading=False, error=None, default_model=None, models=()):
     return {'id': signin_id, 'name': name, 'paid': paid, 'current': current, 'status': status, 'hint': hint,
-            'account': account, 'used_up_until': used_up_until, 'loading': loading,
+            'account': account, 'used_up_until': used_up_until, 'loading': loading, 'error': error,
             'default_model': default_model, 'models': list(models)}
 
 
@@ -197,6 +197,11 @@ def _agy_quota(now):
 
 def _agy_models(credential, empty=None):
     rows, loading = antigravity_models.state(credential)
+    error = None
+    if not rows and not loading:
+        source = antigravity_models._source(credential)
+        if source is not None:
+            error = antigravity_models._failed.get(source[0])
     models = []
     for model in group_agy(rows):
         until = None
@@ -207,7 +212,7 @@ def _agy_models(credential, empty=None):
                 until = max(until or reset, reset)
         models.append(_model(model['id'], model['name'], model['efforts'], launch=model['launch'],
                              used_up_until=until))
-    return models, loading
+    return models, loading, error
 
 
 def _google_email():
@@ -226,24 +231,27 @@ def antigravity_agent(now):
     email = _google_email()
     signins = []
     if installed and email:
-        models, loading = _agy_models(None, _agy_quota(now))
+        models, loading, error = _agy_models(None, _agy_quota(now))
         open_models = [model for model in models if model['used_up_until'] is None]
         until = None if open_models or not models else min(model['used_up_until'] for model in models)
+        default_model = open_models[0]['id'] if open_models else (models[0]['id'] if models else None)
         google = dict(status='used-up' if until else 'ready', account={'email': email, 'plan': None},
-                      used_up_until=until, loading=loading, models=models)
+                      used_up_until=until, loading=loading, error=error, default_model=default_model, models=models)
     else:
         google = dict(status='signed-out', hint='Sign in to Antigravity in Plan usage.' if installed else None)
     signins.append(_signin('google', 'Google account', paid=False, current=current is None, **google))
     if installed and status['key_set']:
-        models, loading = _agy_models(antigravity_provider.GEMINI_KEY)
-        key = dict(status='ready', loading=loading, models=models, hint=status['hint'])
+        models, loading, error = _agy_models(antigravity_provider.GEMINI_KEY)
+        key = dict(status='ready', loading=loading, error=error,
+                   default_model=models[0]['id'] if models else None, models=models, hint=status['hint'])
     else:
         key = dict(status='not-set-up', hint='No Gemini API key is saved.' if installed else None)
     signins.append(_signin(antigravity_provider.GEMINI_KEY, 'Gemini API key', paid=True,
                            current=current == antigravity_provider.GEMINI_KEY, **key))
     if installed and antigravity_provider.vertex_ready():
-        models, loading = _agy_models(antigravity_provider.VERTEX)
-        vertex = dict(status='ready', loading=loading, models=models)
+        models, loading, error = _agy_models(antigravity_provider.VERTEX)
+        vertex = dict(status='ready', loading=loading, error=error,
+                      default_model=models[0]['id'] if models else None, models=models)
     else:
         vertex = dict(status='not-set-up', hint=antigravity_provider.VERTEX_MISSING if installed else None)
     signins.append(_signin(antigravity_provider.VERTEX, 'Vertex AI', paid=True, current=False, **vertex))
@@ -251,6 +259,29 @@ def antigravity_agent(now):
         for signin in signins:
             signin.update(status='not-set-up', hint='Antigravity (agy) is not installed on the server.')
     return {'id': 'antigravity', 'name': NAMES['antigravity'], 'installed': installed, 'signins': signins}
+
+
+def recheck():
+    """Refresh model access probes for Claude/Codex and model lists for Antigravity."""
+    model_catalog.recheck()
+    antigravity_models.recheck('all')
+
+
+def post(handler, usage_fn):
+    try:
+        size = int(handler.headers.get('Content-Length', '0') or 0)
+        if not 0 < size <= 1024:
+            handler.respond(413, {'error': 'Invalid request.'})
+            return
+        body = json.loads(handler.rfile.read(size))
+    except (ValueError, UnicodeError):
+        handler.respond(400, {'error': 'Invalid request.'})
+        return
+    if not isinstance(body, dict) or body.get('action') != 'recheck':
+        handler.respond(400, {'error': 'Send {"action": "recheck"}.'})
+        return
+    recheck()
+    handler.respond(200, build(usage_fn()))
 
 
 def build(usage=None, now=None):
