@@ -6,14 +6,14 @@
 .ar-chip {
   display: inline-flex; align-items: center; gap: 5px; width: fit-content; max-width: 100%;
   padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 1.45;
-  background: var(--bubble); color: var(--muted); overflow-wrap: anywhere;
+  background: var(--bubble); color: var(--text); overflow-wrap: anywhere;
 }
-.ar-chip::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
-.ar-chip.ok { color: var(--done); background: color-mix(in srgb, var(--done) 12%, var(--surface)); }
-.ar-chip.warn { color: var(--attention-ink); background: color-mix(in srgb, var(--attention) 14%, var(--surface)); }
-.ar-chip.paid { color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
-.ar-chip.error { color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--surface)); }
-.ar-chip.off { color: var(--muted); background: var(--bubble); }
+.ar-chip::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--chip-dot, currentColor); flex: none; }
+.ar-chip.ok { --chip-dot: var(--done); color: var(--text); background: color-mix(in srgb, var(--done) 12%, var(--surface)); }
+.ar-chip.warn { --chip-dot: var(--attention); color: var(--text); background: color-mix(in srgb, var(--attention) 14%, var(--surface)); }
+.ar-chip.paid { --chip-dot: var(--accent-ink); color: var(--text); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+.ar-chip.error { --chip-dot: var(--error); color: var(--text); background: color-mix(in srgb, var(--error) 10%, var(--surface)); }
+.ar-chip.off { --chip-dot: var(--muted); color: var(--muted); background: var(--bubble); }
 
 .ar-level-num {
   display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px;

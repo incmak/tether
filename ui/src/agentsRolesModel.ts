@@ -56,6 +56,7 @@ export interface RolesApiState {
   roles: Record<RoleId, RoleChoice>
   routes: Record<string, RouteLimit & { every_day?: RouteLimit }>
   agents?: Record<string, string[]>
+  disabled_signins?: Record<string, Record<string, string>>
   paid_signins: string[]
   limit_enforced: boolean
   carried_over: { role: string; agent: string; signin: string }[]
@@ -219,6 +220,28 @@ export function usableSignin(signin: CatalogSignin): boolean {
   return signin.status === 'ready' || signin.status === 'used-up'
 }
 
+export function roleSigninDisabledReason(
+  roleId: RoleId,
+  agentId: string,
+  signinId: string,
+  rolesState: RolesApiState | null,
+): string | null {
+  if (!signinId || signinId === 'auto') return null
+  const key = `${agentId}:${signinId}`
+  if (rolesState?.disabled_signins) {
+    return rolesState.disabled_signins[roleId]?.[key] ?? null
+  }
+  if (agentId === 'antigravity' && signinId === 'vertex' && roleId !== 'test') {
+    return 'Vertex AI is only for test tabs.'
+  }
+  const isReviewTier = roleId === 'critical' || roleId === 'normal' || roleId === 'light'
+  const isPaidKey = key === 'antigravity:vertex' || key === 'antigravity:gemini-key' || key === 'codex:foundry'
+  if (isReviewTier && isPaidKey) {
+    return 'A reviewer tab uses a free sign-in until the next update.'
+  }
+  return null
+}
+
 export function signinForChoice(agent: CatalogAgent, signinId: string): CatalogSignin | undefined {
   if (signinId && signinId !== 'auto') {
     const exact = agent.signins.find(item => item.id === signinId)
@@ -317,6 +340,10 @@ export function roleChip(
   }
   if (route.signin.status === 'signed-out' || route.signin.status === 'not-set-up') {
     return { tone: 'error', text: `${route.signin.status === 'signed-out' ? 'Signed out' : 'Not set up'}. Pick another sign-in.` }
+  }
+  const roleBlock = roleSigninDisabledReason(role.id, route.agent.id, route.signin.id, rolesState)
+  if (roleBlock) {
+    return { tone: 'error', text: `${roleBlock} Pick another sign-in.` }
   }
   if (route.signin.paid) {
     const spend = rolesState?.spend?.[route.routeKey]

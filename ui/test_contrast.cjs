@@ -20,6 +20,14 @@ const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match
 const compactRollups = readFileSync('src/SidebarCompact.css', 'utf8').match(/:is\(\.side-mode-count, \.rollup\) \{([^}]*)\}/)[1]
 const compactPillFill = Number(compactRollups.match(/var\(--attention\) (\d+)%, transparent/)[1]) / 100
 const compactPillInk = Number(compactRollups.match(/var\(--attention\) (\d+)%, var\(--text\)/)[1]) / 100
+const arCss = readFileSync('src/AgentsRoles.css', 'utf8')
+const arChipShare = (cls, token) => Number(arCss.match(new RegExp(`\\.ar-chip\\.${cls} \\{[^}]+var\\(--${token}\\) (\\d+)%`))[1]) / 100
+const AR_CHIPS = [
+  ['ok', 'done', arChipShare('ok', 'done')],
+  ['warn', 'attention', arChipShare('warn', 'attention')],
+  ['paid', 'accent', arChipShare('paid', 'accent')],
+  ['error', 'error', arChipShare('error', 'error')],
+]
 // Tab and session colors (App.css): a light-theme set and a dark-theme set. Each dot is a mark (3:1); the swatch tick is --bg.
 const appCss = readFileSync('src/App.css', 'utf8')
 const tagSet = block => Object.fromEntries([...block.matchAll(/--tag-([a-z]+):\s*(#[0-9a-f]{6})/g)].map(m => [m[1], m[2]]))
@@ -61,6 +69,20 @@ function check(name, p) {
     // Muted text sits on every surface, also on a hovered or selected row (B474: the 'from' line). A layout theme may leave a surface out.
     if (p[key]) at(`muted text on ${key}`, p.muted, p[key], 4.5)
   }
+  const dark = luminance(p.bg) < 0.2
+  const chipTokens = {
+    done: p.done ?? (dark ? darkSet.done : light.done),
+    attention,
+    accent: p.accent,
+    error: p.error ?? (dark ? darkSet.error : light.error),
+  }
+  const chipDots = { ...chipTokens, accent: p.ink }
+  for (const [cls, token, share] of AR_CHIPS) {
+    const bg = mix(chipTokens[token], p.surface, share)
+    at(`ar-chip.${cls} text`, p.text, bg, 4.5)
+    at(`ar-chip.${cls} dot`, chipDots[token], bg, 3)
+  }
+  if (p.bubble) at('ar-chip.off text', p.muted, p.bubble, 4.5)
 }
 const vars = text => Object.fromEntries([...text.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6})\b/g)].map(m => [m[1], m[2]]))
 const palette = v => ({ bg: v.bg, sidebar: v.sidebar, surface: v.surface, bubble: v.bubble, hover: v.hover, muted: v.muted, text: v.text, accent: v.accent, accentText: v['accent-text'], fill: v['accent-fill'], ink: v['accent-ink'] })

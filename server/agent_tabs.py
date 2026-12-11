@@ -329,6 +329,7 @@ def _start_request(body, caller):
     if 'tier' in body and tier is None:
         raise ValueError('Choose critical, normal or light for --tier (with --reviews-me).')
     request['launch_role'] = ('test' if test else tier if tier is not None
+                              else 'normal' if body.get('review') == 'new'
                               else HELPER_ROLES.get(role, 'new-tabs') if isinstance(role, str) else 'new-tabs')
     caller_agent = caller['agent'] if caller.get('agent') in ('claude', 'codex', 'antigravity') else 'claude'
     if 'agent' not in body:
@@ -368,10 +369,13 @@ def _start_request(body, caller):
                 request.update(roles.role_launch('test', request['agent'], request.get('signin')))
         else:
             request['agent'] = caller_agent
-    elif request['launch_role'] in ('advisor', 'second', *roles.TIERS) and 'signin' not in body:
+    elif request['launch_role'] in ('advisor', 'second', *roles.TIERS):
         choice = roles.read()['roles'][request['launch_role']]
-        if choice['agent'] == request['agent'] and choice['signin'] != 'auto':
-            request['signin'] = choice['signin']
+        if choice['agent'] == request['agent']:
+            if 'signin' not in body and choice['signin'] != 'auto':
+                request['signin'] = choice['signin']
+            if request['launch_role'] in roles.TIERS and 'model' not in body and 'effort' not in body:
+                request.update(roles.role_launch(request['launch_role'], request['agent'], request.get('signin')))
     if (request['launch_role'] in ('advisor', 'second') and request['agent'] == 'codex'
             and request.get('signin', codex_provider.chosen()) == 'foundry'):
         # The advisor command sends its stored model; a Foundry launch runs the model its profile names

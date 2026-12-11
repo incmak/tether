@@ -27,6 +27,7 @@ import {
   ROLE_DEFS,
   ROLE_GROUPS,
   roleChip,
+  roleSigninDisabledReason,
   roleSummary,
   signinChip,
   signinForChoice,
@@ -70,6 +71,7 @@ function defaultChoiceFor(
   agentId: string,
   catalog: AgentCatalogState,
   prev: RoleChoice,
+  rolesState: RolesApiState | null,
   autonomy?: AutonomyState | null,
 ): RoleChoice {
   const isExtra = agentId === 'auto' || agentId === 'none' || agentId === 'last' || agentId === 'same'
@@ -78,7 +80,10 @@ function defaultChoiceFor(
     return { agent: agentId, signin: 'auto', model, effort: 'auto', paid: false, ...(role.levels ? { fast: !!prev.fast } : {}) }
   }
   const agent = catalog.agents.find(item => item.id === agentId)
-  const signin = agent ? signinForChoice(agent, 'auto') : undefined
+  const allowedSignin = agent?.signins.find(item => item.current && usableSignin(item) && !roleSigninDisabledReason(role.id, agentId, item.id, rolesState))
+    ?? agent?.signins.find(item => usableSignin(item) && !roleSigninDisabledReason(role.id, agentId, item.id, rolesState))
+    ?? (agent ? signinForChoice(agent, 'auto') : undefined)
+  const signin = allowedSignin
   const signinId = signin?.id ?? 'auto'
   const providerCatalog = agentId === 'claude' ? autonomy?.catalog?.claude : agentId === 'codex' ? autonomy?.catalog?.codex : null
   const wantsLatest = role.supportsLatest && (agentId === 'claude' || agentId === 'codex') && !!providerCatalog?.latest
@@ -192,6 +197,28 @@ export function AgentsRoles({
     const current = rolesState.roles[role.id]
     const normalized = normalizeChoiceForSave(role.id, draft)
 
+    // Save the role choice before changing the lane level so a refused choice never leaves the level mutated.
+    const choiceChanged = JSON.stringify(normalized) !== JSON.stringify(normalizeChoiceForSave(role.id, current))
+    if (choiceChanged) {
+      const body = { role: role.id, choice: normalized }
+      if (raisesRolePaid(normalized, current)) {
+        await withApproval<RolesApiState>(api, 'roles', 'spend-raise', body)
+      } else {
+        await api<RolesApiState>('roles', body)
+      }
+      if (role.id === 'background') {
+        update(() => ({ mainModel: normalized.agent as MainModel }))
+      }
+      // Turning advisor off turns second advisor off atomically on the server; turning it back on restores second.
+      if (role.id === 'advisor' && current.agent === 'none' && normalized.agent !== 'none' && rolesState.roles.second.agent === 'none') {
+        const other = normalized.agent === 'claude' ? 'codex' : 'claude'
+        await api<RolesApiState>('roles', {
+          role: 'second',
+          choice: { agent: other, signin: 'auto', model: 'latest', effort: 'high', paid: false },
+        })
+      }
+    }
+
     if (role.levels && typeof laneLevel === 'number' && codexLevel && laneLevel !== codexLevel.global) {
       const savedLevel = await api<CodexLevelState>('codex-level', { level: laneLevel })
       const change = savedLevel.change
@@ -211,35 +238,9 @@ export function AgentsRoles({
           },
         )
       }
-      await refreshCodexLevel()
     }
 
-    const choiceChanged = JSON.stringify(normalized) !== JSON.stringify(normalizeChoiceForSave(role.id, current))
-    if (choiceChanged) {
-      const body = { role: role.id, choice: normalized }
-      if (raisesRolePaid(normalized, current)) {
-        await withApproval<RolesApiState>(api, 'roles', 'spend-raise', body)
-      } else {
-        await api<RolesApiState>('roles', body)
-      }
-      if (role.id === 'background') {
-        update(() => ({ mainModel: normalized.agent as MainModel }))
-      }
-      if (role.id === 'advisor') {
-        const second = rolesState.roles.second
-        if (normalized.agent === 'none' && second.agent !== 'none') {
-          await api<RolesApiState>('roles', {
-            role: 'second',
-            choice: { agent: 'none', signin: 'auto', model: 'latest', effort: 'auto', paid: false },
-          })
-        } else if (current.agent === 'none' && normalized.agent !== 'none' && second.agent === 'none') {
-          const other = normalized.agent === 'claude' ? 'codex' : 'claude'
-          await api<RolesApiState>('roles', {
-            role: 'second',
-            choice: { agent: other, signin: 'auto', model: 'latest', effort: 'high', paid: false },
-          })
-        }
-      }
+    if (choiceChanged || (role.levels && typeof laneLevel === 'number' && codexLevel && laneLevel !== codexLevel.global)) {
       await Promise.all([refreshRoles(), refreshAutonomy(), refreshCodexLevel()])
     }
   }
@@ -520,7 +521,7 @@ function RoleSheet({
 
   function pickAgent(agentId: string) {
     setError('')
-    setDraft(prev => defaultChoiceFor(role, agentId, catalog, prev, autonomy))
+    setDraft(prev => defaultChoiceFor(role, agentId, catalog, prev, rolesState, autonomy))
   }
 
   function pickSignin(signinId: string) {
@@ -558,8 +559,11 @@ function RoleSheet({
 
   const paidSpend = route && route.signin.paid ? rolesState.spend[route.routeKey] : null
   const reviewCost = route && route.model ? reviewCostFor(route.agent.id, route.model.id) : null
+  const activeSigninRoleBlock = isConcreteAgent && activeSignin
+    ? roleSigninDisabledReason(role.id, route.agent.id, activeSignin.id, rolesState)
+    : null
   const signinUnavailable = isConcreteAgent && activeSignin && !usableSignin(activeSignin)
-  const canSave = !saving && !signinUnavailable
+  const canSave = !saving && !signinUnavailable && !activeSigninRoleBlock
 
   async function submit() {
     setSaving(true)
@@ -679,6 +683,7 @@ function RoleSheet({
               {route.agent.signins.map(signin => {
                 const chip = signinChip(signin)
                 const unavailable = !usableSignin(signin)
+                const roleBlock = roleSigninDisabledReason(role.id, route.agent.id, signin.id, rolesState)
                 const checked = route.signin.id === signin.id
                 return (
                   <label key={signin.id} className="ar-option">
@@ -687,18 +692,17 @@ function RoleSheet({
                       name={`${sheetId}-signin`}
                       value={signin.id}
                       checked={checked}
-                      disabled={unavailable && !checked}
+                      disabled={(unavailable || !!roleBlock) && !checked}
                       onChange={() => pickSignin(signin.id)}
                     />
                     <span className="ar-mark" aria-hidden="true" />
                     <span className="ar-option-text">
                       <strong>
                         {signin.name}
-                        <span className={`ar-chip ${chip.tone}`}>{chip.short}</span>
+                        <span className={`ar-chip ${roleBlock ? 'off' : chip.tone}`}>{roleBlock ? 'unavailable for this role' : chip.short}</span>
                       </strong>
                       <small>
-                        {chip.text}
-                        {signin.hint ? ` · ${signin.hint}` : ''}
+                        {roleBlock ?? `${chip.text}${signin.hint ? ` · ${signin.hint}` : ''}`}
                       </small>
                     </span>
                   </label>
@@ -888,7 +892,7 @@ function RoleSheet({
           </fieldset>
         )}
 
-        {isConcreteAgent && activeSignin?.paid && (
+        {isConcreteAgent && activeSignin?.paid && !activeSigninRoleBlock && (
           <div className="ar-paid-box">
             <strong>Paid sign-in: {activeSignin.name}</strong>
             <p>

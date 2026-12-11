@@ -206,16 +206,69 @@ def agy_fast_model():
     return 'gemini-4-hydrogen-low'
 
 
-def isolated_agy_command(executable, prompt_text, timeout):
-    """Headless agy -p on the free Google sign-in only (never Gemini API key or Vertex)."""
+AGY_DENY_HOOK = {
+    'deny-all-tools': {
+        'PreToolUse': [{
+            'matcher': '*',
+            'hooks': [{
+                'type': 'command',
+                'command': 'printf \'{"decision":"deny","reason":"tools disabled"}\\n\'',
+                'timeout': 5,
+            }],
+        }],
+    },
+}
+_AGY_CID = re.compile(r'[A-Za-z0-9_-]{8,128}')
+
+
+def write_agy_deny_hooks(folder):
+    """Write a workspace PreToolUse deny-all hook so headless agy blocks read, write, and shell tools."""
+    agents_dir = Path(folder) / '.agents'
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / 'hooks.json').write_text(json.dumps(AGY_DENY_HOOK) + '\n', encoding='utf-8')
+
+
+def isolated_agy_command(executable, prompt_text, timeout, *, model=None, effort=None):
+    """Headless agy -p on the free Google sign-in only (never Gemini API key or Vertex).
+    Uses --sandbox, --disable-slash-commands, and --output-format json; paired with write_agy_deny_hooks()
+    in a fresh temporary folder to block read, write, and shell tools."""
     import antigravity_provider
     if antigravity_provider._choice()[0] != 'google' or not antigravity_provider.google_ready():
         raise ValueError('Antigravity background jobs require Google sign-in.')
     if len(prompt_text.encode('utf-8')) > AGY_PROMPT_LIMIT:
         raise ValueError('Prompt too large for Antigravity print mode.')
-    model = agy_fast_model()
-    return [executable, '--mode', 'plan', '--disable-slash-commands', '--output-format', 'text',
-            '--print-timeout', f'{max(1, int(timeout))}s', '--model', model, f'-p={prompt_text}']
+    command = [executable, '--sandbox', '--disable-slash-commands', '--output-format', 'json',
+               '--print-timeout', f'{max(1, int(timeout))}s']
+    chosen_model = model if model is not None else (None if effort else agy_fast_model())
+    if chosen_model:
+        command += ['--model', chosen_model]
+    elif effort:
+        command += ['--effort', effort]
+    command.append(f'-p={prompt_text}')
+    return command
+
+
+def parse_agy_json(output, executable=None, env=None):
+    """Parse `agy -p --output-format json`, clean up its ephemeral conversation best-effort, and fail on
+    non-SUCCESS or empty responses (for example after a denied tool call)."""
+    try:
+        data = json.loads(output or '')
+    except ValueError as error:
+        raise ValueError('The agent did not return valid JSON.') from error
+    if not isinstance(data, dict):
+        raise ValueError('The agent did not return valid JSON.')
+    cid = data.get('conversation_id')
+    if executable and isinstance(cid, str) and _AGY_CID.fullmatch(cid):
+        try:
+            subprocess.run([executable, 'conversations', 'clean', '--yes', cid],
+                           env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:
+            pass
+    response = data.get('response')
+    if data.get('status') != 'SUCCESS' or not isinstance(response, str) or not response.strip():
+        raise ValueError('The agent did not answer.')
+    return response
 
 
 def agy_clean_env(base=None):
@@ -225,7 +278,9 @@ def agy_clean_env(base=None):
 
 
 def run_agent(agent, executable, prompt, content, timeout, started=None):
-    """One tool-free, settings-free agent CLI call in a fresh temporary folder. started(process) lets a caller kill a
+    """One isolated agent CLI call in a fresh temporary folder. Claude uses --tools '' and --no-session-persistence;
+    Codex runs read-only with its isolated config; Antigravity runs with --sandbox and a workspace PreToolUse
+    deny-all hook and cleans up its ephemeral conversation afterward. started(process) lets a caller kill a
     call that a newer one replaces. A timeout kills the whole process group."""
     with tempfile.TemporaryDirectory(prefix='tether-ask-') as folder:
         outfile = Path(folder) / 'groups.txt'
@@ -239,6 +294,7 @@ def run_agent(agent, executable, prompt, content, timeout, started=None):
             stdin = subprocess.PIPE
             stdout = subprocess.PIPE
         elif agent == 'antigravity':
+            write_agy_deny_hooks(folder)
             command = isolated_agy_command(executable, prompt + '\n\n' + content, timeout)
             model_input_text = None
             stdin = subprocess.DEVNULL
@@ -267,7 +323,9 @@ def run_agent(agent, executable, prompt, content, timeout, started=None):
             raise
         if process.returncode:
             raise ValueError('The agent did not answer.')
-        return output if agent in ('claude', 'antigravity') else outfile.read_text(encoding='utf-8')
+        if agent == 'antigravity':
+            return parse_agy_json(output, executable, extra_kwargs['env'])
+        return output if agent == 'claude' else outfile.read_text(encoding='utf-8')
 
 
 def agent_output(agent, executable, entries, prompt=PROMPT):

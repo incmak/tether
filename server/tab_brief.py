@@ -56,7 +56,7 @@ NOT_SENT = {
     'foundry': 'Tab briefs are off for Foundry Codex tabs.',
     'agy-paid': 'Tab briefs are off for paid Antigravity tabs.',
     'other': 'Tab briefs are off for this provider.',
-    'off': 'Tab briefs are off: Settings › Models & helpers › Main AI model is Local only.',
+    'off': 'Tab briefs are off: Settings › Agents & roles › Background jobs is Local only.',
 }
 
 SECRETS = [
@@ -245,6 +245,7 @@ def generate(entry, pairs, popen=subprocess.Popen):
             env.pop(key, None)
         if kind == 'agy-google':
             import suggest_groups
+            suggest_groups.write_agy_deny_hooks(folder)
             env = suggest_groups.agy_clean_env(env)
         try:
             process = popen(argv, cwd=folder, env=env,
@@ -263,6 +264,12 @@ def generate(entry, pairs, popen=subprocess.Popen):
             raise RuntimeError(f'The model did not answer in {TIMEOUT} seconds.') from None
         if process.returncode:
             raise RuntimeError('The model returned an error.')
+        if kind == 'agy-google':
+            import suggest_groups
+            try:
+                output = suggest_groups.parse_agy_json(output, argv[0], env)
+            except ValueError as error:
+                raise RuntimeError('The model gave no answer.') from error
         if kind == 'plan':
             try:
                 with open(os.path.join(root, 'reply.txt'), encoding='utf-8') as stream:

@@ -311,8 +311,8 @@ class Reviewers(Base):
         self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for side jobs.', default)
         self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
                       'deploy); later findings to the backlog.', default)
-        self.assertIn(f'`{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me '
-                      '--agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
+        self.assertIn(f'`{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me --tier TIER` '
+                      'or `--reviews-me --agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
         self.assertNotIn('The user set', default)
         value = reviewers(critical={'agent': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'xhigh'},
                           normal={'effort': 'high'}, light={'agent': 'none'})
@@ -1050,7 +1050,7 @@ class Learning(Base):
 
     def test_review_check_conflict_and_disabled_advisor(self):
         for message, code in ((autonomy.lessons_check.BUSY, 409),
-                              ('Turn on the advisor in Settings › Models & helpers first.', 400),
+                              ('Turn on the advisor in Settings › Agents & roles first.', 400),
                               ('There are no lessons to check.', 400)):
             with mock.patch.object(autonomy.lessons_check, 'start', side_effect=ValueError(message)):
                 handler = Handler(autonomy.PATH + '/review', {'action': 'check'})

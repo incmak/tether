@@ -131,14 +131,14 @@ class WriteTests(Base):
         self.assertEqual(roles.read()['roles']['advisor'], choice('claude', 'auto', 'latest', 'high', paid=True))
 
     def test_old_endpoint_writes_keep_the_paid_switch(self):
-        roles.set_role('critical', choice('codex', 'foundry', paid=True))
-        handler = Handler({'reviewers': {tier: {'agent': 'codex', 'model': 'auto', 'effort': 'high'}
-                                         for tier in autonomy.TIERS}})
+        roles.set_role('advisor', choice('codex', 'foundry', 'latest', 'high', paid=True))
+        handler = Handler({'advisor': {'main': {'agent': 'codex', 'model': 'latest', 'effort': 'low'},
+                                       'second': {'agent': 'claude', 'model': 'latest', 'effort': 'high'}}})
         handler.path = autonomy.PATH
         autonomy.post(handler)
         self.assertEqual(handler.status, 200, handler.body)
-        self.assertEqual(roles.read()['roles']['critical'], choice('codex', 'foundry', effort='high', paid=True))
-        self.assertFalse(roles.read()['roles']['normal']['paid'])
+        self.assertEqual(roles.read()['roles']['advisor'], choice('codex', 'foundry', 'latest', 'low', paid=True))
+        self.assertFalse(roles.read()['roles']['second']['paid'])
 
     def test_writes_go_to_the_old_store_and_its_hook_text(self):
         roles.set_role('normal', choice('claude', model='claude-fable-5-2', effort='high'))
@@ -153,13 +153,47 @@ class WriteTests(Base):
         roles.set_role('background', choice('none'))
         self.assertEqual(prefs_sync.load()['prefs']['mainModel'], 'none')
 
-    def test_old_store_checks_still_refuse(self):
+    def test_old_store_checks_still_refuse_and_advisor_off_clears_second_atomically(self):
+        # Default state has advisor=claude and second=codex; turning advisor off clears second in the same write.
+        roles.set_role('advisor', choice('none', model='latest', effort='auto'))
+        state = roles.read()['roles']
+        self.assertEqual(state['advisor']['agent'], 'none')
+        self.assertEqual(state['second']['agent'], 'none')
+        self.assertEqual(advisor.read()['main'], advisor.OFF)
+        self.assertEqual(advisor.read()['second'], advisor.OFF)
+        # Turning second on while advisor is off is still refused.
         with self.assertRaises(roles.RoleError) as caught:
-            roles.set_role('advisor', choice('none', model='latest', effort='auto'))
+            roles.set_role('second', choice('codex', model='latest', effort='high'))
         self.assertEqual(caught.exception.status, 400)
+        # Turning advisor back on then restoring second succeeds.
+        roles.set_role('advisor', choice('claude', 'plan', 'latest', 'high'))
+        roles.set_role('second', choice('codex', 'plan', 'latest', 'high'))
+        self.assertEqual(roles.read()['roles']['second']['agent'], 'codex')
         with self.assertRaises(roles.RoleError):
             roles.set_role('critical', choice('codex', model='gpt-z'))
-        self.assertFalse((paths.CONFIG / 'roles.json').exists())
+
+    def test_unlaunchable_paid_signins_are_refused_and_reported(self):
+        # Paid sign-ins cannot launch for reviewer tiers, and Vertex cannot launch outside test tabs.
+        disabled = roles.read()['disabled_signins']
+        for tier in autonomy.TIERS:
+            self.assertIn('antigravity:vertex', disabled[tier])
+            self.assertIn('antigravity:gemini-key', disabled[tier])
+            self.assertIn('codex:foundry', disabled[tier])
+            for agent, signin in (('antigravity', 'vertex'), ('antigravity', 'gemini-key'), ('codex', 'foundry')):
+                with self.subTest(tier=tier, agent=agent, signin=signin), self.assertRaises(roles.RoleError) as caught:
+                    roles.set_role(tier, choice(agent, signin, paid=True))
+                self.assertEqual(caught.exception.status, 400)
+        for role in ('new-tabs', 'advisor', 'second'):
+            self.assertIn('antigravity:vertex', disabled[role])
+            with self.subTest(role=role), self.assertRaises(roles.RoleError) as caught:
+                roles.set_role(role, choice('antigravity', 'vertex', paid=True))
+            self.assertEqual(caught.exception.status, 400)
+            self.assertIn('only for test tabs', str(caught.exception))
+        # Test role still allows Vertex, and advisor still allows Foundry / Gemini API key.
+        roles.set_role('test', choice('antigravity', 'vertex', 'gemini-4-neon', 'low', paid=True))
+        self.assertEqual(roles.read()['roles']['test']['signin'], 'vertex')
+        roles.set_role('advisor', choice('codex', 'foundry', 'latest', 'high', paid=True))
+        self.assertEqual(roles.read()['roles']['advisor']['signin'], 'foundry')
 
     def test_antigravity_works_on_review_advice_and_background_and_waits_only_on_lane(self):
         with self.assertRaises(roles.RoleError):
@@ -220,19 +254,19 @@ class PostTests(Base):
 
     def test_turning_paid_on_needs_a_passkey(self):
         with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.NO_PASSKEY)) as asked:
-            handler = self.post({'role': 'critical', 'choice': choice('codex', 'foundry', paid=True)})
+            handler = self.post({'role': 'advisor', 'choice': choice('codex', 'foundry', 'latest', 'high', paid=True)})
         self.assertEqual(handler.status, 403)
         self.assertEqual(asked.call_args.args[1], 'spend-raise')
-        self.assertFalse(roles.read()['roles']['critical']['paid'])
+        self.assertFalse(roles.read()['roles']['advisor']['paid'])
         with patch.object(approval, 'require') as asked:
-            self.assertEqual(self.post({'role': 'critical', 'choice': choice('codex', 'foundry', paid=True),
+            self.assertEqual(self.post({'role': 'advisor', 'choice': choice('codex', 'foundry', 'latest', 'high', paid=True),
                                         'approval': {'challenge_id': 'x'}}).status, 200)
-        self.assertTrue(roles.read()['roles']['critical']['paid'])
+        self.assertTrue(roles.read()['roles']['advisor']['paid'])
         # Turning paid off, or saving it on again, needs no passkey.
         with patch.object(approval, 'require', side_effect=AssertionError('asked')):
-            self.assertEqual(self.post({'role': 'critical', 'choice': choice('codex', 'foundry', 'gpt-a', paid=True)})
+            self.assertEqual(self.post({'role': 'advisor', 'choice': choice('codex', 'foundry', 'gpt-a', 'high', paid=True)})
                              .status, 200)
-            self.assertEqual(self.post({'role': 'critical', 'choice': choice('codex', paid=False)}).status, 200)
+            self.assertEqual(self.post({'role': 'advisor', 'choice': choice('codex', 'plan', 'latest', 'high', paid=False)}).status, 200)
 
     def test_raising_a_limit_needs_a_passkey_and_lowering_does_not(self):
         with patch.object(approval, 'require', side_effect=approval.ApprovalError(403, approval.APPROVE)):

@@ -78,8 +78,14 @@ class PaidGateTests(LaunchBase):
         delegate._check_signin('codex', 'foundry', 'new-tabs', None)
         with self.assertRaisesRegex(ValueError, 'reviewer tab uses a free sign-in'):
             delegate._check_signin('codex', 'foundry', 'new-tabs', 'new')
-        # Even with new-tabs paid on, ordinary (non-test) tabs never run on Vertex.
-        roles.set_role('new-tabs', choice('antigravity', antigravity_provider.VERTEX, paid=True))
+        # Even if roles.json manually stores new-tabs on Vertex with paid on, ordinary tabs refuse Vertex,
+        # and roles.set_role refuses saving it.
+        with self.assertRaisesRegex(roles.RoleError, 'only for test tabs'):
+            roles.set_role('new-tabs', choice('antigravity', antigravity_provider.VERTEX, paid=True))
+        stored = roles._stored()
+        stored['roles']['new-tabs'] = {'agent': 'antigravity', 'signin': antigravity_provider.VERTEX,
+                                       'model': 'auto', 'effort': 'auto', 'paid': True}
+        roles._write(stored)
         with self.assertRaisesRegex(ValueError, 'only for test tabs'):
             delegate._check_signin('antigravity', antigravity_provider.VERTEX, 'new-tabs', None)
         # Vertex passes only for the test role with its paid switch on, and never for reviewers.
@@ -354,7 +360,16 @@ class StartRequestTests(LaunchBase):
         claude_caller = dict(self.caller, agent='claude')
         request = agent_tabs._start_request({'review': 'new', 'model': 'fable', 'message': ''}, claude_caller)
         self.assertEqual(request['agent'], 'claude')
+        self.assertEqual(request['launch_role'], 'normal')
         self.assertEqual(agent_tabs._start_request({'review': 'new', 'message': ''}, claude_caller)['agent'], 'codex')
+        # --reviews-me --agent antigravity (without --tier) resolves launch_role='normal' and honors the normal tier's choice.
+        import antigravity_models
+        roles.set_role('normal', choice('antigravity', 'google', 'gemini-4-neon', 'high'))
+        with patch.object(antigravity_models, 'state',
+                          return_value=([{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'}], False)):
+            req = agent_tabs._start_request({'review': 'new', 'agent': 'antigravity', 'message': ''}, claude_caller)
+        self.assertEqual((req['agent'], req['signin'], req['model'], req['launch_role']),
+                         ('antigravity', 'google', 'gemini-4-neon-high', 'normal'))
 
     def test_test_mark_has_a_sign_in_only_when_given(self):
         request = agent_tabs._start_request({'test': True, 'agent': 'codex', 'message': 'x'}, self.caller)

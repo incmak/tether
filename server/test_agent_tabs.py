@@ -300,7 +300,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual((owner['owner_pane'], owner['root_pane']), (entry['id'], entry['id']))
             self.assertEqual(self.stack_calls[-1][2], {})
             self.assertIs(entry, self.entries[0])
-            self.assertEqual((body['thread'], body['agent'], body['launch_role']), (THREAD, 'claude', 'new-tabs'))
+            self.assertEqual((body['thread'], body['agent'], body['launch_role']), (THREAD, 'claude', 'normal'))
             self.assertEqual((folder, cwd), (str(self.root), str(self.root)))
             self.assertIs(run, server.subprocess.run)
             self.assertEqual(recent(), [{'role': 'user', 'text': 'Recent task'}])

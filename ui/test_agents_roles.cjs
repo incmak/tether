@@ -168,26 +168,36 @@ assert.deepEqual(plain(model.supportedAgentIds('critical', rolesState, catalog))
 assert.deepEqual(plain(model.supportedAgentIds('advisor', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
 assert.deepEqual(plain(model.supportedAgentIds('background', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
 
-// 3. Antigravity summaries and chips across Google, Vertex (paid/paused/no-cap/paid-off), and unconfigured Gemini key.
+// 3. Antigravity summaries and chips across Google, Vertex (paid/paused/no-cap/paid-off on test; blocked on critical/advisor), and unconfigured Gemini key.
 const agyGoogle = { agent: 'antigravity', signin: 'google', model: 'gemini-4-neon', effort: 'high', paid: false }
 assert.equal(model.roleSummary(roleById('critical'), agyGoogle, catalog), 'Antigravity · Google account · Gemini 4 Neon · high effort')
 assert.equal(model.roleChip(roleById('critical'), agyGoogle, catalog, rolesState), null)
 
+// Paid sign-ins are blocked on reviewer tiers, and Vertex is blocked on non-test roles.
+assert(model.roleSigninDisabledReason('critical', 'antigravity', 'vertex', rolesState))
+assert(model.roleSigninDisabledReason('critical', 'antigravity', 'gemini-key', rolesState))
+assert(model.roleSigninDisabledReason('critical', 'codex', 'foundry', rolesState))
+assert(model.roleSigninDisabledReason('advisor', 'antigravity', 'vertex', rolesState))
+assert(model.roleSigninDisabledReason('new-tabs', 'antigravity', 'vertex', rolesState))
+assert.equal(model.roleSigninDisabledReason('test', 'antigravity', 'vertex', rolesState), null)
+assert.equal(model.roleSigninDisabledReason('advisor', 'codex', 'foundry', rolesState), null)
+
 const agyVertexAuto = { agent: 'antigravity', signin: 'vertex', model: 'auto', effort: 'medium', paid: true }
-assert.equal(model.roleSummary(roleById('critical'), agyVertexAuto, catalog), 'Antigravity · Vertex AI · Auto model (now Gemini 4 Neon) · medium effort')
-assert.deepEqual(plain(model.roleChip(roleById('critical'), agyVertexAuto, catalog, rolesState)), { tone: 'paid', text: 'Paid · about $1.00–$2.70 a review' })
+assert.equal(model.roleSummary(roleById('test'), agyVertexAuto, catalog), 'Antigravity · Vertex AI · Auto model (now Gemini 4 Neon) · medium effort')
+assert.deepEqual(plain(model.roleChip(roleById('test'), agyVertexAuto, catalog, rolesState)), { tone: 'paid', text: 'Paid · pay per use' })
+assert.equal(model.roleChip(roleById('critical'), agyVertexAuto, catalog, rolesState).tone, 'error')
 
 const agyVertexOff = { ...agyVertexAuto, paid: false }
-assert.deepEqual(plain(model.roleChip(roleById('critical'), agyVertexOff, catalog, rolesState)), { tone: 'warn', text: 'Paid switch is off for this role' })
+assert.deepEqual(plain(model.roleChip(roleById('test'), agyVertexOff, catalog, rolesState)), { tone: 'warn', text: 'Paid switch is off for this role' })
 
 const pausedRolesState = {
   ...rolesState,
   spend: { 'antigravity:vertex': { ...rolesState.spend['antigravity:vertex'], usd: 10.5, paused: true } },
 }
-assert.equal(model.roleChip(roleById('critical'), agyVertexAuto, catalog, pausedRolesState).tone, 'error')
+assert.equal(model.roleChip(roleById('test'), agyVertexAuto, catalog, pausedRolesState).tone, 'error')
 
 const agyKey = { agent: 'antigravity', signin: 'gemini-key', model: 'auto', effort: 'auto', paid: false }
-assert.deepEqual(plain(model.roleChip(roleById('critical'), agyKey, catalog, rolesState)), { tone: 'error', text: 'Not set up. Pick another sign-in.' })
+assert.deepEqual(plain(model.roleChip(roleById('test'), agyKey, catalog, rolesState)), { tone: 'error', text: 'Not set up. Pick another sign-in.' })
 
 // 4. Used-up Google quota shows warn chip with "Until then: Auto."
 const usedUpCatalog = structuredClone(catalog)

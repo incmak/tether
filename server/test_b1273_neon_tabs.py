@@ -100,8 +100,14 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIsNone(delegate._launch_credential('antigravity', self.caller, google_req))
 
     def test_vertex_only_on_explicit_test_request_and_stored_roles(self):
-        # Non-test --signin vertex is ALWAYS refused (CLI, _start_request, and delegate), even if new-tabs has paid=True.
-        roles.set_role('new-tabs', choice('antigravity', provider.VERTEX, paid=True))
+        # Non-test --signin vertex is ALWAYS refused (roles.set_role, CLI, _start_request, and delegate),
+        # even if roles.json was manually edited to store Vertex on new-tabs.
+        with self.assertRaisesRegex(roles.RoleError, 'only for test tabs'):
+            roles.set_role('new-tabs', choice('antigravity', provider.VERTEX, paid=True))
+        stored = roles._stored()
+        stored['roles']['new-tabs'] = {'agent': 'antigravity', 'signin': provider.VERTEX,
+                                       'model': 'auto', 'effort': 'auto', 'paid': True}
+        roles._write(stored)
         self.assertEqual(roles.read()['roles']['new-tabs']['signin'], provider.VERTEX)
         self.assertEqual(roles.pick('new-tabs', 'claude'), ('antigravity', provider.VERTEX))
         with self.assertRaisesRegex(ValueError, 'only for test tabs'):

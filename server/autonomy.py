@@ -447,8 +447,8 @@ def reviewer_rules(reviewers):
         REVIEWER_HEADING,
         *(f'- {choice}' for choice in REVIEWER_CHOICES),
         REVIEWER_LIMITS,
-        f'Start a reviewer with `{paths.agent_cli("agent_tab_cli.py")} start --reviews-me --agent AGENT '
-        '[--model MODEL] [--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.',
+        f'Start a reviewer with `{paths.agent_cli("agent_tab_cli.py")} start --reviews-me --tier TIER` '
+        'or `--reviews-me --agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.',
     ]
     for name in TIERS:
         tier = reviewers[name]

@@ -165,7 +165,7 @@ def _check_signin(agent, signin, role, review):
         raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
     if roles.is_paid(agent, signin):
         if review == 'new':
-            raise ValueError('A reviewer tab uses a free sign-in until the next update. Leave out --signin.')
+            raise ValueError('A reviewer tab uses a free sign-in until the next update.')
         if not roles.paid_allowed(role, agent, signin):
             if signin == antigravity_provider.VERTEX:
                 raise ValueError('vertex is a paid sign-in, and paid is off for the test role. '

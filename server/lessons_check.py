@@ -101,7 +101,7 @@ def start():
             raise ValueError(BUSY)
         main = advisor.read()['main']
         if main['agent'] == 'none':
-            raise ValueError('Turn on the advisor in Settings › Models & helpers first.')
+            raise ValueError('Turn on the advisor in Settings › Agents & roles first.')
         rows = [row for group in lessons.review()['groups'] for row in group['lessons']]
         if not rows:
             raise ValueError('There are no lessons to check.')
@@ -154,28 +154,27 @@ def _first_object(text):
 def _agent(main, prompt):
     agent = main['agent']
     if agent == 'antigravity':
-        import antigravity
         import antigravity_provider
+        import suggest_groups
         binary = antigravity_provider.agy_binary()
         if not binary:
             raise ValueError('Install Antigravity (agy) to use it as the advisor.')
         if not antigravity_provider.google_ready():
             raise ValueError('Sign in to Antigravity with Google in Plan usage to run lesson checks.')
         launch_model, launch_effort = advisor.launch_choice('antigravity', main['model'], main['effort'], signin='google')
-        cwd = str(paths.TETHER / 'projects')
-        env = {key: value for key, value in os.environ.items() if key not in antigravity._GEMINI_STRIP_ENV}
-        command = [binary, '--mode', 'plan', '--disable-slash-commands', '--output-format', 'text',
-                   '--print-timeout', f'{TIMEOUT}s']
-        if launch_model:
-            command += ['--model', launch_model]
-        elif launch_effort:
-            command += ['--effort', launch_effort]
-        command.append(f'-p={prompt}')
-        result = subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=TIMEOUT + 15)
+        env = suggest_groups.agy_clean_env()
+        command = suggest_groups.isolated_agy_command(
+            binary, prompt, TIMEOUT, model=launch_model or None, effort=launch_effort or None)
+        with tempfile.TemporaryDirectory(prefix='tether-lessons-check-') as folder:
+            suggest_groups.write_agy_deny_hooks(folder)
+            result = subprocess.run(command, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=TIMEOUT + 15)
         if result.returncode:
             raise ValueError('The advisor could not check the lessons. Try again.')
-        return result.stdout
+        try:
+            return suggest_groups.parse_agy_json(result.stdout, binary, env)
+        except ValueError:
+            raise ValueError('The advisor could not check the lessons. Try again.') from None
     binary = shutil.which(agent)
     if not binary:
         raise ValueError('Install Claude or Codex to use the advisor.')

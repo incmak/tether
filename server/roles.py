@@ -190,8 +190,40 @@ def read(now=None):
         roles[role] = choice
     routes = {route: _route(stored['routes'].get(route), now) for route in ROUTES}
     return {'roles': roles, 'routes': routes, 'agents': {role: list(AGENTS[role]) for role in ROLES},
+            'disabled_signins': disabled_signins(),
             'paid_signins': list(ROUTES), 'limit_enforced': True,
             'carried_over': [dict(row) for row in CARRIED_OVER]}
+
+
+REVIEWER_FREE_ONLY = 'A reviewer tab uses a free sign-in until the next update.'
+
+
+def signin_disabled_reason(role, agent, signin):
+    """Why this role cannot launch on this (agent, signin) yet, or None when allowed."""
+    if signin == 'auto':
+        return None
+    if agent == 'antigravity' and signin == antigravity_provider.VERTEX and role != 'test':
+        return antigravity_provider.VERTEX_TEST_ONLY
+    if role in TIERS and is_paid(agent, signin):
+        return REVIEWER_FREE_ONLY
+    return None
+
+
+def disabled_signins():
+    """{role: {'agent:signin': reason}} for every (role, agent, signin) combination that cannot launch yet."""
+    out = {}
+    for role in ROLES:
+        blocked = {}
+        for agent, signins in SIGNINS.items():
+            if agent not in AGENTS[role]:
+                continue
+            for signin in signins:
+                reason = signin_disabled_reason(role, agent, signin)
+                if reason:
+                    blocked[f'{agent}:{signin}'] = reason
+        if blocked:
+            out[role] = blocked
+    return out
 
 
 def resolve_agent(role, *, roles=None):
@@ -474,6 +506,9 @@ def _check(role, choice):
         raise RoleError(400, 'That sign-in does not belong to this agent.')
     if role == 'background' and (signin != 'auto' or choice['paid']):
         raise RoleError(400, 'Background jobs use the agent’s own sign-in.')
+    disabled = signin_disabled_reason(role, agent, signin)
+    if disabled:
+        raise RoleError(400, disabled)
     if role in OWN or (agent == 'antigravity' and role in ('advisor', 'second', *TIERS)):
         _check_model(agent, signin, choice['model'], choice['effort'])
     if role in ('new-tabs', 'test'):
@@ -542,8 +577,15 @@ def set_role(role, choice):
                 settings = copy.deepcopy(advisor.read())
                 slot = 'main' if role == 'advisor' else 'second'
                 settings[slot] = {key: choice[key] for key in ('agent', 'model', 'effort')}
-                other = 'second' if slot == 'main' else 'main'
-                signins = {slot: choice['signin'], other: read()['roles']['second' if slot == 'main' else 'advisor']['signin']}
+                current_roles = read()['roles']
+                signins = {
+                    'main': choice['signin'] if slot == 'main' else current_roles['advisor']['signin'],
+                    'second': choice['signin'] if slot == 'second' else current_roles['second']['signin'],
+                }
+                # Turning the advisor off turns the second advisor off atomically in the same write.
+                if role == 'advisor' and choice['agent'] == 'none' and settings['second']['agent'] != 'none':
+                    settings['second'] = dict(advisor.OFF)
+                    signins['second'] = 'auto'
                 try:
                     autonomy._save_advisor({'main': settings['main'], 'second': settings['second']}, signins=signins)
                 except advisor.LevelError as error:
@@ -563,6 +605,8 @@ def set_role(role, choice):
         if role in OWN:
             extra.update(model=choice['model'], effort=choice['effort'])
         stored['roles'][role] = extra
+        if role == 'advisor' and choice['agent'] == 'none':
+            stored['roles']['second'] = {'agent': 'none', 'signin': 'auto', 'paid': False}
         _write(stored)
         after = read()['roles'][role]
     if before != after:
