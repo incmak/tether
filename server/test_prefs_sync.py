@@ -367,6 +367,17 @@ class PrefsStampTests(unittest.TestCase):
         reply = prefs_sync.save({'drafts': {'chat': draft}})
         self.assertEqual(reply['prefs']['drafts']['chat'], draft)
 
+    def test_sidebar_usage_hidden_syncs_and_validates(self):
+        saved = prefs_sync.save({'sidebarUsageHidden': ['claude:7d Fable', 'gemini:5h']})
+        self.assertEqual(saved['prefs']['sidebarUsageHidden'], ['claude:7d Fable', 'gemini:5h'])
+        self.assertEqual(prefs_sync.load()['prefs']['sidebarUsageHidden'], ['claude:7d Fable', 'gemini:5h'])
+        cleared = prefs_sync.save({'sidebarUsageHidden': []})
+        self.assertEqual(cleared['prefs']['sidebarUsageHidden'], [])
+        for bad in ('claude:7d', [''], [123], ['claude:7d', 'claude:7d'], ['x' * 129], [f'k{i}' for i in range(65)]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, r'^Invalid preference: sidebarUsageHidden\.$'):
+                    prefs_sync.save({'sidebarUsageHidden': bad})
+
 
 if __name__ == '__main__':
     unittest.main()

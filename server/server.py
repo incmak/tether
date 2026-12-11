@@ -2235,12 +2235,15 @@ def _saved_codex_usage():
 
 
 def _check_plan_usage(live_age):
-    claude = {}
-    worker = threading.Thread(target=lambda: claude.update(claude_probe.check_usage(live_age)), daemon=True)
-    worker.start()
+    claude, gemini = {}, {}
+    claude_worker = threading.Thread(target=lambda: claude.update(claude_probe.check_usage(live_age)), daemon=True)
+    gemini_worker = threading.Thread(target=lambda: gemini.update(antigravity.check_gemini_usage(live_age)), daemon=True)
+    claude_worker.start()
+    gemini_worker.start()
     codex = live_usage.check(live_age)
-    worker.join(45)
-    return {agent: result['error'] for agent, result in (('claude', claude), ('codex', codex)) if result.get('error')}
+    claude_worker.join(45)
+    gemini_worker.join(20)
+    return {agent: result['error'] for agent, result in (('claude', claude), ('codex', codex), ('gemini', gemini)) if result.get('error')}
 
 
 def _refresh_plan_usage(live_age):
@@ -2281,18 +2284,23 @@ def usage_summary(now=None, live_age=None, wait=True):
     now = time.time() if now is None else now
     claude = plan_usage.latest('claude')
     codex = plan_usage.latest('codex')
+    gemini = antigravity.gemini_usage_report()
     if live_age is not None and not wait:
         due = False
-        for agent, report, status in (('claude', claude, claude_probe.usage_status()),
-                                      ('codex', codex, live_usage.usage_status())):
+        checks = [('claude', claude, claude_probe.usage_status()),
+                  ('codex', codex, live_usage.usage_status())]
+        if antigravity.gemini_usage_available():
+            checks.append(('gemini', gemini, antigravity.gemini_usage_status()))
+        for agent, report, status in checks:
             checked, error = status
-            if checked and checked >= saved_accounts.switched_at(agent):
+            switched = saved_accounts.switched_at(agent) if agent in ('claude', 'codex') else 0
+            if checked and checked >= switched:
                 if error:
                     errors[agent] = error
             else:
                 checked = 0
             fresh = ((checked and now - checked < live_age)
-                     or (report is not None and now - report['reported_at'] < live_age))
+                     or (report is not None and report.get('reported_at') is not None and now - report['reported_at'] < live_age))
             due |= not fresh
         if due and _usage_refresh_lock.acquire(blocking=False):
             try:
@@ -2308,9 +2316,9 @@ def usage_summary(now=None, live_age=None, wait=True):
     switched = saved_accounts.switched_at('codex')
     codex = max((report for report in (codex, saved, rollout) if report is not None and report['reported_at'] >= switched),
                 key=lambda report: report['reported_at'], default=None)
-    claude, codex = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
-                     if report is not None else None for report in (claude, codex))
-    return {'claude': claude, 'codex': codex, 'accounts': accounts.summary(), 'live_errors': errors}
+    claude, codex, gemini = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
+                             if report is not None else None for report in (claude, codex, gemini))
+    return {'claude': claude, 'codex': codex, 'gemini': gemini, 'accounts': accounts.summary(), 'live_errors': errors}
 
 
 def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, tier=''):
@@ -6308,6 +6316,7 @@ if __name__ == '__main__':
     optimizations_metrics.start()
     threading.Thread(target=monitor_notices, daemon=True).start()
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
+    antigravity.ensure_status_line()
     antigravity_models.warm()
     roles.configure(usage=usage_summary, notify=roles_alert)
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder

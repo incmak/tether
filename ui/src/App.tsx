@@ -1547,11 +1547,11 @@ function App() {
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
       onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
       onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
-      usageOpen={planSheet} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
+      usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
       catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
       onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
-      usageOpen={planSheet} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
+      usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
     {tabletOverlayShown && <div className="tablet-panel-backdrop" aria-hidden="true" onClick={hideTabletOverlay} />}
     <aside className="sidebar" id={tablet ? 'tablet-sessions' : wide ? 'desktop-sessions' : undefined}>
       <Sidebar {...sidebarProps} compact={compactChrome} onDropStack={view && !home ? moveTabToStack : undefined} />

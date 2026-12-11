@@ -241,3 +241,10 @@
 .auto-merge-fail { color: var(--error); font-weight: 600; }
 .auto-merge-heading:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .preferences .time-zone-device { margin-top: 12px; }
+
+/* Usage in the sidebar (Settings.tsx SidebarUsageSetting). */
+.sidebar-usage-rows { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.sidebar-usage-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; font-size: 14px; color: var(--text); cursor: pointer; }
+.sidebar-usage-row + .sidebar-usage-row { border-top: 1px solid var(--line); }
+@media (hover: hover) { .sidebar-usage-row:hover { background: var(--hover); } }
+.sidebar-usage-row input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); flex: none; cursor: pointer; }
