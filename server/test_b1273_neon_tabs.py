@@ -194,7 +194,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIsNone(delegate._launch_credential('antigravity', self.caller, model_rev))
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, model_rev, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --model google-only-model -i "$(cat /tmp/rev.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --dangerously-skip-permissions --sandbox --model google-only-model -i "$(cat /tmp/rev.md)"')
         self.assertEqual([c.args for c in models.call_args_list], [(None,), (None,)])
         # Ordinary (non-reviewer) task still uses Plan-usage Gemini API key + spend guard.
         task_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
@@ -627,7 +627,7 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --effort high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, 'agy --mode auto --dangerously-skip-permissions --sandbox --effort high -i "$(cat /tmp/rev.md)"')
             # When model is specified, --effort is NOT added (mutually exclusive on agy).
             review_links.remove('%12', '%30')
             run.reset_mock()
@@ -635,7 +635,7 @@ class AntigravityReviewLoopTests(unittest.TestCase):
                 delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'model': 'gemini-4-neon-high',
                                         'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, 'agy --mode auto --dangerously-skip-permissions --sandbox --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
 
     def test_end_to_end_review_loop_with_antigravity_worker_and_antigravity_reviewer(self):
         worker_log = self.folder / 'worker.jsonl'

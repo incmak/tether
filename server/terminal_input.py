@@ -5706,7 +5706,12 @@ def idle_shell_prompt(entry, run=subprocess.run):
     return prompt if re.search(r'[$#>%❯➜]$', prompt) else None
 
 
-def antigravity_command(credential, *, mode=None):
+# Mak 2026-12-11 (1A): agent-started Antigravity tabs approve their own tool calls, but only inside agy's terminal
+# sandbox, and only when Tether confirmed the sandbox loads (mode auto, B1285). Tabs a person starts keep Auto mode.
+AGY_FULL_AUTO_FLAGS = ' --dangerously-skip-permissions --sandbox'
+
+
+def antigravity_command(credential, *, mode=None, full_auto=False):
     if mode is None:
         mode = antigravity_provider.sandbox_status(credential)['mode']
     if mode not in ('auto', 'default', 'preserve'):
@@ -5722,11 +5727,11 @@ def antigravity_command(credential, *, mode=None):
         prefix = 'TETHER_AGY_DEFAULT_MODE=1 ' if mode == 'default' else ''
         command = (f'{prefix}{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
                    f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
-        return f'{command} --mode auto' if mode == 'auto' else command
+        return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}' if mode == 'auto' else command
     else:
         raise ValueError('Choose a supported Antigravity credential.')
     if mode == 'auto':
-        return f'{command} --mode auto'
+        return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}'
     if mode == 'default':
         return f'{command} --settings {shlex.quote(json.dumps({"agentMode": ""}, separators=(",", ":")))}'
     return command

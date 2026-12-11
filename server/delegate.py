@@ -429,6 +429,15 @@ def _check_profile(profile):
         raise ValueError('Choose a supported Codex provider.')
 
 
+def agy_full_auto():
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto, default on). An unreadable store keeps Auto mode."""
+    import prefs_sync
+    try:
+        return prefs_sync.load().get('agyFullAuto', True) is not False
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
                    agent_started=False):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
@@ -451,7 +460,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
-        command = antigravity_command(credential)
+        command = antigravity_command(credential, full_auto=agent_started and agy_full_auto())
         if model is not None:
             command += f' --model {shlex.quote(model)}'
         if effort is not None:

@@ -29,7 +29,7 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'archived': dict, 'archivedTabs': dict, 'hideHelpers': bool, 'shownHelpers': dict, 'autoResume': bool, 'layout': dict, 'repos': dict, 'files.pinned': list, 'hosts': list, 'sessionFolder': str,
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str,
-        'sidebarUsageHidden': list}
+        'sidebarUsageHidden': list, 'agyFullAuto': bool}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
 MAX_STAMP_BROWSERS = 32
 STAMP_ID = re.compile(r'[!-~]{1,128}')
