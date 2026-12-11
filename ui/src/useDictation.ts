@@ -364,7 +364,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       const audio = new Blob(chunks, { type: active.mimeType || type || 'audio/webm' })
       if (!heard) { setSource(null); setText(base); finish(base); return }
       if (Date.now() - started < 600 || !audio.size) { setSource(null); setText(base); setError('Tap the mic, speak, then tap stop.'); finish(base); return }
-      void transcribeAudio(audio, base, recording, label).then(({ text, ok }) => {
+      void transcribeAudio(audio, base, recording, label, android).then(({ text, ok }) => {
         reportVoice({ kind: 'dictation', event: 'recorder', ms: Date.now() - stopped, ...(android ? { detail: 'android' } : {}) })
         if (ok && text.trim() && text !== base) emptyStrikes = 0  // words came back, so the next silent tap is a first one
         finish(text)
@@ -389,14 +389,16 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
   }
   // Returns the new draft; ok is false when the accurate text did not come and the box keeps the rough live text.
   // The server answers within about 25 s (transcribe_worker.py FINAL_BUDGET); 60 s means something is wrong.
-  async function transcribeAudio(audio: Blob, base: string, recording: string, label: string | undefined): Promise<{ text: string; ok: boolean }> {
+  async function transcribeAudio(audio: Blob, base: string, recording: string, label: string | undefined, hinglish = false): Promise<{ text: string; ok: boolean }> {
     setTranscribing(true); setSource('server')
     const cancel = new AbortController()
     converting.current = cancel
     let late = false
     const limit = window.setTimeout(() => { late = true; cancel.abort() }, 60000)
     try {
-      const response = await fetch('/mobile/api/transcribe', { method: 'POST', body: audio, credentials: 'same-origin', signal: cancel.signal, headers: { 'X-Codex-Mobile': '1', 'X-Recording': recording, 'Content-Type': audio.type } })
+      const headers: Record<string, string> = { 'X-Codex-Mobile': '1', 'X-Recording': recording, 'Content-Type': audio.type }
+      if (hinglish) headers['X-Hinglish'] = '1'
+      const response = await fetch('/mobile/api/transcribe', { method: 'POST', body: audio, credentials: 'same-origin', signal: cancel.signal, headers })
       if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Sign in again, then try the mic.')
       const data = await response.json() as { text?: string; error?: string }
       if (!response.ok) throw new Error(data.error || 'Voice-to-text failed.')

@@ -126,7 +126,7 @@ class PhraseTest(unittest.TestCase):
     def request(self, phrase='1', path='/transcribe'):
         value = worker.Handler.__new__(worker.Handler)
         value.path = path
-        value.headers = {'Content-Length': '1', 'X-Live-Phrase': phrase, 'X-Recording': 'recording-123'}
+        value.headers = {'Content-Length': '1', 'X-Live-Phrase': phrase, 'X-Recording': 'sample-recording'}
         value.rfile = io.BytesIO(b'x')
         value.respond = mock.Mock()
         return value
@@ -180,7 +180,7 @@ class PhraseTest(unittest.TestCase):
         for phrase in ('', '0', 'true'):
             with mock.patch.object(worker, 'transcribe', return_value=('hi', 1.0)) as transcribe:
                 worker.Handler.do_POST(self.request(phrase=phrase))
-            transcribe.assert_called_once_with(b'x', live=False, key='recording-123', phrase=False)
+            transcribe.assert_called_once_with(b'x', live=False, key='sample-recording', phrase=False, hinglish=False)
 
 
 class ParakeetTest(unittest.TestCase):
@@ -279,6 +279,154 @@ class ParakeetTest(unittest.TestCase):
         thread.join(2)
         self.assertEqual(result, ['so far and more end'])
         self.assertEqual(len(self.vad.recognize.call_args.args[0]), 2 * worker.RATE)
+
+
+class HinglishTest(unittest.TestCase):
+    """Phone server-voice Hinglish path: X-Hinglish: 1 routes final clips to Whisper small with Romanized Hinglish prompt."""
+    def setUp(self):
+        self.plain, self.vad = mock.MagicMock(), mock.MagicMock()
+        self.model = mock.MagicMock()
+        patches = [
+            mock.patch.object(worker, 'PARAKEET', (self.plain, self.vad)),
+            mock.patch.object(worker, 'MODEL', self.model),
+            mock.patch.object(worker, 'LIVE_MODEL', None),
+            mock.patch.dict(worker.RECORDINGS, clear=True),
+            mock.patch.object(worker, 'HINTS', worker.hints('tmux, Tailscale, Claude, Codex, Tether, JSON, API.')),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def request(self, hinglish=None, path='/transcribe', recording='sample-recording'):
+        value = worker.Handler.__new__(worker.Handler)
+        value.path = path
+        headers = {'Content-Length': '1', 'X-Recording': recording}
+        if hinglish is not None:
+            headers['X-Hinglish'] = hinglish
+        value.headers = headers
+        value.rfile = io.BytesIO(b'x')
+        value.respond = mock.Mock()
+        return value
+
+    def test_hinglish_prompt_combines_project_hints_and_roman_hindi_words(self):
+        prompt = worker.hinglish_prompt()
+        self.assertIn(worker.PROMPT, prompt)
+        for word in ('arre yaar', 'theek hai', 'achha', 'kya', 'nahi', 'chalo', 'bas', 'matlab', 'jaldi'):
+            self.assertIn(word, prompt)
+        self.assertIsNone(worker.DEVANAGARI.search(prompt))
+
+    def test_hinglish_header_routes_final_to_whisper_and_leaves_desktop_on_parakeet(self):
+        samples = [0.05] * 4 * worker.RATE
+        self.model.transcribe.return_value = (iter([segment(' Arre yaar, check tether and tmux.', 4.0)]), None)
+        self.vad.recognize.return_value = [NS(end=4.0, text='Array Yar, check Tether.')]
+        with mock.patch.object(worker, 'decode_audio', return_value=samples), mock.patch('sys.stderr'):
+            # Phone Hinglish final pass uses Whisper small (language='en', Hinglish prompt, without_timestamps=True)
+            req = self.request(hinglish='1')
+            worker.Handler.do_POST(req)
+            self.assertEqual(req.respond.call_args.args[0], 200)
+            self.assertEqual(req.respond.call_args.args[1]['text'], 'Arre yaar, check Tether and tmux.')
+            self.vad.recognize.assert_not_called()
+            self.model.transcribe.assert_called_once_with(
+                samples,
+                language='en',
+                initial_prompt=worker.hinglish_prompt(),
+                vad_filter=True,
+                beam_size=worker.BEAM,
+                word_timestamps=False,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                max_new_tokens=worker.MAX_TOKENS,
+                without_timestamps=True,
+            )
+            # Desktop/default requests (no X-Hinglish or non-'1') stay on Parakeet
+            self.model.transcribe.reset_mock()
+            for val in (None, '', '0', 'true'):
+                self.vad.recognize.reset_mock()
+                desk = self.request(hinglish=val)
+                worker.Handler.do_POST(desk)
+                self.assertEqual(desk.respond.call_args.args[0], 200)
+                self.vad.recognize.assert_called_once()
+                self.model.transcribe.assert_not_called()
+
+    def test_hinglish_live_preview_stays_on_parakeet_and_final_clears_recording_cache(self):
+        samples = [0.05] * 6 * worker.RATE
+        self.vad.recognize.return_value = [NS(end=2.0, text='Array yar')]
+        self.model.transcribe.return_value = (iter([segment(' Arre yaar, check the logs.', 6.0)]), None)
+        with mock.patch.object(worker, 'decode_audio', return_value=samples), mock.patch('sys.stderr'):
+            text, _ = worker.transcribe(b'x', live=True, key='rec-phone-01', hinglish=True)
+            self.assertEqual(text, 'Array yar')
+            self.assertIn('rec-phone-01', worker.RECORDINGS)
+            self.model.transcribe.assert_not_called()
+            # Final Hinglish pass clears the Parakeet preview cache and runs Whisper over the full clip
+            final_text, duration = worker.transcribe(b'x', live=False, key='rec-phone-01', hinglish=True)
+            self.assertEqual((final_text, duration), ('Arre yaar, check the logs.', 6.0))
+            self.assertNotIn('rec-phone-01', worker.RECORDINGS)
+            self.assertEqual(len(self.model.transcribe.call_args.args[0]), len(samples))
+
+    def test_hinglish_quiet_audio_retries_without_vad_and_silence_does_not(self):
+        samples = [0.05] * 3 * worker.RATE
+        self.model.transcribe.side_effect = [(iter([]), None), (iter([segment(' Theek hai.', 3.0)]), None)]
+        with mock.patch.object(worker, 'level', return_value=(0.05, 0.02)), mock.patch('sys.stderr'):
+            self.assertEqual(worker.hinglish_final(samples), 'Theek hai.')
+        self.assertEqual([c.kwargs['vad_filter'] for c in self.model.transcribe.call_args_list], [True, False])
+
+        self.model.transcribe.reset_mock()
+        self.model.transcribe.side_effect = [(iter([]), None)]
+        with mock.patch.object(worker, 'level', return_value=(0.002, 0.001)), mock.patch('sys.stderr'):
+            self.assertEqual(worker.hinglish_final(samples), '')
+        self.model.transcribe.assert_called_once()
+
+    def test_hinglish_falls_back_to_parakeet_when_whisper_unavailable(self):
+        self.vad.recognize.return_value = [NS(end=2.0, text='Check Tether')]
+        with mock.patch.object(worker, 'MODEL', None), \
+                mock.patch.object(worker, 'decode_audio', return_value=[0.05] * 2 * worker.RATE):
+            self.assertEqual(worker.transcribe(b'x', hinglish=True), ('Check Tether', 2.0))
+
+    def test_hinglish_over_budget_uses_parakeet_for_tail(self):
+        clock = iter([0.0, 0.0, 25.0, 26.0])
+        self.model.transcribe.return_value = (iter([segment(' Arre yaar', 10.0), segment(' never', 20.0)]), None)
+        self.plain.recognize.return_value = 'check the logs'
+        samples = [0.05] * (20 * worker.RATE)
+        with own_time(worker, monotonic=mock.Mock(side_effect=lambda: next(clock, 99.0))), \
+                mock.patch.object(worker, 'FINAL_BUDGET', 20.0), mock.patch('sys.stderr'):
+            self.assertEqual(worker.hinglish_final(samples), 'Arre yaar check the logs')
+        self.assertEqual(len(self.plain.recognize.call_args.args[0]), 10 * worker.RATE)
+
+    def test_load_hinglish_model_loads_once_with_int8_and_handles_off_or_error(self):
+        with mock.patch.object(worker, 'HINGLISH_MODEL_NAME', 'small'), \
+                mock.patch.object(worker, 'WhisperModel', return_value='loaded') as wm:
+            self.assertEqual(worker.load_hinglish_model(), 'loaded')
+            wm.assert_called_once_with('small', device='cpu', compute_type='int8', cpu_threads=worker.THREADS)
+        for off in ('', 'off', 'none', '0'):
+            with mock.patch.object(worker, 'HINGLISH_MODEL_NAME', off), mock.patch.object(worker, 'WhisperModel') as wm:
+                self.assertIsNone(worker.load_hinglish_model())
+                wm.assert_not_called()
+        with mock.patch.object(worker, 'HINGLISH_MODEL_NAME', 'small'), \
+                mock.patch.object(worker, 'WhisperModel', side_effect=RuntimeError('missing')), mock.patch('sys.stderr'):
+            self.assertIsNone(worker.load_hinglish_model())
+
+    def test_no_devanagari_romanizes_hindi_and_never_outputs_devanagari(self):
+        self.assertEqual(worker.no_devanagari('Arre yaar, check Tether logs.'), 'Arre yaar, check Tether logs.')
+        for src in (
+            'ठीक है, run the tests.',
+            'अरे यार, check the logs।',
+            'अच्छा deploy कर दो जल्दी १२३',
+            'ॐda ruko, lag Codex finish.',
+            'बाई ज़ देख लो',
+        ):
+            out = worker.no_devanagari(src)
+            self.assertIsNone(worker.DEVANAGARI.search(out), f'Devanagari leaked in {out!r} from {src!r}')
+            self.assertTrue(out.strip())
+        self.assertIn('theek hai', worker.no_devanagari('ठीक है, run tests.').lower())
+        self.assertIn('are yar', worker.no_devanagari('अरे यार').lower())
+        # Even if Whisper emits Devanagari, hinglish_final and Handler never leak it
+        self.model.transcribe.return_value = (iter([segment(' ठीक है, check tether.', 2.0)]), None)
+        with mock.patch.object(worker, 'decode_audio', return_value=[0.05] * 2 * worker.RATE), mock.patch('sys.stderr'):
+            req = self.request(hinglish='1')
+            worker.Handler.do_POST(req)
+        text = req.respond.call_args.args[1]['text']
+        self.assertIsNone(worker.DEVANAGARI.search(text))
+        self.assertIn('Tether', text)
 
 
 if __name__ == '__main__':
