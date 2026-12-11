@@ -35,7 +35,7 @@ def fingerprints():
     # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
     # test_agy_working checks them.
     fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
-                      and path.parent.name not in ('antigravity_1.5.22_working',
+                      and path.relative_to(FIXTURES).parts[0] not in ('antigravity_1.5.22_working',
                                                    # B679's live captures: test_approval_identity checks them.
                                                    'claude_2.1.337_approval_narrow', 'antigravity_1.5.24_trust',
                                                    # B919's live captures: test_claude_337_model_picker checks them.
@@ -97,7 +97,9 @@ def fingerprints():
                                                    # B1273's agy 1.5.28 SGR-90 hint captures: test_session_controls checks them.
                                                    'antigravity_1.5.28_hint',
                                                    # B1304's agy 1.5.28 menu/picker/status captures: test_terminal_input checks them.
-                                                   'antigravity_1.5.28_menus'))
+                                                   'antigravity_1.5.28_menus',
+                                                   # agy 1.5.28 slash command, panel and mode captures.
+                                                   'antigravity_1.5.28_commands'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':

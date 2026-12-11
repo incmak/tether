@@ -395,6 +395,92 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
     raise RuntimeError(f'{target.capitalize()} mode is not offered in this session. Modes found: {", ".join(seen)}.')
 
 
+AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
+AGY_CHECKED_MODES = '1.5.28'
+
+
+def antigravity_mode_screen(styled):
+    """Read Antigravity CLI's active permission mode from a verified idle composer screen (agy 1.5.28)."""
+    from terminal_input import (AGY_KNOWN_EFFORTS, AGY_TASKS_STATUS, _antigravity_composer,
+                                antigravity_input_box)
+
+    plain = ANSI_SGR.sub('', styled)
+    rows = [line.rstrip() for line in plain.splitlines()]
+    if antigravity_input_box(rows, busy_ok=False) is None:
+        return {'observed': False, 'mode': ''}
+    box = _antigravity_composer(rows)
+    if box is None:
+        return {'observed': False, 'mode': ''}
+    footer_row = box[2]
+    if footer_row.startswith('? for shortcuts'):
+        rest = footer_row[len('? for shortcuts'):]
+        if not rest.startswith('  '):
+            return {'observed': False, 'mode': ''}
+        status = rest.strip()
+    elif footer_row.startswith('  '):
+        status = footer_row.strip()
+    else:
+        return {'observed': False, 'mode': ''}
+    if not status:
+        return {'observed': False, 'mode': ''}
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    base = tasks[1] if tasks else status
+    parts = [part.strip() for part in base.split(' · ')]
+    if len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS:
+        if parts[0] in ('auto', 'plan', 'accept-edits'):
+            return {'observed': True, 'mode': parts[0]}
+        return {'observed': True, 'mode': '', 'mode_problem': f'Unknown Antigravity mode {parts[0]!r}.'}
+    if len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
+        return {'observed': True, 'mode': 'default'}
+    return {'observed': False, 'mode': ''}
+
+
+def set_antigravity_mode(read, press, target, sleep=time.sleep, tries=6):
+    """Press Shift+Tab until Antigravity's verified footer shows target mode (agy 1.5.28)."""
+    if target not in AGY_MODES:
+        raise ValueError('Unknown mode.')
+
+    def current_mode():
+        result = read()
+        if not result.get('observed'):
+            raise RuntimeError(
+                'Cannot read Antigravity’s mode from the screen. An Antigravity update may have changed it; '
+                f'Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. Use the terminal view.'
+            )
+        if result.get('mode_problem'):
+            raise RuntimeError(
+                f"{result['mode_problem']} Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. "
+                'Use the terminal view.'
+            )
+        mode = result.get('mode')
+        if mode not in AGY_MODES:
+            raise RuntimeError(
+                f'Unknown Antigravity mode {mode!r}. Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. '
+                'Use the terminal view.'
+            )
+        return mode
+
+    current = current_mode()
+    seen = [current]
+    for _ in range(tries):
+        if current == target:
+            return {'mode': target}
+        press()
+        now = current
+        for _ in range(12):
+            sleep(.15)
+            now = current_mode()
+            if now != current:
+                break
+        current = now
+        if current in seen:
+            break
+        seen.append(current)
+    if current == target:
+        return {'mode': target}
+    raise RuntimeError(f'{target} mode is not offered in this session. Modes found: {", ".join(seen)}.')
+
+
 def card_actions(lines, start):
     """Read every adjacent action row, including continuations of a wrapped label."""
     choices, end = [], start

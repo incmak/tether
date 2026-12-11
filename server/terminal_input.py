@@ -1239,7 +1239,7 @@ def require_antigravity_key_screen(entry, key, run=subprocess.run):
         if key not in panel['keys']:
             raise AntigravityPanelKeyRefused()
         return
-    if (box := _antigravity_composer(rows)) and not AGY_PANEL_HEADER.fullmatch(' '.join(box[2].split())):
+    if (box := _antigravity_composer(rows)) and not _is_antigravity_panel_header(' '.join(box[2].split())):
         # A clipped panel header can look like an indented composer footer.
         return
     if card and card['actionable']:
@@ -2208,6 +2208,7 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     link = None
     tabs = parse_screen(_settings_row, lines) if entry['agent'] == 'claude' else None
     permissions = parse_screen(permissions_dialog.parse, screen, styled_screen) if entry['agent'] == 'claude' else None
+    agy_panel = parse_screen(antigravity_panel_view, [row.rstrip() for row in screen.splitlines()]) if entry['agent'] == 'antigravity' else None
     if center is not None or center_unread:
         # A layout the reader refused still belongs to navigation. Show its screen without controls.
         reason, tail = 'command-center', lines
@@ -2217,6 +2218,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif permissions is not None:
         tab_row = max(index for index, line in enumerate(lines) if permissions_dialog.TAB_ROW.match(line))
         reason, tail = 'permissions', lines[tab_row:]
+    elif agy_panel is not None:
+        reason, tail = 'panel', agy_panel['lines']
     elif tabs is not None and dialog is not None:
         reason, tail = 'dialog', dialog['text'].splitlines()
     elif tabs is not None:
@@ -2260,11 +2263,12 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     text = '\n'.join(tail).strip('\n')
     fingerprint = menu_fingerprint or hashlib.sha256(
         ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         'agy-panel\0' + agy_panel['name'] if agy_panel is not None else
          'command-center\0' + (center['state'] if center is not None else 'unread' if center_unread['kind'] == 'list'
                                else 'unread\0' + center_unread['kind']) if reason == 'command-center' else
          reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
     # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
-    immediate = reason in ('dialog', 'command-center') or menu_fingerprint is not None
+    immediate = reason in ('dialog', 'command-center') or agy_panel is not None or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
     found = {'id': fingerprint, 'text': text, 'reason': reason}
     if not read_only:
@@ -2290,6 +2294,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         found.update(picker)
     elif reason == 'panel':
         found['requiresResponse'] = False
+        if agy_panel is not None:
+            found['title'] = agy_panel['title']
+            found['screenKeys'] = list(agy_panel['keys'])
     elif reason == 'dialog':
         found['requiresResponse'] = False
         found['dialog'] = dialog
@@ -3412,6 +3419,85 @@ AGY_PANEL_KEYS = {
     'help': ('Up', 'Down', 'Left', 'Right', 'Tab', 'Escape'),
     'usage': ('Up', 'Down', 'Escape'),
 }
+AGY_COMMAND_VERSION = '1.5.28'
+AGY_REFUSED_COMMANDS = {
+    'keybindings': (f'Tether cannot run /keybindings on Antigravity CLI {AGY_COMMAND_VERSION} because it opens '
+                    'an interactive terminal editor ($EDITOR) that Tether cannot drive safely. Run /keybindings '
+                    'in the terminal view.'),
+    'open': (f'Tether cannot run /open on Antigravity CLI {AGY_COMMAND_VERSION} because it opens a file in the '
+             'terminal editor ($EDITOR) that Tether cannot drive safely. Use Tether’s file viewer or open the '
+             'terminal view.'),
+    'record': (f'Tether cannot run /record on Antigravity CLI {AGY_COMMAND_VERSION} because it records from the '
+               'server’s local microphone, not your device. Use the microphone button in Tether’s message box instead.'),
+    'voice': (f'Tether cannot run /voice on Antigravity CLI {AGY_COMMAND_VERSION} because it uses the server’s '
+              'local microphone and speaker, not your device. Use the microphone button in Tether’s message box instead.'),
+}
+# Verified Antigravity CLI 1.5.28 composer-anchored panels and pickers (server/fixtures/antigravity_1.5.28_commands).
+# (name, title, header_re, footer_re, keys, require_status)
+_AGY_EXTRA_PANELS = (
+    ('context', 'Context Usage', re.compile(r'└ Context Usage'),
+     re.compile(r'↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close'),
+     ('Up', 'Down', 'Escape'), False),
+    ('credits', 'AI Credits', re.compile(r'Antigravity CLI credits'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Select / Toggle esc Close'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('agents', 'Agents', re.compile(r'Create New Agents'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Select / Toggle k Kill Active Subagent esc Go Back'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('artifact', 'Artifacts', re.compile(r'Artifacts'),
+     re.compile(r'Keyboard: ↑/↓ Navigate p preview enter open ctrl\+g open in editor esc Dismiss'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('tasks', 'Tasks', re.compile(r'Tasks'),
+     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page enter View output k Kill Task x Remove Task From List'),
+     ('Up', 'Down', 'Left', 'Right', 'Enter'), True),
+    ('skills', 'Skills', re.compile(r'Skills'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter View esc Cancel'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('hooks', 'Hooks', re.compile(r'Hooks'),
+     re.compile(r'↑/↓ Navigate · enter Select'),
+     ('Up', 'Down', 'Enter'), True),
+    ('permissions', 'Permissions', re.compile(r'Permission Config Editor'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Save esc Close'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('config', 'Settings', re.compile(r'Settings'),
+     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Change enter Select esc Clear Search/Exit'),
+     ('Up', 'Down', 'Left', 'Right', 'Enter', 'Escape'), True),
+    ('mcp', 'MCP Servers', re.compile(r'MCP Servers'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Actions esc Exit'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('projects', 'Projects', re.compile(r'Projects'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter (?:New Project|Select) esc Close'),
+     ('Up', 'Down', 'Enter', 'Escape'), False),
+    ('feedback', 'Submit Feedback', re.compile(r'Submit Feedback'),
+     re.compile(r'esc Cancel · 1-6 Select & Continue · enter Continue'),
+     ('Up', 'Down', '1', '2', '3', '4', '5', '6', 'Enter', 'Escape'), True),
+    ('theme', 'Color Scheme', re.compile(r'Color Scheme'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Save esc Cancel'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('effort', 'Set Effort', re.compile(r'Set Effort'),
+     re.compile(r'Keyboard: ←/→ Effort enter Select esc Go Back'),
+     ('Left', 'Right', 'Enter', 'Escape'), True),
+    ('resume', 'Conversations', re.compile(r'CLI Other \(tab to cycle\)'),
+     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page ctrl\+f Grouped View enter Select f2 Rename f4 Delete tab Switch Tab esc Go back / Clear search'),
+     ('Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape'), True),
+    ('rewind', 'Rewind Conversation', re.compile(r'Rewind Conversation'),
+     re.compile(r'Keyboard: ↑/↓ Navigate enter Select esc Cancel'),
+     ('Up', 'Down', 'Enter', 'Escape'), True),
+    ('plugin', 'Plugins', re.compile(r'Plugins'),
+     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page tab Cycle Tabs enter Expand Details space Toggle Enable esc Exit'),
+     ('Up', 'Down', 'Left', 'Right', 'Tab', 'Space', 'Enter', 'Escape'), True),
+    ('model', 'Switch Model', re.compile(r'Switch Model'),
+     re.compile(r'Keyboard: ↑/↓ Navigate(?: ←/→ Effort)?(?: enter Select)? esc Go Back'),
+     ('Up', 'Down', 'Left', 'Right', 'Enter', 'Escape'), True),
+)
+_AGY_PANEL_TITLES = {'help': 'Help', 'usage': 'Models & Quota'}
+_AGY_CHANGELOG_COUNT = re.compile(r'\(\d+–\d+ of \d+ lines\)')
+_AGY_DIFF_FOOTER = re.compile(r'←/→ switch view · ↑/↓/j/k navigate · enter view diff · / search · esc dismiss')
+
+
+def _is_antigravity_panel_header(normalized):
+    return bool(AGY_PANEL_HEADER.fullmatch(normalized)
+                or any(spec[2].fullmatch(normalized) for spec in _AGY_EXTRA_PANELS))
 
 
 AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
@@ -3449,31 +3535,70 @@ def _antigravity_composer(rows):
     return index, end, footer
 
 
-def antigravity_panel(rows):
-    """Verify a captured 1.5.25 panel layout in plain, right-trimmed rows."""
-    status = len(rows) - 1
-    while status >= 0 and not rows[status]:
-        status -= 1
-    if status < 0 or not AGY_PANEL_MODEL_STATUS.fullmatch(rows[status]):
+def antigravity_panel_view(rows):
+    """Verify a captured Antigravity 1.5.25/1.5.28 panel or picker layout in plain, right-trimmed rows."""
+    last = len(rows) - 1
+    while last >= 0 and not rows[last]:
+        last -= 1
+    if last < 0:
         return None
+    has_status = AGY_PANEL_MODEL_STATUS.fullmatch(rows[last]) is not None
+    content_end = last if has_status else last + 1
 
-    for index in range(3, status):
-        if not (header := AGY_PANEL_HEADER.fullmatch(' '.join(rows[index].split()))):
+    # Full-screen panels (/changelog, /diff) have no composer box above them.
+    first = next((i for i in range(content_end) if rows[i]), None)
+    if first is not None:
+        head = ' '.join(rows[first].split())
+        tail_rows = [' '.join(row.split()) for row in rows[first + 1:content_end] if row]
+        if (head == 'Antigravity CLI Changelog' and has_status and len(tail_rows) >= 2
+                and _AGY_CHANGELOG_COUNT.fullmatch(tail_rows[-2]) and tail_rows[-1] == '↑/↓ Navigate · esc Cancel'):
+            return {'name': 'changelog', 'title': 'Changelog', 'keys': ('Up', 'Down', 'Escape'),
+                    'lines': rows[first:content_end]}
+        if (head == 'Diff (git) All Changes Per Turn Commit Tree' and tail_rows
+                and _AGY_DIFF_FOOTER.fullmatch(tail_rows[-1])):
+            return {'name': 'diff', 'title': 'Diff', 'keys': ('Up', 'Down', 'Left', 'Right', 'Enter', 'Escape'),
+                    'lines': rows[first:content_end]}
+
+    for index in range(3, content_end):
+        normalized = ' '.join(rows[index].split())
+        header = AGY_PANEL_HEADER.fullmatch(normalized)
+        spec = None
+        if header is None:
+            spec = next((item for item in _AGY_EXTRA_PANELS if item[2].fullmatch(normalized)), None)
+            if spec is None:
+                continue
+        require_status = True if header is not None else spec[5]
+        if require_status and not has_status:
             continue
-        # The right-aligned status ends in the same column as the composer rules.
-        if len(rows[index - 1]) != len(rows[status]):
+        # When present, the right-aligned status ends in the same column as the composer rules.
+        if has_status and len(rows[index - 1]) != len(rows[last]):
             continue
         if not (box := _antigravity_composer(rows[:index])) or box[1] != index - 1:
             continue
-        name = header.lastgroup
-        tail = [' '.join(row.split()) for row in rows[index + 1:status] if row][-3:]
-        for start in range(len(tail)):
-            # The narrow usage footer drops a separator at the physical row break.
-            for separator in (' ', '\n'):
-                footer = AGY_PANEL_FOOTER.fullmatch(separator.join(tail[start:]))
-                if footer and footer.lastgroup == name:
-                    return {'name': name, 'keys': AGY_PANEL_KEYS[name]}
+        tail = [' '.join(row.split()) for row in rows[index + 1:content_end] if row][-3:]
+        if header is not None:
+            name = header.lastgroup
+            for start in range(len(tail)):
+                # The narrow usage footer drops a separator at the physical row break.
+                for separator in (' ', '\n'):
+                    footer = AGY_PANEL_FOOTER.fullmatch(separator.join(tail[start:]))
+                    if footer and footer.lastgroup == name:
+                        return {'name': name, 'title': _AGY_PANEL_TITLES[name], 'keys': AGY_PANEL_KEYS[name],
+                                'lines': rows[index:content_end]}
+        else:
+            name, title, _, footer_re, keys, _ = spec
+            for start in range(len(tail)):
+                for separator in (' ', '\n'):
+                    if footer_re.fullmatch(separator.join(tail[start:])):
+                        return {'name': name, 'title': title, 'keys': keys,
+                                'lines': rows[index:content_end]}
     return None
+
+
+def antigravity_panel(rows):
+    """Verify a captured Antigravity panel layout in plain, right-trimmed rows."""
+    view = antigravity_panel_view(rows)
+    return {'name': view['name'], 'keys': view['keys']} if view is not None else None
 
 
 def _antigravity_queue_rows(rows, start):
@@ -5374,6 +5499,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         expected_restore = None
     parts = [message]
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
+    if agent == 'antigravity' and not agy_prompt:
+        command_name = message.lstrip().split()[0][1:].lower()
+        if refusal := AGY_REFUSED_COMMANDS.get(command_name):
+            raise DraftError(refusal)
     if agent == 'antigravity' and not agy_prompt and not antigravity_command_checkable(message):
         raise DraftError(AGY_UNCHECKABLE)
     if agent == 'antigravity' and not agy_prompt and message[:1].isspace():

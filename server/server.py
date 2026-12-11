@@ -4391,7 +4391,15 @@ class Handler(BaseHTTPRequestHandler):
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
                 if config['agent'] == 'antigravity':
-                    mode = antigravity.active_mode(config)
+                    mode = None
+                    if config.get('writable'):
+                        try:
+                            screen_mode = footer.antigravity_mode_screen(capture(config, styled=True))
+                            if screen_mode.get('observed') and screen_mode.get('mode'):
+                                mode = screen_mode['mode']
+                        except (RuntimeError, OSError, subprocess.SubprocessError):
+                            pass
+                    mode = mode or antigravity.active_mode(config)
                     result = {'mode': mode} if mode else {}
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
@@ -5752,16 +5760,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':
-                if config['agent'] != 'claude':
-                    raise ValueError('Modes are for Claude sessions.')
+                if config['agent'] not in ('claude', 'antigravity'):
+                    raise ValueError('Modes are for Claude and Antigravity sessions.')
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
                     verify(config)
-                    def read_mode():
-                        return footer.mode_screen(capture(config, styled=True))
-                    result = footer.set_mode(read_mode,
-                                             lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'], check=True, capture_output=True, timeout=5),
-                                             body.get('mode'), version=agent_version(config))
+                    press_btab = lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'],
+                                                        check=True, capture_output=True, timeout=5)
+                    if config['agent'] == 'antigravity':
+                        result = footer.set_antigravity_mode(
+                            lambda: footer.antigravity_mode_screen(capture(config, styled=True)),
+                            press_btab, body.get('mode'))
+                    else:
+                        def read_mode():
+                            return footer.mode_screen(capture(config, styled=True))
+                        result = footer.set_mode(read_mode, press_btab, body.get('mode'),
+                                                 version=agent_version(config))
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/key':

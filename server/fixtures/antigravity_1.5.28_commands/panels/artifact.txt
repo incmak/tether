@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /workspace/project
+  ▄▀▀      ▀▀▄
+
+> /credits
+  ⎿  Exited /credits command
+
+> /agents
+  ⎿  Exited /agents command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Artifacts
+  No artifacts
+
+Keyboard: ↑/↓ Navigate  p preview  enter open  ctrl+g open in editor  esc Dismiss
+
+                                                                                           auto · Gemini 4 Neon · medium
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

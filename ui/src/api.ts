@@ -794,7 +794,7 @@ export function prefixedErrorText(error: unknown, prefix: string) {
   const text = errorText(error)
   return error instanceof ApiError && error.hold ? text : prefix + text
 }
-export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string }
+export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string; takesArg?: boolean; opens?: 'panel' | 'picker' | 'native' | 'refused' }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }
 
 export interface FooterAgent { name: string; task: string; detail: string; main: boolean }

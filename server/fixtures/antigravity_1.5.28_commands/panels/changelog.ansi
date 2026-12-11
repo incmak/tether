@@ -1,0 +1,40 @@
+  [1m Antigravity CLI Changelog [0m
+
+  The terminal-first surface to interact with Antigravity agents. Stay in your flow without context switching.
+
+  [1;4m1.5.28[0m
+
+  • Added top-level [94magy login[39m ([94m--no-browser[39m, [94m--status[39m) and [94magy logout[39m subcommands to sign in (via browser OAuth with
+  automatic paste-code fallback over SSH or headless Linux), check authentication status (exiting [94m0[39m when signed in or
+  [94m1[39m otherwise), and clear saved OAuth credentials directly from the shell without opening the interactive TUI.
+  • Added OSC 9;4 terminal progress bar indicators in supported terminals when a session needs attention (override
+  with [94mAGY_CLI_OSC94=on|off[39m).
+  • Added an opt-in multi-select [94mUsage Indicators[39m setting in [94m/config[39m ([94musageIndicators[39m in [94msettings.json[39m, [94moff[39m by
+  default) with three options: [94mContext window[39m ([94m"context"[39m) to show context usage on the bottom prompt divider (such as
+  [94mctx 420k/1M[39m), [94mModel quota[39m ([94m"quota"[39m) to show the active model's remaining quota bar and percentage in the built-in
+  status line, and [94mQuota reset time[39m ([94m"reset"[39m) to show time until the active model's quota resets on personal accounts.
+  • Added Orchestrator planner and executor model selection for Gemini Enterprise, Vertex AI pay-as-you-go, and ADC
+  sessions, dynamically resolving eligible roles from your account's enabled model catalog so Orchestrator stays
+  available when an administrator disables the default planner or executor model.
+  • Added live [94m/swarm board[39m and active-items swarm tray support in [94m--remote-agent[39m sessions, tailing the remote
+  sandbox's swarm board incrementally without waking stopped sandboxes during background polling.
+  • Added per-turn session forking in [94magy acp[39m by attaching step-keyed [94mmessageId[39m values to [94magent_message_chunk[39m and
+  [94magent_thought_chunk[39m updates and honoring [94m_meta.jetbrains.air.fork[39m ([94mmessageId[39m) in [94msession/fork[39m to branch after the
+  turn containing that message (rejecting unknown or malformed IDs with JSON-RPC [94m-32602[39m).
+  • Removed [94m/codesearch[39m and its aliases [94m/cs[39m and [94m/search[39m from [94m/help[39m, [94m/[39m autocomplete, and startup tips.
+  • Improved CPU and memory usage on multi-core machines by capping the CLI process's default in-process [94mGOMAXPROCS[39m at
+  [94m4[39m (matching [94magy acp[39m) without changing the [94mGOMAXPROCS[39m environment variable inherited by shell commands or MCP
+  subprocesses.
+  • Improved subagent detail views to open scrolled to the bottom of the conversation and follow new steps
+  automatically until you scroll up, while keeping pending tool-approval prompts visible.
+  • Improved opening, switching, and rewinding conversations ([94m/resume[39m, [94m/rewind[39m, [94m--conversation[39m, and [94m--continue[39m) by
+  displaying the [94m"Loading conversation"[39m status line and suppressing the brief startup banner flash until history loads.
+  • Improved [94magy plugin validate[39m to warn when plugin components, path-config entries, or relative hook and context-
+  provider scripts sit under dot-prefixed ([94m.[39m) or [94m__pycache__[39m paths that are dropped from Marketplace bundles.
+  • Improved slash-command, workflow, and skill discovery responsiveness by running scans concurrently, coalescing
+  overlapping requests, and skipping unused plugin sub-kinds during scoped listings.
+  • Improved MCP OAuth security by binding pre-registered OAuth clients to their canonical HTTPS MCP server and
+[90m  (1–36 of 3841 lines)[39m
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mesc[0m[90m Cancel[39m
+                                                                                           [33mauto[2m[39m · Gemini 4 Neon · medium

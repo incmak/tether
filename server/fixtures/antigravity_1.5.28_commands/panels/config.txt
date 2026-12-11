@@ -1,0 +1,40 @@
+  ⎿  Usage: /open <file_path>
+
+> /hooks
+  ⎿  Exited /hooks command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Settings
+
+  Search:
+          ────────────────────
+
+> Agent Mode                   auto
+  Animation Speed              medium
+  Artifact Review              asks for review
+  Color Scheme                 terminal
+  Conversation Picker Grouping none
+  Copy on Select               on
+  Editor                       auto ($EDITOR)
+  Editor Mode                  default
+  Enable Telemetry             on
+  Non-Workspace Access         off
+  Notifications                off
+  Queued Messages              Queue
+  Rendering Mode               native terminal (inline)
+  Sandbox Mode                 off
+  Seasonal Themes              off
+  Show Active Tasks            on
+  Show Feedback Survey         on
+  Show Tips                    on
+
+  'default': standard behavior. 'accept-edits': auto-approve file edits, prompt for commands. 'auto': auto-approve edits
+  and safe commands, prompt on irreversible actions. 'plan': research and plan without making changes
+
+  [1-18 of 23 items]
+
+Keyboard: ↑/↓ Navigate  ←/→ Change  enter Select  esc Clear Search/Exit
+
+                                                                                           auto · Gemini 4 Neon · medium
