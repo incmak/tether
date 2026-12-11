@@ -1114,7 +1114,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [])
   useLayoutEffect(() => {
     const view = viewport.current
-    if (!view) return
+    if (!view) { pin.current = null; return }
     if (restore.current && data) {
       // Messages render a moment after the data arrives; keep the saved place while the content grows.
       if (!restore.current.bottom) { const top = restore.current.top; hold.current = { top, until: Date.now() + 2000 }; view.scrollTop = top; setJump(true) }
@@ -1123,7 +1123,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     } else if (anchor.current && data?.limit === limit) {
       view.scrollTop = anchor.current.top + view.scrollHeight - anchor.current.height
       anchor.current = null
-    } else if ((sticky.current && !pin.current) || followBottom()) toBottom(view)  // The first layout may already hold a long transcript.
+    } else {
+      // Keep the same rule as onScroll: follow layout/content growth, not an unchanged poll over a small scroll.
+      const saved = pin.current, layout = !saved || view.scrollHeight !== saved.height || view.clientHeight !== saved.client
+      if ((sticky.current && !saved) || (layout && followBottom())) toBottom(view)
+    }
   }, [data, followBottom, limit, term, toBottom])
   // After a search pick: once the message is in the page, center it and flash it.
   useEffect(() => {
