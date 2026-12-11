@@ -21,7 +21,7 @@ const BATCH = 100
 const NEW_VISIT = 10 * 60_000  // a pause this long starts a new visit
 const SCAN_DELAY = 500  // after a click, wait for a menu or dialog to open
 const MAX_SEEN = 400  // controls reported as seen per visit
-const KEYBOARD = 1500  // a view that opens this long after the last click opened by keyboard
+const KEYBOARD = 10_000  // a view that opens without a recent click or after a key opened by keyboard
 
 const clean = (text: string | null | undefined, size = 48) => (text ?? '').replace(/\s+/g, ' ').trim().replace(/\d+/g, '#').slice(0, size)
 
@@ -121,6 +121,7 @@ export function startUsageLog(send: (events: UsageEvent[]) => void, wide: () => 
   let visit = ''
   let lastInput = 0
   let lastClick = 0
+  let lastKey = 0
   let lastRegion = ''
   let chain = 0
   let seen = new Set<string>()
@@ -161,7 +162,7 @@ export function startUsageLog(send: (events: UsageEvent[]) => void, wide: () => 
   const sync = () => {
     const layers = openLayers()
     stack = stack.filter(layer => layers.includes(layer))
-    const byKeyboard = Date.now() - lastClick > KEYBOARD
+    const byKeyboard = !lastClick || lastKey > lastClick || Date.now() - lastClick > KEYBOARD
     for (const layer of layers) {
       if (stack.includes(layer)) continue
       stack.push(layer)
@@ -229,7 +230,7 @@ export function startUsageLog(send: (events: UsageEvent[]) => void, wide: () => 
     add({ k: 'click', r: lastRegion, l: labelOf(control), c: kindOf(control), d: depth, n: chain })
     later()
   }
-  const onKey = () => { touch(); later(800) }
+  const onKey = () => { touch(); lastKey = Date.now(); later(800) }
   const onVisibility = () => {
     if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); flush(); return }
     if (hiddenAt && Date.now() - hiddenAt > NEW_VISIT) newVisit()
