@@ -1,8 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { isAndroidBrowser } from './androidBrowser'
 import { errorText } from './api'
 import { playChime, prepareChime } from './sound'
 import { stopSpeaking } from './speech'
 import { reportVoice } from './voiceLog'
+
+export type VoiceSource = 'browser' | 'server'
 
 interface SpeechRecognizer {
   continuous: boolean
@@ -49,6 +52,7 @@ interface DictationOptions {
 export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone, onFinished }: DictationOptions) {
   const [listening, setListening] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
+  const [source, setSource] = useState<VoiceSource | null>(null)
   const [seconds, setSeconds] = useState(0)
   const [error, setError] = useState('')
   const recorder = useRef<MediaRecorder | null>(null)
@@ -74,14 +78,18 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     if (chime) { prepareChime(); await playChime() }
     if (disposed.current) return
     const Recognition = speechConstructor()
+    const android = isAndroidBrowser(navigator)
     let speechDeafUntil = 0
     try { localStorage.removeItem(OLD_DEAF_KEY) } catch { /* the first version marked a device for 7 days after one silent tap */ }
     try { speechDeafUntil = Number(localStorage.getItem(SPEECH_DEAF_KEY) || 0) } catch { /* use the in-memory cooldown */ }
-    if (Recognition && Date.now() >= speechOffUntil && Date.now() >= speechDeafUntil) startSpeech(Recognition)
+    // Android cannot share the mic between SpeechRecognition and a backup MediaRecorder, and Android Chrome
+    // SpeechRecognition frequently goes deaf (start audio stop nomatch end) in PWA/browser mode.
+    // Pick one reliable source per attempt: record and convert on the server when MediaRecorder is available.
+    if (Recognition && !(android && canServerRecord()) && Date.now() >= speechOffUntil && Date.now() >= speechDeafUntil) startSpeech(Recognition)
     else await startRecorder()
   }
   function startSpeech(Recognition: SpeechConstructor) {
-    const android = /Android/i.test(navigator.userAgent)
+    const android = isAndroidBrowser(navigator)
     const lang = navigator.language || 'en-US'
     const base = textNow.current.trimEnd()
     let finish: (text: string) => void = () => undefined
@@ -90,7 +98,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     void final.then(() => { if (finalDraft.current === final) finalDraft.current = null })
     let recognition: SpeechRecognizer
     let earlier = '', committed = '', interim = '', received = false, stopped = false, done = false, restarts = 0
-    let failed = false, emptyEnds = 0, offForError = false, stoppedAt = 0
+    let failed = false, nomatch = false, emptyEnds = 0, offForError = false, stoppedAt = 0
     const trail: string[] = []
     const trace = (token: string) => { trail.push(token); if (trail.length > 24) trail.shift() }
     let pause: number | undefined
@@ -115,7 +123,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     }
     const complete = (message?: string) => {
       if (done) return
-      if (!received && !stopped && (failed || emptyEnds >= 3)) { fallback(); return }
+      if (!received && !stopped && (failed || nomatch || emptyEnds >= 3)) { fallback(); return }
       // Only a real attempt turns speech off. A quick tap on and off is not one.
       if (!received && stopped) message = undefined
       // A real attempt: the person stopped after 3 s or more and no words came back.
@@ -143,11 +151,12 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
         else if (second) notice = `No speech heard twice, so Tether uses the server voice for 5 minutes. Tap the mic and speak again. (speech: ${trail.join(' ')})`
         else if (!spoken) notice = `No speech heard. Tap the mic and speak. (speech: ${trail.join(' ')})`
       }
-      // Speech gave nothing after a real attempt: convert the backup recording, so the words are not lost.
+      // Speech gave nothing after a real attempt or explicit failure (nomatch/error): convert the backup recording,
+      // so words are never lost when audio was recorded.
       const kept = ready
-      if (!received && stopped && stoppedAt - started >= 1000 && kept) {
+      if (!received && kept && (failed || nomatch || !stopped || stoppedAt - started >= 1000)) {
         keepBackup = true
-        cleanup(); setListening(false)
+        cleanup(); setListening(false); setSource('server')
         void rescue(kept, notice)
         return
       }
@@ -156,12 +165,12 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       // and it turned Hinglish that Chrome wrote well into nonsense ("mujhe lagta hai" -> "Mujilakta has", 2026-11-15).
       if (spoken && kept && /^en\b/i.test(lang) && !mixed) {
         keepBackup = true
-        cleanup(); setText(next); setListening(false)
+        cleanup(); setText(next); setListening(false); setSource('server')
         if (notice !== undefined) setError(notice)
         void refine(kept, spoken)
         return
       }
-      cleanup(); setText(next); finish(next); setListening(false)
+      cleanup(); setText(next); finish(next); setListening(false); setSource(null)
       if (notice !== undefined) setError(notice)
       onFinished?.()
       if (handsFree && spoken && next !== base) onHandsFreeDone?.()
@@ -172,7 +181,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       let cancelled = false, recorded: { audio: Blob; heard: boolean } | null = null
       const cancel = () => {
         cancelled = true; rescuing.current = false; cleanupRecording.current = null
-        if (recorded) converting.current?.abort(); else closeBackup(found)
+        if (recorded) converting.current?.abort(); else { closeBackup(found); setSource(null) }
         finish(browser)
       }
       rescuing.current = true; cleanupRecording.current = cancel
@@ -184,6 +193,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       // No level gate: browser speech heard words, so the audio has them even when the meter stayed under its threshold.
       const server = recorded.audio.size ? await serverText(recorded.audio, refineLimit(seconds)) : null
       if (cancelled) return
+      if (!recorded.audio.size) setSource(null)
       if (cleanupRecording.current === cancel) cleanupRecording.current = null
       // Parakeet is English only. When it drops a Hindi word that the browser heard ("deploy kar do please" became
       // "Deploy Cardo please."), the browser text is closer to what was said.
@@ -198,7 +208,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     }
     const rescue = async (found: Backup, notice: string | undefined) => {
       let cancelled = false
-      const cancel = () => { cancelled = true; rescuing.current = false; cleanupRecording.current = null; closeBackup(found); finish(base) }
+      const cancel = () => { cancelled = true; rescuing.current = false; cleanupRecording.current = null; closeBackup(found); setSource(null); finish(base) }
       rescuing.current = true; cleanupRecording.current = cancel
       const recorded = await finishBackup(found)
       if (cancelled) return
@@ -206,13 +216,13 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       if (cleanupRecording.current === cancel) cleanupRecording.current = null
       // The server drops silence itself; hands-free also needs the level, because its 8 s timer stops a silent tap.
       if (!recorded.audio.size || (handsFree && !recorded.heard)) {
-        setText(base); finish(base)
+        setSource(null); setText(base); finish(base)
         if (notice !== undefined) setError(notice)
         onFinished?.()
         return
       }
       const { text, ok } = await transcribeAudio(recorded.audio, base, recordingId(), found.label)
-      reportVoice({ kind: 'dictation', event: 'rescue', trail: trail.join(' '), ms: Date.now() - stoppedAt })
+      reportVoice({ kind: 'dictation', event: 'rescue', trail: trail.join(' '), ms: Date.now() - (stoppedAt || started) })
       finish(text)
       if (handsFree && ok && text.trim() && text !== base) onHandsFreeDone?.()
     }
@@ -248,7 +258,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       recognition.onaudiostart = () => trace('audio')
       recognition.onsoundstart = () => trace('sound')
       recognition.onspeechstart = () => trace('speech')
-      recognition.onnomatch = () => trace('nomatch')
+      recognition.onnomatch = () => { trace('nomatch'); nomatch = true }
       recognition.onresult = event => {
         trace('r' + event.results.length)
         const finals: string[] = [], partials: string[] = []
@@ -261,7 +271,7 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
         trace('end')
         if (done) return
         if (!received && !stopped) emptyEnds++
-        if (!received && !stopped && (failed || emptyEnds >= 3)) { fallback(); return }
+        if (!received && !stopped && (failed || nomatch || emptyEnds >= 3)) { fallback(); return }
         if (stopped || restarts >= (android ? 60 : 20)) { complete(); return }
         earlier = join(earlier, committed, interim); committed = ''; interim = ''; restarts++
         trace('restart')
@@ -290,16 +300,18 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     }, 250)
     if (handsFree) pause = window.setTimeout(stop, 8000)
     stopSpeech.current = stop
-    cleanupRecording.current = () => { cleanup(); finish(base) }
-    setSeconds(0); setListening(true)
+    cleanupRecording.current = () => { cleanup(); setSource(null); finish(base) }
+    setSeconds(0); setListening(true); setSource('browser')
     try { recognition = new Recognition(); attach(); recognition.start(); trace('start') } catch { fallback() }
   }
   async function startRecorder(adopt?: Backup) {
+    const android = isAndroidBrowser(navigator)
     let stream: MediaStream
     let heardBefore = false
     if (adopt) { stream = adopt.stream; heardBefore = adopt.level?.stop() ?? false } else {
       try { stream = await navigator.mediaDevices.getUserMedia(AUDIO) } catch (failure) {
         reportVoice({ kind: 'dictation', event: 'mic-error', detail: failure instanceof DOMException ? failure.name : '' })
+        setSource(null)
         setError(failure instanceof DOMException && failure.name === 'NotAllowedError' ? 'Allow microphone access for this site, then try again.' : 'Could not start the microphone. Close other apps that use it, then try again.')
         return
       }
@@ -307,7 +319,15 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     if (disposed.current) { if (adopt) closeBackup(adopt); else stream.getTracks().forEach(track => track.stop()); return }
     const label = stream.getAudioTracks()[0]?.label
     const type = adopt ? adopt.type : recorderType()
-    const active = adopt?.active ?? new MediaRecorder(stream, type ? { mimeType: type } : undefined)
+    let active: MediaRecorder
+    try {
+      active = adopt?.active ?? new MediaRecorder(stream, type ? { mimeType: type } : undefined)
+    } catch {
+      if (adopt) closeBackup(adopt); else stream.getTracks().forEach(track => track.stop())
+      setSource(null)
+      setError('Could not start the microphone. Close other apps that use it, then try again.')
+      return
+    }
     const chunks: Blob[] = adopt?.chunks ?? []
     const started = adopt?.started ?? Date.now()
     // Live text: about every 1.5 s, send the audio so far to the fast model and show its rough text in the box.
@@ -342,10 +362,10 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       window.clearInterval(timer); stream.getTracks().forEach(track => track.stop()); recorder.current = null; setListening(false)
       const heard = pause?.stop() ?? true
       const audio = new Blob(chunks, { type: active.mimeType || type || 'audio/webm' })
-      if (!heard) { setText(base); finish(base); return }
-      if (Date.now() - started < 600 || !audio.size) { setText(base); setError('Tap the mic, speak, then tap stop.'); finish(base); return }
+      if (!heard) { setSource(null); setText(base); finish(base); return }
+      if (Date.now() - started < 600 || !audio.size) { setSource(null); setText(base); setError('Tap the mic, speak, then tap stop.'); finish(base); return }
       void transcribeAudio(audio, base, recording, label).then(({ text, ok }) => {
-        reportVoice({ kind: 'dictation', event: 'recorder', ms: Date.now() - stopped })
+        reportVoice({ kind: 'dictation', event: 'recorder', ms: Date.now() - stopped, ...(android ? { detail: 'android' } : {}) })
         if (ok && text.trim() && text !== base) emptyStrikes = 0  // words came back, so the next silent tap is a first one
         finish(text)
         // Send at once; submit still waits for this final text. Rough text after a failure waits for the person to check it.
@@ -360,16 +380,17 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       window.clearInterval(timer); pause?.stop()
       if (active.state !== 'inactive') active.stop()
       stream.getTracks().forEach(track => track.stop()); recorder.current = null
+      setSource(null)
       finish(base)
     }
     recorder.current = active
     if (active.state === 'inactive') active.start(1000)
-    setSeconds(Math.floor((Date.now() - started) / 1000)); setListening(true)
+    setSeconds(Math.floor((Date.now() - started) / 1000)); setListening(true); setSource('server')
   }
   // Returns the new draft; ok is false when the accurate text did not come and the box keeps the rough live text.
   // The server answers within about 25 s (transcribe_worker.py FINAL_BUDGET); 60 s means something is wrong.
   async function transcribeAudio(audio: Blob, base: string, recording: string, label: string | undefined): Promise<{ text: string; ok: boolean }> {
-    setTranscribing(true)
+    setTranscribing(true); setSource('server')
     const cancel = new AbortController()
     converting.current = cancel
     let late = false
@@ -388,12 +409,12 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       if (late) setError('Voice-to-text took too long. The box has the rough text: check it, then send.')
       else if (!cancel.signal.aborted) setError(`${errorText(failure)} The box has the rough text: check it, then send.`)
       return { text: textNow.current, ok: false }
-    } finally { window.clearTimeout(limit); converting.current = null; setTranscribing(false); onFinished?.() }
+    } finally { window.clearTimeout(limit); converting.current = null; setTranscribing(false); setSource(null); onFinished?.() }
   }
   // The server text of audio, or '' when it is empty, fails or takes longer than ms (late: true). The box keeps the
   // browser text then. The mic button cancels it, like any conversion.
   async function serverText(audio: Blob, ms: number): Promise<{ text: string; late: boolean }> {
-    setTranscribing(true)
+    setTranscribing(true); setSource('server')
     const cancel = new AbortController()
     converting.current = cancel
     let late = false
@@ -403,11 +424,11 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
       if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) return { text: '', late }
       const data = await response.json() as { text?: string }
       return { text: (data.text ?? '').trim(), late }
-    } catch { return { text: '', late } } finally { window.clearTimeout(limit); converting.current = null; setTranscribing(false) }
+    } catch { return { text: '', late } } finally { window.clearTimeout(limit); converting.current = null; setTranscribing(false); setSource(null) }
   }
-  const canRecord = !!speechConstructor() || (typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia)
+  const canRecord = !!speechConstructor() || canServerRecord()
   return {
-    listening, transcribing, seconds, error, setError, canRecord,
+    listening, transcribing, source, seconds, error, setError, canRecord,
     active: () => !!stopSpeech.current || !!recorder.current,
     toggle,
     cancelConverting: () => converting.current?.abort(),
@@ -475,11 +496,15 @@ function recordingId() {
   return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
+function canServerRecord() {
+  return typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia
+}
+
 function backupAllowed() {
   const agent = navigator.userAgent
   // iPadOS reports a Mac user agent; touch points tell it apart.
   const touchMac = /Macintosh/.test(agent) && (navigator.maxTouchPoints ?? 0) > 1
-  return !/Android|iPhone|iPad|iPod/i.test(agent) && !touchMac && typeof MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia
+  return !isAndroidBrowser(navigator) && !/iPhone|iPad|iPod/i.test(agent) && !touchMac && canServerRecord()
 }
 
 async function openBackup(): Promise<Backup | null> {
