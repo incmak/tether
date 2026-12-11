@@ -116,6 +116,7 @@ async function forwardLiveTranscribe(body, headers) {
     headers: {
       'Content-Type': headers['content-type'] || 'audio/webm',
       ...(headers['x-recording'] ? { 'X-Recording': headers['x-recording'] } : {}),
+      ...(headers['x-hinglish'] ? { 'X-Hinglish': headers['x-hinglish'] } : {}),
     },
   })
   const data = await response.json()
@@ -251,7 +252,7 @@ async function main() {
           onTranscribe: async req => {
             const body = req.postDataBuffer() || Buffer.alloc(0)
             const headers = req.headers()
-            uploads.push({ size: body.length, type: headers['content-type'] || '', live: headers['x-live'] === '1', mobile: headers['x-codex-mobile'], recording: headers['x-recording'] || '' })
+            uploads.push({ size: body.length, type: headers['content-type'] || '', live: headers['x-live'] === '1', mobile: headers['x-codex-mobile'], recording: headers['x-recording'] || '', hinglish: headers['x-hinglish'] || '' })
             if (LIVE_URL && !headers['x-live']) return await forwardLiveTranscribe(body, headers)
             return { status: 200, json: { text: headers['x-live'] ? 'Check the Tether' : 'Check the Tether server logs and push to main.' } }
           },
@@ -276,6 +277,8 @@ async function main() {
         assert(finals[0].size > 0, `Expected non-empty audio blob from MediaRecorder, got ${finals[0].size} bytes`)
         assert(finals[0].type.startsWith('audio/'), `Expected audio/* Content-Type, got ${finals[0].type}`)
         assert.equal(finals[0].mobile, '1')
+        assert.equal(finals[0].hinglish, '1', 'Android final server-voice upload must send X-Hinglish: 1')
+        for (const live of uploads.filter(u => u.live)) assert.equal(live.hinglish, '', 'Live preview must not send X-Hinglish')
         assert(finals[0].recording.length >= 8, 'Expected X-Recording header')
         assert.equal(errorCount, 0, 'Expected no error notice after successful server transcription')
         if (!LIVE_URL) assert.equal(finalText, 'Check the Tether server logs and push to main.')
@@ -310,7 +313,7 @@ async function main() {
           onTranscribe: async req => {
             const body = req.postDataBuffer() || Buffer.alloc(0)
             const headers = req.headers()
-            uploads.push({ size: body.length, type: headers['content-type'] || '', live: headers['x-live'] === '1' })
+            uploads.push({ size: body.length, type: headers['content-type'] || '', live: headers['x-live'] === '1', hinglish: headers['x-hinglish'] || '' })
             if (LIVE_URL && !headers['x-live']) return await forwardLiveTranscribe(body, headers)
             return { status: 200, json: { text: 'Rescued Indian English dictation.' } }
           },
@@ -328,6 +331,7 @@ async function main() {
 
         assert.equal(finals.length, 1, `Expected 1 rescue upload after nomatch, got ${finals.length}`)
         assert(finals[0].size > 0, `Expected non-empty rescue audio blob, got ${finals[0].size}`)
+        assert.equal(finals[0].hinglish, '', 'Desktop rescue upload must not send X-Hinglish')
         assert.equal(errorCount, 0, 'Must not show only "No speech heard" when backup audio was rescued')
         if (!LIVE_URL) assert.equal(finalText, 'Rescued Indian English dictation.')
         console.log(`ok Desktop nomatch rescue: uploaded ${finals[0].size} bytes (${finals[0].type}), text=${JSON.stringify(finalText)}`)

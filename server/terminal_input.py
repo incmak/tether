@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 from urllib.parse import urlsplit
 import shlex
 import sqlite3
@@ -5891,9 +5892,25 @@ def idle_shell_prompt(entry, run=subprocess.run):
 AGY_FULL_AUTO_FLAGS = ' --dangerously-skip-permissions --sandbox'
 
 
+def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
+    """The sandbox mode for a launch. Full auto re-checks a failed sandbox check before it falls back to Default:
+    twice on 2026-12-11 one agent start got Default while every check before and after said auto (B1311). Each
+    fallback is logged with its reason, so the next one shows which check failed."""
+    status = antigravity_provider.sandbox_status(credential)
+    for _ in range(checks - 1 if full_auto else 0):
+        if status['mode'] == 'auto':
+            break
+        print(f"agy sandbox check said {status['mode']}: {status.get('reason')}; checking again", file=sys.stderr, flush=True)
+        time.sleep(pause)
+        status = antigravity_provider.sandbox_status(credential)
+    if full_auto and status['mode'] != 'auto':
+        print(f"agy full auto fell back to {status['mode']}: {status.get('reason')}", file=sys.stderr, flush=True)
+    return status['mode']
+
+
 def antigravity_command(credential, *, mode=None, full_auto=False):
     if mode is None:
-        mode = antigravity_provider.sandbox_status(credential)['mode']
+        mode = _sandbox_mode(credential, full_auto)
     if mode not in ('auto', 'default', 'preserve'):
         raise ValueError('Choose a supported Antigravity mode.')
     if credential is None:

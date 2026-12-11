@@ -193,6 +193,12 @@ async function main() {
     s.render().stop()
     assert.equal(await final, 'Base Check the Tether server logs and push to main.')
     assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
+    const liveCalls = env.calls.filter(c => c.path === '/mobile/api/transcribe' && c.options.headers['X-Live'] === '1')
+    const finalCalls = env.calls.filter(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live'])
+    assert.equal(liveCalls.length, 1, `${name}: expected one live preview upload`)
+    assert.equal(liveCalls[0].options.headers['X-Hinglish'], undefined, `${name}: live preview stays on fast path without X-Hinglish`)
+    assert.equal(finalCalls.length, 1, `${name}: expected one final upload`)
+    assert.equal(finalCalls[0].options.headers['X-Hinglish'], '1', `${name}: final phone upload must send X-Hinglish: 1`)
     assert.equal(env.voiceReports.at(-1).event, 'recorder'); assert.equal(env.voiceReports.at(-1).detail, 'android')
     assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
     s.h.unmount()
@@ -753,6 +759,7 @@ async function main() {
       await s.render().toggle(); await flush(); const final = s.render().finalText()
       env.records[0].data(); env.recognitions[0].result([said, true]); env.advance(2000); s.render().stop()
       assert.equal(await final, expected); assert.match(env.voiceReports.at(-1).detail, new RegExp(`^used=${used} `))
+      for (const call of env.calls) assert.equal(call.options.headers['X-Hinglish'], undefined, 'Desktop refine must not send X-Hinglish')
       s.h.unmount()
     }
     const { hindiWords, dropsHindi, fixHinglish } = load('useDictation.ts', { react: harness().hooks, './androidBrowser': {}, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
@@ -791,6 +798,7 @@ async function main() {
       assert.equal(s.text(), 'Base rescued after nomatch')
       assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
       assert.equal(env.calls.filter(c => c.path === '/mobile/api/transcribe').length, 1)
+      assert.equal(env.calls.find(c => c.path === '/mobile/api/transcribe').options.headers['X-Hinglish'], undefined, 'Desktop rescue must not send X-Hinglish')
       assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
       s.h.unmount()
     }
@@ -804,6 +812,7 @@ async function main() {
     liveNomatchEnv.advance(2000); liveNomatchEnv.records[0].data(); liveNomatch.render().stop()
     assert.equal(await liveNomatchFinal, 'Base kept across nomatch')
     assert.equal(liveNomatchEnv.calls.filter(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live']).length, 1)
+    assert.equal(liveNomatchEnv.calls.find(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live']).options.headers['X-Hinglish'], undefined, 'Desktop recorder fallback must not send X-Hinglish')
     assert.equal(liveNomatchEnv.streams[0].track.stops, 1)
     liveNomatch.h.unmount()
   }
@@ -820,6 +829,7 @@ async function main() {
       assert.equal(await final, `Base rescued after ${err}`)
       assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
       assert.equal(env.calls.filter(c => c.path === '/mobile/api/transcribe').length, 1)
+      assert.equal(env.calls.find(c => c.path === '/mobile/api/transcribe').options.headers['X-Hinglish'], undefined, 'Desktop rescue must not send X-Hinglish')
       assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
       s.h.unmount()
     }
