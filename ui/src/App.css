@@ -282,9 +282,13 @@ label.broadcast-row:hover { background: var(--hover); }
 .footer-row { display: flex; gap: 8px; align-items: center; }
 .footer-row > .icon-button { margin-left: auto; }
 .footer-row > .reload-button + .icon-button { margin-left: 0; }
-.usage { list-style: none; margin: 0 10px 4px 0; padding: 0; display: grid; gap: 6px; }
-.meter { display: grid; grid-template-columns: 3.6em 1.6em 1fr 2.8em 2.2em; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
-.meter.empty { grid-template-columns: 3.6em 1fr; }
+/* The rows share one set of columns (subgrid), so the widest name and window label ("Session", "Fable") set the
+   width and no label runs into its bar. */
+.usage { list-style: none; margin: 0 10px 4px 0; padding: 0; display: grid; gap: 6px 8px;
+  grid-template-columns: max-content max-content minmax(32px, 1fr) max-content max-content; }
+.meter { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; font-variant-numeric: tabular-nums; }
+.meter-window { white-space: nowrap; }
+.meter.empty .meter-none { grid-column: 2 / -1; }
 .meter-name { color: var(--text); font-weight: 500; }
 .meter-bar { height: 5px; border-radius: var(--radius-xs); background: var(--hover); overflow: hidden; }
 .meter-bar > span { display: block; height: 100%; border-radius: var(--radius-xs); background: var(--muted); }
