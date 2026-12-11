@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { NoteBone, SettingSkeleton, SwitchBone } from './SettingBones'
 import { agoSeconds } from './Sidebar'
 import { errorText } from './api'
@@ -63,18 +63,28 @@ export function AutoMergeSettings({ api }: { api: Api }) {
   const { data, error: loadError, refresh } = usePolling(fetcher, 10000)
   const [pending, setPending] = useState<AutoMergeMode | 'restore' | null>(null)
   const [asking, setAsking] = useState(false)
+  const [focusTick, setFocusTick] = useState(0)
+  const focusAfter = useRef<'mode' | 'trust' | null>(null)
   const [error, setError] = useState('')
   const modes = useRef<HTMLFieldSetElement>(null)
   const trust = useRef<HTMLHeadingElement>(null)
-  // The confirmation and the Restore button leave the page when they finish. Focus goes back to a control that stays.
-  const focusMode = () => setTimeout(() => modes.current?.querySelector<HTMLInputElement>('input:checked')?.focus(), 0)
-  const cancel = () => { setAsking(false); focusMode() }
+  // The confirmation and the Restore button leave the page when they finish. Move focus after React commits
+  // so the radio fieldset is enabled again before .focus() runs.
+  const requestFocus = (target: 'mode' | 'trust') => { focusAfter.current = target; setFocusTick(tick => tick + 1) }
+  useEffect(() => {
+    if (pending || asking || !focusAfter.current) return
+    const target = focusAfter.current
+    focusAfter.current = null
+    if (target === 'trust') trust.current?.focus()
+    else modes.current?.querySelector<HTMLInputElement>('input:checked')?.focus()
+  }, [pending, asking, focusTick])
+  const cancel = () => { setAsking(false); requestFocus('mode') }
   async function save(body: Record<string, unknown>, kind: AutoMergeMode | 'restore') {
     setPending(kind); setError(''); setAsking(false)
     // Enforce and Restore give Tether more power, so the server asks for a passkey. Off and Observe save at once.
     try { await (kind === 'enforce' || kind === 'restore' ? withApproval<AutoMergeState>(api, 'auto-merge', 'auto-merge', body) : api<AutoMergeState>('auto-merge', body)); await refresh() }
     catch (failure) { setError(errorText(failure)) }
-    finally { setPending(null); if (kind === 'restore') setTimeout(() => trust.current?.focus(), 0); else if (kind === 'enforce') focusMode() }
+    finally { setPending(null); if (kind === 'restore') requestFocus('trust'); else if (kind === 'enforce') requestFocus('mode') }
   }
   const choose = (mode: AutoMergeMode) => { if (mode === 'enforce') setAsking(true); else void save({ mode }, mode) }
   const value = pending && pending !== 'restore' ? pending : asking ? 'enforce' : data?.mode ?? 'observe'
