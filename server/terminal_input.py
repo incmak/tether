@@ -4526,7 +4526,10 @@ def _antigravity_count_rows(styled, lines, start, draft):
         if (lines[row].rstrip() == lead + match[0]
                 and re.search('\x1b\\[90m' + re.escape(match[0]) + '\x1b\\[39m *$', drawn)):
             del rows[index]
-    return draft if complete else _DraftRows(rows, complete=False, height=len(lines))
+    if complete:
+        return draft
+    # Blank visible rows: keep the count rows, so a capped box never reads as empty.
+    return _DraftRows(rows if any(rows) else draft, complete=False, height=len(lines))
 
 
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')

@@ -169,6 +169,22 @@ class InputDraftReaderTests(unittest.TestCase):
                     self.assertEqual(list(rows), draft['rows'])
                     self.assertTrue(any(rows))  # A capped box never reads as empty.
 
+    def test_antigravity_capped_blank_rows_never_read_empty(self):
+        for name in ('cap_top_w50', 'cap_bottom_w50', 'cap_both_w120'):
+            with self.subTest(name):
+                lines = frame(AGY_CAPPED, name).split('\n')
+                plain = [terminal.ANSI_SGR.sub('', line) for line in lines]
+                start = next(i for i in reversed(range(len(plain))) if plain[i].startswith('> '))
+                end = next(i for i in range(start + 1, len(plain)) if plain[i].startswith('───'))
+                for index in range(start, end):
+                    if 'more lines' not in plain[index]:
+                        lines[index] = ('> ' if index == start else '') + ' ' * (len(plain[index]) - 2 * (index == start))
+                pane = Replay('antigravity', '\n'.join(lines), int(name.rsplit('w', 1)[1]))
+                rows = terminal.prompt_draft(pane.entry, pane.run)
+                self.assertTrue(any(rows))
+                self.assertFalse(rows.complete)
+                self.assertFalse(pane.draft()['complete'])
+
     def test_antigravity_count_row_lookalikes_stay_text(self):
         screen = frame(AGY_CAPPED, 'cap_top_w50')
         cases = {
