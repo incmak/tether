@@ -256,6 +256,16 @@ assert.deepEqual(
   { agent: 'codex', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
 )
 
+// 7b. A partial answer from the server is a load error, not a crash (CI 2026-12-11: `{}` crashed Settings).
+assert.throws(() => model.checkRolesState({}), /incomplete roles list/)
+assert.throws(() => model.checkRolesState(null), /incomplete roles list/)
+const fullRoles = { ...rolesState, roles: Object.fromEntries(model.ROLE_DEFS.map(role => [role.id, { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false }])) }
+assert.equal(model.checkRolesState(fullRoles), fullRoles)
+const { advisor: _dropped, ...withoutAdvisor } = fullRoles.roles
+assert.throws(() => model.checkRolesState({ ...fullRoles, roles: withoutAdvisor }), /incomplete roles list/)
+assert.throws(() => model.checkAgentCatalog({}), /incomplete agent list/)
+assert.equal(model.checkAgentCatalog(catalog), catalog)
+
 // 8. Settings index has "Agents & roles" and search aliases from REPORT.md section 6 match.
 const helpersGroup = settingsIndex.SETTINGS_GROUPS.find(item => item.id === 'helpers')
 assert.equal(helpersGroup.title, 'Agents & roles')

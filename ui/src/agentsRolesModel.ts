@@ -64,6 +64,19 @@ export interface RolesApiState {
   spend: Record<string, RouteSpend>
 }
 
+// A partial answer (an older server during a deploy, or a broken reply) must show the load error with Try again.
+// Rendering it would crash Settings on the first role it reads.
+export function checkAgentCatalog(data: AgentCatalogState): AgentCatalogState {
+  if (!Array.isArray((data as Partial<AgentCatalogState> | null)?.agents)) throw new Error('Tether sent an incomplete agent list. Try again.')
+  return data
+}
+
+export function checkRolesState(data: RolesApiState): RolesApiState {
+  const roles = (data as Partial<RolesApiState> | null)?.roles
+  if (!roles || ROLE_DEFS.some(role => !roles[role.id])) throw new Error('Tether sent an incomplete roles list. Try again.')
+  return data
+}
+
 export interface RoleMeta {
   id: RoleId
   group: RoleGroup
