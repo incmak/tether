@@ -1288,7 +1288,8 @@ class AttentionTests(unittest.TestCase):
     def test_type_text_validates_and_sends_literal_text(self):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
-        with patch.object(terminal, 'verify'):
+        # B1170: Codex text is checked against the folder trust card first; this screen is a plain composer.
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value='› \n'):
             for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
                 with self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)

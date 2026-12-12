@@ -138,9 +138,18 @@ function updateApproval(value, newEpoch = false) {
   const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
-  panel.hidden = !value?.actionable;
+  panel.hidden = !value;
   document.querySelector('#approval-text').textContent = value?.text || '';
+  // An approval Tether cannot answer (an unreadable trust card, a Codex card with no record): show it read-only and
+  // offer the terminal, as the React dock does (B1170 review r3). The page from before this change has no note.
+  const readOnly = !!value && !value.actionable;
   const options = document.querySelector('#approval-options');
+  options.hidden = readOnly;
+  document.querySelector('#approval-submit').hidden = readOnly;
+  for (const id of ['#approval-note', '#approval-terminal']) {
+    const node = document.querySelector(id);
+    if (node) node.hidden = !readOnly;
+  }
   if (changed || (value && !options.children.length)) {
     approvalChoice = null;
     options.replaceChildren();
@@ -453,15 +462,21 @@ function updateAttention(value) {
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
   // Screen keys for Claude come from the same status as the card.
   const card = document.querySelector('#attention-card'), answers = (value.options || []).filter(option => !option.free);
-  const choices = !info && !value.ask_current?.multi && typeof value.menu_verified === 'string' && answers.length > 1;
+  // The Codex folder trust card (B1170): the folder, Back and the terminal. Tether does not answer Trust.
+  const trust = !info && value.trust;
+  const choices = !info && (!!trust || !value.ask_current?.multi && typeof value.menu_verified === 'string' && answers.length > 1);
   panel.classList.toggle('as-card', choices);
   card.hidden = !choices;
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
   const terminalOnly = !info && (center || !choices &&
     (value.reason === 'menu' || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
-  document.querySelector('#attention-terminal').hidden = !terminalOnly;
-  if (terminalOnly) {
+  const terminal = document.querySelector('#attention-terminal');
+  terminal.hidden = !terminalOnly && !trust;
+  terminal.textContent = trust ? 'Open the terminal to trust' : 'Open terminal';
+  terminal.classList.toggle('primary', !!trust);
+  // A Codex folder trust card refuses raw keys and typed text (B1170): only its Back row answers it here.
+  if (terminalOnly || trust) {
     document.querySelector('#attention-keys').style.display = 'none';
     document.querySelector('#attention-type').style.display = 'none';
   }
@@ -475,13 +490,13 @@ function updateAttention(value) {
     button.disabled = claude && !screenKeyBinding(value, key);
   }
   if (!choices) return;
-  card.querySelector('.q').textContent = value.question || 'Choose an option';
+  card.querySelector('.q').textContent = trust ? 'Codex asks to trust this folder' : value.question || 'Choose an option';
   const list = card.querySelector('.opts');
   list.dataset.revision = value.menu_verified;
-  const signature = JSON.stringify(answers.map(option => [option.id, option.text, option.detail]));
+  const signature = JSON.stringify([answers.map(option => [option.id, option.text, option.detail]), trust || null, selected]);
   if (list.dataset.signature !== signature) {
     list.dataset.signature = signature;
-    list.replaceChildren(...answers.map(option => {
+    list.replaceChildren(...(trust ? [trustPaths(trust)] : []), ...answers.map(option => {
       const button = document.createElement('button'); button.type = 'button';
       const number = document.createElement('b'); number.textContent = option.id;
       const label = document.createElement('span'); label.textContent = option.text;
@@ -492,6 +507,21 @@ function updateAttention(value) {
       return button;
     }));
   }
+}
+function trustPaths(trust) {
+  const box = document.createElement('div');
+  box.className = 'trust-paths';
+  const rows = [['Folder', trust.folder]];
+  if (trust.target !== trust.folder) rows.push(['Trust applies to the Git root', trust.target]);
+  for (const [name, path] of rows) {
+    const row = document.createElement('small'); row.textContent = name;
+    const code = document.createElement('code'); code.textContent = path;
+    box.append(row, code);
+  }
+  const note = document.createElement('small');
+  note.textContent = 'Trust lets Codex read, edit and run files here. Choose it in the terminal: Tether does not answer it.';
+  box.append(note);
+  return box;
 }
 function screenKeyBinding(card, key) {
   return card?.screenPrompt && card.screenKeys?.includes(key) ? {screenPrompt: card.screenPrompt} : null;
@@ -508,6 +538,7 @@ async function sendTerminalInput(path, payload) {
   } catch (failure) { error.textContent = failure.message; void refresh(); }
 }
 document.querySelector('#attention-terminal').addEventListener('click', () => openModelPicker(selected, thread));
+document.querySelector('#approval-terminal')?.addEventListener('click', () => openModelPicker(selected, thread));
 for (const button of document.querySelectorAll('#attention-keys button'))
   button.addEventListener('click', () => {
     if (!pendingAttention || button.hidden || button.disabled) return;

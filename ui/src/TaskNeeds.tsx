@@ -32,7 +32,8 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const bridge = bridgeOf(child.attention)
   const bridgeMismatch = child.attention?.bridgeMismatch
   const approval = bridge ? null : child.approval as Approval | null
-  const menu = !bridge && child.attention?.reason === 'menu' && child.answer_digest ? child.attention : null
+  // The Codex folder trust card has no quick answers: open the helper to read the folder (B1170).
+  const menu = !bridge && child.attention?.reason === 'menu' && child.answer_digest && !child.attention.trust ? child.attention : null
   const native = bridge?.kind === 'ask' && bridge.questions.length === 1 && !bridge.questions[0].multiSelect ? bridge.questions[0] : undefined
   const choicePrompt = child.state === 'Approval' && approval?.actionable && approval.id ? approval : menu
   const options = (choicePrompt?.options ?? []).filter(option => !option.free && (option.kind ? option.kind !== 'chat' : option.text !== 'Chat about this'))

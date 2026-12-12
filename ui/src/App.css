@@ -1005,6 +1005,10 @@ button.live-chip:active { background: var(--line); }
 .choice-options button > span:last-child { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .choice-options strong { font-weight: 500; overflow-wrap: anywhere; }
 .choice-options small { overflow-wrap: anywhere; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.trust-paths { display: grid; gap: 2px; margin: 0 16px 10px; }
+.trust-paths dt { color: var(--muted); font-size: 12.5px; }
+.trust-paths dd { margin: 0 0 6px; }
+.trust-paths code { display: block; font-size: 13px; overflow-wrap: anywhere; white-space: normal; color: var(--text); }
 .choice-number { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: var(--radius); background: var(--hover); color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .picker-card { margin: 0 16px 10px; }
 .picker-subtitle { margin: 0 0 8px; color: var(--muted); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere; }

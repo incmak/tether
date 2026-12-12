@@ -36,6 +36,17 @@ def menu(question, labels, revision=REV):
     return card
 
 
+# The fields terminal_input.attention gives a verified trust card (TrustCardShapeTests checks it on a real frame).
+TRUST_FIELDS = ('folder', 'target')
+
+
+def trust_card(cwd, folder=None):
+    folder = str(folder or cwd)
+    # Tether offers only Back (option 2) on the trust card: Trust stays in the terminal (B1170).
+    return dict(menu('Trust this folder?', canary.TRUST_LABELS), options=[dict(id=2, text=canary.TRUST_LABELS[0])],
+                trust={'folder': folder, 'target': folder})
+
+
 def option(model, effort, efforts=None):
     labels = ('Luna', 'Sol')
     return dict(agent='codex', current_effort=effort, efforts=efforts or ['low', 'medium', 'max'],
@@ -285,13 +296,9 @@ class CanaryTests(unittest.TestCase):
         calls.require_width.side_effect = trial.require_width
         trial.require_width = calls.require_width
         trial.card = calls.card
-        card = menu('Trust this folder?', canary.TRUST_LABELS)
-        trial.card.return_value = card
+        cards = []
+        trial.card.side_effect = lambda *args: cards.append(trust_card(trial.cwd)) or cards[-1]
         trial.choose = calls.choose
-        def choose(*args):
-            with self.config.open('a') as config:
-                config.write(f'\n[projects."{trial.cwd}"]\ntrust_level = "trusted"\n')
-        trial.choose.side_effect = choose
         trial.wait_idle = Mock()
         self.subprocess.side_effect = None
         with patch.object(shared, '_mark_split') as mark, \
@@ -309,7 +316,7 @@ class CanaryTests(unittest.TestCase):
         kill.assert_called_once_with(self.subprocess, trial.name, '%10', 13, 14)
         self.assertEqual(calls.mock_calls, [
             call.require_width(60), call.card('attention', 'Codex did not show a trust card'),
-            call.require_width(60), call.choose(card, card['options'][0]),
+            call.require_width(60), call.choose(cards[0], cards[0]['options'][0]),
         ])
         self.assertEqual(trial.thread, PENDING)
         self.requests.assert_not_called()
@@ -317,7 +324,7 @@ class CanaryTests(unittest.TestCase):
     def test_trust_width_change_after_card_never_answers(self):
         trial = self.trial(thread=PENDING, width=60)
         trial.width.side_effect = [60, 120]
-        self.requests.return_value = dict(thread=PENDING, attention=menu('Trust this folder?', canary.TRUST_LABELS))
+        self.requests.return_value = dict(thread=PENDING, attention=trust_card(trial.cwd))
         with self.assertRaisesRegex(canary.CanaryError, 'pane is 120 columns'):
             trial.trust(60)
         self.requests.assert_called_once_with(shared.API + 'chat?session=%259&watch=1&limit=1')
@@ -337,19 +344,19 @@ class CanaryTests(unittest.TestCase):
         kill.assert_called_once_with(self.subprocess, 'canary-test', '%9', 12, 14)
         self.assertIsNone(trial.pane)
 
-    def test_trust_pass_records_before_answer_and_removes_on_close(self):
+    def test_trust_card_answers_back_and_writes_no_trust(self):
+        # Tether does not answer Trust (B1170): the canary checks the card names its folder, then answers Back.
         trial = self.trial(thread=PENDING)
-        card = menu('Trust this folder?', canary.TRUST_LABELS)
+        card = trust_card(trial.cwd)
         key = str(trial.cwd)
         original = self.config.read_bytes()
 
         def request(route, body=None):
             if route == shared.API + 'menu':
-                self.assertEqual(body, dict(session='%9', thread=PENDING, choice=1, label=canary.TRUST_LABELS[0],
+                self.assertEqual(body, dict(session='%9', thread=PENDING, choice=2, label=canary.TRUST_LABELS[0],
                                             revision=REV))
                 saved = shared._read(shared._store(canary.CODEX) / 'state.json')
                 self.assertEqual(saved['running']['trust_keys'], [key])
-                self.config.write_bytes(original + f'\n[projects."{key}"]\ntrust_level = "trusted"\n'.encode())
                 return {'accepted': True}
             self.assertTrue(route.startswith(shared.API + 'chat?'))
             return dict(thread=PENDING, **({'attention': card} if not body and len(self.requests.call_args_list) == 1
@@ -357,12 +364,39 @@ class CanaryTests(unittest.TestCase):
 
         self.requests.side_effect = request
         self.assertTrue(trial.check('trust-120', lambda: trial.trust(120)))
-        self.assertIn(key.encode(), self.config.read_bytes())
+        self.assertEqual(self.config.read_bytes(), original)
         with patch.object(shared, '_kill_owned') as kill:
             trial.close_launch()
         kill.assert_called_once_with(self.subprocess, 'canary-test', '%9', 12, 14)
         self.assertEqual(self.config.read_bytes(), original)
-        trial.empty.assert_called_once_with()
+
+    def test_trust_card_for_another_folder_sends_no_answer(self):
+        trial = self.trial(thread=PENDING)
+        for name, card in (('other folder', trust_card(trial.cwd, folder=trial.work / 'elsewhere')),
+                           ('no folder', {key: value for key, value in trust_card(trial.cwd).items() if key != 'trust'})):
+            self.requests.reset_mock()
+            self.requests.return_value = dict(thread=PENDING, attention=card)
+            with self.subTest(name), self.assertRaisesRegex(canary.Refused, 'does not name the canary folder'):
+                trial.trust(120)
+            self.assertTrue(all('chat?' in args[0] for args, _ in self.requests.call_args_list))
+
+    def test_back_that_writes_a_trust_entry_fails(self):
+        trial = self.trial(thread=PENDING)
+        card = trust_card(trial.cwd)
+        original = self.config.read_bytes()
+
+        def request(route, body=None):
+            if route == shared.API + 'menu':
+                self.config.write_bytes(original + f'\n[projects."{trial.cwd}"]\ntrust_level = "trusted"\n'.encode())
+                return {'accepted': True}
+            return dict(thread=PENDING, **({'attention': card} if len(self.requests.call_args_list) == 1 else IDLE))
+
+        self.requests.side_effect = request
+        with self.assertRaisesRegex(canary.Refused, 'wrote a trust entry'):
+            trial.trust(120)
+        with patch.object(shared, '_kill_owned'):
+            trial.close_launch()
+        self.assertEqual(self.config.read_bytes(), original)  # the reserved canary key is still removed on close
         with shared._state(profile=canary.CODEX) as state:
             self.assertNotIn('trust_keys', state['running'])
             self.assertEqual(self.profile.cleanup(state['running']), [])
@@ -986,6 +1020,22 @@ class CanaryTests(unittest.TestCase):
         self.assertFalse((trial.directory / 'trust-120.ansi').exists())
         self.assertFalse((trial.directory / 'trust-120.json').exists())
         self.requests.assert_not_called()
+
+
+class TrustCardShapeTests(unittest.TestCase):
+    """Review r2 finding 6: the canary's trust card has the fields that attention() gives a real verified card."""
+
+    def test_the_fixture_matches_the_real_attention_shape(self):
+        import re
+        import terminal_input
+        screen = (Path(__file__).with_name('fixtures') / 'codex_0.177.3_trust' / 'trust-120.ansi').read_text()
+        plain = re.sub(r'\x1b\[[0-9;]*m', '', screen)
+        entry = {'agent': 'codex', 'id': '%9', 'owner_pid': 41, 'process_start': 7}
+        with patch.dict(terminal_input._attention_seen, clear=True):
+            terminal_input.attention(entry, plain, False, now=0, styled_screen=screen)
+            found = terminal_input.attention(entry, plain, False, now=4, styled_screen=screen)
+        self.assertEqual(tuple(found['trust']), TRUST_FIELDS)
+        self.assertEqual(tuple(trust_card('/srv/x')['trust']), TRUST_FIELDS)
 
 
 if __name__ == '__main__':

@@ -614,7 +614,7 @@ class HelperAnswerTests(unittest.TestCase):
 
     def test_menu_route_refuses_when_the_question_is_answered_before_enter(self):
         revision = menu_row(SCREEN, self.entry)['attention']['menu_verified']
-        def verify(*_):
+        def verify(*_, **__):
             if checks:
                 with self.transcript.open('a') as stream:
                     stream.write(json.dumps(self.tool_result('tool-1')) + '\n')

@@ -842,6 +842,138 @@ def codex_numbered_menu(frame):
     return {'question': question, 'options': options}
 
 
+CODEX_TRUST_BODY = ('Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. '
+                    'Folder settings can run code automatically, even without a model request. Continue only if you '
+                    'trust these files. Your trust decision will be saved.')
+CODEX_TRUST_NOTE = 'Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:'
+# Option 2 and the Esc hint name the same place (codex-rs/tui/src/onboarding/trust_directory.rs, 0.166 to 0.177.3).
+CODEX_TRUST_CANCEL = {'quit': 'Quit', 'back': 'Back to Agent Command Center', 'cancel': 'Keep current directory'}
+# Codex shows this card before it starts a session, so the pane has no title yet (terminal_input.menu_choose).
+CODEX_TRUST_IDENTITY = ['codex folder trust']
+CODEX_TRUST_HINT = re.compile(r'  enter continue · esc (quit|back|cancel)( · \^c quit)?')
+
+
+# The parts of each Codex folder trust card from 0.20 to 0.177.3 (codex-rs/tui/src/onboarding/trust_directory.rs).
+# Codex draws the card alone on the screen, with its key hint on the last row and the Trust row above it. When the pane
+# is shorter than the card, Codex cuts its bottom, and the heading stays on the first row.
+CODEX_TRUST_LAST_ROW = re.compile(
+    r' {0,4}(?:enter continue(?: and create sandbox)? · esc (?:quit|back|cancel)(?: · \^c quit)?'
+    r'|Press [Ee]nter to continue(?: and create a sandbox\.\.\.)?)')
+CODEX_TRUST_ROW = re.compile(
+    r'(?:› |> |  )1\. (?:Trust and continue|Open restricted|Open existing task|Yes, continue|(?:Yes, a|A)llow Codex\b.*)')
+CODEX_TRUST_HEADING = re.compile(r'  Folder access|> You are in \S.*|> You are running Codex in \S.*')
+CODEX_TRUST_OPENING = re.compile(
+    r'  (?:Trust this folder\?|Config, hooks, and exec policies from untrusted folders|This existing task may retain'
+    r'|Note: You’re in a subdirectory of a Git project|Do you trust the contents of this directory\?'
+    r'|Since this folder is (?:not )?version controlled)')
+
+
+def codex_trust_like(frame):
+    """True when the screen may show a Codex folder trust card of any version, readable or clipped (B1170).
+
+    A key or text on such a card can grant folder trust: Enter confirms Trust (highlighted first), and on Codex 0.144.1
+    "1" or "y" grants it at once. So every raw key, typed text and generic approval refuses here. The test reads the
+    card's own layout where Codex draws it, never its words elsewhere: (a) the card's key hint is the last row and its
+    Trust row stands right above it, or (b) a pane too short for the card shows its heading on the first row and its
+    text below. So an approval or a draft that quotes the card stays what it is (B1170 review r3)."""
+    rows = [row.rstrip() for row in SGR.sub('', OSC.sub('', frame or '')).splitlines()]
+    while rows and not rows[-1]:
+        rows.pop()
+    filled = [row for row in rows if row]
+    if not filled:
+        return False
+    if CODEX_TRUST_LAST_ROW.fullmatch(filled[-1]):
+        # The two option rows, an error paragraph and blank rows sit between the Trust row and the hint.
+        above = rows[max(0, len(rows) - 12):-1]
+        first = next((i for i, row in enumerate(above) if CODEX_TRUST_ROW.fullmatch(row)), None)
+        if first is not None and any(re.fullmatch(r'(?:› |> |  )2\. \S.*', row) for row in above[first + 1:]):
+            return True
+    return bool(CODEX_TRUST_HEADING.fullmatch(filled[0])
+                and any(CODEX_TRUST_OPENING.match(row) for row in filled[1:12]))
+
+
+def codex_trust_menu(frame):
+    """Verify the whole Codex folder trust card (Codex 0.166 to 0.177.3), with the folder it trusts in the question.
+
+    The card decides folder access, so every row must match: the heading, the whole dim path (a cut or missing path
+    refuses), the repository-root note with its own path when Codex shows it, the exact trust text, the two options
+    and the matching hint, and nothing else on screen. The restricted and existing-task cards, an error line and the
+    Windows sandbox hint refuse."""
+    rows = _rows(frame)
+    # Codex pads each path row with dim spaces to the card width; _rows drops them, so keep the raw lengths.
+    widths = [len(SGR.sub('', line)) for line in OSC.sub('', frame).splitlines()]
+    if not rows or len(widths) != len(rows):
+        return None
+    filled = [i for i, (text, _) in enumerate(rows) if text]
+    groups = []
+    for i in filled:
+        if groups and groups[-1][-1] == i - 1:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+
+    def ink(i):
+        text, styles = rows[i]
+        return [style for char, style in zip(text, styles) if not char.isspace()]
+
+    def indented(i):
+        text = rows[i][0]
+        return len(text) > 2 and text.startswith('  ') and not text[2].isspace()
+
+    def path(group):
+        # A long path wraps at the card width: every row but the last fills it, and all rows pad to it.
+        if not group or not all(indented(i) and all(style['dim'] for style in ink(i)) for i in group):
+            return None
+        parts = [rows[i][0][2:] for i in group]
+        width = widths[group[0]] - 2
+        if len(group) > 1 and (any(widths[i] - 2 != width for i in group)
+                               or any(len(part) != width for part in parts[:-1])):
+            return None
+        value = ''.join(parts)
+        return None if '…' in value or '...' in value else value
+
+    def paragraph(group, colors=(None,)):
+        if not group or not all(indented(i) for i in group):
+            return None
+        if any(style['fg'] not in colors or style['dim'] for i in group for style in ink(i)):
+            return None
+        return ' '.join(rows[i][0][2:] for i in group)
+
+    if len(groups) not in (4, 5) or rows[groups[0][0]][0] != '  Folder access':
+        return None
+    heading = groups[0]
+    if not all(style['bold'] for style in ink(heading[0])) or (folder := path(heading[1:])) is None:
+        return None
+    root = None
+    if len(groups) == 5:
+        note = groups[1]
+        yellow = (33, (5, 3))
+        split = next((n for n, i in enumerate(note) if not all(style['fg'] in yellow for style in ink(i))), len(note))
+        if paragraph(note[:split], yellow) != CODEX_TRUST_NOTE or (root := path(note[split:])) is None:
+            return None
+    body, choices, footer = groups[-3:]
+    if paragraph(body) != CODEX_TRUST_BODY or len(choices) != 2 or len(footer) != 1:
+        return None
+    hint = CODEX_TRUST_HINT.fullmatch(rows[footer[0]][0])
+    # Codex adds "^c quit" only on the startup card, whose Esc goes back.
+    if not hint or hint[2] and hint[1] != 'back':
+        return None
+    options = []
+    for number, (i, label) in enumerate(zip(choices, ('Trust and continue', CODEX_TRUST_CANCEL[hint[1]])), 1):
+        match = re.fullmatch(rf'(› |  ){number}\. {re.escape(label)}', rows[i][0])
+        if not match:
+            return None
+        options.append({'id': number, 'text': label, 'detail': '', 'selected': match[1] == '› '})
+    if sum(option['selected'] for option in options) != 1:
+        return None
+    note = f'{CODEX_TRUST_NOTE}\n{root}\n\n' if root else ''
+    return {'question': f'Folder access\n{folder}\n\n{note}{CODEX_TRUST_BODY}', 'options': options,
+            'menu_identity': CODEX_TRUST_IDENTITY,
+            # What the screen shows, for the person to read. The screen drops trailing spaces, so they are claims:
+            # Tether grants no trust from them (Trust stays in the terminal).
+            'trust': {'folder': folder, 'target': root or folder}}
+
+
 def cursor_picker(frame, agent):
     """Codex picker display fields; existing Claude display fields stay intact."""
     if agent != 'codex':

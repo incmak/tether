@@ -1646,6 +1646,8 @@ def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
             return menu if menu and menu.get('dialog') == dialog else None
         return None
     if entry['agent'] == 'codex':
+        if trust_screen(entry, frame):  # only the verified trust card, never a generic menu read of it (B1170 r2)
+            return parse_screen(choice_state.codex_trust_menu, frame)
         return parse_screen(choice_state.codex_numbered_menu, frame)
     if entry['agent'] != 'claude':
         return None
@@ -1751,11 +1753,13 @@ def codex_picker_shown(screen):
         (model_picker.CODEX_ADVANCED_HEADER, model_picker.CODEX_ADVANCED_WARNING)))
 
 
-def codex_card_read(entry, run, total, *, dialog=None):
+def codex_card_read(entry, run, total, *, dialog=None, frames=None):
     """(menu, card) from one capture that also measures the pane width. card: the Codex model picker is on screen.
     Its card verifies only when no line is wider than the pane, and for the model list only when the scroll marks
     agree with the installed Codex's model count. total: a list that keeps that count, so a write reads it once."""
     frame, width = capture_with_width(entry, run)
+    if frames is not None:
+        frames.append(frame)  # the same capture, for callers that also check it for a trust card (B1170)
     menu = verified_numbered_menu(entry, frame, dialog=dialog)
     plain = prompt_actions.plain(frame)
     if dialog is not None or not (codex_model_card(menu) or codex_picker_shown(plain)):
@@ -1789,12 +1793,52 @@ def codex_key_check(entry, key, revision, run=subprocess.run):
         raise MenuChanged(menu_refusal(entry))
 
 
+TRUST_IN_TERMINAL = 'Codex asks to trust a folder. Choose Trust in the terminal: Tether does not answer it. Nothing was sent.'
+
+
+class TrustCardOpen(MenuChanged):
+    """Codex shows a folder trust card, so no raw key, typed text or generic answer may reach the pane (B1170)."""
+
+
+def trust_unread(entry, sent=True):
+    version = _agent_version(entry)
+    known = f'Codex {version} may have changed the card. ' if version else ''
+    return ('Codex asks to trust a folder, and Tether cannot read this card. ' + known
+            + 'Answer it in the terminal.' + (' Nothing was sent.' if sent else ''))
+
+
+def trust_screen(entry, frame):
+    """The pane may show a Codex folder trust card, of any version, readable or not (choice_state.codex_trust_like).
+    Codex draws the card before any session, alone on the screen, so a verified composer means the words are chat."""
+    return (entry['agent'] == 'codex' and choice_state.codex_trust_like(frame)
+            and not codex_composer_ready(prompt_actions.plain(frame)))
+
+
+def refuse_trust_screen(entry, run=subprocess.run):
+    """Refuse a write while the pane may show a Codex folder trust card (B1170 review r2). Enter confirms Trust, which
+    Codex highlights first, and on 0.144.1 "1" or "y" grants it at once. Trust stays in the terminal: only
+    menu_choose may answer the card, on a card it verifies, and only with Back. A failed capture refuses too."""
+    if entry['agent'] != 'codex':
+        return
+    try:
+        frame = capture(entry, run, styled=True)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError('Tether could not read the Codex screen. Nothing was sent.') from None
+    if trust_screen(entry, frame):
+        menu = verified_numbered_menu(entry, frame)
+        trusted = menu and menu.get('menu_identity') == choice_state.CODEX_TRUST_IDENTITY
+        raise TrustCardOpen(TRUST_IN_TERMINAL if trusted else trust_unread(entry))
+
+
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
                 current_prompt=None, revision=None, dialog=None):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
     Claude's own-answer row, and then every later tap types more ("344"). So: read the cursor row, press Up or Down
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
-    its old text is removed first. With a digest, verify the full prompt and preserve drafts."""
+    its old text is removed first. With a digest, verify the full prompt and preserve drafts.
+
+    The Codex folder trust card (B1170): its second option goes as Esc, which Codex reads as that option on any row,
+    so it can never confirm Trust. Trust refuses before any key: it stays in the terminal."""
     if dialog is not None and ((choice, label) != DIALOGS.get(dialog) or answer is not None or not revision):
         raise ValueError('Tether can dismiss that dialog only with its safe option.')
 
@@ -1814,16 +1858,34 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
 
     def look(typed=None, *, writing=False):
         nonlocal model_card
+        untitled = None
         if writing:
-            verify(entry, run)
+            try:
+                verify(entry, run, trust_card=True)
+            except CodexTitleUnread as refusal:
+                # Codex sets its title only when a session starts. The folder trust card comes before that, so a
+                # pane with no session may answer it, and only it, with every other check of the pane still in force.
+                verify(entry, run, untitled=True, trust_card=True)
+                untitled = refusal
         if codex:
-            menu, card = codex_card_read(entry, run, total, dialog=dialog)
+            frames = []
+            menu, card = codex_card_read(entry, run, total, dialog=dialog, frames=frames)
+            frame = frames[0]
             model_card = model_card or card
             if menu and menu['question'] == model_picker.CODEX_ADVANCED_HEADER:
                 # The Advanced Reasoning card names no model: Enter could set Max on another model (B1345).
                 raise MenuChanged(str(model_picker.codex_advanced_refusal(entry)))
         else:
-            menu = verified_numbered_menu(entry, capture(entry, run, styled=True), dialog=dialog)
+            frame = capture(entry, run, styled=True)
+            menu = verified_numbered_menu(entry, frame, dialog=dialog)
+        trust = menu.get('trust') if menu and menu.get('menu_identity') == choice_state.CODEX_TRUST_IDENTITY else None
+        if not trust and trust_screen(entry, frame):
+            raise TrustCardOpen(trust_unread(entry))  # a card Tether cannot read: no key, not even Back
+        if untitled and not trust:
+            raise untitled
+        if trust_card and trust != trust_card[0]:
+            raise MenuChanged(menu_refusal(entry, helper=digest is not None))
+        trust_card[:] = [trust] if trust else []
         if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)
@@ -1839,10 +1901,22 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         return menu['options'], content
 
     expected = digest or revision
+    trust_card = []
     options, expected = look(writing=True)
     target = next((i for i, option in enumerate(options) if option['id'] == choice), None)
     if target is None:
         raise RuntimeError('That option is gone. Reload and review the question again.')
+    if trust_card:
+        if answer is not None:
+            raise ValueError('This option takes no text.')
+        if label is not None and options[target]['text'] != label:
+            raise MenuChanged(menu_refusal(entry))
+        if choice == 1:
+            raise MenuChanged(TRUST_IN_TERMINAL)
+        with ask_bridge.screen_reply(entry):
+            look(writing=True)
+            run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
+        return
     free = options[target].get('free', False)
     if answer is None and free:
         raise ValueError('Type your answer in the message box, then send it.')
@@ -2416,6 +2490,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
             found.update(question=menu['question'], options=menu['options'])
             if 'window' in menu:
                 found['window'] = menu['window']
+            if menu.get('trust'):  # the Codex folder trust card (B1170): Tether shows it and answers only Back
+                found['trust'] = dict(menu['trust'])
+                found['options'] = [option for option in menu['options'] if option['id'] != 1]
         elif parsed := parse_screen(menu_question, parse_screen(menu_lines, lines), entry['agent']):
             found['question'] = parsed['question']
     elif reason == 'picker':
@@ -3260,7 +3337,18 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
-    pending = parse_screen({'claude': _claude_approval, 'antigravity': antigravity_approval}.get(entry['agent'], approval), screen)
+    trust_card = trust_screen(entry, styled_screen)
+    if trust_card and not verified_numbered_menu(entry, styled_screen, parse_screen=parse_screen):
+        # A trust card Tether cannot read (another Codex version, a clipped card): show it, offer no answer.
+        if not read_only:
+            prompt_actions.ledger.forget(entry['id'])
+        text = trust_unread(entry, sent=False) + '\n\n' + '\n'.join(screen.rstrip().splitlines()[-20:])
+        # screenKeys []: the card refuses every raw key, so the page offers the terminal, not key buttons.
+        return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False,
+                                                  'screenKeys': []}}
+    # No generic approval on a trust card: its Yes/No rows would answer Trust (B1170 review r2).
+    pending = None if trust_card else parse_screen(
+        {'claude': _claude_approval, 'antigravity': antigravity_approval}.get(entry['agent'], approval), screen)
     if pending:
         if not read_only:
             prompt_actions.ledger.forget(entry['id'])
@@ -3286,7 +3374,9 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             detail = live.get('approval') or {}
             text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
                               detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
-            return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+            # A trust card takes no raw key, so it gets no key buttons; an ordinary approval keeps them (review r3).
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False,
+                                                      **({'screenKeys': []} if trust_card else {})}}
     registry = {}
     idle_state = 'Idle'
     if entry['agent'] == 'claude':
@@ -3350,7 +3440,10 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run, *, leave_copy_mode=False, identity_only=False):
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False, identity_only=False, untitled=False, trust_card=False):
+    """Check that the pane still runs the tab's agent and conversation before a write. For Codex it also refuses
+    while the pane may show a folder trust card (refuse_trust_screen), unless the caller is menu_choose
+    (trust_card=True), which verifies the card itself."""
     if not identity_only and not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
@@ -3416,13 +3509,22 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False, identity_only=Fa
                     except (OSError, ValueError):
                         pass
     elif entry['agent'] == 'codex':
-        verify_codex(entry, run)
+        verify_codex(entry, run, untitled=untitled)
     if scrollback:
         leave_scrollback(entry, run, mode='\t'.join((in_mode, modes[0])))
+    if entry['agent'] == 'codex' and not identity_only and not trust_card:
+        refuse_trust_screen(entry, run)
 
 
-def verify_codex(entry, run):
-    """An open rollout binds the process directly. Daemon clients need discovery's live title check."""
+class CodexTitleUnread(RuntimeError):
+    def __init__(self):
+        super().__init__('Tether could not read the Codex tab title. Try again. A custom tui.terminal_title must '
+                         'show "thread-name" and "project-name", or "thread-id".')
+
+
+def verify_codex(entry, run, *, untitled=False):
+    """An open rollout binds the process directly. Daemon clients need discovery's live title check. untitled: the
+    caller shows a screen that Codex draws before any session; a pane with no session yet then needs no title."""
     from agents import codex_database, codex_recheck, open_rollout
 
     def held_rollout():
@@ -3444,10 +3546,11 @@ def verify_codex(entry, run):
         if held and not entry.get('pending_conversation') and held[0] == entry['thread']:
             return
         raise RuntimeError('Tether could not check the Codex conversation. Try again.') from None
-    if fresh and fresh.get('codex_binding') != 'open' and not fresh.get('codex_title_read'):
+    if fresh and fresh.get('codex_binding') != 'open' and not fresh.get('codex_title_read') and not (
+            untitled and fresh.get('pending_conversation') and entry.get('pending_conversation')
+            and fresh['thread'] == entry['thread'] and not fresh.get('codex_unresolved')):
         # The title is the only word from a daemon client itself; startup arguments and folder guesses go stale.
-        raise RuntimeError('Tether could not read the Codex tab title. Try again. A custom tui.terminal_title must '
-                           'show "thread-name" and "project-name", or "thread-id".')
+        raise CodexTitleUnread()
     if not fresh or fresh['thread'] != entry['thread'] or bool(fresh.get('pending_conversation')) != bool(entry.get('pending_conversation')):
         raise ConversationChanged('The Codex conversation changed. Reload its tab.')
     if fresh.get('codex_unresolved'):
@@ -4838,6 +4941,8 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         verify(entry, run)
         if entry['agent'] == 'antigravity':
             require_antigravity_type_screen(entry, run)
+        if entry['agent'] == 'codex':
+            refuse_trust_screen(entry, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
@@ -6021,7 +6126,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         pending = None
         try:
             screen = capture(entry, run)
-            pending = approval(screen, agent=entry['agent'])
+            # A Codex trust card is never a generic approval: Yes would grant folder trust (B1170 review r2).
+            pending = None if trust_screen(entry, screen) else approval(screen, agent=entry['agent'])
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
                                                  anchored=not (pending or {}).get('_trust'))

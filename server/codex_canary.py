@@ -6,10 +6,12 @@ working_60col.ansi cover 60 columns. The effort menu has a 44-column fixture.
 At each width, check the read-only composer before the first message and continue
 even if it refuses. Then run model, queue, stop, menu, approve-yes, approve-no,
 and command center at the last width only. Approval refusals on 0.172.0 (B892)
-close the launch, so approvals follow the other write cases. Remove the trust
-answer's config entry after each launch and on recovery. Like the Claude canary,
-the prompts also land in Codex's own files (history.jsonl, the thread index,
-rollouts). The first untrust may create Codex's one-time config backup; it then
+close the launch, so approvals follow the other write cases. Tether does not
+answer Trust (B1170): Trust stays in the terminal. So the trust case checks that
+the card names the canary folder and answers Back; it must write no trust entry. Any entry under the reserved
+canary key is still removed after each launch and on recovery. Like the Claude
+canary, the prompts also land in Codex's own files (history.jsonl, the thread
+index, rollouts). An untrust may create Codex's one-time config backup; it then
 holds the canary key.
 An approval card that reads fine but names another command is inconclusive:
 that is the model's choice, not a screen change.
@@ -43,7 +45,8 @@ import terminal_input
 CODEX_WIDTHS = (120, 60)
 MAIN_CASES = ('composer', 'model', 'queue', 'stop', 'menu', 'approve-yes', 'approve-no')
 SKIP = {'command-center': 'not tested: the command center card is B832, not on main'}
-TRUST_LABELS = ('Trust and continue', 'Back to Agent Command Center')
+# Tether offers only Back, the card's option 2, on the trust card: Trust stays in the terminal (B1170).
+TRUST_LABELS = ('Back to Agent Command Center',)
 APPROVAL_LABELS = ('Yes, proceed', "Yes, and don't ask again", 'No')
 PRIME = 'Reply with the single word OK.'
 QUEUE = 'After that, reply with the single word QUEUED.'
@@ -246,6 +249,14 @@ def _abort(kind, payload):
     return kind == 'event_msg' and payload.get('type') == 'turn_aborted' and payload.get('reason') == 'interrupted'
 
 
+def _trust_menu(card):
+    """The trust card as Tether shows it: a verified menu whose one option is Back, the card's option 2 (B1170)."""
+    rows = card.get('options') if isinstance(card.get('options'), list) else []
+    # Its one row is row 2, so the row check is the one for a list that starts below row 1 (B1329's window).
+    return bool(_menu(card, window=True) and len(rows) == 1 and isinstance(rows[0], dict)
+                and (rows[0].get('id'), rows[0].get('text')) == (2, TRUST_LABELS[0]))
+
+
 def _menu(card, window=False):
     """window: the card may start below row 1 (a scrolled model list, B1329); its rows still count up by one."""
     revision = card.get('menu_verified')
@@ -428,7 +439,7 @@ class Trial(shared.Trial):
     def trust(self, width):
         self.require_width(width)
         card = self.card('attention', 'Codex did not show a trust card')
-        if not _menu(card) or tuple(row['text'] for row in card['options']) != TRUST_LABELS:
+        if not _trust_menu(card):
             raise Refused('Trust prompt card did not verify')
         home = codex_trust.home()
         config = home / 'config.toml'
@@ -445,12 +456,18 @@ class Trial(shared.Trial):
                 raise CanaryError('The Codex folder changed during the run')
             record.setdefault('trust_keys', []).append(key)
             shared._save(state, CODEX)
+        # Tether does not answer Trust (B1170): no automated caller may grant folder access, the canary included. The
+        # canary checks that the card names its own folder exactly and answers Back, which never grants trust.
+        # Field by field, so a field the server adds later does not fail the check.
+        shown = card.get('trust') if isinstance(card.get('trust'), dict) else {}
+        if shown.get('folder') != str(self.cwd) or shown.get('target') != key:
+            raise Refused('The trust card does not name the canary folder')
         self.require_width(width)
         self.choose(card, card['options'][0])
-        self.wait_idle('Codex did not open the composer after trust')
-        self.empty()
-        if tomllib.loads(config.read_text()).get('projects', {}).get(key) != {'trust_level': 'trusted'}:
-            raise Refused('The verified trust answer did not write the expected trust key')
+        self.poll(30, lambda: None if (self.chat().get('attention') or {}).get('trust') else True,
+                  'Codex did not leave the trust card after Back')
+        if key in (tomllib.loads(config.read_text()) if config.exists() else {}).get('projects', {}):
+            raise Refused('Back on the trust card wrote a trust entry')
 
     def approve(self, width, *, yes):
         filename = f'canary-{"yes" if yes else "no"}-{width}.txt'

@@ -516,8 +516,10 @@ class InputGuardTests(unittest.TestCase):
                         patch.object(terminal, 'verify_codex'):  # its own binding check: test_codex_mapping
                     run = Mock(return_value=Mock(stdout=f'42\t{command}\t0'))
                     terminal.verify(self.entry(agent), run)
-                    run.assert_called_once()
-                    self.assertIn('display-message', run.call_args.args[0])
+                    calls = [call.args[0] for call in run.call_args_list]
+                    self.assertIn('display-message', calls[0])
+                    # A Codex write also reads the screen once: a folder trust card refuses it (B1170 r3).
+                    self.assertEqual([('capture-pane' in call) for call in calls[1:]], [True] if agent == 'codex' else [])
                     run.return_value.stdout = f'42\t{command}\t1'
                     with self.assertRaisesRegex(RuntimeError, 'Return to the agent prompt'):
                         terminal.verify(self.entry(agent), run)

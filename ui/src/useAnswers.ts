@@ -10,7 +10,7 @@ export async function sendAnswer(api: Api, item: InboxItem, option: Choice) {
   if (item.kind === 'approval' && approval?.id) await api('approval', { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch, approval: approval.id, choice: option.id })
   else {
     const revision = pane.attention?.menu_verified
-    if (revision) await api('menu', { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch, choice: option.id, label: option.text, revision })
+    if (revision && !pane.attention?.trust) await api('menu', { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch, choice: option.id, label: option.text, revision })
   }
 }
 

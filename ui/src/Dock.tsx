@@ -268,6 +268,24 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>
     <DialogCard dialog={dialog} screenKeys={screenKeys} disabled={disabled || (screenKeys !== undefined && !attention?.screenPrompt)} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />
   </section>
+  // The Codex folder trust card (B1170): Tether shows the folder and offers Back (Esc). Trust stays in the terminal:
+  // the server offers no Trust row and refuses keys on this card.
+  const trust = !approval && !plan ? attention?.trust : undefined
+  if (trust) {
+    const back = options.find(option => option.id === 2)
+    return <section ref={root} className="choice-dock trust-dock open" aria-label={`${agent} · Trust this folder?`}>
+      <div className="choice-head"><span className="choice-mark" />{agent} · Trust this folder?</div>
+      <p className="choice-text">Codex asks to trust this folder. Trust lets Codex read, edit and run files here. Choose it in the terminal: Tether does not answer it.</p>
+      <dl className="trust-paths">
+        <dt>Folder</dt><dd><code>{trust.folder}</code></dd>
+        {trust.target !== trust.folder && <><dt>Trust applies to the Git root</dt><dd><code>{trust.target}</code></dd></>}
+      </dl>
+      <div className="choice-keys">
+        {onOpenTerminal && <button type="button" className="primary" onClick={onOpenTerminal}>Open the terminal to trust</button>}
+        {back && <button type="button" disabled={disabled || picked !== null} onClick={() => void pick(back)}>{picked === back.id ? 'Going back…' : `${back.text} (Esc)`}</button>}
+      </div>
+    </section>
+  }
   if (side) return <section ref={root} className="choice-dock side-dock open" aria-label={`${agent} side question`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · Side question</div>
     <p className="side-question">{side.question}</p>

@@ -38,7 +38,8 @@ export function inboxItems(panes: Pane[], seen: Record<string, number>, selected
         item.yes = approval.options.find(option => YES.test(option.text) && !ALWAYS.test(option.text))
         item.no = approval.options.find(option => NO.test(option.text))
       }
-      if (needs.kind === 'question' && !approval && pane.attention?.reason === 'menu' && pane.attention.menu_verified && !pane.attention.ask_current?.multi) {
+      if (needs.kind === 'question' && !approval && pane.attention?.reason === 'menu' && pane.attention.menu_verified && !pane.attention.ask_current?.multi && !pane.attention.trust) {
+        // The Codex folder trust card has no quick answers: the folder must be read in the full card first (B1170).
         // Claude's built-in "Chat about this" row closes the question: it is not an answer (same rule as TaskNeeds.tsx).
         const menu = (pane.attention.options ?? []).filter(option => option.id >= 1 && option.id <= 3 && !option.free
           && (option.kind ? option.kind !== 'chat' : option.text !== 'Chat about this'))

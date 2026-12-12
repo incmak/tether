@@ -78,6 +78,9 @@ def summary(status):
             return {'kind': 'plan', 'text': _clip(heading or next(iter(lines), 'Review the plan'))}
         return {'kind': 'approval', 'text': _clip(' · '.join(lines[:2]) or 'Waiting for your permission')}
     if state == 'Input needed' and attention:
+        if attention.get('trust'):
+            # The Codex folder trust card: a clipped line could hide the folder, so the inbox only points to the card.
+            return {'kind': 'question', 'text': 'Codex asks to trust a folder. Open the tab to check which one.'}
         if plan_menu(attention):
             return {'kind': 'plan', 'text': _clip(attention.get('question') or 'Review the plan')}
         question = (attention.get('question') or '').strip()

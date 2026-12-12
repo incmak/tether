@@ -64,6 +64,9 @@ def fingerprints():
                                                    # B1337/B1329's Codex 0.177.3 model list, effort and max-settle
                                                    # captures: test_codex_0177_model checks them.
                                                    'codex_0.177.3_model',
+                                                   # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
+                                                   # test_codex_trust_card checks it.
+                                                   'codex_0.144.1_trust',
                                                    # B1286's Claude 2.1.340 and 2.1.337 shell-mode captures:
                                                    # test_claude_shell_mode checks them.
                                                    'claude_2.1.340_shell_mode',

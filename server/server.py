@@ -46,6 +46,7 @@ from antigravity import snapshot as antigravity_snapshot, transcript_message as 
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
+from terminal_input import TrustCardOpen
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -5920,7 +5921,13 @@ class Handler(BaseHTTPRequestHandler):
                         # Raw text on a Claude screen is a key press: "1" chooses row 1 of an approval. Only the
                         # sign-in code is typed, and type_text binds it to the sign-in prompt the card showed.
                         raise ScreenPromptChanged(config)
-                    type_text(config, body.get('text'), enter=body.get('enter') is True, login_url=body.get('login_url'))
+                    from terminal_input import MenuChanged
+                    try:
+                        type_text(config, body.get('text'), enter=body.get('enter') is True,
+                                  login_url=body.get('login_url'))
+                    except MenuChanged as exc:  # a Codex folder trust card is on screen (B1170)
+                        self.respond(409, {'error': str(exc)})
+                        return
                     if body.get('enter') is True and not body.get('login_url'):
                         task_user_delivery(config)
                 if body.get('enter') is True:
@@ -5994,6 +6001,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(409, {'error': str(exc)})
         except OpenTabToAnswer as exc:
             self.respond(409, {'error': str(exc), 'open': True})
+        except TrustCardOpen as exc:  # a Codex folder trust card is on screen: nothing was sent (B1170)
+            self.respond(409, {'error': str(exc)})
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
