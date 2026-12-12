@@ -15,6 +15,8 @@ import { NoteBone, RowBones, SettingSkeleton } from './SettingBones'
 import { Bone, Spinner } from './Skeleton'
 import {
   autoModelFor,
+  checkAgentCatalog,
+  checkRolesState,
   effortLabel,
   extraLabel,
   formatReset,
@@ -157,8 +159,8 @@ export function AgentsRoles({
   onOpenSpend: () => void
   onOpenUsage?: () => void
 }) {
-  const fetchCatalog = useCallback((signal: AbortSignal) => api<AgentCatalogState>('agent-catalog', undefined, signal), [api])
-  const fetchRoles = useCallback((signal: AbortSignal) => api<RolesApiState>('roles', undefined, signal), [api])
+  const fetchCatalog = useCallback((signal: AbortSignal) => api<AgentCatalogState>('agent-catalog', undefined, signal).then(checkAgentCatalog), [api])
+  const fetchRoles = useCallback((signal: AbortSignal) => api<RolesApiState>('roles', undefined, signal).then(checkRolesState), [api])
   const fetchCodexLevel = useCallback((signal: AbortSignal) => api<CodexLevelState>('codex-level', undefined, signal), [api])
   const fetchClaudeAdvisor = useCallback((signal: AbortSignal) => api<ClaudeAdvisorState>('claude-advisor', undefined, signal), [api])
 
@@ -172,7 +174,8 @@ export function AgentsRoles({
   const [openAgent, setOpenAgent] = useState<string | null>(null)
   const [rechecking, setRechecking] = useState(false)
   const [pageError, setPageError] = useState('')
-  const { offer, toast } = useLevelUndo()
+  // undoBusy: a level Undo is on its way. The lane row waits, like the other level controls, so no new level crosses it.
+  const { offer, busy: undoBusy, toast } = useLevelUndo()
 
   async function recheckAccess() {
     setRechecking(true)
@@ -320,7 +323,7 @@ export function AgentsRoles({
                       type="button"
                       id={`role-row-${role.id}`}
                       className="helper-row"
-                      disabled={disabled}
+                      disabled={disabled || (!!role.levels && undoBusy)}
                       aria-haspopup="dialog"
                       onClick={() => setOpenRole(role.id)}
                     >
