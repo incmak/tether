@@ -72,6 +72,12 @@ def load(*, bounded=False):
     return _stored(_read(bounded=bounded))
 
 
+def raw_prefs():
+    """The saved prefs before load() drops values of the wrong type, so a guard can tell a bad value from a missing
+    one. A missing store is {}; a broken store raises (bounded read)."""
+    return _read(bounded=True).get('prefs', {})
+
+
 ORIGIN = re.compile(r'https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?')
 
 

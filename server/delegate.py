@@ -430,10 +430,14 @@ def _check_profile(profile):
 
 
 def agy_full_auto():
-    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto, default on). An unreadable store keeps Auto mode."""
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto). It guards a permission bypass, so it fails
+    closed: only a missing store or a missing key means on (the default). A broken store, or a saved value that is not
+    true ('false', 0, null), keeps Auto mode. It reads the raw value: load() drops a non-bool value, which then looks
+    unset and so on (B1404)."""
     import prefs_sync
     try:
-        return prefs_sync.load().get('agyFullAuto', True) is not False
+        prefs = prefs_sync.raw_prefs()
+        return 'agyFullAuto' not in prefs or prefs['agyFullAuto'] is True
     except (OSError, ValueError, RuntimeError):
         return False
 
